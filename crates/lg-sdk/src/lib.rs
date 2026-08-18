@@ -71,6 +71,24 @@ impl Client {
         })
     }
 
+    /// Parse a connection URI, supporting either standard `http(s)://` or `lg://<node_id>@<host>:<port>?token=...&fp=...`.
+    pub fn from_uri(uri: &str, override_token: Option<String>, insecure: bool) -> Result<Self> {
+        let (endpoint, token, is_tls) = parse_lg_uri(uri)?;
+        let final_token = override_token.or(token);
+
+        if is_tls || insecure || endpoint.starts_with("https://") {
+            Self::danger_insecure_tls(endpoint, final_token)
+        } else if let Some(tok) = final_token {
+            Self::with_token(endpoint, tok)
+        } else {
+            Self::new(endpoint)
+        }
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.endpoint)
     }
@@ -522,4 +540,82 @@ async fn handle_error(
         kind: "error".to_string(),
         message: text,
     })
+}
+
+/// Parse an endpoint URI into (base_url, token, is_tls).
+pub fn parse_lg_uri(uri: &str) -> Result<(String, Option<String>, bool)> {
+    let trimmed = uri.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let is_tls = trimmed.starts_with("https://");
+        return Ok((trimmed.trim_end_matches('/').to_string(), None, is_tls));
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("lg://") {
+        let (main_part, query_part) = match rest.split_once('?') {
+            Some((m, q)) => (m, Some(q)),
+            None => (rest, None),
+        };
+
+        let host_port = match main_part.split_once('@') {
+            Some((_node_id, hp)) => hp,
+            None => main_part,
+        };
+
+        let mut token = None;
+        let mut is_tls = false;
+
+        if let Some(query) = query_part {
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    match k {
+                        "token" => token = Some(v.to_string()),
+                        "fp" | "tls" => is_tls = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let proto = if is_tls { "https" } else { "http" };
+        let base_url = format!("{proto}://{host_port}");
+        return Ok((base_url, token, is_tls));
+    }
+
+    Ok((
+        format!("http://{}", trimmed.trim_end_matches('/')),
+        None,
+        false,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_standard_http_and_https_uris() {
+        let (url, tok, tls) = parse_lg_uri("http://127.0.0.1:7700/").unwrap();
+        assert_eq!(url, "http://127.0.0.1:7700");
+        assert_eq!(tok, None);
+        assert!(!tls);
+
+        let (url, tok, tls) = parse_lg_uri("https://storage.local:7700").unwrap();
+        assert_eq!(url, "https://storage.local:7700");
+        assert_eq!(tok, None);
+        assert!(tls);
+    }
+
+    #[test]
+    fn test_parse_magic_lg_uris() {
+        let (url, tok, tls) =
+            parse_lg_uri("lg://018f3a5b@198.51.100.24:7700?token=mysecret&fp=SHA256:abc").unwrap();
+        assert_eq!(url, "https://198.51.100.24:7700");
+        assert_eq!(tok, Some("mysecret".to_string()));
+        assert!(tls);
+
+        let (url, tok, tls) = parse_lg_uri("lg://192.168.1.50:7700").unwrap();
+        assert_eq!(url, "http://192.168.1.50:7700");
+        assert_eq!(tok, None);
+        assert!(!tls);
+    }
 }

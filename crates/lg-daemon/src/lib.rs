@@ -23,6 +23,7 @@ pub mod auth;
 pub mod body;
 pub mod discovery;
 pub mod metrics;
+pub mod nat;
 pub mod replication;
 pub mod routes;
 pub mod tls;

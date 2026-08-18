@@ -44,6 +44,9 @@ enum Commands {
         /// Enable TLS / HTTPS serving with local self-signed certificate.
         #[arg(long)]
         tls: bool,
+        /// Enable Zero-Config Remote Access (UPnP router port mapping + STUN public IP discovery).
+        #[arg(long)]
+        auto_remote: bool,
         /// Primary endpoint URL to replicate from (Follower mode).
         #[arg(long)]
         follow: Option<String>,
@@ -273,13 +276,11 @@ fn create_client(
 ) -> Result<Client, Box<dyn std::error::Error>> {
     if let Some(ca) = ca_cert {
         let pem = std::fs::read(ca)?;
-        Ok(Client::with_root_certificate(endpoint, token, &pem)?)
-    } else if insecure {
-        Ok(Client::danger_insecure_tls(endpoint, token)?)
-    } else if let Some(t) = token {
-        Ok(Client::with_token(endpoint, t)?)
+        let (base_url, uri_token, _) = lg_sdk::parse_lg_uri(endpoint)?;
+        let final_token = token.or(uri_token);
+        Ok(Client::with_root_certificate(base_url, final_token, &pem)?)
     } else {
-        Ok(Client::new(endpoint)?)
+        Ok(Client::from_uri(endpoint, token, insecure)?)
     }
 }
 
@@ -296,6 +297,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             bind,
             allow_anonymous,
             tls,
+            auto_remote,
             follow,
             follow_token,
             follow_insecure,
@@ -321,6 +323,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
 
+            let mut tls_fp = None;
             let tls_config = if tls {
                 let cert_path = path.join("tls").join("cert.pem");
                 let key_path = path.join("tls").join("key.pem");
@@ -329,10 +332,41 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("TLS Enabled (HTTPS)");
                 println!("Certificate:  {}", cert_path.display());
                 println!("Fingerprint:  SHA256:{fp}");
+                tls_fp = Some(format!("SHA256:{fp}"));
                 Some(TlsConfig::new(cert_path, key_path))
             } else {
                 None
             };
+
+            if auto_remote {
+                println!("Configuring Zero-Config Remote Access (UPnP / STUN)...");
+                let remote_info = lg_daemon::nat::setup_auto_remote(
+                    bind.port(),
+                    &engine.node_id().to_string(),
+                    tls_fp.clone(),
+                )
+                .await;
+
+                println!("\n========================================================================");
+                println!("🌐 ZERO-CONFIG REMOTE ACCESS ACTIVE");
+                println!("------------------------------------------------------------------------");
+                if let Some(pub_ip) = remote_info.public_ip {
+                    println!("Public WAN IP:     {pub_ip}");
+                }
+                println!(
+                    "Router UPnP:       {}",
+                    if remote_info.upnp_mapped {
+                        "Port mapping active (Port forwarded automatically)"
+                    } else {
+                        "No UPnP router response (Direct STUN translation ready)"
+                    }
+                );
+                if let Some(pub_url) = &remote_info.public_url {
+                    println!("Direct Remote URL: {pub_url}");
+                }
+                println!("Magic Share URI:   {}", remote_info.magic_uri);
+                println!("========================================================================\n");
+            }
 
             let follow_config = follow.map(|url| lg_daemon::replication::FollowConfig {
                 primary_url: url,

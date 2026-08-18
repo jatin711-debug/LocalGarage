@@ -33,8 +33,33 @@ export class LocalGarageClient {
   private token?: string;
 
   constructor(config: ClientConfig) {
-    this.endpoint = config.endpoint.replace(/\/+$/, "");
-    this.token = config.token;
+    let ep = config.endpoint.trim();
+    let tok = config.token;
+
+    if (ep.startsWith("lg://")) {
+      const rest = ep.slice(5);
+      const [mainPart, queryPart] = rest.split("?", 2);
+      const hostPort = mainPart.includes("@") ? mainPart.split("@")[1] : mainPart;
+      let isTls = false;
+
+      if (queryPart) {
+        for (const pair of queryPart.split("&")) {
+          const [k, v] = pair.split("=", 2);
+          if (k === "token" && !tok) {
+            tok = v;
+          }
+          if (k === "fp" || k === "tls") {
+            isTls = true;
+          }
+        }
+      }
+
+      const proto = isTls ? "https" : "http";
+      ep = `${proto}://${hostPort}`;
+    }
+
+    this.endpoint = ep.replace(/\/+$/, "");
+    this.token = tok;
   }
 
   private headers(custom?: Record<string, string>): HeadersInit {

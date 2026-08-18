@@ -36,6 +36,22 @@ class LocalGarageClient:
         token: Optional[str] = None,
         verify_tls: bool = True,
     ):
+        if endpoint.startswith("lg://"):
+            rest = endpoint[5:]
+            main_part, *q = rest.split("?", 1)
+            host_port = main_part.split("@", 1)[1] if "@" in main_part else main_part
+            is_tls = False
+            if q:
+                for param in q[0].split("&"):
+                    if "=" in param:
+                        k, v = param.split("=", 1)
+                        if k == "token" and not token:
+                            token = v
+                        if k in ("fp", "tls"):
+                            is_tls = True
+            proto = "https" if is_tls else "http"
+            endpoint = f"{proto}://{host_port}"
+
         self.endpoint = endpoint.rstrip("/")
         self.token = token
         self.verify_tls = verify_tls
