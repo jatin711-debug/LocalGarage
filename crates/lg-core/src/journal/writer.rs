@@ -154,6 +154,20 @@ impl<D: Durability> JournalWriter<D> {
         self.append(record.kind(), 0, &payload)
     }
 
+    /// Append a replicated record with an explicit expected LSN.
+    ///
+    /// Enforces 1:1 primary-to-follower LSN continuity. Returns `Error::LsnGap`
+    /// if the replicated record does not strictly match `self.next_lsn`.
+    pub fn append_replicated_record(&mut self, expected_lsn: Lsn, record: &Record) -> Result<Lsn> {
+        if expected_lsn != self.next_lsn {
+            return Err(Error::LsnGap {
+                expected: self.next_lsn,
+                got: expected_lsn,
+            });
+        }
+        self.append_record(record)
+    }
+
     /// Force everything appended so far to stable storage.
     ///
     /// This is the commit point. Nothing before this call may be acknowledged to

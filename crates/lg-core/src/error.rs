@@ -58,6 +58,12 @@ pub enum Error {
         actual: String,
     },
 
+    #[error("checksum mismatch: expected {expected}, computed {actual}")]
+    ChecksumMismatch { expected: String, actual: String },
+
+    #[error("lsn sequence gap during replication: expected {expected}, got {got}")]
+    LsnGap { expected: u64, got: u64 },
+
     #[error("error on the object stream: {0}")]
     Stream(#[source] std::io::Error),
 

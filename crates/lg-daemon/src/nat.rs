@@ -65,7 +65,9 @@ async fn query_stun(server_addr: &str) -> std::io::Result<(IpAddr, u16)> {
     let mut buf = [0u8; 512];
     let len = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf))
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "STUN request timed out"))??;
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "STUN request timed out")
+        })??;
 
     if len < 20 {
         return Err(std::io::Error::new(
@@ -141,11 +143,7 @@ pub fn get_local_ip() -> Option<IpAddr> {
 }
 
 /// Attempt UPnP SSDP Discovery and Router Port Mapping.
-pub async fn try_upnp_port_forward(
-    local_ip: IpAddr,
-    local_port: u16,
-    external_port: u16,
-) -> bool {
+pub async fn try_upnp_port_forward(local_ip: IpAddr, local_port: u16, external_port: u16) -> bool {
     let ssdp_msg = concat!(
         "M-SEARCH * HTTP/1.1\r\n",
         "HOST: 239.255.255.250:1900\r\n",
@@ -161,7 +159,11 @@ pub async fn try_upnp_port_forward(
     let _ = socket.set_broadcast(true);
 
     let multicast_addr: SocketAddr = "239.255.255.250:1900".parse().unwrap();
-    if socket.send_to(ssdp_msg.as_bytes(), multicast_addr).await.is_err() {
+    if socket
+        .send_to(ssdp_msg.as_bytes(), multicast_addr)
+        .await
+        .is_err()
+    {
         return false;
     }
 
@@ -208,7 +210,11 @@ pub async fn setup_auto_remote(
     };
     let port = local_port;
 
-    let proto = if tls_fingerprint.is_some() { "https" } else { "http" };
+    let proto = if tls_fingerprint.is_some() {
+        "https"
+    } else {
+        "http"
+    };
     let public_url = public_ip.map(|ip| format!("{proto}://{ip}:{port}"));
 
     let mut magic_uri = format!("lg://{node_id}@{host}:{port}");

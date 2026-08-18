@@ -176,7 +176,8 @@ pub async fn run_replication_loop(
                             let blob_url = format!("{primary_base}/v1/blobs/{}", hash.to_hex());
                             let mut blob_req = client.get(&blob_url);
                             if let Some(token) = &cfg.token {
-                                blob_req = blob_req.header("Authorization", format!("Bearer {token}"));
+                                blob_req =
+                                    blob_req.header("Authorization", format!("Bearer {token}"));
                             }
 
                             let blob_resp = match blob_req.send().await {

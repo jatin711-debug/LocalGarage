@@ -291,3 +291,116 @@ fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     files
 }
+
+#[tokio::test]
+async fn follower_strictly_rejects_mutating_writes_with_403_read_only_replica() {
+    let tmp_primary = tempfile::tempdir().unwrap();
+    let tmp_follower = tempfile::tempdir().unwrap();
+
+    let (primary_addr, _shutdown_p, _state_p) = spawn_test_server(tmp_primary.path(), None).await;
+    let primary_url = format!("http://{primary_addr}");
+
+    let follow_cfg = FollowConfig {
+        primary_url: primary_url.clone(),
+        token: None,
+        insecure: true,
+        ca_cert: None,
+    };
+
+    let (follower_addr, _shutdown_f, _state_f) =
+        spawn_test_server(tmp_follower.path(), Some(follow_cfg)).await;
+    let follower_url = format!("http://{follower_addr}");
+    let client = reqwest::Client::new();
+
+    // 1. PUT on follower is rejected with 403 Forbidden
+    let res = client
+        .put(format!("{follower_url}/v1/objects/illegal_write.txt"))
+        .body("should fail")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::FORBIDDEN);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["kind"], "read_only_replica");
+
+    // 2. DELETE on follower is rejected with 403 Forbidden
+    let res = client
+        .delete(format!("{follower_url}/v1/objects/some_obj.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::FORBIDDEN);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["kind"], "read_only_replica");
+
+    // 3. Create upload session on follower is rejected with 403 Forbidden
+    let res = client
+        .post(format!("{follower_url}/v1/uploads/sessions"))
+        .json(&serde_json::json!({ "name": "forbidden_session" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::FORBIDDEN);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["kind"], "read_only_replica");
+}
+
+#[tokio::test]
+async fn replication_preserves_exact_lsn_and_rejects_gaps() {
+    let tmp_primary = tempfile::tempdir().unwrap();
+    let tmp_follower = tempfile::tempdir().unwrap();
+
+    let (primary_addr, _shutdown_p, state_p) = spawn_test_server(tmp_primary.path(), None).await;
+    let primary_url = format!("http://{primary_addr}");
+
+    let follow_cfg = FollowConfig {
+        primary_url: primary_url.clone(),
+        token: None,
+        insecure: true,
+        ca_cert: None,
+    };
+
+    let (_follower_addr, _shutdown_f, state_f) =
+        spawn_test_server(tmp_follower.path(), Some(follow_cfg)).await;
+    let client = reqwest::Client::new();
+
+    // 1. Write 3 objects on primary
+    for i in 1..=3 {
+        let res = client
+            .put(format!("{primary_url}/v1/objects/obj{i}.txt"))
+            .body(format!("content {i}"))
+            .send()
+            .await
+            .unwrap();
+        assert!(res.status().is_success());
+    }
+
+    // 2. Wait for follower to catch up
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // 3. Assert follower next_lsn matches primary next_lsn exactly
+    let p_lsn = state_p.engine().lock().unwrap().next_lsn();
+    let f_lsn = state_f.engine().lock().unwrap().next_lsn();
+    assert_eq!(p_lsn, f_lsn);
+    assert_eq!(p_lsn, 3); // 3 commits (LSN 0, 1, 2) -> next_lsn is 3
+
+    // 4. Assert engine refuses to apply an out-of-order LSN gap (e.g. expected 3, supplied 10)
+    let dummy_record = lg_core::journal::Record::ConfigSet(lg_core::journal::ConfigSet {
+        key: "test".to_string(),
+        value: "val".to_string(),
+        set_at_unix_ms: 1000,
+    });
+    let gap_res = state_f
+        .engine()
+        .lock()
+        .unwrap()
+        .apply_replicated_record(10, &dummy_record);
+    assert!(gap_res.is_err());
+    assert!(matches!(
+        gap_res.unwrap_err(),
+        lg_core::Error::LsnGap {
+            expected: 3,
+            got: 10
+        }
+    ));
+}

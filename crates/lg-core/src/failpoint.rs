@@ -34,6 +34,13 @@ pub const ALL: &[&str] = &[
     // Index materialization.
     "index.before_apply",
     "index.after_apply",
+    // Replication & Peer Repair boundaries.
+    "replication.before_chunk_link",
+    "replication.after_chunk_link",
+    "replication.after_journal_sync",
+    "replication.after_index_apply",
+    "blob.before_repair_link",
+    "blob.after_repair_link",
 ];
 
 /// Evaluate a failpoint by name.

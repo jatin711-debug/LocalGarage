@@ -223,7 +223,7 @@ impl<D: Durability> BlobStore<D> {
         Ok(hash)
     }
 
-    /// Read a blob by hash, streaming its verified bytes to `out`.
+    /// Read a blob by hash, verifying its cryptographic integrity before streaming any bytes to `out`.
     pub fn read_blob<W: std::io::Write>(&self, hash: &Blake3, out: &mut W) -> Result<Option<u64>> {
         let path = self.path_for(hash);
         let mut file = match std::fs::File::open(&path) {
@@ -232,22 +232,12 @@ impl<D: Durability> BlobStore<D> {
             Err(e) => return Err(Error::io(&path, e)),
         };
 
-        let mut hasher = crate::hash::Blake3Hasher::new();
-        let mut buf = [0u8; 64 * 1024];
-        let mut total = 0u64;
+        use std::io::Read;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)
+            .map_err(|e| Error::io(&path, e))?;
 
-        loop {
-            use std::io::Read;
-            let n = file.read(&mut buf).map_err(|e| Error::io(&path, e))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            out.write_all(&buf[..n]).map_err(Error::Stream)?;
-            total += n as u64;
-        }
-
-        let computed = hasher.finish();
+        let computed = Blake3::of(&data);
         if computed != *hash {
             return Err(Error::BlobCorrupt {
                 path,
@@ -256,24 +246,28 @@ impl<D: Durability> BlobStore<D> {
             });
         }
 
-        Ok(Some(total))
+        out.write_all(&data).map_err(Error::Stream)?;
+        Ok(Some(data.len() as u64))
     }
 
     /// Atomically repair a blob by writing verified bytes from a peer.
     pub fn repair_blob(&self, hash: &Blake3, bytes: &[u8]) -> Result<()> {
         let computed = Blake3::of(bytes);
         if computed != *hash {
-            return Err(Error::BlobCorrupt {
-                path: self.path_for(hash),
+            return Err(Error::ChecksumMismatch {
                 expected: hash.to_hex(),
                 actual: computed.to_hex(),
             });
         }
 
+        crate::failpoint!("blob.before_repair_link");
+
         let mut staged = self.stage_direct()?;
         staged.write(bytes)?;
         let sealed = staged.seal(&self.durability)?;
         self.link(sealed)?;
+
+        crate::failpoint!("blob.after_repair_link");
         Ok(())
     }
 

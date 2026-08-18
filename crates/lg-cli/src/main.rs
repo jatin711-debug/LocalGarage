@@ -348,9 +348,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .await;
 
-                println!("\n========================================================================");
+                println!(
+                    "\n========================================================================"
+                );
                 println!("🌐 ZERO-CONFIG REMOTE ACCESS ACTIVE");
-                println!("------------------------------------------------------------------------");
+                println!(
+                    "------------------------------------------------------------------------"
+                );
                 if let Some(pub_ip) = remote_info.public_ip {
                     println!("Public WAN IP:     {pub_ip}");
                 }
@@ -366,7 +370,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     println!("Direct Remote URL: {pub_url}");
                 }
                 println!("Magic Share URI:   {}", remote_info.magic_uri);
-                println!("========================================================================\n");
+                println!(
+                    "========================================================================\n"
+                );
             }
 
             let follow_config = follow.map(|url| lg_daemon::replication::FollowConfig {
@@ -376,7 +382,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 ca_cert: follow_ca_cert,
             });
 
-            let role_str = if follow_config.is_some() { "Follower" } else { "Primary" };
+            let role_str = if follow_config.is_some() {
+                "Follower"
+            } else {
+                "Primary"
+            };
 
             let config = DaemonConfig {
                 bind,
@@ -396,12 +406,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Discover { timeout } => {
             use std::time::Duration;
             println!("Scanning LAN for LocalGarage nodes (timeout: {timeout}s)...");
-            let nodes = lg_daemon::discovery::discover_lan_nodes(Duration::from_secs(timeout)).await?;
+            let nodes =
+                lg_daemon::discovery::discover_lan_nodes(Duration::from_secs(timeout)).await?;
             if nodes.is_empty() {
                 println!("No LocalGarage nodes discovered on the local network.");
             } else {
                 println!("\nFound {} LocalGarage node(s) on the LAN:\n", nodes.len());
-                println!("{:<36}  {:<10}  {:<30}  {:<5}", "NODE ID", "ROLE", "ENDPOINT", "TLS");
+                println!(
+                    "{:<36}  {:<10}  {:<30}  {:<5}",
+                    "NODE ID", "ROLE", "ENDPOINT", "TLS"
+                );
                 println!("{:-<36}  {:-<10}  {:-<30}  {:-<5}", "", "", "", "");
                 for node in nodes {
                     println!(
@@ -420,9 +434,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let (engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
             let node_id = engine.node_id();
             let next_lsn = engine.next_lsn();
-            println!("Node {node_id} at {} successfully verified and promoted to Primary.", path.display());
+            println!(
+                "Node {node_id} at {} successfully verified and promoted to Primary.",
+                path.display()
+            );
             println!("Current durable LSN: {next_lsn}");
-            println!("Start as primary with: lg serve {} --bind <ADDR>", path.display());
+            println!(
+                "Start as primary with: lg serve {} --bind <ADDR>",
+                path.display()
+            );
             Ok(())
         }
         Commands::Service { cmd } => match cmd {

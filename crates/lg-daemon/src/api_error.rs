@@ -50,6 +50,17 @@ impl ApiError {
             "the storage engine panicked and this process must be restarted",
         )
     }
+
+    /// The node is running as a follower read-replica and rejects mutating writes.
+    pub fn read_only_replica(primary: Option<&str>) -> Self {
+        let msg = match primary {
+            Some(url) => {
+                format!("mutations not permitted on follower replica; write to primary at {url}")
+            }
+            None => "mutations not permitted on follower replica".to_string(),
+        };
+        ApiError::new(StatusCode::FORBIDDEN, "read_only_replica", msg)
+    }
 }
 
 impl IntoResponse for ApiError {

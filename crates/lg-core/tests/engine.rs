@@ -647,7 +647,10 @@ fn replication_read_records_and_replay_to_follower() {
             if let lg_core::journal::Body::Chunked(chunks) = &commit.body {
                 for chunk_ref in chunks {
                     let mut buf = Vec::new();
-                    primary.read_blob(&chunk_ref.hash, &mut buf).unwrap().unwrap();
+                    primary
+                        .read_blob(&chunk_ref.hash, &mut buf)
+                        .unwrap()
+                        .unwrap();
                     follower.repair_blob(&chunk_ref.hash, &buf).unwrap();
                 }
             }
@@ -676,4 +679,58 @@ fn blob_read_and_peer_repair() {
     let count = engine.read_blob(&hash, &mut buf).unwrap().unwrap();
     assert_eq!(count, data.len() as u64);
     assert_eq!(buf, data);
+}
+
+#[test]
+fn compaction_respects_replication_retention_floor() {
+    let (_tmp, mut engine) = fresh();
+
+    // Segment 1 (LSN 1)
+    engine.put("doc1.txt", &b"doc one"[..]).unwrap();
+    engine.roll_journal().unwrap();
+
+    // Segment 2 (LSN 2)
+    engine.put("doc2.txt", &b"doc two"[..]).unwrap();
+    engine.roll_journal().unwrap();
+
+    // Active Segment (LSN 3)
+    engine.put("doc3.txt", &b"doc three"[..]).unwrap();
+
+    // Compact with retention floor = 1 (follower is at LSN 1)
+    let stats = engine.compact_with_retention(0, Some(1)).unwrap();
+    // Segment 1 and 2 are preserved because their LSNs are >= retention floor 1
+    assert_eq!(stats.segments_compacted, 0);
+
+    // Compact with retention floor = 3 (follower has caught up to LSN 3)
+    let stats2 = engine.compact_with_retention(0, Some(3)).unwrap();
+    // Now older segments can be safely compacted
+    assert!(stats2.segments_compacted >= 1);
+}
+
+#[test]
+fn read_blob_verifies_before_streaming_on_corrupted_chunk() {
+    let (_tmp, mut engine) = fresh();
+
+    let original_data = b"pristine cryptographic content";
+    let hash = lg_core::hash::Blake3::of(original_data);
+    engine.repair_blob(&hash, original_data).unwrap();
+
+    // Corrupt the blob on disk
+    let hex = hash.to_hex();
+    let blob_path = engine
+        .layout()
+        .blobs()
+        .join(&hex[0..2])
+        .join(&hex[2..4])
+        .join(&hex);
+    std::fs::write(&blob_path, b"corrupted bytes on storage").unwrap();
+
+    // Calling read_blob must fail and write 0 bytes to the output buffer
+    let mut out = Vec::new();
+    let res = engine.read_blob(&hash, &mut out);
+    assert!(res.is_err());
+    assert!(
+        out.is_empty(),
+        "never stream unverified bytes on corrupt chunk"
+    );
 }

@@ -68,7 +68,9 @@ pub async fn run_discovery_responder(
 }
 
 /// Discover all LocalGarage nodes on the local area network.
-pub async fn discover_lan_nodes(timeout_duration: Duration) -> std::io::Result<Vec<DiscoveredNode>> {
+pub async fn discover_lan_nodes(
+    timeout_duration: Duration,
+) -> std::io::Result<Vec<DiscoveredNode>> {
     let socket = UdpSocket::bind("0.0.0.0:0").await?;
     socket.set_broadcast(true)?;
 

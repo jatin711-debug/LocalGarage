@@ -631,11 +631,18 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     }
 
     /// Apply a replicated record from a primary node to the follower.
+    ///
+    /// Enforces:
+    /// 1. Idempotency: if lsn < next_lsn, returns Ok(()).
+    /// 2. Data Before Metadata: all referenced chunks must exist in `blobs/`.
+    /// 3. LSN Continuity: primary and follower LSNs must match 1:1.
     pub fn apply_replicated_record(&mut self, lsn: u64, record: &Record) -> Result<()> {
         let next_local = self.next_lsn();
         if lsn < next_local {
             return Ok(());
         }
+
+        crate::failpoint!("replication.before_chunk_link");
 
         if let Record::ObjectCommit(commit) = record {
             if let Body::Chunked(chunks) = &commit.body {
@@ -649,8 +656,12 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             }
         }
 
-        let written_lsn = self.journal.append_record(record)?;
+        crate::failpoint!("replication.after_chunk_link");
+
+        let written_lsn = self.journal.append_replicated_record(lsn, record)?;
         self.journal.sync()?;
+
+        crate::failpoint!("replication.after_journal_sync");
 
         if let Err(source) = self.index.apply(written_lsn, record) {
             return Err(Error::IndexBehind {
@@ -658,6 +669,8 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 source: Box::new(source),
             });
         }
+
+        crate::failpoint!("replication.after_index_apply");
 
         Ok(())
     }
@@ -924,7 +937,19 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     }
 
     /// Copy live records forward from old segments and delete compacted segments.
+    /// Compact old journal segments by copying forward live records.
     pub fn compact(&mut self, older_than_ms: u64) -> Result<CompactionStats> {
+        self.compact_with_retention(older_than_ms, None)
+    }
+
+    /// Compact old journal segments with an explicit replication retention floor.
+    ///
+    /// Segments containing LSNs >= `retention_floor_lsn` are preserved for active replicas.
+    pub fn compact_with_retention(
+        &mut self,
+        older_than_ms: u64,
+        retention_floor_lsn: Option<u64>,
+    ) -> Result<CompactionStats> {
         let all_segments = crate::journal::replay::list_segments(&self.layout.journal())?;
         let now = now_unix_ms();
         let cutoff = now.saturating_sub(older_than_ms);
@@ -991,6 +1016,13 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                     }
                     crate::journal::FrameOutcome::Incomplete
                     | crate::journal::FrameOutcome::Corrupt(_) => break,
+                }
+            }
+
+            // If a follower is replicating from an LSN within or below this segment, retain it.
+            if let Some(floor) = retention_floor_lsn {
+                if current_lsn >= floor {
+                    continue;
                 }
             }
 

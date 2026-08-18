@@ -203,11 +203,19 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
     let shutdown_rx_disc = shutdown_tx.subscribe();
 
     // Background LAN Discovery Responder
-    let proto = if state.config.tls.is_some() { "https" } else { "http" };
+    let proto = if state.config.tls.is_some() {
+        "https"
+    } else {
+        "http"
+    };
     let node_info = crate::discovery::DiscoveredNode {
         node_id: state.node_id().to_string(),
         endpoint: format!("{proto}://{local}"),
-        role: if state.config.follow.is_some() { "follower".to_string() } else { "primary".to_string() },
+        role: if state.config.follow.is_some() {
+            "follower".to_string()
+        } else {
+            "primary".to_string()
+        },
         tls: state.config.tls.is_some(),
     };
     tokio::spawn(async move {

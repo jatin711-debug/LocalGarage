@@ -139,6 +139,13 @@ pub async fn list_objects(
     Ok(Json(json!({ "names": names, "next_after": next })).into_response())
 }
 
+fn check_writable(state: &AppState) -> ApiResult<()> {
+    if let Some(follow) = &state.config().follow {
+        return Err(ApiError::read_only_replica(Some(&follow.primary_url)));
+    }
+    Ok(())
+}
+
 pub async fn put_object(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -146,6 +153,7 @@ pub async fn put_object(
     body: Body,
 ) -> ApiResult<Response> {
     authorize(&state, &headers)?;
+    check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
     validate_name(&name)?;
 
@@ -325,6 +333,7 @@ pub async fn delete_object(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     authorize(&state, &headers)?;
+    check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let engine = state.engine();
@@ -379,6 +388,7 @@ pub async fn create_session(
     Json(req): Json<CreateSessionRequest>,
 ) -> ApiResult<Response> {
     authorize(&state, &headers)?;
+    check_writable(&state)?;
     validate_name(&req.name)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
@@ -407,6 +417,7 @@ pub async fn stage_chunk(
     body: Body,
 ) -> ApiResult<Response> {
     authorize(&state, &headers)?;
+    check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
@@ -487,6 +498,7 @@ pub async fn commit_session(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     authorize(&state, &headers)?;
+    check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let engine = state.engine();
@@ -509,6 +521,7 @@ pub async fn abort_session(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     authorize(&state, &headers)?;
+    check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let engine = state.engine();
@@ -754,7 +767,9 @@ pub async fn get_blob(
         };
         let mut writer = ChannelWriter { tx };
         if let Err(e) = guard.read_blob(&hash, &mut writer) {
-            let _ = writer.tx.blocking_send(Err(io::Error::other(e.to_string())));
+            let _ = writer
+                .tx
+                .blocking_send(Err(io::Error::other(e.to_string())));
         }
     });
 
