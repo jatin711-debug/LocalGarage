@@ -886,9 +886,11 @@ pub async fn push_sync_replication(state: &AppState, target_lsn: u64) -> ApiResu
             "{}/v1/replication/sync-commit",
             follow_cfg.primary_url.trim_end_matches('/')
         );
-        let mut req = client
-            .post(&commit_url)
-            .json(&SyncCommitPayload { lsn: rec_lsn, kind, payload });
+        let mut req = client.post(&commit_url).json(&SyncCommitPayload {
+            lsn: rec_lsn,
+            kind,
+            payload,
+        });
         if let Some(token) = &follow_cfg.token {
             req = req.header("Authorization", format!("Bearer {token}"));
         }

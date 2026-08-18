@@ -1,0 +1,291 @@
+use lg_sdk::{Client, ObjectMeta};
+use reqwest::Client as HttpClient;
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTab {
+    Explorer = 0,
+    Launcher = 1,
+    Metrics = 2,
+    Tools = 3,
+}
+
+impl ActiveTab {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Explorer => Self::Launcher,
+            Self::Launcher => Self::Metrics,
+            Self::Metrics => Self::Tools,
+            Self::Tools => Self::Explorer,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Explorer => Self::Tools,
+            Self::Launcher => Self::Explorer,
+            Self::Metrics => Self::Launcher,
+            Self::Tools => Self::Metrics,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NodeHealth {
+    pub status: String,
+    pub role: String,
+    pub primary_url: Option<String>,
+    pub node_id: String,
+    pub uptime_seconds: u64,
+    pub next_lsn: u64,
+    pub uploads_in_flight: usize,
+    pub durability: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NodeMetrics {
+    pub requests_total: u64,
+    pub puts_total: u64,
+    pub gets_total: u64,
+    pub deletes_total: u64,
+    pub bytes_in_total: u64,
+    pub bytes_out_total: u64,
+    pub active_sessions: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ObjectItem {
+    pub name: String,
+    pub meta: Option<ObjectMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Modal {
+    None,
+    Upload {
+        file_path: String,
+        object_name: String,
+        focus_path: bool,
+    },
+    DeleteConfirm {
+        object_name: String,
+    },
+    MintToken {
+        label: String,
+        minted_token: Option<String>,
+    },
+    P2pTicket {
+        ticket_str: String,
+    },
+    Help,
+}
+
+#[derive(Debug, Clone)]
+pub struct LauncherForm {
+    pub data_dir: String,
+    pub port: String,
+    pub tls: bool,
+    pub allow_anonymous: bool,
+    pub auto_remote: bool,
+    pub sync_follower: String,
+    pub active_field: usize,
+}
+
+impl Default for LauncherForm {
+    fn default() -> Self {
+        Self {
+            data_dir: "./my-storage".to_string(),
+            port: "7700".to_string(),
+            tls: false,
+            allow_anonymous: true,
+            auto_remote: false,
+            sync_follower: "".to_string(),
+            active_field: 0,
+        }
+    }
+}
+
+pub struct App {
+    pub endpoint: String,
+    pub token: Option<String>,
+    pub client: Option<Client>,
+    pub active_tab: ActiveTab,
+    pub health: Option<NodeHealth>,
+    pub metrics: NodeMetrics,
+    pub objects: Vec<ObjectItem>,
+    pub selected_index: usize,
+    pub preview_content: Option<String>,
+    pub modal: Modal,
+    pub launcher: LauncherForm,
+    pub status_message: Option<(String, bool, Instant)>,
+    pub should_quit: bool,
+    pub is_loading: bool,
+}
+
+impl App {
+    pub fn new(endpoint: String, token: Option<String>) -> Self {
+        let client = Client::danger_insecure_tls(&endpoint, token.clone()).ok();
+        Self {
+            endpoint,
+            token,
+            client,
+            active_tab: ActiveTab::Explorer,
+            health: None,
+            metrics: NodeMetrics::default(),
+            objects: Vec::new(),
+            selected_index: 0,
+            preview_content: None,
+            modal: Modal::None,
+            launcher: LauncherForm::default(),
+            status_message: Some((
+                "Welcome to LocalGarage TUI! Press ? for help.".into(),
+                false,
+                Instant::now(),
+            )),
+            should_quit: false,
+            is_loading: false,
+        }
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.status_message = Some((msg.into(), is_error, Instant::now()));
+    }
+
+    pub fn selected_object(&self) -> Option<&ObjectItem> {
+        self.objects.get(self.selected_index)
+    }
+
+    pub fn select_next(&mut self) {
+        if !self.objects.is_empty() {
+            if self.selected_index + 1 < self.objects.len() {
+                self.selected_index += 1;
+            } else {
+                self.selected_index = 0;
+            }
+        }
+    }
+
+    pub fn select_prev(&mut self) {
+        if !self.objects.is_empty() {
+            if self.selected_index > 0 {
+                self.selected_index -= 1;
+            } else {
+                self.selected_index = self.objects.len() - 1;
+            }
+        }
+    }
+
+    pub async fn refresh_data(&mut self) {
+        self.is_loading = true;
+        let http = HttpClient::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap_or_default();
+
+        // 1. Fetch Health
+        let health_url = format!("{}/v1/health", self.endpoint.trim_end_matches('/'));
+        let mut req = http.get(&health_url);
+        if let Some(t) = &self.token {
+            req = req.header("Authorization", format!("Bearer {t}"));
+        }
+        if let Ok(resp) = req.send().await {
+            if let Ok(health) = resp.json::<NodeHealth>().await {
+                self.health = Some(health);
+            }
+        }
+
+        // 2. Fetch Metrics
+        let metrics_url = format!("{}/v1/metrics", self.endpoint.trim_end_matches('/'));
+        let mut req = http.get(&metrics_url);
+        if let Some(t) = &self.token {
+            req = req.header("Authorization", format!("Bearer {t}"));
+        }
+        if let Ok(resp) = req.send().await {
+            if let Ok(text) = resp.text().await {
+                self.parse_metrics(&text);
+            }
+        }
+
+        // 3. Fetch Objects
+        if let Some(client) = &self.client {
+            if let Ok(resp) = client.list("", None, None).await {
+                let mut new_objects = Vec::new();
+                for name in resp.names {
+                    let meta = client.head(&name).await.ok().flatten();
+                    new_objects.push(ObjectItem { name, meta });
+                }
+                self.objects = new_objects;
+                if self.selected_index >= self.objects.len() && !self.objects.is_empty() {
+                    self.selected_index = self.objects.len() - 1;
+                }
+            }
+        }
+
+        self.is_loading = false;
+    }
+
+    pub async fn fetch_preview(&mut self) {
+        if let Some(obj) = self.selected_object() {
+            let name = obj.name.clone();
+            if let Some(client) = &self.client {
+                // Fetch first 4KB for preview
+                if let Ok(bytes) = client.get_range(&name, 0, Some(4096)).await {
+                    if let Ok(text) = String::from_utf8(bytes.clone()) {
+                        self.preview_content = Some(text);
+                    } else {
+                        self.preview_content =
+                            Some(format!("<Binary data: {} bytes>", bytes.len()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn parse_metrics(&mut self, text: &str) {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            if let (Some(key), Some(val)) = (parts.next(), parts.next()) {
+                if let Ok(v) = val.parse::<u64>() {
+                    match key {
+                        "lg_requests_total" => self.metrics.requests_total = v,
+                        "lg_puts_total" => self.metrics.puts_total = v,
+                        "lg_gets_total" => self.metrics.gets_total = v,
+                        "lg_deletes_total" => self.metrics.deletes_total = v,
+                        "lg_bytes_in_total" => self.metrics.bytes_in_total = v,
+                        "lg_bytes_out_total" => self.metrics.bytes_out_total = v,
+                        "lg_active_sessions" => self.metrics.active_sessions = v,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn format_generated_cli(&self) -> String {
+        let mut cmd = format!("lg serve {}", self.launcher.data_dir);
+        if self.launcher.port != "7700" {
+            cmd.push_str(&format!(" --bind 127.0.0.1:{}", self.launcher.port));
+        }
+        if self.launcher.allow_anonymous {
+            cmd.push_str(" --allow-anonymous");
+        }
+        if self.launcher.tls {
+            cmd.push_str(" --tls");
+        }
+        if self.launcher.auto_remote {
+            cmd.push_str(" --auto-remote");
+        }
+        if !self.launcher.sync_follower.trim().is_empty() {
+            cmd.push_str(&format!(
+                " --sync-replication-to {}",
+                self.launcher.sync_follower.trim()
+            ));
+        }
+        cmd
+    }
+}

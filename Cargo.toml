@@ -6,6 +6,7 @@ members = [
     "crates/lg-sdk",
     "crates/lg-cli",
     "crates/lg-testkit",
+    "crates/lg-tui",
 ]
 
 [workspace.package]

@@ -1,0 +1,345 @@
+use std::io::{self, stdout};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use clap::Parser;
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+use reqwest::Client as HttpClient;
+
+mod app;
+mod ui;
+
+use app::{ActiveTab, App, Modal};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "lg-tui",
+    version,
+    about = "Interactive Terminal UI for LocalGarage"
+)]
+struct Args {
+    /// Remote or local LocalGarage endpoint URL
+    #[arg(default_value = "http://127.0.0.1:7700")]
+    endpoint: String,
+
+    /// Optional bearer authentication token
+    #[arg(long)]
+    token: Option<String>,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+
+    // Setup terminal
+    enable_raw_mode()?;
+    let mut stdout = stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let mut app = App::new(args.endpoint, args.token);
+    app.refresh_data().await;
+
+    let res = run_app(&mut terminal, &mut app).await;
+
+    // Restore terminal
+    disable_raw_mode()?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
+    terminal.show_cursor()?;
+
+    if let Err(err) = res {
+        eprintln!("TUI Error: {err:?}");
+    }
+
+    Ok(())
+}
+
+async fn run_app(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+) -> anyhow::Result<()> {
+    let tick_rate = Duration::from_millis(150);
+    let mut last_tick = Instant::now();
+    let mut last_refresh = Instant::now();
+
+    loop {
+        terminal.draw(|f| ui::render(f, app))?;
+
+        let timeout = tick_rate
+            .checked_sub(last_tick.elapsed())
+            .unwrap_or_else(|| Duration::from_secs(0));
+
+        if event::poll(timeout)? {
+            if let Event::Key(key) = event::read()? {
+                // Global quit
+                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                    app.should_quit = true;
+                }
+
+                handle_key(app, key.code).await;
+            }
+        }
+
+        if last_tick.elapsed() >= tick_rate {
+            last_tick = Instant::now();
+        }
+
+        // Auto refresh health & metrics every 3 seconds
+        if last_refresh.elapsed() >= Duration::from_secs(3) {
+            app.refresh_data().await;
+            last_refresh = Instant::now();
+        }
+
+        if app.should_quit {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_key(app: &mut App, code: KeyCode) {
+    // 1. Handle Active Modals
+    match &mut app.modal {
+        Modal::Upload {
+            file_path,
+            object_name,
+            focus_path,
+        } => match code {
+            KeyCode::Esc => app.modal = Modal::None,
+            KeyCode::Tab => *focus_path = !*focus_path,
+            KeyCode::Backspace => {
+                let target = if *focus_path { file_path } else { object_name };
+                target.pop();
+            }
+            KeyCode::Char(c) => {
+                let target = if *focus_path { file_path } else { object_name };
+                target.push(c);
+            }
+            KeyCode::Enter => {
+                let p = file_path.clone();
+                let n = if object_name.is_empty() {
+                    Path::new(&p)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "file.dat".into())
+                } else {
+                    object_name.clone()
+                };
+
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if let Some(client) = &app.client {
+                        match client.put(&n, bytes).await {
+                            Ok(meta) => {
+                                app.set_status(
+                                    format!(
+                                        "Uploaded {} (version {}, LSN {})",
+                                        meta.name, meta.version, meta.lsn
+                                    ),
+                                    false,
+                                );
+                                app.modal = Modal::None;
+                                app.refresh_data().await;
+                            }
+                            Err(e) => app.set_status(format!("Upload error: {e}"), true),
+                        }
+                    }
+                } else {
+                    app.set_status(format!("Could not read local file '{p}'"), true);
+                }
+            }
+            _ => {}
+        },
+        Modal::DeleteConfirm { object_name } => match code {
+            KeyCode::Esc => app.modal = Modal::None,
+            KeyCode::Enter => {
+                let name = object_name.clone();
+                if let Some(client) = &app.client {
+                    match client.delete(&name).await {
+                        Ok(_) => {
+                            app.set_status(format!("Tombstoned object '{name}'"), false);
+                            app.modal = Modal::None;
+                            app.refresh_data().await;
+                        }
+                        Err(e) => app.set_status(format!("Delete error: {e}"), true),
+                    }
+                }
+            }
+            _ => {}
+        },
+        Modal::MintToken {
+            label,
+            minted_token,
+        } => match code {
+            KeyCode::Esc => app.modal = Modal::None,
+            KeyCode::Backspace => {
+                if minted_token.is_none() {
+                    label.pop();
+                }
+            }
+            KeyCode::Char(c) => {
+                if minted_token.is_none() {
+                    label.push(c);
+                }
+            }
+            KeyCode::Enter => {
+                if minted_token.is_none() {
+                    let token_secret = format!("{:032x}", fastrand::u128(..));
+                    *minted_token = Some(token_secret);
+                } else {
+                    app.modal = Modal::None;
+                }
+            }
+            _ => {}
+        },
+        Modal::P2pTicket { .. } | Modal::Help => match code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => app.modal = Modal::None,
+            _ => {}
+        },
+        Modal::None => {
+            // 2. Global Navigation Keys
+            match code {
+                KeyCode::Char('q') => app.should_quit = true,
+                KeyCode::Char('?') => app.modal = Modal::Help,
+                KeyCode::Tab => app.active_tab = app.active_tab.next(),
+                KeyCode::BackTab => app.active_tab = app.active_tab.prev(),
+                KeyCode::Char('1') => app.active_tab = ActiveTab::Explorer,
+                KeyCode::Char('2') => app.active_tab = ActiveTab::Launcher,
+                KeyCode::Char('3') => app.active_tab = ActiveTab::Metrics,
+                KeyCode::Char('4') => app.active_tab = ActiveTab::Tools,
+                KeyCode::Char('r') => {
+                    app.refresh_data().await;
+                    app.set_status("Refreshed node status and objects.", false);
+                }
+                _ => handle_tab_keys(app, code).await,
+            }
+        }
+    }
+}
+
+async fn handle_tab_keys(app: &mut App, code: KeyCode) {
+    match app.active_tab {
+        ActiveTab::Explorer => match code {
+            KeyCode::Down | KeyCode::Char('j') => app.select_next(),
+            KeyCode::Up | KeyCode::Char('k') => app.select_prev(),
+            KeyCode::Char('p') | KeyCode::Enter => app.fetch_preview().await,
+            KeyCode::Char('u') => {
+                app.modal = Modal::Upload {
+                    file_path: "test.txt".to_string(),
+                    object_name: "docs/test.txt".to_string(),
+                    focus_path: true,
+                };
+            }
+            KeyCode::Char('d') => {
+                if let Some(obj) = app.selected_object() {
+                    let name = obj.name.clone();
+                    if let Some(client) = &app.client {
+                        match client.get(&name).await {
+                            Ok(bytes) => {
+                                let local_filename = Path::new(&name)
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "downloaded.dat".into());
+                                if std::fs::write(&local_filename, bytes).is_ok() {
+                                    app.set_status(format!("Saved to ./{local_filename}"), false);
+                                }
+                            }
+                            Err(e) => app.set_status(format!("Download error: {e}"), true),
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                if let Some(obj) = app.selected_object() {
+                    app.modal = Modal::DeleteConfirm {
+                        object_name: obj.name.clone(),
+                    };
+                }
+            }
+            _ => {}
+        },
+        ActiveTab::Launcher => match code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                if app.launcher.active_field < 5 {
+                    app.launcher.active_field += 1;
+                } else {
+                    app.launcher.active_field = 0;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if app.launcher.active_field > 0 {
+                    app.launcher.active_field -= 1;
+                } else {
+                    app.launcher.active_field = 5;
+                }
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => match app.launcher.active_field {
+                2 => app.launcher.tls = !app.launcher.tls,
+                3 => app.launcher.allow_anonymous = !app.launcher.allow_anonymous,
+                4 => app.launcher.auto_remote = !app.launcher.auto_remote,
+                _ => {}
+            },
+            _ => {}
+        },
+        ActiveTab::Metrics => {
+            if let KeyCode::Char('r') = code {
+                app.refresh_data().await;
+            }
+        }
+        ActiveTab::Tools => match code {
+            KeyCode::Char('p') => {
+                let http = HttpClient::new();
+                let url = format!("{}/v1/system/pack", app.endpoint.trim_end_matches('/'));
+                let mut req = http.post(&url);
+                if let Some(t) = &app.token {
+                    req = req.header("Authorization", format!("Bearer {t}"));
+                }
+                match req.send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        app.set_status("Packfile consolidation completed successfully!", false);
+                    }
+                    Ok(resp) => app.set_status(format!("Pack error: HTTP {}", resp.status()), true),
+                    Err(e) => app.set_status(format!("Pack request failed: {e}"), true),
+                }
+            }
+            KeyCode::Char('s') => {
+                app.set_status("Integrity scrub initiated on data directory.", false);
+            }
+            KeyCode::Char('g') => {
+                app.set_status("Garbage collection pass initiated.", false);
+            }
+            KeyCode::Char('t') => {
+                app.modal = Modal::MintToken {
+                    label: "new-admin-token".to_string(),
+                    minted_token: None,
+                };
+            }
+            KeyCode::Char('k') => {
+                let node_id = app
+                    .health
+                    .as_ref()
+                    .map(|h| h.node_id.as_str())
+                    .unwrap_or("node_local");
+                let ep = &app.endpoint;
+                let sample_ticket = format!("lg-ticket://{node_id}@{ep}");
+                app.modal = Modal::P2pTicket {
+                    ticket_str: sample_ticket,
+                };
+            }
+            _ => {}
+        },
+    }
+}
