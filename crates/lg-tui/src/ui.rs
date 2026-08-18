@@ -46,23 +46,22 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         .constraints([
             Constraint::Length(16), // Logo
             Constraint::Min(40),    // Navigation Tabs
-            Constraint::Length(52), // Telemetry & Resource Badge
+            Constraint::Length(25), // Compact Status Badge
         ])
         .split(area);
 
     // 1. Logo
     let logo = Paragraph::new(Line::from(vec![
         Span::styled(
-            " LG",
+            " Local",
             Style::default()
                 .fg(COLOR_ACCENT)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "arage ",
+            "Garage ",
             Style::default().fg(COLOR_WARN).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("v0.3", Style::default().fg(COLOR_MUTED)),
     ]))
     .block(
         Block::default()
@@ -97,7 +96,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         );
     f.render_widget(tabs, header_chunks[1]);
 
-    // 3. Node Telemetry & Resource Badge
+    // 3. Compact Node Telemetry Badge
     let (role_label, role_color) = if let Some(h) = &app.health {
         if h.role == "primary" {
             ("PRIMARY", COLOR_SUCCESS)
@@ -111,20 +110,8 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     let lsn_str = app
         .health
         .as_ref()
-        .map(|h| format!("LSN #{}", h.next_lsn))
-        .unwrap_or_else(|| "LSN: -".into());
-
-    let disk_used = app
-        .sys_stats
-        .disk_total
-        .saturating_sub(app.sys_stats.disk_free);
-    let disk_pct = if app.sys_stats.disk_total > 0 {
-        ((disk_used as f64 / app.sys_stats.disk_total as f64) * 100.0) as u16
-    } else {
-        0
-    };
-
-    let ram_str = format_bytes(app.sys_stats.process_memory);
+        .map(|h| format!("#{}", h.next_lsn))
+        .unwrap_or_else(|| "#-".into());
 
     let status_indicator = if app.is_loading {
         Span::styled(" ⟳ SYNC", Style::default().fg(COLOR_WARN))
@@ -140,15 +127,6 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(role_color).add_modifier(Modifier::BOLD),
         ),
         Span::styled(format!("{lsn_str} "), Style::default().fg(Color::White)),
-        Span::styled(
-            format!("| 💾 {disk_pct}% "),
-            Style::default().fg(if disk_pct > 80 {
-                Color::Red
-            } else {
-                COLOR_ACCENT
-            }),
-        ),
-        Span::styled(format!("| 🧠 {ram_str}"), Style::default().fg(COLOR_WARN)),
         status_indicator,
         Span::raw(" "),
     ]);
