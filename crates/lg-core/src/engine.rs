@@ -570,6 +570,98 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         )?))
     }
 
+    /// Read an individual raw chunk from the blob store by hash.
+    pub fn read_blob<W: Write>(&self, hash: &Blake3, out: &mut W) -> Result<Option<u64>> {
+        self.blobs.read_blob(hash, out)
+    }
+
+    /// Atomically repair a damaged blob chunk from verified peer bytes.
+    pub fn repair_blob(&mut self, hash: &Blake3, bytes: &[u8]) -> Result<()> {
+        self.blobs.repair_blob(hash, bytes)
+    }
+
+    /// Read historical journal records starting from `from_lsn` up to `limit` records.
+    pub fn read_records_from(&self, from_lsn: u64, limit: usize) -> Result<Vec<(u64, Record)>> {
+        let all_segments = crate::journal::replay::list_segments(&self.layout.journal())?;
+        let mut results = Vec::new();
+
+        for segment_info in all_segments {
+            if results.len() >= limit {
+                break;
+            }
+
+            let mut header_buf = [0u8; crate::journal::SEGMENT_HEADER_LEN];
+            let mut file = match File::open(&segment_info.path) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            if file.read_exact(&mut header_buf).is_err() {
+                continue;
+            }
+            let header =
+                match crate::journal::SegmentHeader::decode(&header_buf, &segment_info.path) {
+                    Ok(h) => h,
+                    Err(_) => continue,
+                };
+
+            let mut reader = std::io::BufReader::new(file);
+            let mut current_lsn = header.first_lsn;
+            let mut scratch = Vec::new();
+
+            while let Ok(outcome) = crate::journal::frame::read_frame(&mut reader, &mut scratch) {
+                match outcome {
+                    crate::journal::FrameOutcome::Record { kind, .. } => {
+                        if current_lsn >= from_lsn {
+                            if let Ok(Some(record)) = Record::decode(kind, &scratch, current_lsn) {
+                                results.push((current_lsn, record));
+                                if results.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                        current_lsn += 1;
+                    }
+                    crate::journal::FrameOutcome::Incomplete
+                    | crate::journal::FrameOutcome::Corrupt(_) => break,
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// Apply a replicated record from a primary node to the follower.
+    pub fn apply_replicated_record(&mut self, lsn: u64, record: &Record) -> Result<()> {
+        let next_local = self.next_lsn();
+        if lsn < next_local {
+            return Ok(());
+        }
+
+        if let Record::ObjectCommit(commit) = record {
+            if let Body::Chunked(chunks) = &commit.body {
+                for chunk_ref in chunks {
+                    if !self.blobs.path_for(&chunk_ref.hash).exists() {
+                        return Err(Error::BlobMissing {
+                            hash: chunk_ref.hash.to_hex(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let written_lsn = self.journal.append_record(record)?;
+        self.journal.sync()?;
+
+        if let Err(source) = self.index.apply(written_lsn, record) {
+            return Err(Error::IndexBehind {
+                lsn: written_lsn,
+                source: Box::new(source),
+            });
+        }
+
+        Ok(())
+    }
+
     pub fn head(&self, name: &str) -> Result<Option<ObjectVersion>> {
         self.index.head(name)
     }

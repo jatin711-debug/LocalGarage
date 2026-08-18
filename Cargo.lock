@@ -909,6 +909,7 @@ name = "lg-daemon"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "base64",
  "bytes",
  "getrandom 0.4.3",
  "http-body-util",
@@ -916,6 +917,7 @@ dependencies = [
  "hyper-util",
  "lg-core",
  "rcgen",
+ "reqwest",
  "ring",
  "rustls",
  "rustls-pki-types",

@@ -223,6 +223,60 @@ impl<D: Durability> BlobStore<D> {
         Ok(hash)
     }
 
+    /// Read a blob by hash, streaming its verified bytes to `out`.
+    pub fn read_blob<W: std::io::Write>(&self, hash: &Blake3, out: &mut W) -> Result<Option<u64>> {
+        let path = self.path_for(hash);
+        let mut file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io(&path, e)),
+        };
+
+        let mut hasher = crate::hash::Blake3Hasher::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+
+        loop {
+            use std::io::Read;
+            let n = file.read(&mut buf).map_err(|e| Error::io(&path, e))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n]).map_err(Error::Stream)?;
+            total += n as u64;
+        }
+
+        let computed = hasher.finish();
+        if computed != *hash {
+            return Err(Error::BlobCorrupt {
+                path,
+                expected: hash.to_hex(),
+                actual: computed.to_hex(),
+            });
+        }
+
+        Ok(Some(total))
+    }
+
+    /// Atomically repair a blob by writing verified bytes from a peer.
+    pub fn repair_blob(&self, hash: &Blake3, bytes: &[u8]) -> Result<()> {
+        let computed = Blake3::of(bytes);
+        if computed != *hash {
+            return Err(Error::BlobCorrupt {
+                path: self.path_for(hash),
+                expected: hash.to_hex(),
+                actual: computed.to_hex(),
+            });
+        }
+
+        let mut staged = self.stage_direct()?;
+        staged.write(bytes)?;
+        let sealed = staged.seal(&self.durability)?;
+        self.link(sealed)?;
+        Ok(())
+    }
+
     /// Remove a blob.
     ///
     /// Callers must have gone through the tombstone and grace-period rules

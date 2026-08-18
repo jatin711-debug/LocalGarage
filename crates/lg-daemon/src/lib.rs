@@ -21,7 +21,9 @@
 pub mod api_error;
 pub mod auth;
 pub mod body;
+pub mod discovery;
 pub mod metrics;
+pub mod replication;
 pub mod routes;
 pub mod tls;
 
@@ -37,6 +39,7 @@ use lg_core::NodeId;
 use crate::api_error::ApiError;
 use crate::auth::TokenStore;
 use crate::metrics::Metrics;
+use crate::replication::FollowConfig;
 use crate::tls::TlsConfig;
 
 pub type DaemonEngine = Engine<PlatformDurability, FixedChunker>;
@@ -58,6 +61,8 @@ pub struct DaemonConfig {
     pub session_sweep_interval: Option<Duration>,
     /// Optional TLS configuration. When provided, serves over HTTPS.
     pub tls: Option<TlsConfig>,
+    /// Optional replication follower configuration. When set, replicates from Primary.
+    pub follow: Option<FollowConfig>,
 }
 
 impl Default for DaemonConfig {
@@ -70,6 +75,7 @@ impl Default for DaemonConfig {
             gc_interval: Some(Duration::from_secs(3600)),
             session_sweep_interval: Some(Duration::from_secs(600)),
             tls: None,
+            follow: None,
         }
     }
 }
@@ -152,6 +158,11 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/", get(routes::dashboard))
         .route("/v1/health", get(routes::health))
         .route("/v1/metrics", get(routes::metrics))
+        .route("/v1/replication/records", get(routes::replication_records))
+        .route(
+            "/v1/blobs/{hash}",
+            get(routes::get_blob).put(routes::put_blob),
+        )
         .route("/v1/objects", get(routes::list_objects))
         .route(
             "/v1/objects/{*name}",
@@ -187,6 +198,28 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
     let (shutdown_tx, mut shutdown_rx1) = tokio::sync::broadcast::channel::<()>(1);
     let mut shutdown_rx2 = shutdown_tx.subscribe();
     let mut shutdown_rx3 = shutdown_tx.subscribe();
+    let shutdown_rx_rep = shutdown_tx.subscribe();
+    let shutdown_rx_disc = shutdown_tx.subscribe();
+
+    // Background LAN Discovery Responder
+    let proto = if state.config.tls.is_some() { "https" } else { "http" };
+    let node_info = crate::discovery::DiscoveredNode {
+        node_id: state.node_id().to_string(),
+        endpoint: format!("{proto}://{local}"),
+        role: if state.config.follow.is_some() { "follower".to_string() } else { "primary".to_string() },
+        tls: state.config.tls.is_some(),
+    };
+    tokio::spawn(async move {
+        crate::discovery::run_discovery_responder(node_info, shutdown_rx_disc).await;
+    });
+
+    // Background Replication Worker (Follower mode)
+    if let Some(follow_cfg) = state.config.follow.clone() {
+        let state_rep = state.clone();
+        tokio::spawn(async move {
+            crate::replication::run_replication_loop(state_rep, follow_cfg, shutdown_rx_rep).await;
+        });
+    }
 
     // Background Scrubber Worker
     if let Some(interval) = state.config.scrub_interval {
@@ -208,6 +241,34 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                                     tracing::debug!(blobs = report.blobs_checked, "periodic scrub: clean");
                                 } else {
                                     tracing::error!(corrupt = ?report.corrupt, strays = ?report.strays, "periodic scrub: damaged blobs found");
+                                    // Automatic Peer Self-Healing
+                                    if let Some(follow_cfg) = &state_worker.config.follow {
+                                        for corrupt_hash in &report.corrupt {
+                                            let client = crate::replication::create_replication_client(follow_cfg);
+                                            if let Ok(c) = client {
+                                                let blob_url = format!("{}/v1/blobs/{}", follow_cfg.primary_url.trim_end_matches('/'), corrupt_hash.to_hex());
+                                                let mut req = c.get(&blob_url);
+                                                if let Some(token) = &follow_cfg.token {
+                                                    req = req.header("Authorization", format!("Bearer {token}"));
+                                                }
+                                                if let Ok(resp) = req.send().await {
+                                                    if resp.status().is_success() {
+                                                        if let Ok(bytes) = resp.bytes().await {
+                                                            let eng = state_worker.engine();
+                                                            let hash = *corrupt_hash;
+                                                            let _ = tokio::task::spawn_blocking(move || {
+                                                                if let Ok(mut g) = eng.lock() {
+                                                                    if let Ok(()) = g.repair_blob(&hash, &bytes) {
+                                                                        tracing::info!(hash = %hash.to_hex(), "self-healing: successfully repaired damaged blob from peer!");
+                                                                    }
+                                                                }
+                                                            }).await;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Ok(Err(e)) => tracing::warn!("periodic scrub error: {e}"),

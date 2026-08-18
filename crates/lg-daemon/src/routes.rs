@@ -85,15 +85,23 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Response> {
     })
     .await?;
 
+    let is_follower = state.config().follow.is_some();
+    let role = if is_follower { "follower" } else { "primary" };
+    let durability = if is_follower {
+        "replicated-follower: replicating from primary"
+    } else {
+        "single-node: corruption is detected, not repairable. Add a second node for redundancy."
+    };
+
     Ok(Json(json!({
         "status": "ok",
+        "role": role,
+        "primary_url": state.config().follow.as_ref().map(|f| &f.primary_url),
         "node_id": state.node_id().to_string(),
         "uptime_seconds": state.uptime_secs(),
         "next_lsn": next_lsn,
         "uploads_in_flight": sessions,
-        // DESIGN.md is emphatic that this must be visible, not buried in a
-        // README. A single node detects damage; it cannot repair it.
-        "durability": "single-node: corruption is detected, not repairable. Add a second node for redundancy.",
+        "durability": durability,
     }))
     .into_response())
 }
@@ -663,4 +671,121 @@ fn engine_lock(
     engine: &Arc<Mutex<DaemonEngine>>,
 ) -> ApiResult<std::sync::MutexGuard<'_, DaemonEngine>> {
     engine.lock().map_err(|_| ApiError::engine_unusable())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReplicationQuery {
+    #[serde(default)]
+    pub from_lsn: u64,
+    pub limit: Option<usize>,
+}
+
+pub async fn replication_records(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ReplicationQuery>,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let engine = state.engine();
+    let limit = query.limit.unwrap_or(100).min(500);
+    let from_lsn = query.from_lsn;
+
+    let (records, highest_lsn) = blocking(move || {
+        let guard = engine_lock(&engine)?;
+        let records = guard.read_records_from(from_lsn, limit)?;
+        let highest = guard.next_lsn().saturating_sub(1);
+        Ok((records, highest))
+    })
+    .await?;
+
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine as _;
+
+    let mut dtos = Vec::with_capacity(records.len());
+    for (lsn, record) in records {
+        let kind = record.kind();
+        let payload = record.encode().map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "encode_error",
+                e.to_string(),
+            )
+        })?;
+        dtos.push(crate::replication::ReplicatedRecordDto {
+            lsn,
+            kind,
+            payload_base64: BASE64.encode(&payload),
+        });
+    }
+
+    let has_more = dtos.len() >= limit;
+    Ok(Json(crate::replication::ReplicationResponse {
+        records: dtos,
+        highest_lsn,
+        has_more,
+    })
+    .into_response())
+}
+
+pub async fn get_blob(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(hash_str): Path<String>,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let hash = lg_core::hash::Blake3::from_hex(&hash_str)
+        .ok_or_else(|| ApiError::bad_request("invalid blob hex hash"))?;
+    let engine = state.engine();
+
+    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+
+    tokio::task::spawn_blocking(move || {
+        let guard = match engine.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = tx.blocking_send(Err(io::Error::other(e.to_string())));
+                return;
+            }
+        };
+        let mut writer = ChannelWriter { tx };
+        if let Err(e) = guard.read_blob(&hash, &mut writer) {
+            let _ = writer.tx.blocking_send(Err(io::Error::other(e.to_string())));
+        }
+    });
+
+    let mut response = Body::from_stream(stream).into_response();
+    set_header(
+        response.headers_mut(),
+        "content-type",
+        "application/octet-stream".to_string(),
+    );
+    Ok(response)
+}
+
+pub async fn put_blob(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(hash_str): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let hash = lg_core::hash::Blake3::from_hex(&hash_str)
+        .ok_or_else(|| ApiError::bad_request("invalid blob hex hash"))?;
+    let engine = state.engine();
+
+    blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        guard.repair_blob(&hash, &body)?;
+        Ok(())
+    })
+    .await?;
+
+    Ok(StatusCode::NO_CONTENT.into_response())
 }

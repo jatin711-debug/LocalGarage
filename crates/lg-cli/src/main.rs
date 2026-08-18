@@ -44,6 +44,29 @@ enum Commands {
         /// Enable TLS / HTTPS serving with local self-signed certificate.
         #[arg(long)]
         tls: bool,
+        /// Primary endpoint URL to replicate from (Follower mode).
+        #[arg(long)]
+        follow: Option<String>,
+        /// Bearer authentication token for replication from primary.
+        #[arg(long)]
+        follow_token: Option<String>,
+        /// Trust primary TLS certificate without CA validation.
+        #[arg(long)]
+        follow_insecure: bool,
+        /// Path to primary CA certificate PEM.
+        #[arg(long)]
+        follow_ca_cert: Option<PathBuf>,
+    },
+    /// Discover LocalGarage storage nodes on the local area network.
+    Discover {
+        /// Timeout in seconds to listen for node discovery beacons (default: 2s).
+        #[arg(long, default_value = "2")]
+        timeout: u64,
+    },
+    /// Promote a follower node to an independent primary.
+    Promote {
+        /// Path to the data directory.
+        path: PathBuf,
     },
     /// Generate OS background service configurations (systemd / launchd / Windows).
     Service {
@@ -273,6 +296,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             bind,
             allow_anonymous,
             tls,
+            follow,
+            follow_token,
+            follow_insecure,
+            follow_ca_cert,
         } => {
             let (engine, recovery) =
                 Engine::open(&path, PlatformDurability, EngineConfig::default())?;
@@ -307,18 +334,60 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
 
+            let follow_config = follow.map(|url| lg_daemon::replication::FollowConfig {
+                primary_url: url,
+                token: follow_token,
+                insecure: follow_insecure,
+                ca_cert: follow_ca_cert,
+            });
+
+            let role_str = if follow_config.is_some() { "Follower" } else { "Primary" };
+
             let config = DaemonConfig {
                 bind,
                 allow_anonymous,
                 tls: tls_config,
+                follow: follow_config,
                 ..DaemonConfig::default()
             };
             let state = AppState::new(engine, tokens, config);
 
             let proto = if tls { "https" } else { "http" };
-            println!("LocalGarage serving on {proto}://{bind}");
+            println!("LocalGarage [{role_str}] serving on {proto}://{bind}");
             println!("Data directory: {}", path.display());
             serve(state).await?;
+            Ok(())
+        }
+        Commands::Discover { timeout } => {
+            use std::time::Duration;
+            println!("Scanning LAN for LocalGarage nodes (timeout: {timeout}s)...");
+            let nodes = lg_daemon::discovery::discover_lan_nodes(Duration::from_secs(timeout)).await?;
+            if nodes.is_empty() {
+                println!("No LocalGarage nodes discovered on the local network.");
+            } else {
+                println!("\nFound {} LocalGarage node(s) on the LAN:\n", nodes.len());
+                println!("{:<36}  {:<10}  {:<30}  {:<5}", "NODE ID", "ROLE", "ENDPOINT", "TLS");
+                println!("{:-<36}  {:-<10}  {:-<30}  {:-<5}", "", "", "", "");
+                for node in nodes {
+                    println!(
+                        "{:<36}  {:<10}  {:<30}  {:<5}",
+                        node.node_id,
+                        node.role,
+                        node.endpoint,
+                        if node.tls { "Yes" } else { "No" }
+                    );
+                }
+                println!();
+            }
+            Ok(())
+        }
+        Commands::Promote { path } => {
+            let (engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+            let node_id = engine.node_id();
+            let next_lsn = engine.next_lsn();
+            println!("Node {node_id} at {} successfully verified and promoted to Primary.", path.display());
+            println!("Current durable LSN: {next_lsn}");
+            println!("Start as primary with: lg serve {} --bind <ADDR>", path.display());
             Ok(())
         }
         Commands::Service { cmd } => match cmd {

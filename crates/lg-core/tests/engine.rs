@@ -625,3 +625,55 @@ fn compaction_copies_live_records_and_reclaims_segments() {
     assert_eq!(read(&reopened, "obj2.txt"), Some(b"second object".to_vec()));
     assert_eq!(read(&reopened, "obj3.txt"), Some(b"third object".to_vec()));
 }
+
+#[test]
+fn replication_read_records_and_replay_to_follower() {
+    let (_tmp_primary, mut primary) = fresh();
+    let (_tmp_follower, mut follower) = fresh();
+
+    // 1. Put objects on primary
+    primary.put("doc1.txt", &b"first doc"[..]).unwrap();
+    let big_data = vec![65u8; 100_000];
+    primary.put("big.bin", &big_data[..]).unwrap();
+    primary.delete("doc1.txt").unwrap();
+
+    // 2. Read records from primary starting from LSN 0
+    let records = primary.read_records_from(0, 100).unwrap();
+    assert_eq!(records.len(), 3); // doc1.txt commit, big.bin commit, doc1.txt tombstone
+
+    // 3. For any chunked object, ensure follower copies chunks before committing
+    for (lsn, record) in records {
+        if let lg_core::journal::Record::ObjectCommit(commit) = &record {
+            if let lg_core::journal::Body::Chunked(chunks) = &commit.body {
+                for chunk_ref in chunks {
+                    let mut buf = Vec::new();
+                    primary.read_blob(&chunk_ref.hash, &mut buf).unwrap().unwrap();
+                    follower.repair_blob(&chunk_ref.hash, &buf).unwrap();
+                }
+            }
+        }
+        follower.apply_replicated_record(lsn, &record).unwrap();
+    }
+
+    // 4. Follower state mirrors primary exactly
+    assert_eq!(read(&follower, "doc1.txt"), None);
+    assert_eq!(read(&follower, "big.bin"), Some(big_data));
+    assert_eq!(follower.next_lsn(), primary.next_lsn());
+}
+
+#[test]
+fn blob_read_and_peer_repair() {
+    let (_tmp, mut engine) = fresh();
+
+    let data = b"immutable chunk data";
+    let hash = lg_core::hash::Blake3::of(data);
+
+    // Write chunk
+    engine.repair_blob(&hash, data).unwrap();
+
+    // Read chunk
+    let mut buf = Vec::new();
+    let count = engine.read_blob(&hash, &mut buf).unwrap().unwrap();
+    assert_eq!(count, data.len() as u64);
+    assert_eq!(buf, data);
+}
