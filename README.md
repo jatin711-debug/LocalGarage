@@ -132,50 +132,154 @@ lg serve ./my-storage --bind 127.0.0.1:7700 --tls
 
 ---
 
-## CLI Usage
+## CLI Command & Argument Reference
 
-### Object Storage Operations
+The `lg` single binary provides a complete suite of commands for serving, administering, replicating, and accessing storage nodes.
 
-```bash
-# Upload a file
-lg put https://127.0.0.1:7700 models/llama.bin ./llama.bin --token <TOKEN> --insecure
+### 1. Storage Node Administration & Lifecycle
 
-# Download an object
-lg get https://127.0.0.1:7700 models/llama.bin ./downloaded.bin --token <TOKEN> --insecure
+#### `lg init <PATH>`
+Initialize a fresh LocalGarage storage directory with a unique cryptographic Node ID.
+* `<PATH>`: Path to the data directory to create.
 
-# List stored objects (supports prefix filtering)
-lg list https://127.0.0.1:7700 --prefix models/ --token <TOKEN> --insecure
+#### `lg serve <PATH> [OPTIONS]`
+Start the LocalGarage storage daemon (HTTP/HTTPS REST engine and background workers).
+* `<PATH>`: Path to the data directory.
+* `--bind <SOCKET_ADDR>`: Address to bind the HTTP server to (Default: `127.0.0.1:7700`).
+* `--allow-anonymous`: Allow unauthenticated requests without bearer tokens (for testing/setup).
+* `--tls`: Enable TLS / HTTPS serving with auto-generated self-signed certificate.
+* `--auto-remote`: Enable Zero-Config Remote Access (UPnP router port mapping + STUN public IP discovery).
+* **Continuous Follower Mode**:
+  * `--follow <URL>`: Primary endpoint URL to replicate from.
+  * `--follow-token <TOKEN>`: Bearer authentication token for replication from primary.
+  * `--follow-insecure`: Trust primary TLS certificate without CA validation.
+  * `--follow-ca-cert <PEM>`: Path to custom CA certificate PEM for primary verification.
+* **Synchronous 2-Node Replication (Zero-RPO Primary Mode)**:
+  * `--sync-replication-to <FOLLOWER_URL>`: Follower endpoint URL for zero-RPO synchronous 2-node replication.
+  * `--sync-token <TOKEN>`: Bearer token for authenticating with synchronous follower.
+  * `--sync-insecure`: Trust synchronous follower TLS certificate without CA validation.
+  * `--sync-ca-cert <PEM>`: Path to custom CA certificate PEM for synchronous follower.
 
-# Delete an object (tombstones version gracefully)
-lg delete https://127.0.0.1:7700 models/llama.bin --token <TOKEN> --insecure
+#### `lg status <PATH>`
+Inspect local data directory status, node ID, current LSN, in-flight sessions, and SQLite index health.
+* `<PATH>`: Path to the data directory.
 
-# Query node health and uptime
-lg health https://127.0.0.1:7700 --insecure
+#### `lg promote <PATH>`
+Promote a follower node to an authoritative primary, permanently recording the role state in the journal.
+* `<PATH>`: Path to the data directory.
 
-# Query Prometheus metrics
-lg metrics https://127.0.0.1:7700 --insecure
-```
+---
 
-### Offline Node Maintenance
+### 2. Storage Optimization & Inode Management
 
-*(Run these when the daemon is stopped to perform direct maintenance on disk)*
+#### `lg pack <PATH> [OPTIONS]`
+Consolidate loose small blobs into append-only `.pack` container files to eliminate directory inode exhaustion.
+* `<PATH>`: Path to the data directory.
+* `--max-size <BYTES>`: Maximum blob size in bytes to include in packs (Default: `262144` = 256 KiB).
 
-```bash
-# Check directory status, LSN, and database integrity
-lg status ./my-storage
+#### `lg compact <PATH> [OPTIONS]`
+Copy live records forward into fresh segments and reclaim completed old journal segments.
+* `<PATH>`: Path to the data directory.
+* `--older-than-secs <SECONDS>`: Compact segments older than this many seconds (Default: `86400` = 24h).
 
-# Cryptographically verify every chunk on disk against its BLAKE3 hash
-lg scrub ./my-storage
+#### `lg scrub <PATH>`
+Run an immediate cryptographic BLAKE3 integrity check across all stored chunk payloads.
+* `<PATH>`: Path to the data directory.
 
-# Run garbage collection on tombstoned chunks past grace period
-lg gc ./my-storage
+#### `lg gc <PATH>`
+Run garbage collection to reclaim unreferenced tombstoned chunks past their grace period.
+* `<PATH>`: Path to the data directory.
 
-# Run copy-forward compaction on old journal segments
-lg compact ./my-storage --older-than-secs 86400
+#### `lg rebuild-index <PATH>`
+Rebuild `index.db` from scratch by replaying the append-only journal from LSN 0.
+* `<PATH>`: Path to the data directory.
 
-# Rebuild index.db from scratch by replaying journal history
-lg rebuild-index ./my-storage
-```
+---
+
+### 3. Virtual Filesystem & Client Data Operations
+
+#### `lg mount <ENDPOINT> <MOUNT_PATH> [OPTIONS]`
+Mount a remote LocalGarage endpoint as a virtual filesystem for streaming reads and atomic writes.
+* `<ENDPOINT>`: Remote endpoint URL (e.g. `http://127.0.0.1:7700` or `https://...`).
+* `<MOUNT_PATH>`: Local mount directory path or drive letter (e.g. `./mnt` or `Z:`).
+* `--token <TOKEN>`: Bearer authentication token.
+* `--read-only`: Mount in read-only mode.
+* `--insecure`: Trust self-signed TLS certificates without validation.
+* `--ca-cert <PEM>`: Path to custom CA certificate PEM file.
+
+#### `lg put <ENDPOINT> <NAME> <FILE> [OPTIONS]`
+Upload a file to a LocalGarage node.
+* `<ENDPOINT>`: Remote endpoint URL.
+* `<NAME>`: Object name on the node (e.g. `models/llama.bin` or `data/archive.tar`).
+* `<FILE>`: Path to local file to upload.
+* `--token <TOKEN>`, `--insecure`, `--ca-cert <PEM>`: Authentication and TLS options.
+
+#### `lg get <ENDPOINT> <NAME> <OUT> [OPTIONS]`
+Download an object from a LocalGarage node with verified BLAKE3 checksums.
+* `<ENDPOINT>`: Remote endpoint URL.
+* `<NAME>`: Object name on the node.
+* `<OUT>`: Local destination file path.
+* `--token <TOKEN>`, `--insecure`, `--ca-cert <PEM>`: Authentication and TLS options.
+
+#### `lg list <ENDPOINT> [OPTIONS]` *(Alias: `lg ls`)*
+List objects stored on a LocalGarage node.
+* `<ENDPOINT>`: Remote endpoint URL.
+* `--prefix <PREFIX>`: Prefix filter (Default: `""`).
+* `--token <TOKEN>`, `--insecure`, `--ca-cert <PEM>`: Authentication and TLS options.
+
+#### `lg delete <ENDPOINT> <NAME> [OPTIONS]`
+Tombstone an object from a LocalGarage node.
+* `<ENDPOINT>`: Remote endpoint URL.
+* `<NAME>`: Object name on the node.
+* `--token <TOKEN>`, `--insecure`, `--ca-cert <PEM>`: Authentication and TLS options.
+
+#### `lg health <ENDPOINT> [OPTIONS]` / `lg metrics <ENDPOINT> [OPTIONS]`
+Query node health and uptime or fetch Prometheus metrics counters.
+* `<ENDPOINT>`: Remote endpoint URL.
+* `--insecure`, `--ca-cert <PEM>`: TLS options.
+
+---
+
+### 4. WAN Peer-to-Peer (P2P) Replication & Discovery
+
+#### `lg p2p ticket <PATH> [OPTIONS]`
+Generate a portable WAN P2P ticket (`lg-ticket://<base64>`) containing the node's public IP, STUN endpoints, and TLS fingerprint.
+* `<PATH>`: Path to the data directory.
+* `--endpoint <URL>`: Override public endpoint URL (defaults to auto-discovering STUN public IP).
+* `--token <TOKEN>`: Optional replication bearer token to embed in ticket.
+
+#### `lg p2p sync <PATH> <TICKET>`
+Replicate and synchronize directly from a remote peer over the internet using its ticket string.
+* `<PATH>`: Path to the local data directory.
+* `<TICKET>`: Connection ticket string (`lg-ticket://...`).
+
+#### `lg discover [OPTIONS]`
+Scan the local subnet (LAN) for advertising LocalGarage nodes using UDP broadcast beacons.
+* `--timeout <SECONDS>`: Timeout in seconds to listen for node discovery beacons (Default: `2`).
+
+---
+
+### 5. Security, Tokens & Service Supervision
+
+#### `lg token mint <PATH> <LABEL>`
+Mint a new bearer authentication token and journal its SHA-256 hash.
+* `<PATH>`: Path to the data directory.
+* `<LABEL>`: Human-readable label for the token (e.g. `laptop-backup`).
+
+#### `lg token list <PATH>`
+List active token labels configured in the storage directory.
+* `<PATH>`: Path to the data directory.
+
+#### `lg tls fingerprint <PATH>`
+Display or generate the SHA-256 certificate fingerprint of the node.
+* `<PATH>`: Path to the data directory.
+
+#### `lg service generate <PATH> [OPTIONS]`
+Generate an OS background service supervisor configuration.
+* `<PATH>`: Path to the data directory.
+* `--bind <SOCKET_ADDR>`: Bind address (Default: `127.0.0.1:7700`).
+* `--tls`: Enable TLS in the service definition.
+* `--target <TARGET>`: `systemd` (Linux), `launchd` (macOS), or `windows` (Default: `systemd`).
 
 ---
 
