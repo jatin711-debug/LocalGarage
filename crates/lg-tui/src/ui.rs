@@ -100,19 +100,19 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     // 3. Node Telemetry & Resource Badge
     let (role_label, role_color) = if let Some(h) = &app.health {
         if h.role == "primary" {
-            ("PRI", COLOR_SUCCESS)
+            ("PRIMARY", COLOR_SUCCESS)
         } else {
-            ("REP", COLOR_WARN)
+            ("FOLLOWER", COLOR_WARN)
         }
     } else {
-        ("OFF", Color::Red)
+        ("OFFLINE", Color::Red)
     };
 
     let lsn_str = app
         .health
         .as_ref()
-        .map(|h| format!("#{}", h.next_lsn))
-        .unwrap_or_else(|| "#-".into());
+        .map(|h| format!("LSN #{}", h.next_lsn))
+        .unwrap_or_else(|| "LSN: -".into());
 
     let disk_used = app
         .sys_stats
@@ -127,9 +127,11 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     let ram_str = format_bytes(app.sys_stats.process_memory);
 
     let status_indicator = if app.is_loading {
-        Span::styled("⟳", Style::default().fg(COLOR_WARN))
+        Span::styled(" ⟳ SYNC", Style::default().fg(COLOR_WARN))
+    } else if app.health.is_some() {
+        Span::styled(" ● ON", Style::default().fg(COLOR_SUCCESS))
     } else {
-        Span::styled("●", Style::default().fg(COLOR_SUCCESS))
+        Span::styled(" ● OFF", Style::default().fg(Color::Red))
     };
 
     let badge_line = Line::from(vec![
@@ -139,14 +141,14 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::styled(format!("{lsn_str} "), Style::default().fg(Color::White)),
         Span::styled(
-            format!("| 💾{disk_pct}% "),
+            format!("| 💾 {disk_pct}% "),
             Style::default().fg(if disk_pct > 80 {
                 Color::Red
             } else {
                 COLOR_ACCENT
             }),
         ),
-        Span::styled(format!("| 🧠{ram_str} "), Style::default().fg(COLOR_WARN)),
+        Span::styled(format!("| 🧠 {ram_str}"), Style::default().fg(COLOR_WARN)),
         status_indicator,
         Span::raw(" "),
     ]);
