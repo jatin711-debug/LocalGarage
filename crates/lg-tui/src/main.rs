@@ -84,6 +84,10 @@ async fn run_app(
 
         if event::poll(timeout)? {
             if let Event::Key(key) = event::read()? {
+                if key.kind != crossterm::event::KeyEventKind::Press {
+                    continue;
+                }
+
                 // Global quit
                 if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                     app.should_quit = true;
@@ -112,6 +116,8 @@ async fn run_app(
 }
 
 async fn handle_key(app: &mut App, code: KeyCode) {
+    let mut status_update: Option<(String, bool)> = None;
+
     // 1. Handle Active Modals
     match &mut app.modal {
         Modal::Upload {
@@ -144,21 +150,21 @@ async fn handle_key(app: &mut App, code: KeyCode) {
                     if let Some(client) = &app.client {
                         match client.put(&n, bytes).await {
                             Ok(meta) => {
-                                app.set_status(
+                                status_update = Some((
                                     format!(
                                         "Uploaded {} (version {}, LSN {})",
                                         meta.name, meta.version, meta.lsn
                                     ),
                                     false,
-                                );
+                                ));
                                 app.modal = Modal::None;
                                 app.refresh_data().await;
                             }
-                            Err(e) => app.set_status(format!("Upload error: {e}"), true),
+                            Err(e) => status_update = Some((format!("Upload error: {e}"), true)),
                         }
                     }
                 } else {
-                    app.set_status(format!("Could not read local file '{p}'"), true);
+                    status_update = Some((format!("Could not read local file '{p}'"), true));
                 }
             }
             _ => {}
@@ -170,11 +176,11 @@ async fn handle_key(app: &mut App, code: KeyCode) {
                 if let Some(client) = &app.client {
                     match client.delete(&name).await {
                         Ok(_) => {
-                            app.set_status(format!("Tombstoned object '{name}'"), false);
+                            status_update = Some((format!("Tombstoned object '{name}'"), false));
                             app.modal = Modal::None;
                             app.refresh_data().await;
                         }
-                        Err(e) => app.set_status(format!("Delete error: {e}"), true),
+                        Err(e) => status_update = Some((format!("Delete error: {e}"), true)),
                     }
                 }
             }
@@ -193,11 +199,28 @@ async fn handle_key(app: &mut App, code: KeyCode) {
             KeyCode::Char(c) => {
                 if minted_token.is_none() {
                     label.push(c);
+                } else if c == 'c' || c == 'C' {
+                    if let Some(t) = minted_token {
+                        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                            let _ = clipboard.set_text(t.clone());
+                            status_update = Some(("Token copied to clipboard!".into(), false));
+                        }
+                    }
                 }
             }
             KeyCode::Enter => {
                 if minted_token.is_none() {
                     let token_secret = format!("{:032x}", fastrand::u128(..));
+                    if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                        let _ = clipboard.set_text(token_secret.clone());
+                        status_update = Some((
+                            "Token copied to clipboard! Press Esc when done.".into(),
+                            false,
+                        ));
+                    } else {
+                        status_update =
+                            Some(("Token generated! Press Esc when done.".into(), false));
+                    }
                     *minted_token = Some(token_secret);
                 } else {
                     app.modal = Modal::None;
@@ -205,7 +228,18 @@ async fn handle_key(app: &mut App, code: KeyCode) {
             }
             _ => {}
         },
-        Modal::P2pTicket { .. } | Modal::Help => match code {
+        Modal::P2pTicket { ticket_str } => match code {
+            KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
+            KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Enter => {
+                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                    let _ = clipboard.set_text(ticket_str.clone());
+                    status_update = Some(("P2P Ticket copied to clipboard!".into(), false));
+                }
+                app.modal = Modal::None;
+            }
+            _ => {}
+        },
+        Modal::Help => match code {
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => app.modal = Modal::None,
             _ => {}
         },
@@ -222,11 +256,15 @@ async fn handle_key(app: &mut App, code: KeyCode) {
                 KeyCode::Char('4') => app.active_tab = ActiveTab::Tools,
                 KeyCode::Char('r') => {
                     app.refresh_data().await;
-                    app.set_status("Refreshed node status and objects.", false);
+                    status_update = Some(("Refreshed node status and objects.".into(), false));
                 }
                 _ => handle_tab_keys(app, code).await,
             }
         }
+    }
+
+    if let Some((msg, is_err)) = status_update {
+        app.set_status(msg, is_err);
     }
 }
 

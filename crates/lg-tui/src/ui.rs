@@ -711,19 +711,21 @@ fn render_modal(f: &mut Frame, app: &App, area: Rect) {
 
             if let Some(t) = minted_token {
                 text.push(Line::from(Span::styled(
-                    "Minted Bearer Token:",
-                    Style::default().fg(Color::Green),
+                    "Minted Bearer Token (Copied to Clipboard!):",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
                 )));
                 text.push(Line::from(Span::styled(
                     t,
                     Style::default()
-                        .fg(Color::White)
+                        .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
                 )));
                 text.push(Line::from(""));
                 text.push(Line::from(Span::styled(
-                    " [Esc] Close ",
-                    Style::default().fg(Color::DarkGray),
+                    " [C] Re-copy to Clipboard   [Esc/Enter] Done & Close ",
+                    Style::default().fg(Color::Cyan),
                 )));
             } else {
                 text.push(Line::from(Span::styled(

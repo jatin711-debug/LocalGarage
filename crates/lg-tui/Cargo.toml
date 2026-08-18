@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 lg-sdk = { path = "../lg-sdk" }
 lg-core = { path = "../lg-core" }
-ratatui = "0.29"
+ratatui = "0.30"
 crossterm = "0.28"
 tokio = { version = "1", features = ["full"] }
 serde = { workspace = true }
@@ -21,4 +21,5 @@ clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.12", features = ["json"] }
 base64 = "0.22"
 fastrand = "2"
+arboard = "3.4"
 anyhow = "1"
