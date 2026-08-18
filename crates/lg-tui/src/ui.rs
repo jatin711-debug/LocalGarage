@@ -45,8 +45,8 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Length(16), // Logo
-            Constraint::Min(46),    // Navigation Tabs
-            Constraint::Length(34), // Telemetry & Resource Badge
+            Constraint::Min(40),    // Navigation Tabs
+            Constraint::Length(52), // Telemetry & Resource Badge
         ])
         .split(area);
 
