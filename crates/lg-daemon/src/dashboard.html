@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LocalGarage Node Status</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --card-bg: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --text-muted: #8b949e;
+      --accent: #58a6ff;
+      --success: #3fb950;
+      --warning: #d29922;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      line-height: 1.5;
+      padding: 2rem 1.5rem;
+    }
+    .container {
+      max-width: 900px;
+      margin: 0 auto;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 2rem;
+      padding-bottom: 1rem;
+      border-bottom: 1px solid var(--border);
+    }
+    .logo {
+      font-size: 1.5rem;
+      font-weight: 700;
+      letter-spacing: -0.5px;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .badge {
+      font-size: 0.75rem;
+      font-family: var(--font-mono);
+      padding: 0.2rem 0.6rem;
+      border-radius: 9999px;
+      background: rgba(63, 185, 80, 0.15);
+      color: var(--success);
+      border: 1px solid rgba(63, 185, 80, 0.4);
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+    }
+    .badge-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background-color: var(--success);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+    }
+    .card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1.25rem;
+    }
+    .card-title {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      margin-bottom: 0.5rem;
+    }
+    .card-value {
+      font-size: 1.5rem;
+      font-weight: 600;
+      font-family: var(--font-mono);
+    }
+    .card-sub {
+      font-size: 0.75rem;
+      color: var(--text-muted);
+      margin-top: 0.25rem;
+    }
+    .detail-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 0.5rem;
+    }
+    .detail-table td {
+      padding: 0.6rem 0;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.9rem;
+    }
+    .detail-table td:first-child {
+      color: var(--text-muted);
+      width: 35%;
+    }
+    .detail-table td:last-child {
+      font-family: var(--font-mono);
+      word-break: break-all;
+    }
+    .notice {
+      background: rgba(210, 153, 34, 0.1);
+      border: 1px solid rgba(210, 153, 34, 0.3);
+      border-radius: 6px;
+      padding: 0.85rem 1rem;
+      margin-top: 1.5rem;
+      font-size: 0.85rem;
+      color: var(--text);
+    }
+    .notice strong { color: var(--warning); }
+    .code-block {
+      background: #090d13;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.85rem 1rem;
+      font-family: var(--font-mono);
+      font-size: 0.85rem;
+      margin-top: 0.5rem;
+      overflow-x: auto;
+    }
+    footer {
+      margin-top: 3rem;
+      text-align: center;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+    footer a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="logo">
+        LocalGarage
+        <span class="badge" id="health-badge"><span class="badge-dot"></span> <span id="health-status">ONLINE</span></span>
+      </div>
+      <div style="font-size: 0.85rem; color: var(--text-muted); font-family: var(--font-mono);">
+        v0.0.1
+      </div>
+    </header>
+
+    <div class="grid">
+      <div class="card">
+        <div class="card-title">Next Journal LSN</div>
+        <div class="card-value" id="val-lsn">-</div>
+        <div class="card-sub">Durable commit sequence</div>
+      </div>
+      <div class="card">
+        <div class="card-title">Active Uploads</div>
+        <div class="card-value" id="val-sessions">0</div>
+        <div class="card-sub">In-flight sessions</div>
+      </div>
+      <div class="card">
+        <div class="card-title">Uptime</div>
+        <div class="card-value" id="val-uptime">-</div>
+        <div class="card-sub" id="val-started">Live process</div>
+      </div>
+      <div class="card">
+        <div class="card-title">Total Operations</div>
+        <div class="card-value" id="val-requests">-</div>
+        <div class="card-sub">Handled requests</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom: 1.5rem;">
+      <div class="card-title">Node Configuration & Identity</div>
+      <table class="detail-table">
+        <tr>
+          <td>Node Identity</td>
+          <td id="val-node-id">-</td>
+        </tr>
+        <tr>
+          <td>Durability Policy</td>
+          <td id="val-durability">-</td>
+        </tr>
+        <tr>
+          <td>Chunk Engine</td>
+          <td>Fixed 4 MiB (BLAKE3 content-addressed)</td>
+        </tr>
+        <tr>
+          <td>Index Engine</td>
+          <td>Derived SQLite (Materialized View)</td>
+        </tr>
+      </table>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Quick Client Access</div>
+      <div style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem;">
+        Store or retrieve objects using the unified CLI:
+      </div>
+      <div class="code-block" id="code-example">
+# Upload an object:
+lg put <span id="val-endpoint">https://127.0.0.1:7700</span> my-file.dat ./my-file.dat --token &lt;TOKEN&gt; --insecure
+
+# Download an object:
+lg get <span id="val-endpoint2">https://127.0.0.1:7700</span> my-file.dat ./downloaded.dat --token &lt;TOKEN&gt; --insecure
+      </div>
+    </div>
+
+    <div class="notice">
+      <strong>Durability Guarantee:</strong> The commit point is the journal fsync. An object is readable iff its commit record is durable in the journal and every chunk is present and verifying in the blob store.
+    </div>
+
+    <footer>
+      LocalGarage &bull; Single-binary durable network storage &bull; <a href="https://github.com/jatin711-debug/LocalGarage" target="_blank" rel="noopener">GitHub</a>
+    </footer>
+  </div>
+
+  <script>
+    async function updateStatus() {
+      try {
+        const res = await fetch('/v1/health');
+        if (!res.ok) return;
+        const data = await res.json();
+        
+        document.getElementById('health-status').textContent = data.status.toUpperCase();
+        document.getElementById('val-lsn').textContent = data.next_lsn;
+        document.getElementById('val-sessions').textContent = data.uploads_in_flight;
+        document.getElementById('val-node-id').textContent = data.node_id;
+        document.getElementById('val-durability').textContent = data.durability;
+        
+        const seconds = data.uptime_seconds;
+        if (seconds < 60) {
+          document.getElementById('val-uptime').textContent = seconds + 's';
+        } else if (seconds < 3600) {
+          document.getElementById('val-uptime').textContent = Math.floor(seconds / 60) + 'm ' + (seconds % 60) + 's';
+        } else {
+          document.getElementById('val-uptime').textContent = Math.floor(seconds / 3600) + 'h ' + Math.floor((seconds % 3600) / 60) + 'm';
+        }
+
+        const proto = window.location.protocol;
+        const host = window.location.host;
+        const endpoint = proto + '//' + host;
+        document.getElementById('val-endpoint').textContent = endpoint;
+        document.getElementById('val-endpoint2').textContent = endpoint;
+      } catch (e) {
+        document.getElementById('health-status').textContent = 'UNREACHABLE';
+        document.getElementById('health-badge').style.borderColor = 'rgba(248, 81, 73, 0.4)';
+        document.getElementById('health-badge').style.color = '#f85149';
+      }
+
+      try {
+        const resMetrics = await fetch('/v1/metrics');
+        if (resMetrics.ok) {
+          const text = await resMetrics.text();
+          const match = text.match(/lg_requests_total\s+(\d+)/);
+          if (match) {
+            document.getElementById('val-requests').textContent = match[1];
+          }
+        }
+      } catch (_) {}
+    }
+
+    updateStatus();
+    setInterval(updateStatus, 3000);
+  </script>
+</body>
+</html>

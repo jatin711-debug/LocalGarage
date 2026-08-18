@@ -16,8 +16,9 @@ tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "s
 tokio-stream = "0.1.19"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 ring = "0.17"
+rustls = { version = "0.23", features = ["ring"] }
 rustls-pki-types = "1"
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 hyper = "1"
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 tower = "0.5.3"

@@ -45,10 +45,20 @@ enum Commands {
         #[arg(long)]
         tls: bool,
     },
+    /// Generate OS background service configurations (systemd / launchd / Windows).
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCommands,
+    },
     /// Manage authentication bearer tokens.
     Token {
         #[command(subcommand)]
         cmd: TokenCommands,
+    },
+    /// Manage TLS certificates and fingerprints.
+    Tls {
+        #[command(subcommand)]
+        cmd: TlsCommands,
     },
     /// Inspect local data directory status, LSN, and health.
     Status {
@@ -67,11 +77,6 @@ enum Commands {
         /// Compact segments older than this many seconds (default: 86400 = 24h).
         #[arg(long, default_value = "86400")]
         older_than_secs: u64,
-    },
-    /// Inspect or manage TLS certificates and fingerprints.
-    Tls {
-        #[command(subcommand)]
-        cmd: TlsCommands,
     },
     /// Run an immediate background integrity scrub on local blobs.
     Scrub {
@@ -173,6 +178,24 @@ enum Commands {
         /// Path to custom CA certificate PEM file.
         #[arg(long)]
         ca_cert: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceCommands {
+    /// Generate a service unit configuration.
+    Generate {
+        /// Path to the data directory.
+        path: PathBuf,
+        /// Address to bind HTTP server to.
+        #[arg(long, default_value = "127.0.0.1:7700")]
+        bind: SocketAddr,
+        /// Enable TLS in the service definition.
+        #[arg(long)]
+        tls: bool,
+        /// Target service manager: systemd, launchd, or windows.
+        #[arg(long, default_value = "systemd")]
+        target: String,
     },
 }
 
@@ -298,6 +321,96 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             serve(state).await?;
             Ok(())
         }
+        Commands::Service { cmd } => match cmd {
+            ServiceCommands::Generate {
+                path,
+                bind,
+                tls,
+                target,
+            } => {
+                let abs_path = std::fs::canonicalize(&path).unwrap_or(path);
+                let tls_flag = if tls { " --tls" } else { "" };
+
+                match target.to_lowercase().as_str() {
+                    "systemd" | "linux" => {
+                        println!(
+                            r#"# /etc/systemd/system/localgarage.service
+[Unit]
+Description=LocalGarage Storage Daemon
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/lg serve {} --bind {}{}
+Restart=always
+RestartSec=5s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target"#,
+                            abs_path.display(),
+                            bind,
+                            tls_flag
+                        );
+                    }
+                    "launchd" | "macos" => {
+                        let tls_xml = if tls {
+                            "        <string>--tls</string>\n"
+                        } else {
+                            ""
+                        };
+                        println!(
+                            r#"<!-- ~/Library/LaunchAgents/com.localgarage.daemon.plist -->
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.localgarage.daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/lg</string>
+        <string>serve</string>
+        <string>{}</string>
+        <string>--bind</string>
+        <string>{}</string>
+{}    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+</dict>
+</plist>"#,
+                            abs_path.display(),
+                            bind,
+                            tls_xml
+                        );
+                    }
+                    "windows" | "win" => {
+                        println!(
+                            r#"# Run in PowerShell as Administrator to install LocalGarage Service:
+New-Service -Name "LocalGarage" `
+            -BinaryPathName "C:\Program Files\LocalGarage\lg.exe serve {} --bind {}{}" `
+            -DisplayName "LocalGarage Storage Service" `
+            -StartupType Automatic
+
+# Start service:
+Start-Service -Name "LocalGarage""#,
+                            abs_path.display(),
+                            bind,
+                            tls_flag
+                        );
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported service target '{other}'; must be 'systemd', 'launchd', or 'windows'"
+                        )
+                        .into());
+                    }
+                }
+                Ok(())
+            }
+        },
         Commands::Token { cmd } => match cmd {
             TokenCommands::Mint { path, label } => {
                 let (mut engine, _) =

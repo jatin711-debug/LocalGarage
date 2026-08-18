@@ -917,6 +917,7 @@ dependencies = [
  "lg-core",
  "rcgen",
  "ring",
+ "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",

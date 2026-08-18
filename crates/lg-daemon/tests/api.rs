@@ -617,3 +617,18 @@ async fn range_get_returns_partial_content() {
     assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
     assert_eq!(headers["content-range"], "bytes */11");
 }
+
+#[tokio::test]
+async fn dashboard_returns_html() {
+    let h = open_daemon();
+    let req = h.request("GET", "/").build();
+    let (status, body, headers) = h.send(req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("LocalGarage Node Status"));
+    assert!(html.contains("Next Journal LSN"));
+}

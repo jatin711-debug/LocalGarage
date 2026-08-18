@@ -65,7 +65,15 @@ pub struct ListQuery {
     pub limit: Option<usize>,
 }
 
-// ---- handlers ----
+const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+
+pub async fn dashboard() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        DASHBOARD_HTML,
+    )
+        .into_response()
+}
 
 pub async fn health(State(state): State<AppState>) -> ApiResult<Response> {
     state.metrics().requests.fetch_add(1, RELAXED);

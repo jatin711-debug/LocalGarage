@@ -149,6 +149,7 @@ pub fn router(state: AppState) -> axum::Router {
     let max = state.config.max_object_bytes;
 
     axum::Router::new()
+        .route("/", get(routes::dashboard))
         .route("/v1/health", get(routes::health))
         .route("/v1/metrics", get(routes::metrics))
         .route("/v1/objects", get(routes::list_objects))

@@ -1,0 +1,22 @@
+{
+  "name": "localgarage",
+  "version": "0.0.1",
+  "description": "Official TypeScript/JavaScript Client SDK for LocalGarage durable storage",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc"
+  },
+  "keywords": [
+    "storage",
+    "localgarage",
+    "content-addressed",
+    "blake3",
+    "object-storage"
+  ],
+  "author": "LocalGarage Authors",
+  "license": "MIT",
+  "devDependencies": {
+    "typescript": "^5.0.0"
+  }
+}
