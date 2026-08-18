@@ -10,6 +10,7 @@ pub enum ActiveTab {
     Tools = 1,
     Metrics = 2,
     Launcher = 3,
+    Reference = 4,
 }
 
 impl ActiveTab {
@@ -18,16 +19,18 @@ impl ActiveTab {
             Self::Explorer => Self::Tools,
             Self::Tools => Self::Metrics,
             Self::Metrics => Self::Launcher,
-            Self::Launcher => Self::Explorer,
+            Self::Launcher => Self::Reference,
+            Self::Reference => Self::Explorer,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Explorer => Self::Launcher,
+            Self::Explorer => Self::Reference,
             Self::Tools => Self::Explorer,
             Self::Metrics => Self::Tools,
             Self::Launcher => Self::Metrics,
+            Self::Reference => Self::Launcher,
         }
     }
 }
@@ -120,6 +123,16 @@ impl Default for LauncherForm {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CliDocItem {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub syntax: &'static str,
+    pub description: &'static str,
+    pub flags: &'static [(&'static str, &'static str)],
+    pub examples: &'static [&'static str],
+}
+
 pub struct App {
     pub endpoint: String,
     pub token: Option<String>,
@@ -131,6 +144,7 @@ pub struct App {
     pub objects: Vec<ObjectItem>,
     pub selected_index: usize,
     pub selected_tool_index: usize,
+    pub selected_doc_index: usize,
     pub search_filter: String,
     pub preview_content: Option<String>,
     pub modal: Modal,
@@ -154,6 +168,7 @@ impl App {
             objects: Vec::new(),
             selected_index: 0,
             selected_tool_index: 0,
+            selected_doc_index: 0,
             search_filter: String::new(),
             preview_content: None,
             modal: Modal::None,
@@ -304,13 +319,15 @@ impl App {
             .map(|p| p.memory())
             .unwrap_or(0);
 
+        let cpu_pct = sys.global_cpu_usage();
+
         self.sys_stats = SystemStats {
             total_memory: sys.total_memory(),
             used_memory: sys.used_memory(),
             process_memory,
             disk_total,
             disk_free,
-            cpu_usage: sys.global_cpu_usage(),
+            cpu_usage: cpu_pct,
         };
 
         self.is_loading = false;
@@ -380,3 +397,181 @@ impl App {
         cmd
     }
 }
+
+pub const CLI_DOCS: &[CliDocItem] = &[
+    CliDocItem {
+        name: "serve",
+        summary: "Start LocalGarage storage daemon endpoint",
+        syntax: "lg serve <DATA_DIR> [OPTIONS]",
+        description: "Launches the HTTP storage daemon, initializes the journal, blob store, and derived index, and serves incoming API requests.",
+        flags: &[
+            ("--bind <ADDR>", "Socket address to listen on (default: 127.0.0.1:7700)"),
+            ("--allow-anonymous", "Permit unauthenticated read/write requests without bearer tokens"),
+            ("--tls", "Enable HTTPS encryption with automatic self-signed certificates"),
+            ("--auto-remote", "Enable zero-config WAN remote access using UPnP & STUN"),
+            ("--sync-replication-to <URL>", "Target replica URL for zero-RPO synchronous 2-node replication"),
+            ("--free-bytes-floor <BYTES>", "Minimum disk space threshold before rejecting writes with 507"),
+        ],
+        examples: &[
+            "lg serve ./my-storage --bind 127.0.0.1:7700 --allow-anonymous",
+            "lg serve ./my-storage --tls --auto-remote",
+            "lg serve ./primary-data --sync-replication-to http://192.168.1.50:7700",
+        ],
+    },
+    CliDocItem {
+        name: "put",
+        summary: "Upload a local file or stream into the storage node",
+        syntax: "lg put <ENDPOINT> <OBJECT_KEY> <LOCAL_FILE> [OPTIONS]",
+        description: "Streams and deduplicates bytes into content-addressed BLAKE3 chunk blobs and commits the object atomically to the journal.",
+        flags: &[
+            ("--token <TOKEN>", "Bearer authentication token for protected nodes"),
+            ("--insecure", "Accept self-signed TLS certificates without validation"),
+        ],
+        examples: &[
+            "lg put http://127.0.0.1:7700 docs/readme.md ./README.md",
+            "lg put https://storage.local:7700 models/weights.bin ./weights.bin --token sec_abc123",
+        ],
+    },
+    CliDocItem {
+        name: "get",
+        summary: "Download and stream an object from the node",
+        syntax: "lg get <ENDPOINT> <OBJECT_KEY> [OPTIONS]",
+        description: "Fetches chunk payloads, verifies every chunk hash against corruption, and reconstructs the original file stream.",
+        flags: &[
+            ("-o, --output <PATH>", "Local destination file path (default: stdout)"),
+            ("--range <START-END>", "HTTP 206 partial byte range (e.g. 0-1048575 for first 1MB)"),
+            ("--token <TOKEN>", "Bearer authentication token"),
+        ],
+        examples: &[
+            "lg get http://127.0.0.1:7700 docs/readme.md -o ./downloaded.md",
+            "lg get http://127.0.0.1:7700 videos/movie.mp4 --range 0-1048575 -o part1.mp4",
+        ],
+    },
+    CliDocItem {
+        name: "list",
+        summary: "List stored objects with prefix filtering and pagination",
+        syntax: "lg list <ENDPOINT> [OPTIONS]",
+        description: "Queries the materialized SQLite index for object metadata, versions, sizes, and content hashes.",
+        flags: &[
+            ("--prefix <PREFIX>", "Filter keys starting with prefix (e.g. 'docs/')"),
+            ("--limit <N>", "Maximum number of object keys to return (default: 1000)"),
+            ("--after <KEY>", "Cursor for keyset pagination"),
+        ],
+        examples: &[
+            "lg list http://127.0.0.1:7700",
+            "lg list http://127.0.0.1:7700 --prefix photos/2026/ --limit 50",
+        ],
+    },
+    CliDocItem {
+        name: "pack",
+        summary: "Consolidate small blobs into packfiles to save inodes",
+        syntax: "lg pack <ENDPOINT> [OPTIONS]",
+        description: "Scans for unreferenced or loose chunk blobs smaller than 256KB and appends them into consolidated .pack files, freeing filesystem inodes.",
+        flags: &[
+            ("--max-size <BYTES>", "Maximum blob size threshold in bytes (default: 262144)"),
+            ("--token <TOKEN>", "Admin bearer authentication token"),
+        ],
+        examples: &[
+            "lg pack http://127.0.0.1:7700",
+            "lg pack https://storage.local:7700 --token admin_secret",
+        ],
+    },
+    CliDocItem {
+        name: "scrub",
+        summary: "Cryptographic bitrot verification across all disk chunks",
+        syntax: "lg scrub <DATA_DIR> [OPTIONS]",
+        description: "Reads every immutable chunk in blobs/, computes its BLAKE3 hash, and flags or self-heals corrupted payloads.",
+        flags: &[
+            ("--repair-from <URL>", "Primary node URL to stream missing/corrupt chunks from"),
+        ],
+        examples: &[
+            "lg scrub ./my-storage",
+            "lg scrub ./replica-storage --repair-from http://192.168.1.10:7700",
+        ],
+    },
+    CliDocItem {
+        name: "gc",
+        summary: "Reclaim unreferenced tombstoned chunk payloads",
+        syntax: "lg gc <DATA_DIR> [OPTIONS]",
+        description: "Scans the tombstone table for deleted objects past their grace retention window and atomically unlinks chunk blobs.",
+        flags: &[
+            ("--grace-period-secs <SECS>", "Minimum tombstone age before unlinking (default: 86400)"),
+            ("--dry-run", "Preview reclaimed bytes without deleting files"),
+        ],
+        examples: &[
+            "lg gc ./my-storage",
+            "lg gc ./my-storage --grace-period-secs 3600 --dry-run",
+        ],
+    },
+    CliDocItem {
+        name: "compact",
+        summary: "Copy-forward live journal records and reclaim space",
+        syntax: "lg compact <DATA_DIR> [OPTIONS]",
+        description: "Iterates through closed journal segments, copies live object manifests into new segments, and deletes obsolete log segments.",
+        flags: &[
+            ("--dry-run", "Report estimated space savings without compacting"),
+        ],
+        examples: &[
+            "lg compact ./my-storage",
+        ],
+    },
+    CliDocItem {
+        name: "token",
+        summary: "Mint and manage cryptographic bearer access tokens",
+        syntax: "lg token <SUBCOMMAND> <DATA_DIR> [ARGS]",
+        description: "Creates, lists, or revokes HMAC-SHA256 authenticated bearer tokens stored in the node's SQLite database.",
+        flags: &[
+            ("mint <PATH> <LABEL>", "Mint a new token with label"),
+            ("list <PATH>", "List all active tokens and creation dates"),
+            ("revoke <PATH> <ID>", "Revoke a token by ID"),
+        ],
+        examples: &[
+            "lg token mint ./my-storage \"backup-agent\"",
+            "lg token list ./my-storage",
+        ],
+    },
+    CliDocItem {
+        name: "p2p",
+        summary: "Peer-to-peer WAN replication with ticket exchange",
+        syntax: "lg p2p <SUBCOMMAND> [ARGS]",
+        description: "Generates self-contained lg-ticket:// tokens and synchronizes databases directly across the Internet without static IP configuration.",
+        flags: &[
+            ("ticket <URL>", "Generate a portable WAN ticket for this node"),
+            ("sync <LOCAL_URL> <TICKET>", "Replicate all objects from remote ticket peer"),
+        ],
+        examples: &[
+            "lg p2p ticket http://127.0.0.1:7700",
+            "lg p2p sync http://127.0.0.1:7701 lg-ticket://node-a@198.51.100.2:7700",
+        ],
+    },
+    CliDocItem {
+        name: "mount",
+        summary: "Mount remote storage bucket as a virtual directory",
+        syntax: "lg mount <ENDPOINT> <MOUNT_POINT> [OPTIONS]",
+        description: "Exposes LocalGarage objects as a local directory tree with streaming range reads and on-demand chunk fetching.",
+        flags: &[
+            ("--read-only", "Mount in read-only mode"),
+            ("--token <TOKEN>", "Bearer authentication token"),
+        ],
+        examples: &[
+            "lg mount http://127.0.0.1:7700 Z:",
+            "lg mount https://backup.node:7700 /mnt/storage --token secret123",
+        ],
+    },
+    CliDocItem {
+        name: "service",
+        summary: "Manage background system service / daemon",
+        syntax: "lg service <SUBCOMMAND> [ARGS]",
+        description: "Installs, starts, stops, or uninstalls LocalGarage as a background Windows Service or systemd unit.",
+        flags: &[
+            ("install <DATA_DIR>", "Register daemon as a persistent OS service"),
+            ("start", "Start installed background service"),
+            ("stop", "Stop running background service"),
+            ("uninstall", "Unregister service from operating system"),
+        ],
+        examples: &[
+            "lg service install C:\\LocalGarageData --bind 0.0.0.0:7700",
+            "lg service start",
+        ],
+    },
+];

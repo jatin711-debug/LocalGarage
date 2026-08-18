@@ -34,6 +34,7 @@ pub fn render(f: &mut Frame, app: &App) {
         ActiveTab::Tools => render_tools_grid(f, app, chunks[1]),
         ActiveTab::Metrics => render_metrics(f, app, chunks[1]),
         ActiveTab::Launcher => render_launcher(f, app, chunks[1]),
+        ActiveTab::Reference => render_reference(f, app, chunks[1]),
     }
 
     render_footer(f, app, chunks[2]);
@@ -44,9 +45,9 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     let header_chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Length(15), // Logo
-            Constraint::Min(40),    // Navigation Tabs
-            Constraint::Length(36), // Compact Status Badge
+            Constraint::Length(14), // Logo
+            Constraint::Min(48),    // Navigation Tabs
+            Constraint::Length(34), // Compact Status Badge
         ])
         .split(area);
 
@@ -77,6 +78,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         " 🛠️ Operations ",
         " 📊 Telemetry ",
         " 🚀 Launcher ",
+        " 📖 Reference ",
     ];
     let selected_tab = app.active_tab as usize;
     let tabs = Tabs::new(tab_titles)
@@ -1185,5 +1187,147 @@ fn format_uptime(secs: u64) -> String {
         format!("{mins}m {s}s")
     } else {
         format!("{s}s")
+    }
+}
+
+fn render_reference(f: &mut Frame, app: &App, area: Rect) {
+    let main_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(24), Constraint::Percentage(76)])
+        .split(area);
+
+    let doc_items: Vec<ListItem> = crate::app::CLI_DOCS
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let is_selected = idx == app.selected_doc_index;
+            let line = Line::from(vec![
+                Span::styled(
+                    if is_selected { "▶ " } else { "  " },
+                    Style::default().fg(COLOR_ACCENT),
+                ),
+                Span::styled(
+                    format!("lg {}", item.name),
+                    if is_selected {
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(COLOR_MUTED)
+                    },
+                ),
+            ]);
+            ListItem::new(line)
+        })
+        .collect();
+
+    let list = List::new(doc_items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(COLOR_BORDER))
+                .title(" 📖 CLI Commands "),
+        )
+        .highlight_style(Style::default().bg(COLOR_SELECT));
+    f.render_widget(list, main_chunks[0]);
+
+    if let Some(doc) = crate::app::CLI_DOCS.get(app.selected_doc_index) {
+        let right_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(6), // Syntax, Summary & Description
+                Constraint::Min(6),    // Flags Table
+                Constraint::Length(8), // Examples Box
+            ])
+            .split(main_chunks[1]);
+
+        // 1. Syntax box
+        let syn_lines = vec![
+            Line::from(vec![
+                Span::styled("Synopsis:    ", Style::default().fg(COLOR_ACCENT)),
+                Span::styled(
+                    doc.syntax,
+                    Style::default()
+                        .fg(COLOR_SUCCESS)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("Purpose:     ", Style::default().fg(COLOR_ACCENT)),
+                Span::styled(doc.summary, Style::default().fg(COLOR_WARN)),
+            ]),
+            Line::from(vec![
+                Span::styled("Description: ", Style::default().fg(COLOR_ACCENT)),
+                Span::styled(doc.description, Style::default().fg(Color::White)),
+            ]),
+        ];
+        let syn_widget = Paragraph::new(syn_lines).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(COLOR_BORDER))
+                .title(format!(" Command Details: lg {} ", doc.name)),
+        );
+        f.render_widget(syn_widget, right_chunks[0]);
+
+        // 2. Flags & Options Table
+        let flag_rows: Vec<Row> = doc
+            .flags
+            .iter()
+            .map(|(flag, desc)| {
+                Row::new(vec![
+                    Span::styled(
+                        *flag,
+                        Style::default().fg(COLOR_WARN).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(*desc, Style::default().fg(COLOR_MUTED)),
+                ])
+            })
+            .collect();
+
+        let flags_table = Table::new(flag_rows, [Constraint::Length(30), Constraint::Min(20)])
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(COLOR_BORDER))
+                    .title(" Options & Flags "),
+            );
+        f.render_widget(flags_table, right_chunks[1]);
+
+        // 3. Examples Box
+        let mut ex_lines = vec![
+            Line::from(Span::styled(
+                "Copy-Paste Examples:",
+                Style::default().fg(COLOR_ACCENT),
+            )),
+            Line::from(""),
+        ];
+        for ex in doc.examples {
+            ex_lines.push(Line::from(vec![
+                Span::styled("  $ ", Style::default().fg(COLOR_MUTED)),
+                Span::styled(
+                    *ex,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
+        ex_lines.push(Line::from(""));
+        ex_lines.push(Line::from(Span::styled(
+            " [C] Copy Highlighted Example to Clipboard   [↑/↓] Switch Command ",
+            Style::default().fg(COLOR_MUTED),
+        )));
+
+        let ex_widget = Paragraph::new(ex_lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(COLOR_BORDER))
+                .title(" Real-World Usage Examples "),
+        );
+        f.render_widget(ex_widget, right_chunks[2]);
     }
 }

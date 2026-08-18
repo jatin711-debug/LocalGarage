@@ -273,6 +273,7 @@ async fn handle_key(app: &mut App, code: KeyCode) {
                 KeyCode::Char('2') => app.active_tab = ActiveTab::Tools,
                 KeyCode::Char('3') => app.active_tab = ActiveTab::Metrics,
                 KeyCode::Char('4') => app.active_tab = ActiveTab::Launcher,
+                KeyCode::Char('5') => app.active_tab = ActiveTab::Reference,
                 KeyCode::Char('/') => {
                     app.modal = Modal::Search {
                         query: app.search_filter.clone(),
@@ -407,6 +408,36 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
                 if let Ok(mut clipboard) = arboard::Clipboard::new() {
                     let _ = clipboard.set_text(cmd);
                     app.set_status("Generated CLI command copied to clipboard!", false);
+                }
+            }
+            _ => {}
+        },
+        ActiveTab::Reference => match code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                if app.selected_doc_index + 1 < app::CLI_DOCS.len() {
+                    app.selected_doc_index += 1;
+                } else {
+                    app.selected_doc_index = 0;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if app.selected_doc_index > 0 {
+                    app.selected_doc_index -= 1;
+                } else {
+                    app.selected_doc_index = app::CLI_DOCS.len() - 1;
+                }
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Enter => {
+                if let Some(doc) = app::CLI_DOCS.get(app.selected_doc_index) {
+                    if let Some(first_ex) = doc.examples.first() {
+                        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                            let _ = clipboard.set_text((*first_ex).to_string());
+                            app.set_status(
+                                format!("Copied example to clipboard: '{first_ex}'"),
+                                false,
+                            );
+                        }
+                    }
                 }
             }
             _ => {}
