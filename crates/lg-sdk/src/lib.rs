@@ -4,9 +4,11 @@
 
 pub mod error;
 pub mod types;
+pub mod vfs;
 
 pub use error::{Error, Result};
 pub use types::{HealthResponse, ListResponse, ObjectMeta, SessionStatus, StageChunkMeta};
+pub use vfs::{VfsNode, VirtualFileSystem};
 
 use bytes::Bytes;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};

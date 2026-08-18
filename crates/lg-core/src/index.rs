@@ -106,6 +106,14 @@ CREATE TABLE IF NOT EXISTS session_chunks (
     len        INTEGER NOT NULL,
     PRIMARY KEY (session_id, seq)
 );
+
+CREATE TABLE IF NOT EXISTS pack_entries (
+    hash    BLOB PRIMARY KEY,
+    pack_id TEXT    NOT NULL,
+    offset  INTEGER NOT NULL,
+    len     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pack_entries_pack_id ON pack_entries(pack_id);
 "#;
 
 /// One object version as the index holds it.
@@ -136,6 +144,14 @@ pub struct Session {
 pub struct ChunkState {
     pub refcount: i64,
     pub tombstoned_at_unix_ms: Option<u64>,
+}
+
+/// An indexed packfile entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackEntry {
+    pub pack_id: String,
+    pub offset: u64,
+    pub len: u32,
 }
 
 pub struct Index {
@@ -563,6 +579,46 @@ impl Index {
             "PRAGMA integrity_check"
         };
         Ok(self.conn.query_row(pragma, [], |row| row.get(0))?)
+    }
+
+    pub fn pack_entry(&self, hash: &Blake3) -> Result<Option<PackEntry>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT pack_id, offset, len FROM pack_entries WHERE hash = ?1")?;
+        let entry = stmt
+            .query_row(params![&hash.as_bytes()[..]], |row| {
+                Ok(PackEntry {
+                    pack_id: row.get(0)?,
+                    offset: row.get::<_, i64>(1)? as u64,
+                    len: row.get::<_, i64>(2)? as u32,
+                })
+            })
+            .optional()?;
+        Ok(entry)
+    }
+
+    pub fn insert_pack_entries(&mut self, entries: &[(Blake3, String, u64, u32)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO pack_entries (hash, pack_id, offset, len)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(hash) DO UPDATE SET
+                    pack_id = excluded.pack_id,
+                    offset = excluded.offset,
+                    len = excluded.len",
+            )?;
+            for (hash, pack_id, offset, len) in entries {
+                stmt.execute(params![
+                    &hash.as_bytes()[..],
+                    pack_id,
+                    *offset as i64,
+                    *len as i64,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
 

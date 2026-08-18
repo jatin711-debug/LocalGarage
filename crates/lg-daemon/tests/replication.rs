@@ -404,3 +404,131 @@ async fn replication_preserves_exact_lsn_and_rejects_gaps() {
         }
     ));
 }
+
+async fn spawn_sync_primary_server(
+    data_dir: &std::path::Path,
+    sync_follower: FollowConfig,
+) -> (SocketAddr, tokio::sync::broadcast::Sender<()>, AppState) {
+    let _ = init(data_dir);
+    let (engine, _) = Engine::open(
+        data_dir,
+        PlatformDurability,
+        EngineConfig {
+            gc_grace: Duration::ZERO,
+            free_bytes_floor: 0,
+            free_fraction_floor: 0.0,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel::<()>(1);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let config = DaemonConfig {
+        bind: addr,
+        allow_anonymous: true,
+        scrub_interval: None,
+        gc_interval: None,
+        session_sweep_interval: None,
+        tls: None,
+        follow: None,
+        sync_follower: Some(sync_follower),
+        ..DaemonConfig::default()
+    };
+
+    let tokens = TokenStore::load(&engine).unwrap();
+    let app_state = AppState::new(engine, tokens, config);
+    let app = router(app_state.clone());
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Ok((stream, _)) = listener.accept() => {
+                    let app = app.clone();
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let _ = Builder::new(TokioExecutor::new())
+                            .serve_connection(io, hyper_util::service::TowerToHyperService::new(app))
+                            .await;
+                    });
+                }
+                _ = shutdown_rx.recv() => {
+                    break;
+                }
+            }
+        }
+    });
+
+    (addr, shutdown_tx, app_state)
+}
+
+#[tokio::test]
+async fn synchronous_2node_replication_zero_rpo_guarantee() {
+    let tmp_primary = tempfile::tempdir().unwrap();
+    let tmp_follower = tempfile::tempdir().unwrap();
+
+    // 1. Spawn follower (pure passive follower node without active pull loop)
+    let (follower_addr, _shutdown_f, state_f) = spawn_test_server(tmp_follower.path(), None).await;
+    let follower_url = format!("http://{follower_addr}");
+
+    // 2. Spawn primary configured with synchronous replication to follower
+    let sync_cfg = FollowConfig {
+        primary_url: follower_url.clone(),
+        token: None,
+        insecure: true,
+        ca_cert: None,
+    };
+    let (primary_addr, _shutdown_p, state_p) =
+        spawn_sync_primary_server(tmp_primary.path(), sync_cfg).await;
+    let primary_url = format!("http://{primary_addr}");
+
+    let client = reqwest::Client::new();
+
+    // 3. Put an inline object and a chunked object on primary
+    let res1 = client
+        .put(format!("{primary_url}/v1/objects/inline.txt"))
+        .body("hello synchronous zero rpo replication!")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res1.status(), reqwest::StatusCode::CREATED);
+
+    let large_data = vec![42u8; 150_000]; // 150 KB chunked
+    let res2 = client
+        .put(format!("{primary_url}/v1/objects/large.bin"))
+        .body(large_data.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), reqwest::StatusCode::CREATED);
+
+    // 4. By the time primary returns HTTP 201 Created, follower MUST already have the exact data and LSN
+    // Zero RPO: no sleep needed!
+    let p_lsn = state_p.engine().lock().unwrap().next_lsn();
+    let f_lsn = state_f.engine().lock().unwrap().next_lsn();
+    assert_eq!(p_lsn, f_lsn);
+    assert_eq!(p_lsn, 2);
+
+    // Read directly from follower
+    let f_res1 = client
+        .get(format!("{follower_url}/v1/objects/inline.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(f_res1.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        f_res1.text().await.unwrap(),
+        "hello synchronous zero rpo replication!"
+    );
+
+    let f_res2 = client
+        .get(format!("{follower_url}/v1/objects/large.bin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(f_res2.status(), reqwest::StatusCode::OK);
+    assert_eq!(f_res2.bytes().await.unwrap().as_ref(), &large_data[..]);
+}

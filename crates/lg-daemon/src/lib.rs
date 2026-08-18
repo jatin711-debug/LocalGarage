@@ -24,6 +24,7 @@ pub mod body;
 pub mod discovery;
 pub mod metrics;
 pub mod nat;
+pub mod p2p;
 pub mod replication;
 pub mod routes;
 pub mod tls;
@@ -66,6 +67,8 @@ pub struct DaemonConfig {
     pub tls: Option<TlsConfig>,
     /// Optional replication follower configuration. When set, replicates from Primary.
     pub follow: Option<FollowConfig>,
+    /// Optional synchronous follower peer configuration. When set, writes await follower ack.
+    pub sync_follower: Option<FollowConfig>,
 }
 
 impl Default for DaemonConfig {
@@ -80,6 +83,7 @@ impl Default for DaemonConfig {
             compaction_interval: Some(Duration::from_secs(6 * 3600)),
             tls: None,
             follow: None,
+            sync_follower: None,
         }
     }
 }
@@ -164,6 +168,10 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/v1/metrics", get(routes::metrics))
         .route("/v1/replication/records", get(routes::replication_records))
         .route(
+            "/v1/replication/sync-commit",
+            post(routes::receive_sync_commit),
+        )
+        .route(
             "/v1/blobs/{hash}",
             get(routes::get_blob).put(routes::put_blob),
         )
@@ -190,6 +198,7 @@ pub fn router(state: AppState) -> axum::Router {
         )
         .route("/v1/system/compact", post(routes::compact))
         .route("/v1/system/promote", post(routes::promote))
+        .route("/v1/system/pack", post(routes::pack_blobs))
         .layer(RequestBodyLimitLayer::new(max))
         .with_state(state)
 }

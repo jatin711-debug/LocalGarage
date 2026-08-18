@@ -20,6 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use http_body_util::BodyExt;
 use lg_core::engine::Committed;
+use lg_core::journal::{Body as JournalBody, Record};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -202,6 +203,8 @@ pub async fn put_object(
 
     let committed = commit.await.map_err(|_| ApiError::engine_unusable())??;
 
+    push_sync_replication(&state, committed.lsn).await?;
+
     Metrics::incr(&state.metrics().puts, 1);
     Metrics::incr(&state.metrics().bytes_in, bytes_in);
 
@@ -337,13 +340,14 @@ pub async fn delete_object(
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let engine = state.engine();
-    let existed = blocking(move || {
+    let maybe_lsn = blocking(move || {
         let mut guard = engine_lock(&engine)?;
-        Ok(guard.delete(&name)?)
+        Ok(guard.delete_with_lsn(&name)?)
     })
     .await?;
 
-    if existed {
+    if let Some(lsn) = maybe_lsn {
+        push_sync_replication(&state, lsn).await?;
         Metrics::incr(&state.metrics().deletes, 1);
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
@@ -508,6 +512,8 @@ pub async fn commit_session(
         Ok(guard.commit_upload_session(&id, Vec::new())?)
     })
     .await?;
+
+    push_sync_replication(&state, committed.lsn).await?;
 
     Metrics::incr(&state.metrics().puts, 1);
     Metrics::incr(&state.metrics().bytes_in, committed.size);
@@ -742,6 +748,136 @@ pub async fn replication_records(
     .into_response())
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SyncCommitPayload {
+    pub lsn: u64,
+    pub kind: u8,
+    pub payload: Vec<u8>,
+}
+
+pub async fn receive_sync_commit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<SyncCommitPayload>,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let engine = state.engine();
+    blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        let record = Record::decode(payload.kind, &payload.payload, payload.lsn)?
+            .ok_or_else(|| ApiError::bad_request("unknown record kind in sync commit"))?;
+        guard.apply_replicated_record(payload.lsn, &record)?;
+        Ok(())
+    })
+    .await?;
+
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+pub async fn push_sync_replication(state: &AppState, lsn: u64) -> ApiResult<()> {
+    let Some(follow_cfg) = &state.config().sync_follower else {
+        return Ok(());
+    };
+
+    let engine = state.engine();
+    let (record, chunks_to_push) = blocking(move || {
+        let guard = engine_lock(&engine)?;
+        let records = guard.read_records_from(lsn, 1)?;
+        let Some((rec_lsn, record)) = records.into_iter().next() else {
+            return Err(ApiError::not_found("record not found for sync replication"));
+        };
+        if rec_lsn != lsn {
+            return Err(ApiError::not_found("lsn mismatch in sync replication"));
+        }
+
+        let mut chunks = Vec::new();
+        if let Record::ObjectCommit(commit) = &record {
+            if let JournalBody::Chunked(ch) = &commit.body {
+                for c in ch {
+                    let mut data = Vec::new();
+                    if let Ok(Some(_)) = guard.read_blob(&c.hash, &mut data) {
+                        chunks.push((c.hash, data));
+                    }
+                }
+            }
+        }
+
+        Ok((record, chunks))
+    })
+    .await?;
+
+    let client = crate::replication::create_replication_client(follow_cfg).map_err(|e| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sync_replication_error",
+            e.to_string(),
+        )
+    })?;
+
+    // 1. Push any referenced chunk blobs first
+    for (hash, data) in chunks_to_push {
+        let blob_url = format!(
+            "{}/v1/blobs/{}",
+            follow_cfg.primary_url.trim_end_matches('/'),
+            hash.to_hex()
+        );
+        let mut req = client.put(&blob_url).body(data);
+        if let Some(token) = &follow_cfg.token {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let resp = req.send().await.map_err(|e| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sync_replication_timeout",
+                e.to_string(),
+            )
+        })?;
+        if !resp.status().is_success() {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sync_replication_error",
+                format!("follower rejected blob: {}", resp.status()),
+            ));
+        }
+    }
+
+    // 2. Push synchronous commit record
+    let kind = record.kind();
+    let payload = record
+        .encode()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let commit_url = format!(
+        "{}/v1/replication/sync-commit",
+        follow_cfg.primary_url.trim_end_matches('/')
+    );
+    let mut req = client
+        .post(&commit_url)
+        .json(&SyncCommitPayload { lsn, kind, payload });
+    if let Some(token) = &follow_cfg.token {
+        req = req.header("Authorization", format!("Bearer {token}"));
+    }
+
+    let resp = req.send().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sync_replication_timeout",
+            e.to_string(),
+        )
+    })?;
+
+    if !resp.status().is_success() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sync_replication_error",
+            format!("follower rejected sync commit: {}", resp.status()),
+        ));
+    }
+
+    Ok(())
+}
+
 pub async fn get_blob(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -877,6 +1013,47 @@ pub async fn promote(State(state): State<AppState>, headers: HeaderMap) -> ApiRe
         node_id,
         role: "primary".to_string(),
         promoted_at_lsn: next_lsn,
+    })
+    .into_response())
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct PackRequest {
+    pub max_blob_size: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PackApiResponse {
+    pub blobs_packed: usize,
+    pub bytes_packed: u64,
+    pub packs_created: usize,
+}
+
+pub async fn pack_blobs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<Option<PackRequest>>,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    check_writable(&state)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let max_size = req
+        .as_ref()
+        .and_then(|r| r.max_blob_size)
+        .unwrap_or(256 * 1024); // 256 KiB default
+
+    let engine = state.engine();
+    let stats = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        Ok(guard.pack_small_blobs(max_size)?)
+    })
+    .await?;
+
+    Ok(Json(PackApiResponse {
+        blobs_packed: stats.blobs_packed,
+        bytes_packed: stats.bytes_packed,
+        packs_created: stats.packs_created,
     })
     .into_response())
 }

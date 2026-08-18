@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::blob::{BlobStore, Verification};
-use crate::chunk::{self, ChunkEngine, Chunker, FixedChunker};
+use crate::chunk::{ChunkEngine, Chunker, FixedChunker};
 use crate::durability::Durability;
 use crate::hash::Blake3;
 use crate::index::{Index, ObjectVersion, Session};
@@ -62,6 +62,10 @@ impl Layout {
 
     pub fn blobs(&self) -> PathBuf {
         self.root.join("blobs")
+    }
+
+    pub fn packs(&self) -> PathBuf {
+        self.blobs().join("packs")
     }
 
     /// Staging must share a filesystem with blobs: the write path ends in a
@@ -172,6 +176,13 @@ pub struct CompactionStats {
     pub segments_compacted: usize,
     pub records_copied: u64,
     pub bytes_reclaimed: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackStats {
+    pub blobs_packed: usize,
+    pub bytes_packed: u64,
+    pub packs_created: usize,
 }
 
 pub struct Engine<D: Durability + Clone, C: Chunker> {
@@ -481,8 +492,13 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
 
     /// Tombstone every live version of a name.
     pub fn delete(&mut self, name: &str) -> Result<bool> {
+        Ok(self.delete_with_lsn(name)?.is_some())
+    }
+
+    /// Tombstone every live version of a name and return the committed LSN.
+    pub fn delete_with_lsn(&mut self, name: &str) -> Result<Option<Lsn>> {
         let Some(head) = self.index.head(name)? else {
-            return Ok(false);
+            return Ok(None);
         };
 
         let record = Record::ObjectDelete(ObjectDelete {
@@ -499,7 +515,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 source: Box::new(source),
             });
         }
-        Ok(true)
+        Ok(Some(lsn))
     }
 
     /// Append several records and force them all with a single fsync.
@@ -531,6 +547,24 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
 
     // ---- read path ----
 
+    fn fetch_chunk(&self, hash: &Blake3) -> Result<Vec<u8>> {
+        if self.blobs.contains(hash) {
+            return self.blobs.get(hash);
+        }
+        if let Some(entry) = self.index.pack_entry(hash)? {
+            return crate::pack::read_pack_blob(
+                &self.layout.packs(),
+                &entry.pack_id,
+                entry.offset,
+                entry.len,
+                hash,
+            );
+        }
+        Err(Error::BlobMissing {
+            hash: hash.to_hex(),
+        })
+    }
+
     /// Stream the live version of a name. Returns the byte count, or `None` if
     /// there is no live version.
     ///
@@ -543,7 +577,28 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         let Some(body) = self.index.body(&head.object_id, head.version)? else {
             return Ok(None);
         };
-        Ok(Some(chunk::read_body(&self.blobs, &body, out)?))
+        match &body {
+            Body::Inline(bytes) => {
+                out.write_all(bytes).map_err(Error::Stream)?;
+                Ok(Some(bytes.len() as u64))
+            }
+            Body::Chunked(chunks) => {
+                let mut total = 0u64;
+                for chunk in chunks {
+                    let bytes = self.fetch_chunk(&chunk.hash)?;
+                    if bytes.len() as u64 != u64::from(chunk.len) {
+                        return Err(Error::ChunkLenMismatch {
+                            hash: chunk.hash.to_hex(),
+                            expected: u64::from(chunk.len),
+                            actual: bytes.len() as u64,
+                        });
+                    }
+                    out.write_all(&bytes).map_err(Error::Stream)?;
+                    total += bytes.len() as u64;
+                }
+                Ok(Some(total))
+            }
+        }
     }
 
     /// Stream a byte subrange [start, end] (inclusive) of the live version of a name.
@@ -561,18 +616,114 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         let Some(body) = self.index.body(&head.object_id, head.version)? else {
             return Ok(None);
         };
-        Ok(Some(chunk::read_body_range(
-            &self.blobs,
-            &body,
-            start,
-            end,
-            out,
-        )?))
+        match &body {
+            Body::Inline(bytes) => {
+                if start >= bytes.len() as u64 {
+                    return Ok(Some(0));
+                }
+                let end_bounded = std::cmp::min(end as usize, bytes.len().saturating_sub(1));
+                let slice = &bytes[start as usize..=end_bounded];
+                out.write_all(slice).map_err(Error::Stream)?;
+                Ok(Some(slice.len() as u64))
+            }
+            Body::Chunked(chunks) => {
+                let mut offset = 0u64;
+                let mut total_written = 0u64;
+                for chunk in chunks {
+                    let chunk_len = chunk.len as u64;
+                    let chunk_start = offset;
+                    let chunk_end = offset + chunk_len.saturating_sub(1);
+                    offset += chunk_len;
+
+                    if chunk_end < start || chunk_start > end {
+                        continue;
+                    }
+
+                    let bytes = self.fetch_chunk(&chunk.hash)?;
+
+                    let slice_start = if start > chunk_start {
+                        (start - chunk_start) as usize
+                    } else {
+                        0
+                    };
+                    let slice_end = if end < chunk_end {
+                        (end - chunk_start) as usize
+                    } else {
+                        bytes.len().saturating_sub(1)
+                    };
+
+                    if slice_start < bytes.len() {
+                        let end_bounded = std::cmp::min(slice_end, bytes.len().saturating_sub(1));
+                        let slice = &bytes[slice_start..=end_bounded];
+                        out.write_all(slice).map_err(Error::Stream)?;
+                        total_written += slice.len() as u64;
+                    }
+                }
+                Ok(Some(total_written))
+            }
+        }
     }
 
-    /// Read an individual raw chunk from the blob store by hash.
+    /// Read an individual raw chunk from the blob store or packfiles by hash.
     pub fn read_blob<W: Write>(&self, hash: &Blake3, out: &mut W) -> Result<Option<u64>> {
-        self.blobs.read_blob(hash, out)
+        if self.blobs.contains(hash) {
+            return self.blobs.read_blob(hash, out);
+        }
+        if let Some(entry) = self.index.pack_entry(hash)? {
+            let bytes = crate::pack::read_pack_blob(
+                &self.layout.packs(),
+                &entry.pack_id,
+                entry.offset,
+                entry.len,
+                hash,
+            )?;
+            out.write_all(&bytes).map_err(Error::Stream)?;
+            return Ok(Some(bytes.len() as u64));
+        }
+        Ok(None)
+    }
+
+    /// Pack loose small blobs into an append-only `.pack` container file.
+    ///
+    /// Consolidates blobs <= `max_blob_size` (e.g. 256 KiB) into `blobs/packs/<pack_id>.pack`,
+    /// indexes them in SQLite `pack_entries`, and safely reclaims directory inodes.
+    pub fn pack_small_blobs(&mut self, max_blob_size: u64) -> Result<PackStats> {
+        let mut stats = PackStats::default();
+        let mut to_pack = Vec::new();
+
+        self.blobs.for_each_blob(|hash, len| {
+            if len <= max_blob_size && len > 0 {
+                to_pack.push(hash);
+            }
+            Ok(())
+        })?;
+
+        if to_pack.is_empty() {
+            return Ok(stats);
+        }
+
+        let pack_id = format!("pack_{}", new_session_id()?);
+        let mut writer = crate::pack::PackWriter::create(&self.layout.packs(), &pack_id)?;
+
+        let mut loose_to_remove = Vec::new();
+        for hash in &to_pack {
+            let bytes = self.blobs.get(hash)?;
+            writer.append(hash, &bytes)?;
+            stats.blobs_packed += 1;
+            stats.bytes_packed += bytes.len() as u64;
+            loose_to_remove.push(*hash);
+        }
+
+        let entries = writer.finish()?;
+        self.index.insert_pack_entries(&entries)?;
+        stats.packs_created += 1;
+
+        // Safely remove loose blobs now that the pack is durable and indexed
+        for hash in loose_to_remove {
+            let _ = self.blobs.remove(&hash);
+        }
+
+        Ok(stats)
     }
 
     /// Atomically repair a damaged blob chunk from verified peer bytes.

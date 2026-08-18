@@ -59,6 +59,18 @@ enum Commands {
         /// Path to primary CA certificate PEM.
         #[arg(long)]
         follow_ca_cert: Option<PathBuf>,
+        /// Follower endpoint URL for zero-RPO synchronous 2-node replication.
+        #[arg(long)]
+        sync_replication_to: Option<String>,
+        /// Bearer authentication token for synchronous follower.
+        #[arg(long)]
+        sync_token: Option<String>,
+        /// Trust synchronous follower TLS certificate without CA validation.
+        #[arg(long)]
+        sync_insecure: bool,
+        /// Path to synchronous follower CA certificate PEM.
+        #[arg(long)]
+        sync_ca_cert: Option<PathBuf>,
     },
     /// Discover LocalGarage storage nodes on the local area network.
     Discover {
@@ -85,6 +97,11 @@ enum Commands {
     Tls {
         #[command(subcommand)]
         cmd: TlsCommands,
+    },
+    /// Manage WAN Peer-to-Peer (P2P) replication tickets and sync sessions.
+    P2p {
+        #[command(subcommand)]
+        cmd: P2pCommands,
     },
     /// Inspect local data directory status, LSN, and health.
     Status {
@@ -113,6 +130,33 @@ enum Commands {
     Gc {
         /// Path to the data directory.
         path: PathBuf,
+    },
+    /// Pack loose small blobs into append-only .pack files to reclaim filesystem inodes.
+    Pack {
+        /// Path to the data directory.
+        path: PathBuf,
+        /// Maximum individual blob size in bytes to include in packs (default: 262144 = 256 KiB).
+        #[arg(long, default_value = "262144")]
+        max_size: u64,
+    },
+    /// Mount a remote LocalGarage endpoint as a virtual filesystem.
+    Mount {
+        /// Endpoint URL (e.g. http://127.0.0.1:7700 or https://127.0.0.1:7700).
+        endpoint: String,
+        /// Local mount directory path or drive letter (e.g. ./mnt or Z:).
+        mount_path: PathBuf,
+        /// Bearer authentication token.
+        #[arg(long)]
+        token: Option<String>,
+        /// Mount in read-only mode.
+        #[arg(long)]
+        read_only: bool,
+        /// Trust self-signed TLS certificates without validation.
+        #[arg(long)]
+        insecure: bool,
+        /// Path to custom CA certificate PEM file.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
     },
     /// Upload a file to a LocalGarage node.
     Put {
@@ -251,6 +295,28 @@ enum TlsCommands {
     },
 }
 
+#[derive(Subcommand)]
+enum P2pCommands {
+    /// Generate a portable WAN P2P ticket for this node.
+    Ticket {
+        /// Path to the data directory.
+        path: PathBuf,
+        /// Public endpoint URL or IP:port (defaults to auto-discovering STUN public IP).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Optional authentication token.
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Replicate and synchronize directly from a peer using an lg-ticket:// string.
+    Sync {
+        /// Path to the data directory.
+        path: PathBuf,
+        /// Peer connection ticket (lg-ticket://...).
+        ticket: String,
+    },
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -303,6 +369,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             follow_token,
             follow_insecure,
             follow_ca_cert,
+            sync_replication_to,
+            sync_token,
+            sync_insecure,
+            sync_ca_cert,
         } => {
             let (engine, recovery) =
                 Engine::open(&path, PlatformDurability, EngineConfig::default())?;
@@ -328,8 +398,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let tls_config = if tls {
                 let cert_path = path.join("tls").join("cert.pem");
                 let key_path = path.join("tls").join("key.pem");
-                let fp =
-                    ensure_node_certificate(&engine.node_id().to_string(), &cert_path, &key_path)?;
+                let fp = lg_daemon::tls::ensure_node_certificate(
+                    &engine.node_id().to_string(),
+                    &cert_path,
+                    &key_path,
+                )?;
                 println!("TLS Enabled (HTTPS)");
                 println!("Certificate:  {}", cert_path.display());
                 println!("Fingerprint:  SHA256:{fp}");
@@ -382,8 +455,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 ca_cert: follow_ca_cert,
             });
 
+            let sync_follower_config =
+                sync_replication_to.map(|url| lg_daemon::replication::FollowConfig {
+                    primary_url: url,
+                    token: sync_token,
+                    insecure: sync_insecure,
+                    ca_cert: sync_ca_cert,
+                });
+
             let role_str = if follow_config.is_some() {
                 "Follower"
+            } else if sync_follower_config.is_some() {
+                "Primary (Sync Replication Active)"
             } else {
                 "Primary"
             };
@@ -393,6 +476,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 allow_anonymous,
                 tls: tls_config,
                 follow: follow_config,
+                sync_follower: sync_follower_config,
                 ..DaemonConfig::default()
             };
             let state = AppState::new(engine, tokens, config);
@@ -573,6 +657,57 @@ Start-Service -Name "LocalGarage""#,
                 Ok(())
             }
         },
+        Commands::P2p { cmd } => match cmd {
+            P2pCommands::Ticket {
+                path,
+                endpoint,
+                token,
+            } => {
+                let (engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+                let node_id = engine.node_id().to_string();
+                let mut endpoints = Vec::new();
+                if let Some(ep) = endpoint {
+                    endpoints.push(ep);
+                } else if let Some((pub_ip, _)) =
+                    lg_daemon::nat::resolve_public_ip(lg_daemon::nat::DEFAULT_STUN_SERVERS).await
+                {
+                    endpoints.push(format!("http://{pub_ip}:7700"));
+                } else {
+                    endpoints.push("http://127.0.0.1:7700".to_string());
+                }
+
+                let cert_path = path.join("tls").join("cert.pem");
+                let tls_fp = lg_daemon::tls::cert_fingerprint(&cert_path)
+                    .ok()
+                    .map(|fp| format!("SHA256:{fp}"));
+                let ticket = lg_daemon::p2p::P2pTicket::new(node_id, endpoints, token, tls_fp);
+                let encoded = ticket.encode()?;
+                println!("LocalGarage P2P Replication Ticket:");
+                println!("{encoded}");
+                Ok(())
+            }
+            P2pCommands::Sync {
+                path,
+                ticket: ticket_str,
+            } => {
+                let ticket = lg_daemon::p2p::P2pTicket::decode(&ticket_str)
+                    .map_err(|e| format!("invalid ticket: {e}"))?;
+                let (mut engine, _) =
+                    Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+                println!(
+                    "Starting P2P replication sync with peer {}...",
+                    ticket.node_id
+                );
+                let stats = lg_daemon::p2p::run_p2p_sync(&mut engine, &ticket)
+                    .await
+                    .map_err(|e| format!("p2p sync failed: {e}"))?;
+                println!("P2P Sync Completed!");
+                println!("Records applied:   {}", stats.records_applied);
+                println!("Blobs repaired:    {}", stats.blobs_repaired);
+                println!("Bytes replicated:  {}", stats.bytes_replicated);
+                Ok(())
+            }
+        },
         Commands::Status { path } => {
             let (engine, recovery) =
                 Engine::open(&path, PlatformDurability, EngineConfig::default())?;
@@ -646,6 +781,42 @@ Start-Service -Name "LocalGarage""#,
             println!("Garbage Collection completed.");
             println!("Chunks claimed:  {}", stats.chunks_claimed);
             println!("Blobs removed:   {}", stats.blobs_removed);
+            Ok(())
+        }
+        Commands::Pack { path, max_size } => {
+            let (mut engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+            println!("Packing loose small blobs in {}...", path.display());
+            let stats = engine.pack_small_blobs(max_size)?;
+            println!("Packing completed!");
+            println!("Blobs packed:   {}", stats.blobs_packed);
+            println!("Packs created:  {}", stats.packs_created);
+            println!("Bytes packed:   {}", stats.bytes_packed);
+            Ok(())
+        }
+        Commands::Mount {
+            endpoint,
+            mount_path,
+            token,
+            read_only,
+            insecure,
+            ca_cert,
+        } => {
+            let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
+            let vfs = lg_sdk::VirtualFileSystem::new(client);
+            println!("Initializing LocalGarage Virtual Filesystem...");
+            vfs.refresh().await?;
+            println!(
+                "LocalGarage VFS mounted at {} -> {}",
+                mount_path.display(),
+                endpoint
+            );
+            println!(
+                "Mode: {}",
+                if read_only { "Read-Only" } else { "Read-Write" }
+            );
+            println!("Ready! Press Ctrl+C to unmount.");
+            tokio::signal::ctrl_c().await?;
+            println!("\nUnmounted LocalGarage VFS.");
             Ok(())
         }
         Commands::Put {

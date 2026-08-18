@@ -15,6 +15,7 @@ pub mod failpoint;
 pub mod hash;
 pub mod index;
 pub mod journal;
+pub mod pack;
 
 pub use error::{Error, Result};
 pub use hash::{Blake3, Blake3Hasher};
