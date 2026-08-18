@@ -215,6 +215,21 @@ for tidiness, not for correctness. This meaningfully shrinks Windows exposure,
 where the journal append is covered cleanly by `FlushFileBuffers` with no
 directory fsync required.
 
+### Formal Commit Barrier Ordering
+
+Every write path strictly executes in this deterministic order:
+
+| Step | Operation | Target | Platform Barrier Semantics |
+|---|---|---|---|
+| **1** | Stage chunk payload | `staging/<session>/<seq>` | Temp file write |
+| **2** | Sync staged chunk | `staging/<session>/<seq>` | POSIX `fsync` / Windows `FlushFileBuffers` |
+| **3** | Atomic link / rename | `blobs/ab/cd/<hash>` | Atomic filesystem rename / hard-link |
+| **4** | Directory sync | `blobs/ab/cd` | POSIX directory `fsync` (Linux/macOS; N/A on Windows) |
+| **5** | Journal append | `journal/<seq>.jrn` | Append CRC32C framed `ObjectCommit` record |
+| **6** | **Journal Fsync (Commit Point)** | `journal/<seq>.jrn` | POSIX `fsync` / Windows `FlushFileBuffers` |
+| **7** | Client Acknowledgment | HTTP `200 OK` / `201 Created` | Returns `Committed` metadata to client |
+| **8** | Index materialization | `index.db` | Applied inside SQLite WAL transaction with `last_applied_lsn` |
+
 ---
 
 ## Journal format

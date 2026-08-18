@@ -21,7 +21,7 @@ $$\text{Correctness First} \succ \text{Simplicity Second} \succ \text{Performanc
 * **Content-Addressed Blobs**: Payloads are split into 4 MiB chunks hashed with **BLAKE3**. Automatic chunk-level deduplication across the entire node.
 * **Append-Only Journal**: The journal is the single source of truth. Writes are only acknowledged after a durable filesystem sync (`fsync`).
 * **Derived SQLite Index**: `index.db` is purely a disposable materialized view. You can delete it at any time and reconstruct it deterministically from the journal.
-* **Zero Bitrot / Verified Streaming**: Chunks are verified against their cryptographic BLAKE3 hash *before* any byte reaches the client.
+* **Cryptographic Integrity & Bitrot Detection**: Every chunk is cryptographically verified against its BLAKE3 hash *before* reaching the client. Background scrubbers detect disk corruption and automatically heal damaged chunks from replica peers.
 * **Zero-Config LAN Security (TLS)**: Auto-generates local X.509 certificates and SHA-256 fingerprints with pure Rust (`rcgen`/`rustls`). No public domain, dynamic DNS, or Let's Encrypt needed.
 * **HTTP Range Reads**: Native `206 Partial Content` support for streaming audio, video, ML model weights, and large datasets.
 * **Resumable Multipart Uploads**: Reliable session-based chunk staging for multi-gigabyte files.
