@@ -8,15 +8,22 @@ use ratatui::Frame;
 
 use crate::app::{ActiveTab, App, Modal};
 
+const COLOR_ACCENT: Color = Color::Rgb(56, 189, 248); // Sky 400
+const COLOR_SUCCESS: Color = Color::Rgb(74, 222, 128); // Green 400
+const COLOR_WARN: Color = Color::Rgb(251, 191, 36); // Amber 400
+const COLOR_MUTED: Color = Color::Rgb(148, 163, 184); // Slate 400
+const COLOR_BORDER: Color = Color::Rgb(71, 85, 105); // Slate 600
+const COLOR_SELECT: Color = Color::Rgb(30, 41, 59); // Slate 800
+
 pub fn render(f: &mut Frame, app: &App) {
     let size = f.area();
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // Header & Tabs
-            Constraint::Min(10),   // Content
-            Constraint::Length(2), // Footer / Status bar
+            Constraint::Length(3), // Top Navigation Bar & Cockpit
+            Constraint::Min(12),   // Main Viewport
+            Constraint::Length(2), // Bottom Command Deck / Status line
         ])
         .split(size);
 
@@ -24,14 +31,12 @@ pub fn render(f: &mut Frame, app: &App) {
 
     match app.active_tab {
         ActiveTab::Explorer => render_explorer(f, app, chunks[1]),
-        ActiveTab::Launcher => render_launcher(f, app, chunks[1]),
+        ActiveTab::Tools => render_tools_grid(f, app, chunks[1]),
         ActiveTab::Metrics => render_metrics(f, app, chunks[1]),
-        ActiveTab::Tools => render_tools(f, app, chunks[1]),
+        ActiveTab::Launcher => render_launcher(f, app, chunks[1]),
     }
 
     render_footer(f, app, chunks[2]);
-
-    // Render active modal if any
     render_modal(f, app, size);
 }
 
@@ -39,41 +44,40 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     let header_chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Length(22),
-            Constraint::Min(40),
-            Constraint::Length(30),
+            Constraint::Length(20), // Logo
+            Constraint::Min(45),    // Navigation Tabs
+            Constraint::Length(34), // Node Telemetry Badge
         ])
         .split(area);
 
-    // Title
-    let title_text = vec![Line::from(vec![
+    // 1. Logo
+    let logo = Paragraph::new(Line::from(vec![
         Span::styled(
             " Local",
             Style::default()
-                .fg(Color::Cyan)
+                .fg(COLOR_ACCENT)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             "Garage ",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(COLOR_WARN).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("TUI ", Style::default().fg(Color::Green)),
-    ])];
-    let title = Paragraph::new(title_text).block(
+        Span::styled("v0.3", Style::default().fg(COLOR_MUTED)),
+    ]))
+    .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded),
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(COLOR_BORDER)),
     );
-    f.render_widget(title, header_chunks[0]);
+    f.render_widget(logo, header_chunks[0]);
 
-    // Tabs
+    // 2. Navigation Tabs
     let tab_titles = vec![
-        " 1. 📁 Explorer ",
-        " 2. 🚀 Launcher ",
-        " 3. 📊 Metrics ",
-        " 4. 🛠️ Tools ",
+        " 📁 1. Explorer ",
+        " 🛠️ 2. Operations ",
+        " 📊 3. Telemetry ",
+        " 🚀 4. Launcher ",
     ];
     let selected_tab = app.active_tab as usize;
     let tabs = Tabs::new(tab_titles)
@@ -81,87 +85,127 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .title("Navigation"),
+                .border_style(Style::default().fg(COLOR_BORDER)),
         )
         .select(selected_tab)
-        .style(Style::default().fg(Color::DarkGray))
+        .style(Style::default().fg(COLOR_MUTED))
         .highlight_style(
             Style::default()
-                .fg(Color::Cyan)
+                .fg(COLOR_ACCENT)
+                .bg(COLOR_SELECT)
                 .add_modifier(Modifier::BOLD),
         );
     f.render_widget(tabs, header_chunks[1]);
 
-    // Node Badge
-    let (role, color) = if let Some(h) = &app.health {
+    // 3. Node Telemetry Badge
+    let (role_label, role_color) = if let Some(h) = &app.health {
         if h.role == "primary" {
-            ("PRIMARY", Color::Green)
+            ("PRIMARY", COLOR_SUCCESS)
         } else {
-            ("FOLLOWER", Color::Yellow)
+            ("FOLLOWER", COLOR_WARN)
         }
     } else {
         ("OFFLINE", Color::Red)
     };
 
-    let lsn_text = app
+    let lsn_str = app
         .health
         .as_ref()
-        .map(|h| format!("LSN: {}", h.next_lsn))
+        .map(|h| format!("LSN #{}", h.next_lsn))
         .unwrap_or_else(|| "LSN: -".into());
+
+    let status_indicator = if app.is_loading {
+        Span::styled(" ⟳ SYNC ", Style::default().fg(COLOR_WARN))
+    } else {
+        Span::styled(" ● ONLINE ", Style::default().fg(COLOR_SUCCESS))
+    };
 
     let badge_line = Line::from(vec![
         Span::styled(
-            format!(" [{role}] "),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
+            format!(" [{role_label}] "),
+            Style::default().fg(role_color).add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!("{lsn_text} | ")),
-        Span::styled(
-            if app.is_loading { "⟳" } else { "●" },
-            Style::default().fg(if app.is_loading {
-                Color::Yellow
-            } else {
-                Color::Green
-            }),
-        ),
+        Span::styled(format!("{lsn_str} "), Style::default().fg(Color::White)),
+        status_indicator,
     ]);
+
     let badge = Paragraph::new(badge_line)
         .alignment(Alignment::Right)
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .title("Node Status"),
+                .border_style(Style::default().fg(COLOR_BORDER)),
         );
     f.render_widget(badge, header_chunks[2]);
 }
 
 fn render_explorer(f: &mut Frame, app: &App, area: Rect) {
-    let chunks = Layout::default()
+    let main_chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
         .split(area);
 
-    // Left pane: Object List
-    let items: Vec<ListItem> = if app.objects.is_empty() {
-        vec![ListItem::new("  (No objects stored on this node)")]
+    // Left Pane: Object Browser with Filter bar
+    let left_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            if app.search_filter.is_empty() {
+                Constraint::Length(0)
+            } else {
+                Constraint::Length(3)
+            },
+            Constraint::Min(5),
+        ])
+        .split(main_chunks[0]);
+
+    if !app.search_filter.is_empty() {
+        let filter_box = Paragraph::new(Line::from(vec![
+            Span::styled(" Search: ", Style::default().fg(COLOR_ACCENT)),
+            Span::styled(
+                &app.search_filter,
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" [Esc to clear]", Style::default().fg(COLOR_MUTED)),
+        ]))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(COLOR_ACCENT)),
+        );
+        f.render_widget(filter_box, left_chunks[0]);
+    }
+
+    let filtered = app.filtered_objects();
+    let items: Vec<ListItem> = if filtered.is_empty() {
+        vec![ListItem::new("  (No stored objects found)")]
     } else {
-        app.objects
+        filtered
             .iter()
             .enumerate()
-            .map(|(i, obj)| {
-                let is_selected = i == app.selected_index;
+            .map(|(idx, (_, obj))| {
+                let is_selected = idx == app.selected_index;
                 let size_str = obj
                     .meta
                     .as_ref()
                     .map(|m| format_bytes(m.size))
                     .unwrap_or_else(|| "-".into());
 
+                let ver_str = obj
+                    .meta
+                    .as_ref()
+                    .map(|m| format!("v{}", m.version))
+                    .unwrap_or_default();
+
                 let line = Line::from(vec![
                     Span::styled(
                         if is_selected { "▶ " } else { "  " },
-                        Style::default().fg(Color::Cyan),
+                        Style::default().fg(COLOR_ACCENT),
                     ),
-                    Span::styled("📄 ", Style::default().fg(Color::Yellow)),
+                    Span::styled("📄 ", Style::default().fg(COLOR_WARN)),
                     Span::styled(
                         &obj.name,
                         if is_selected {
@@ -169,270 +213,272 @@ fn render_explorer(f: &mut Frame, app: &App, area: Rect) {
                                 .fg(Color::White)
                                 .add_modifier(Modifier::BOLD)
                         } else {
-                            Style::default().fg(Color::Gray)
+                            Style::default().fg(COLOR_MUTED)
                         },
                     ),
                     Span::styled(
-                        format!(" ({size_str})"),
-                        Style::default().fg(Color::DarkGray),
+                        format!("  [{size_str}] "),
+                        Style::default().fg(COLOR_ACCENT),
                     ),
+                    Span::styled(ver_str, Style::default().fg(COLOR_MUTED)),
                 ]);
                 ListItem::new(line)
             })
             .collect()
     };
 
-    let list_title = format!(" Stored Objects ({}) ", app.objects.len());
+    let count_text = format!(" Objects ({}/{}) ", filtered.len(), app.objects.len());
     let list = List::new(items)
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .title(list_title),
+                .border_style(Style::default().fg(COLOR_BORDER))
+                .title(count_text),
         )
-        .highlight_style(Style::default().bg(Color::Rgb(30, 40, 60)));
-    f.render_widget(list, chunks[0]);
+        .highlight_style(Style::default().bg(COLOR_SELECT));
+    f.render_widget(list, left_chunks[1]);
 
-    // Right pane: Object Details & Preview
+    // Right Pane: Inspector & Payload Preview
     let right_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(9), Constraint::Min(5)])
-        .split(chunks[1]);
+        .constraints([Constraint::Length(10), Constraint::Min(6)])
+        .split(main_chunks[1]);
 
     if let Some(obj) = app.selected_object() {
         let meta_lines = if let Some(m) = &obj.meta {
             vec![
                 Line::from(vec![
-                    Span::styled("Name:         ", Style::default().fg(Color::Cyan)),
-                    Span::styled(&obj.name, Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled("Object Key:     ", Style::default().fg(COLOR_ACCENT)),
+                    Span::styled(
+                        &obj.name,
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                 ]),
                 Line::from(vec![
-                    Span::styled("Size:         ", Style::default().fg(Color::Cyan)),
+                    Span::styled("Payload Size:   ", Style::default().fg(COLOR_ACCENT)),
                     Span::raw(format!("{} ({} bytes)", format_bytes(m.size), m.size)),
                 ]),
                 Line::from(vec![
-                    Span::styled("Version:      ", Style::default().fg(Color::Cyan)),
-                    Span::raw(format!("v{}", m.version)),
+                    Span::styled("Version:        ", Style::default().fg(COLOR_ACCENT)),
+                    Span::styled(format!("v{}", m.version), Style::default().fg(COLOR_WARN)),
+                    Span::styled("   LSN: ", Style::default().fg(COLOR_ACCENT)),
+                    Span::raw(format!("#{}", m.lsn)),
+                    Span::styled("   Deduplicated: ", Style::default().fg(COLOR_ACCENT)),
+                    Span::styled(
+                        if m.deduplicated {
+                            "Yes (Shared Chunks)"
+                        } else {
+                            "No"
+                        },
+                        Style::default().fg(if m.deduplicated {
+                            COLOR_SUCCESS
+                        } else {
+                            COLOR_MUTED
+                        }),
+                    ),
                 ]),
                 Line::from(vec![
-                    Span::styled("LSN:          ", Style::default().fg(Color::Cyan)),
-                    Span::raw(format!("{}", m.lsn)),
+                    Span::styled("BLAKE3 Hash:    ", Style::default().fg(COLOR_ACCENT)),
+                    Span::styled(&m.content_hash, Style::default().fg(COLOR_SUCCESS)),
+                    Span::styled("  [Press C to Copy]", Style::default().fg(COLOR_MUTED)),
                 ]),
                 Line::from(vec![
-                    Span::styled("BLAKE3 Hash:  ", Style::default().fg(Color::Cyan)),
-                    Span::styled(&m.content_hash, Style::default().fg(Color::Green)),
-                ]),
-                Line::from(vec![
-                    Span::styled("Object ID:    ", Style::default().fg(Color::Cyan)),
-                    Span::raw(&m.object_id),
-                ]),
-                Line::from(vec![
-                    Span::styled("Deduplicated: ", Style::default().fg(Color::Cyan)),
-                    Span::raw(if m.deduplicated { "Yes" } else { "No" }),
+                    Span::styled("Object ID:      ", Style::default().fg(COLOR_ACCENT)),
+                    Span::styled(&m.object_id, Style::default().fg(COLOR_MUTED)),
                 ]),
             ]
         } else {
-            vec![Line::from(format!("Name: {}", obj.name))]
+            vec![Line::from(format!("Key: {}", obj.name))]
         };
 
         let details = Paragraph::new(meta_lines).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .title(" Object Inspector "),
+                .border_style(Style::default().fg(COLOR_BORDER))
+                .title(" 🔍 Object Metadata Inspector "),
         );
         f.render_widget(details, right_chunks[0]);
 
-        // Preview window
+        // Preview Box
         let preview_text = app
             .preview_content
             .as_deref()
-            .unwrap_or("(Press [P] to preview payload content)");
+            .unwrap_or("(Press [P] or [Enter] to stream payload preview)");
         let preview = Paragraph::new(preview_text)
             .wrap(Wrap { trim: false })
             .block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
-                    .title(" Content Preview "),
+                    .border_style(Style::default().fg(COLOR_BORDER))
+                    .title(" 📄 Content Stream Preview "),
             );
         f.render_widget(preview, right_chunks[1]);
     } else {
-        let empty = Paragraph::new("Select an object to inspect details.").block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .title(" Object Inspector "),
-        );
+        let empty = Paragraph::new("Select an object from the left browser to inspect metadata.")
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(COLOR_BORDER))
+                    .title(" 🔍 Object Inspector "),
+            );
         f.render_widget(empty, right_chunks[0]);
     }
 }
 
-fn render_launcher(f: &mut Frame, app: &App, area: Rect) {
-    let chunks = Layout::default()
+fn render_tools_grid(f: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(14), Constraint::Min(4)])
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(area);
 
-    let form = &app.launcher;
+    let top_cards = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(33),
+            Constraint::Percentage(34),
+            Constraint::Percentage(33),
+        ])
+        .split(rows[0]);
 
-    let field_style = |idx: usize| {
-        if form.active_field == idx {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::White)
-        }
-    };
+    let bottom_cards = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(33),
+            Constraint::Percentage(34),
+            Constraint::Percentage(33),
+        ])
+        .split(rows[1]);
 
-    let checkbox = |val: bool| if val { "[X]" } else { "[ ]" };
-
-    let lines = vec![
-        Line::from(vec![
-            Span::styled(
-                if form.active_field == 0 { "▶ " } else { "  " },
-                Style::default().fg(Color::Cyan),
-            ),
-            Span::styled("Data Directory:         ", field_style(0)),
-            Span::styled(&form.data_dir, Style::default().fg(Color::Yellow)),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                if form.active_field == 1 { "▶ " } else { "  " },
-                Style::default().fg(Color::Cyan),
-            ),
-            Span::styled("Port:                   ", field_style(1)),
-            Span::styled(&form.port, Style::default().fg(Color::Yellow)),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                if form.active_field == 2 { "▶ " } else { "  " },
-                Style::default().fg(Color::Cyan),
-            ),
-            Span::styled(
-                format!("{} TLS / HTTPS:         ", checkbox(form.tls)),
-                field_style(2),
-            ),
-            Span::styled(
-                if form.tls {
-                    "Enabled (auto self-signed cert)"
-                } else {
-                    "Disabled"
-                },
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                if form.active_field == 3 { "▶ " } else { "  " },
-                Style::default().fg(Color::Cyan),
-            ),
-            Span::styled(
-                format!("{} Allow Anonymous:     ", checkbox(form.allow_anonymous)),
-                field_style(3),
-            ),
-            Span::styled(
-                if form.allow_anonymous {
-                    "Allow requests without tokens"
-                } else {
-                    "Require bearer tokens"
-                },
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                if form.active_field == 4 { "▶ " } else { "  " },
-                Style::default().fg(Color::Cyan),
-            ),
-            Span::styled(
-                format!("{} Auto-Remote Access:  ", checkbox(form.auto_remote)),
-                field_style(4),
-            ),
-            Span::styled(
-                if form.auto_remote {
-                    "UPnP router port forwarding + STUN"
-                } else {
-                    "Local LAN only"
-                },
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                if form.active_field == 5 { "▶ " } else { "  " },
-                Style::default().fg(Color::Cyan),
-            ),
-            Span::styled("Sync Replication To:    ", field_style(5)),
-            Span::styled(
-                if form.sync_follower.is_empty() {
-                    "(none - single node)"
-                } else {
-                    &form.sync_follower
-                },
-                Style::default().fg(Color::Yellow),
-            ),
-        ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            " [↑/↓] Select Field   [Space/Enter] Edit / Toggle   [G] Copy Command ",
-            Style::default().fg(Color::DarkGray),
-        )),
+    let tool_defs = [
+        (
+            0,
+            " [P] Packfile Consolidator ",
+            "📦",
+            "Consolidate loose <256KB blobs into append-only .pack files to eliminate inode exhaustion.",
+            "Ready",
+            COLOR_ACCENT,
+        ),
+        (
+            1,
+            " [S] BLAKE3 Integrity Scrub ",
+            "🛡️",
+            "Cryptographically verify every chunk payload on disk against its 32-byte BLAKE3 hash.",
+            "Idle",
+            COLOR_SUCCESS,
+        ),
+        (
+            2,
+            " [G] Garbage Collector ",
+            "🧹",
+            "Reclaim unreferenced tombstoned chunk payloads past their retention grace period.",
+            "Active",
+            COLOR_WARN,
+        ),
+        (
+            3,
+            " [C] Journal Compactor ",
+            "🗜️",
+            "Copy live records forward into fresh segments and reclaim completed old journal files.",
+            "Ready",
+            COLOR_MUTED,
+        ),
+        (
+            4,
+            " [T] Token Authority ",
+            "🔑",
+            "Mint cryptographically hashed bearer tokens with auto-copy directly to system clipboard.",
+            "Online",
+            Color::Rgb(192, 132, 252),
+        ),
+        (
+            5,
+            " [K] P2P Replication Ticket ",
+            "🌐",
+            "Generate or import portable lg-ticket:// strings for direct peer sync over the WAN.",
+            "Available",
+            COLOR_ACCENT,
+        ),
     ];
 
-    let form_widget = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .title(" 🚀 Interactive Daemon Configuration "),
-    );
-    f.render_widget(form_widget, chunks[0]);
+    for (i, title, icon, desc, status, color) in tool_defs {
+        let is_focused = app.selected_tool_index == i;
+        let card_area = if i < 3 {
+            top_cards[i]
+        } else {
+            bottom_cards[i - 3]
+        };
 
-    // Generated command box
-    let cmd = app.format_generated_cli();
-    let cmd_box = Paragraph::new(vec![
-        Line::from(Span::styled(
-            "Generated CLI Command to Run:",
-            Style::default().fg(Color::Green),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            cmd,
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )),
-    ])
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .title(" Equivalent CLI String "),
-    );
-    f.render_widget(cmd_box, chunks[1]);
+        let card_lines = vec![
+            Line::from(""),
+            Line::from(vec![
+                Span::styled(format!("  {icon} "), Style::default().fg(color)),
+                Span::styled(
+                    title,
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(""),
+            Line::from(Span::styled(
+                format!("  {desc}"),
+                Style::default().fg(COLOR_MUTED),
+            )),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("  Status: ", Style::default().fg(COLOR_MUTED)),
+                Span::styled(
+                    status,
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  [Press Key to Run]", Style::default().fg(COLOR_MUTED)),
+            ]),
+        ];
+
+        let border_style = if is_focused {
+            Style::default().fg(color).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLOR_BORDER)
+        };
+
+        let card = Paragraph::new(card_lines).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(if is_focused {
+                    BorderType::Thick
+                } else {
+                    BorderType::Rounded
+                })
+                .border_style(border_style),
+        );
+        f.render_widget(card, card_area);
+    }
 }
 
 fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(8), Constraint::Min(8)])
+        .constraints([Constraint::Length(9), Constraint::Min(8)])
         .split(area);
 
-    // Node summary table
     let h = app.health.as_ref();
     let node_id_str = h.map(|x| x.node_id.as_str()).unwrap_or("-");
     let active_uploads_str = app.metrics.active_sessions.to_string();
     let role_str = h.map(|x| x.role.as_str()).unwrap_or("-");
     let requests_str = app.metrics.requests_total.to_string();
     let next_lsn_str = h
-        .map(|x| x.next_lsn.to_string())
+        .map(|x| format!("#{}", x.next_lsn))
         .unwrap_or_else(|| "-".into());
     let bytes_in_str = format_bytes(app.metrics.bytes_in_total);
     let uptime_str = h
         .map(|x| format_uptime(x.uptime_seconds))
         .unwrap_or_else(|| "-".into());
     let bytes_out_str = format_bytes(app.metrics.bytes_out_total);
+    let durability_str = h.map(|x| x.durability.as_str()).unwrap_or("Standard");
 
     let rows = vec![
         Row::new(vec![
@@ -441,14 +487,30 @@ fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
             "Active Uploads:",
             &active_uploads_str,
         ]),
-        Row::new(vec!["Role:", role_str, "Total Requests:", &requests_str]),
+        Row::new(vec![
+            "Cluster Role:",
+            role_str,
+            "Total Requests:",
+            &requests_str,
+        ]),
         Row::new(vec![
             "Next LSN:",
             &next_lsn_str,
-            "Data Received:",
+            "Total Inbound:",
             &bytes_in_str,
         ]),
-        Row::new(vec!["Uptime:", &uptime_str, "Data Sent:", &bytes_out_str]),
+        Row::new(vec![
+            "Uptime:",
+            &uptime_str,
+            "Total Outbound:",
+            &bytes_out_str,
+        ]),
+        Row::new(vec![
+            "Durability:",
+            durability_str,
+            "Deduplication:",
+            "Active (BLAKE3)",
+        ]),
     ];
 
     let table = Table::new(
@@ -464,16 +526,17 @@ fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .title(" 📊 Node Health & Diagnostics "),
+            .border_style(Style::default().fg(COLOR_BORDER))
+            .title(" 📊 Node Telemetry & Storage Cockpit "),
     );
     f.render_widget(table, chunks[0]);
 
-    // Operations Breakdown
+    // Breakdown Cards
     let op_chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Percentage(33),
-            Constraint::Percentage(33),
+            Constraint::Percentage(34),
             Constraint::Percentage(33),
         ])
         .split(chunks[1]);
@@ -483,17 +546,18 @@ fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
         Line::from(Span::styled(
             format!("{}", app.metrics.puts_total),
             Style::default()
-                .fg(Color::Green)
+                .fg(COLOR_SUCCESS)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from("Total PUT Operations"),
+        Line::from("Total PUT Ingestions"),
     ])
     .alignment(Alignment::Center)
     .block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .title(" Writes "),
+            .border_style(Style::default().fg(COLOR_BORDER))
+            .title(" Ingestions (PUT) "),
     );
     f.render_widget(puts_box, op_chunks[0]);
 
@@ -502,17 +566,18 @@ fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
         Line::from(Span::styled(
             format!("{}", app.metrics.gets_total),
             Style::default()
-                .fg(Color::Cyan)
+                .fg(COLOR_ACCENT)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from("Total GET Operations"),
+        Line::from("Total Stream Reads & Range Gets"),
     ])
     .alignment(Alignment::Center)
     .block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .title(" Reads "),
+            .border_style(Style::default().fg(COLOR_BORDER))
+            .title(" Deliveries (GET) "),
     );
     f.render_widget(gets_box, op_chunks[1]);
 
@@ -520,96 +585,185 @@ fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
         Line::from(""),
         Line::from(Span::styled(
             format!("{}", app.metrics.deletes_total),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            Style::default().fg(COLOR_WARN).add_modifier(Modifier::BOLD),
         )),
-        Line::from("Total DELETE Tombstones"),
+        Line::from("Tombstoned Versions"),
     ])
     .alignment(Alignment::Center)
     .block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(COLOR_BORDER))
             .title(" Deletions "),
     );
     f.render_widget(deletes_box, op_chunks[2]);
 }
 
-fn render_tools(f: &mut Frame, _app: &App, area: Rect) {
-    let tools_text = vec![
+fn render_launcher(f: &mut Frame, app: &App, area: Rect) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(14), Constraint::Min(4)])
+        .split(area);
+
+    let form = &app.launcher;
+    let field_style = |idx: usize| {
+        if form.active_field == idx {
+            Style::default()
+                .fg(COLOR_ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        }
+    };
+
+    let toggle_badge = |val: bool| {
+        if val {
+            Span::styled(
+                " [ ON ] ",
+                Style::default()
+                    .fg(COLOR_SUCCESS)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(" [ OFF ] ", Style::default().fg(COLOR_MUTED))
+        }
+    };
+
+    let lines = vec![
         Line::from(vec![
             Span::styled(
-                " [P] Pack Small Blobs:    ",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                if form.active_field == 0 { "▶ " } else { "  " },
+                Style::default().fg(COLOR_ACCENT),
             ),
-            Span::raw("Consolidate loose <256KB blobs into .pack files to reclaim inodes"),
+            Span::styled("Data Directory:         ", field_style(0)),
+            Span::styled(&form.data_dir, Style::default().fg(COLOR_WARN)),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                if form.active_field == 1 { "▶ " } else { "  " },
+                Style::default().fg(COLOR_ACCENT),
+            ),
+            Span::styled("Port:                   ", field_style(1)),
+            Span::styled(&form.port, Style::default().fg(COLOR_WARN)),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                if form.active_field == 2 { "▶ " } else { "  " },
+                Style::default().fg(COLOR_ACCENT),
+            ),
+            Span::styled("TLS / HTTPS Serving:    ", field_style(2)),
+            toggle_badge(form.tls),
+            Span::styled(
+                if form.tls {
+                    " (Auto self-signed cert)"
+                } else {
+                    " (Plain HTTP)"
+                },
+                Style::default().fg(COLOR_MUTED),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                if form.active_field == 3 { "▶ " } else { "  " },
+                Style::default().fg(COLOR_ACCENT),
+            ),
+            Span::styled("Allow Anonymous:        ", field_style(3)),
+            toggle_badge(form.allow_anonymous),
+            Span::styled(
+                if form.allow_anonymous {
+                    " (No tokens required)"
+                } else {
+                    " (Require bearer tokens)"
+                },
+                Style::default().fg(COLOR_MUTED),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                if form.active_field == 4 { "▶ " } else { "  " },
+                Style::default().fg(COLOR_ACCENT),
+            ),
+            Span::styled("Zero-Config Remote:     ", field_style(4)),
+            toggle_badge(form.auto_remote),
+            Span::styled(
+                if form.auto_remote {
+                    " (UPnP port mapping + STUN WAN)"
+                } else {
+                    " (LAN only)"
+                },
+                Style::default().fg(COLOR_MUTED),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                if form.active_field == 5 { "▶ " } else { "  " },
+                Style::default().fg(COLOR_ACCENT),
+            ),
+            Span::styled("Sync Follower URL:      ", field_style(5)),
+            Span::styled(
+                if form.sync_follower.is_empty() {
+                    "(Single node)"
+                } else {
+                    &form.sync_follower
+                },
+                Style::default().fg(COLOR_WARN),
+            ),
         ]),
         Line::from(""),
-        Line::from(vec![
-            Span::styled(
-                " [S] BLAKE3 Scrub:        ",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("Run immediate cryptographic verification across all chunks on disk"),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(
-                " [G] Garbage Collect:     ",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("Reclaim tombstoned chunk payloads past their grace period"),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(
-                " [T] Mint Bearer Token:   ",
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("Generate a new secure authentication bearer token"),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(
-                " [K] P2P Ticket:          ",
-                Style::default()
-                    .fg(Color::Blue)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("Generate or import an lg-ticket:// string for direct WAN syncing"),
-        ]),
+        Line::from(Span::styled(
+            " [↑/↓] Select Option   [Space/Enter] Toggle   [C] Copy CLI Command ",
+            Style::default().fg(COLOR_MUTED),
+        )),
     ];
 
-    let block = Paragraph::new(tools_text).block(
+    let form_widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .title(" 🛠️ 1-Key Maintenance & Storage Actions "),
+            .border_style(Style::default().fg(COLOR_BORDER))
+            .title(" 🚀 Interactive Server Configuration "),
     );
-    f.render_widget(block, area);
+    f.render_widget(form_widget, chunks[0]);
+
+    let cmd = app.format_generated_cli();
+    let cmd_box = Paragraph::new(vec![
+        Line::from(Span::styled(
+            "Equivalent CLI Command:",
+            Style::default().fg(COLOR_SUCCESS),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            cmd,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )),
+    ])
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(COLOR_BORDER))
+            .title(" Generated Shell Command "),
+    );
+    f.render_widget(cmd_box, chunks[1]);
 }
 
 fn render_footer(f: &mut Frame, app: &App, area: Rect) {
     let (msg, is_error) = if let Some((m, err, _)) = &app.status_message {
         (m.as_str(), *err)
     } else {
-        ("Press [?] for help | [Tab] Switch Tab | [Q] Quit", false)
+        (" [Tab] Views  [↑/↓] Select  [/] Search  [U] Upload  [D] Download  [X] Delete  [P] Preview  [C] Copy  [?] Help  [Q] Quit", false)
     };
 
     let style = if is_error {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(COLOR_MUTED)
     };
 
-    let line = Line::from(vec![Span::styled(format!(" {msg} "), style)]);
+    let line = Line::from(vec![Span::styled(format!("  {msg} "), style)]);
     let footer = Paragraph::new(line);
     f.render_widget(footer, area);
 }
@@ -627,14 +781,14 @@ fn render_modal(f: &mut Frame, app: &App, area: Rect) {
 
             let path_style = if *focus_path {
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(COLOR_ACCENT)
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::White)
             };
             let name_style = if !*focus_path {
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(COLOR_ACCENT)
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::White)
@@ -644,18 +798,18 @@ fn render_modal(f: &mut Frame, app: &App, area: Rect) {
                 Line::from(Span::styled("Local File Path:", path_style)),
                 Line::from(Span::styled(
                     format!("  {file_path}"),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(COLOR_WARN),
                 )),
                 Line::from(""),
-                Line::from(Span::styled("Destination Object Name:", name_style)),
+                Line::from(Span::styled("Destination Object Key:", name_style)),
                 Line::from(Span::styled(
                     format!("  {object_name}"),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(COLOR_WARN),
                 )),
                 Line::from(""),
                 Line::from(Span::styled(
-                    " [Tab] Switch Field   [Enter] Upload   [Esc] Cancel ",
-                    Style::default().fg(Color::DarkGray),
+                    " [Tab] Switch Input   [Enter] Upload   [Esc] Cancel ",
+                    Style::default().fg(COLOR_MUTED),
                 )),
             ];
 
@@ -663,7 +817,8 @@ fn render_modal(f: &mut Frame, app: &App, area: Rect) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
-                    .title(" 📤 Upload File to Node "),
+                    .border_style(Style::default().fg(COLOR_ACCENT))
+                    .title(" 📤 Upload Object to Node "),
             );
             f.render_widget(block, popup);
         }
@@ -681,7 +836,7 @@ fn render_modal(f: &mut Frame, app: &App, area: Rect) {
                 Line::from(""),
                 Line::from(Span::styled(
                     " [Enter] Confirm Delete   [Esc] Cancel ",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(COLOR_MUTED),
                 )),
             ];
 
@@ -689,7 +844,8 @@ fn render_modal(f: &mut Frame, app: &App, area: Rect) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
-                    .title(" ⚠️ Confirm Tombstone "),
+                    .border_style(Style::default().fg(Color::Red))
+                    .title(" ⚠️ Confirm Object Tombstone "),
             );
             f.render_widget(block, popup);
         }
@@ -697,40 +853,39 @@ fn render_modal(f: &mut Frame, app: &App, area: Rect) {
             label,
             minted_token,
         } => {
-            let popup = centered_rect(60, 35, area);
+            let popup = centered_rect(65, 38, area);
             f.render_widget(Clear, popup);
 
             let mut text = vec![
-                Line::from("Enter Token Label:"),
+                Line::from("Token Label / Purpose:"),
                 Line::from(Span::styled(
                     format!("  {label}"),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(COLOR_WARN),
                 )),
                 Line::from(""),
             ];
 
             if let Some(t) = minted_token {
                 text.push(Line::from(Span::styled(
-                    "Minted Bearer Token (Copied to Clipboard!):",
+                    "✅ Minted Bearer Token (Copied to Clipboard!):",
                     Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                text.push(Line::from(Span::styled(
-                    t,
-                    Style::default()
-                        .fg(Color::Yellow)
+                        .fg(COLOR_SUCCESS)
                         .add_modifier(Modifier::BOLD),
                 )));
                 text.push(Line::from(""));
                 text.push(Line::from(Span::styled(
+                    format!("  {t}"),
+                    Style::default().fg(COLOR_WARN).add_modifier(Modifier::BOLD),
+                )));
+                text.push(Line::from(""));
+                text.push(Line::from(Span::styled(
                     " [C] Re-copy to Clipboard   [Esc/Enter] Done & Close ",
-                    Style::default().fg(Color::Cyan),
+                    Style::default().fg(COLOR_ACCENT),
                 )));
             } else {
                 text.push(Line::from(Span::styled(
                     " [Enter] Mint Token   [Esc] Cancel ",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(COLOR_MUTED),
                 )));
             }
 
@@ -738,6 +893,7 @@ fn render_modal(f: &mut Frame, app: &App, area: Rect) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(COLOR_SUCCESS))
                     .title(" 🔑 Mint Bearer Token "),
             );
             f.render_widget(block, popup);
@@ -747,15 +903,15 @@ fn render_modal(f: &mut Frame, app: &App, area: Rect) {
             f.render_widget(Clear, popup);
 
             let text = vec![
-                Line::from("P2P WAN Replication Ticket:"),
+                Line::from("P2P Replication Ticket:"),
                 Line::from(""),
-                Line::from(Span::styled(ticket_str, Style::default().fg(Color::Green))),
+                Line::from(Span::styled(ticket_str, Style::default().fg(COLOR_SUCCESS))),
                 Line::from(""),
                 Line::from("Share this ticket with another node to sync directly over the WAN."),
                 Line::from(""),
                 Line::from(Span::styled(
-                    " [Esc] Close ",
-                    Style::default().fg(Color::DarkGray),
+                    " [C / Enter] Copy to Clipboard & Close   [Esc] Cancel ",
+                    Style::default().fg(COLOR_ACCENT),
                 )),
             ];
 
@@ -763,40 +919,26 @@ fn render_modal(f: &mut Frame, app: &App, area: Rect) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(COLOR_ACCENT))
                     .title(" 🌐 P2P Replication Ticket "),
             );
             f.render_widget(block, popup);
         }
-        Modal::Help => {
-            let popup = centered_rect(60, 50, area);
+        Modal::Search { query } => {
+            let popup = centered_rect(55, 20, area);
             f.render_widget(Clear, popup);
 
             let text = vec![
-                Line::from(Span::styled(
-                    "Navigation & Global Keys:",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from("  [1-4] or [Tab]  Switch Navigation Tabs"),
-                Line::from("  [↑ / ↓]         Navigate list / forms"),
-                Line::from("  [R]             Refresh node data"),
-                Line::from("  [Q] or [Ctrl+C] Quit application"),
+                Line::from("Filter Objects by Prefix / Substring:"),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "Explorer Actions:",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
+                    format!("  {query}_"),
+                    Style::default().fg(COLOR_WARN).add_modifier(Modifier::BOLD),
                 )),
-                Line::from("  [U]             Upload a local file"),
-                Line::from("  [D]             Download selected object"),
-                Line::from("  [X]             Delete / tombstone selected object"),
-                Line::from("  [P]             Preview text payload inline"),
                 Line::from(""),
                 Line::from(Span::styled(
-                    " [Esc] Close Help ",
-                    Style::default().fg(Color::DarkGray),
+                    " [Enter] Apply Filter   [Esc] Clear & Exit ",
+                    Style::default().fg(COLOR_MUTED),
                 )),
             ];
 
@@ -804,7 +946,52 @@ fn render_modal(f: &mut Frame, app: &App, area: Rect) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
-                    .title(" ❓ Help & Keybindings "),
+                    .border_style(Style::default().fg(COLOR_ACCENT))
+                    .title(" 🔍 Search / Filter Objects "),
+            );
+            f.render_widget(block, popup);
+        }
+        Modal::Help => {
+            let popup = centered_rect(65, 55, area);
+            f.render_widget(Clear, popup);
+
+            let text = vec![
+                Line::from(Span::styled(
+                    "Navigation & Global Shortcuts:",
+                    Style::default()
+                        .fg(COLOR_ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from("  [1 - 4] or [Tab]   Switch Navigation Views"),
+                Line::from("  [↑ / ↓ / j / k]    Navigate lists / cards"),
+                Line::from("  [/]                Search / filter objects"),
+                Line::from("  [R]                Refresh telemetry and object list"),
+                Line::from("  [Q] or [Ctrl+C]    Exit application"),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Explorer & Object Actions:",
+                    Style::default()
+                        .fg(COLOR_ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from("  [U]                Upload local file to node"),
+                Line::from("  [D]                Download selected object to current directory"),
+                Line::from("  [P] or [Enter]     Stream & inspect payload preview"),
+                Line::from("  [C]                Copy BLAKE3 hash / Key to clipboard"),
+                Line::from("  [X] or [Delete]    Tombstone / delete selected object"),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " [Esc] Close Help ",
+                    Style::default().fg(COLOR_MUTED),
+                )),
+            ];
+
+            let block = Paragraph::new(text).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(COLOR_ACCENT))
+                    .title(" ❓ LocalGarage Cockpit Help "),
             );
             f.render_widget(block, popup);
         }

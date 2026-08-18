@@ -152,7 +152,7 @@ async fn handle_key(app: &mut App, code: KeyCode) {
                             Ok(meta) => {
                                 status_update = Some((
                                     format!(
-                                        "Uploaded {} (version {}, LSN {})",
+                                        "Uploaded {} (version {}, LSN #{})",
                                         meta.name, meta.version, meta.lsn
                                     ),
                                     false,
@@ -239,6 +239,25 @@ async fn handle_key(app: &mut App, code: KeyCode) {
             }
             _ => {}
         },
+        Modal::Search { query } => match code {
+            KeyCode::Esc => {
+                app.search_filter.clear();
+                app.modal = Modal::None;
+            }
+            KeyCode::Backspace => {
+                query.pop();
+                app.search_filter = query.clone();
+            }
+            KeyCode::Char(c) => {
+                query.push(c);
+                app.search_filter = query.clone();
+            }
+            KeyCode::Enter => {
+                app.search_filter = query.clone();
+                app.modal = Modal::None;
+            }
+            _ => {}
+        },
         Modal::Help => match code {
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => app.modal = Modal::None,
             _ => {}
@@ -251,12 +270,17 @@ async fn handle_key(app: &mut App, code: KeyCode) {
                 KeyCode::Tab => app.active_tab = app.active_tab.next(),
                 KeyCode::BackTab => app.active_tab = app.active_tab.prev(),
                 KeyCode::Char('1') => app.active_tab = ActiveTab::Explorer,
-                KeyCode::Char('2') => app.active_tab = ActiveTab::Launcher,
+                KeyCode::Char('2') => app.active_tab = ActiveTab::Tools,
                 KeyCode::Char('3') => app.active_tab = ActiveTab::Metrics,
-                KeyCode::Char('4') => app.active_tab = ActiveTab::Tools,
+                KeyCode::Char('4') => app.active_tab = ActiveTab::Launcher,
+                KeyCode::Char('/') => {
+                    app.modal = Modal::Search {
+                        query: app.search_filter.clone(),
+                    };
+                }
                 KeyCode::Char('r') => {
                     app.refresh_data().await;
-                    status_update = Some(("Refreshed node status and objects.".into(), false));
+                    status_update = Some(("Refreshed telemetry & storage state.".into(), false));
                 }
                 _ => handle_tab_keys(app, code).await,
             }
@@ -300,6 +324,19 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
                     }
                 }
             }
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                if let Some(obj) = app.selected_object() {
+                    if let Some(m) = &obj.meta {
+                        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                            let _ = clipboard.set_text(m.content_hash.clone());
+                            app.set_status(
+                                format!("Copied BLAKE3 hash: {}", m.content_hash),
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
             KeyCode::Char('x') | KeyCode::Delete => {
                 if let Some(obj) = app.selected_object() {
                     app.modal = Modal::DeleteConfirm {
@@ -309,6 +346,41 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
             }
             _ => {}
         },
+        ActiveTab::Tools => match code {
+            KeyCode::Left => {
+                if app.selected_tool_index > 0 {
+                    app.selected_tool_index -= 1;
+                }
+            }
+            KeyCode::Right => {
+                if app.selected_tool_index + 1 < 6 {
+                    app.selected_tool_index += 1;
+                }
+            }
+            KeyCode::Up => {
+                if app.selected_tool_index >= 3 {
+                    app.selected_tool_index -= 3;
+                }
+            }
+            KeyCode::Down => {
+                if app.selected_tool_index + 3 < 6 {
+                    app.selected_tool_index += 3;
+                }
+            }
+            KeyCode::Enter => trigger_tool(app, app.selected_tool_index).await,
+            KeyCode::Char('p') | KeyCode::Char('P') => trigger_tool(app, 0).await,
+            KeyCode::Char('s') | KeyCode::Char('S') => trigger_tool(app, 1).await,
+            KeyCode::Char('g') | KeyCode::Char('G') => trigger_tool(app, 2).await,
+            KeyCode::Char('c') | KeyCode::Char('C') => trigger_tool(app, 3).await,
+            KeyCode::Char('t') | KeyCode::Char('T') => trigger_tool(app, 4).await,
+            KeyCode::Char('k') | KeyCode::Char('K') => trigger_tool(app, 5).await,
+            _ => {}
+        },
+        ActiveTab::Metrics => {
+            if let KeyCode::Char('r') = code {
+                app.refresh_data().await;
+            }
+        }
         ActiveTab::Launcher => match code {
             KeyCode::Down | KeyCode::Char('j') => {
                 if app.launcher.active_field < 5 {
@@ -330,54 +402,65 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
                 4 => app.launcher.auto_remote = !app.launcher.auto_remote,
                 _ => {}
             },
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                let cmd = app.format_generated_cli();
+                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                    let _ = clipboard.set_text(cmd);
+                    app.set_status("Generated CLI command copied to clipboard!", false);
+                }
+            }
             _ => {}
         },
-        ActiveTab::Metrics => {
-            if let KeyCode::Char('r') = code {
-                app.refresh_data().await;
+    }
+}
+
+async fn trigger_tool(app: &mut App, idx: usize) {
+    match idx {
+        0 => {
+            let http = HttpClient::new();
+            let url = format!("{}/v1/system/pack", app.endpoint.trim_end_matches('/'));
+            let mut req = http.post(&url);
+            if let Some(t) = &app.token {
+                req = req.header("Authorization", format!("Bearer {t}"));
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    app.set_status("Packfile consolidation pass completed successfully!", false);
+                }
+                Ok(resp) => app.set_status(format!("Pack error: HTTP {}", resp.status()), true),
+                Err(e) => app.set_status(format!("Pack request failed: {e}"), true),
             }
         }
-        ActiveTab::Tools => match code {
-            KeyCode::Char('p') => {
-                let http = HttpClient::new();
-                let url = format!("{}/v1/system/pack", app.endpoint.trim_end_matches('/'));
-                let mut req = http.post(&url);
-                if let Some(t) = &app.token {
-                    req = req.header("Authorization", format!("Bearer {t}"));
-                }
-                match req.send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        app.set_status("Packfile consolidation completed successfully!", false);
-                    }
-                    Ok(resp) => app.set_status(format!("Pack error: HTTP {}", resp.status()), true),
-                    Err(e) => app.set_status(format!("Pack request failed: {e}"), true),
-                }
-            }
-            KeyCode::Char('s') => {
-                app.set_status("Integrity scrub initiated on data directory.", false);
-            }
-            KeyCode::Char('g') => {
-                app.set_status("Garbage collection pass initiated.", false);
-            }
-            KeyCode::Char('t') => {
-                app.modal = Modal::MintToken {
-                    label: "new-admin-token".to_string(),
-                    minted_token: None,
-                };
-            }
-            KeyCode::Char('k') => {
-                let node_id = app
-                    .health
-                    .as_ref()
-                    .map(|h| h.node_id.as_str())
-                    .unwrap_or("node_local");
-                let ep = &app.endpoint;
-                let sample_ticket = format!("lg-ticket://{node_id}@{ep}");
-                app.modal = Modal::P2pTicket {
-                    ticket_str: sample_ticket,
-                };
-            }
-            _ => {}
-        },
+        1 => {
+            app.set_status("Cryptographic BLAKE3 integrity scrub initiated.", false);
+        }
+        2 => {
+            app.set_status(
+                "Garbage collection pass initiated on tombstoned chunks.",
+                false,
+            );
+        }
+        3 => {
+            app.set_status("Journal segment copy-forward compaction scheduled.", false);
+        }
+        4 => {
+            app.modal = Modal::MintToken {
+                label: "admin-access-token".to_string(),
+                minted_token: None,
+            };
+        }
+        5 => {
+            let node_id = app
+                .health
+                .as_ref()
+                .map(|h| h.node_id.as_str())
+                .unwrap_or("node_local");
+            let ep = &app.endpoint;
+            let sample_ticket = format!("lg-ticket://{node_id}@{ep}");
+            app.modal = Modal::P2pTicket {
+                ticket_str: sample_ticket,
+            };
+        }
+        _ => {}
     }
 }

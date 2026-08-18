@@ -6,27 +6,27 @@ use std::time::Instant;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
     Explorer = 0,
-    Launcher = 1,
+    Tools = 1,
     Metrics = 2,
-    Tools = 3,
+    Launcher = 3,
 }
 
 impl ActiveTab {
     pub fn next(self) -> Self {
         match self {
-            Self::Explorer => Self::Launcher,
-            Self::Launcher => Self::Metrics,
-            Self::Metrics => Self::Tools,
-            Self::Tools => Self::Explorer,
+            Self::Explorer => Self::Tools,
+            Self::Tools => Self::Metrics,
+            Self::Metrics => Self::Launcher,
+            Self::Launcher => Self::Explorer,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Explorer => Self::Tools,
-            Self::Launcher => Self::Explorer,
-            Self::Metrics => Self::Launcher,
-            Self::Tools => Self::Metrics,
+            Self::Explorer => Self::Launcher,
+            Self::Tools => Self::Explorer,
+            Self::Metrics => Self::Tools,
+            Self::Launcher => Self::Metrics,
         }
     }
 }
@@ -78,6 +78,9 @@ pub enum Modal {
     P2pTicket {
         ticket_str: String,
     },
+    Search {
+        query: String,
+    },
     Help,
 }
 
@@ -115,6 +118,8 @@ pub struct App {
     pub metrics: NodeMetrics,
     pub objects: Vec<ObjectItem>,
     pub selected_index: usize,
+    pub selected_tool_index: usize,
+    pub search_filter: String,
     pub preview_content: Option<String>,
     pub modal: Modal,
     pub launcher: LauncherForm,
@@ -135,11 +140,13 @@ impl App {
             metrics: NodeMetrics::default(),
             objects: Vec::new(),
             selected_index: 0,
+            selected_tool_index: 0,
+            search_filter: String::new(),
             preview_content: None,
             modal: Modal::None,
             launcher: LauncherForm::default(),
             status_message: Some((
-                "Welcome to LocalGarage TUI! Press ? for help.".into(),
+                "LocalGarage Cockpit Active. Press [?] for Keymap.".into(),
                 false,
                 Instant::now(),
             )),
@@ -152,13 +159,31 @@ impl App {
         self.status_message = Some((msg.into(), is_error, Instant::now()));
     }
 
+    pub fn filtered_objects(&self) -> Vec<(usize, &ObjectItem)> {
+        self.objects
+            .iter()
+            .enumerate()
+            .filter(|(_, obj)| {
+                if self.search_filter.is_empty() {
+                    true
+                } else {
+                    obj.name
+                        .to_lowercase()
+                        .contains(&self.search_filter.to_lowercase())
+                }
+            })
+            .collect()
+    }
+
     pub fn selected_object(&self) -> Option<&ObjectItem> {
-        self.objects.get(self.selected_index)
+        let filtered = self.filtered_objects();
+        filtered.get(self.selected_index).map(|(_, obj)| *obj)
     }
 
     pub fn select_next(&mut self) {
-        if !self.objects.is_empty() {
-            if self.selected_index + 1 < self.objects.len() {
+        let count = self.filtered_objects().len();
+        if count > 0 {
+            if self.selected_index + 1 < count {
                 self.selected_index += 1;
             } else {
                 self.selected_index = 0;
@@ -167,11 +192,12 @@ impl App {
     }
 
     pub fn select_prev(&mut self) {
-        if !self.objects.is_empty() {
+        let count = self.filtered_objects().len();
+        if count > 0 {
             if self.selected_index > 0 {
                 self.selected_index -= 1;
             } else {
-                self.selected_index = self.objects.len() - 1;
+                self.selected_index = count - 1;
             }
         }
     }
@@ -216,8 +242,9 @@ impl App {
                     new_objects.push(ObjectItem { name, meta });
                 }
                 self.objects = new_objects;
-                if self.selected_index >= self.objects.len() && !self.objects.is_empty() {
-                    self.selected_index = self.objects.len() - 1;
+                let filtered_len = self.filtered_objects().len();
+                if self.selected_index >= filtered_len && filtered_len > 0 {
+                    self.selected_index = filtered_len - 1;
                 }
             }
         }
