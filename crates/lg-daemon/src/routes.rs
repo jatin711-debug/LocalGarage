@@ -776,37 +776,10 @@ pub async fn receive_sync_commit(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-pub async fn push_sync_replication(state: &AppState, lsn: u64) -> ApiResult<()> {
+pub async fn push_sync_replication(state: &AppState, target_lsn: u64) -> ApiResult<()> {
     let Some(follow_cfg) = &state.config().sync_follower else {
         return Ok(());
     };
-
-    let engine = state.engine();
-    let (record, chunks_to_push) = blocking(move || {
-        let guard = engine_lock(&engine)?;
-        let records = guard.read_records_from(lsn, 1)?;
-        let Some((rec_lsn, record)) = records.into_iter().next() else {
-            return Err(ApiError::not_found("record not found for sync replication"));
-        };
-        if rec_lsn != lsn {
-            return Err(ApiError::not_found("lsn mismatch in sync replication"));
-        }
-
-        let mut chunks = Vec::new();
-        if let Record::ObjectCommit(commit) = &record {
-            if let JournalBody::Chunked(ch) = &commit.body {
-                for c in ch {
-                    let mut data = Vec::new();
-                    if let Ok(Some(_)) = guard.read_blob(&c.hash, &mut data) {
-                        chunks.push((c.hash, data));
-                    }
-                }
-            }
-        }
-
-        Ok((record, chunks))
-    })
-    .await?;
 
     let client = crate::replication::create_replication_client(follow_cfg).map_err(|e| {
         ApiError::new(
@@ -816,17 +789,110 @@ pub async fn push_sync_replication(state: &AppState, lsn: u64) -> ApiResult<()> 
         )
     })?;
 
-    // 1. Push any referenced chunk blobs first
-    for (hash, data) in chunks_to_push {
-        let blob_url = format!(
-            "{}/v1/blobs/{}",
-            follow_cfg.primary_url.trim_end_matches('/'),
-            hash.to_hex()
+    // 1. Query follower's current next_lsn via /v1/health
+    let health_url = format!("{}/v1/health", follow_cfg.primary_url.trim_end_matches('/'));
+    let mut health_req = client.get(&health_url);
+    if let Some(token) = &follow_cfg.token {
+        health_req = health_req.header("Authorization", format!("Bearer {token}"));
+    }
+    let follower_next_lsn = match health_req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(v) = resp.json::<serde_json::Value>().await {
+                v.get("next_lsn").and_then(|n| n.as_u64()).unwrap_or(0)
+            } else {
+                0
+            }
+        }
+        Ok(resp) => {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sync_replication_error",
+                format!("follower health check failed with HTTP {}", resp.status()),
+            ));
+        }
+        Err(e) => {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sync_replication_timeout",
+                format!("follower unreachable: {e}"),
+            ));
+        }
+    };
+
+    if follower_next_lsn > target_lsn {
+        return Ok(());
+    }
+
+    let records_count = (target_lsn - follower_next_lsn + 1) as usize;
+    let engine = state.engine();
+    let records_to_replicate = blocking(move || {
+        let guard = engine_lock(&engine)?;
+        let records = guard.read_records_from(follower_next_lsn, records_count)?;
+
+        let mut items = Vec::new();
+        for (lsn, record) in records {
+            let mut chunks = Vec::new();
+            if let Record::ObjectCommit(commit) = &record {
+                if let JournalBody::Chunked(ch) = &commit.body {
+                    for c in ch {
+                        let mut data = Vec::new();
+                        if let Ok(Some(_)) = guard.read_blob(&c.hash, &mut data) {
+                            chunks.push((c.hash, data));
+                        }
+                    }
+                }
+            }
+            items.push((lsn, record, chunks));
+        }
+        Ok(items)
+    })
+    .await?;
+
+    // 2. For each missing record, push referenced chunks then replicated record
+    for (rec_lsn, record, chunks) in records_to_replicate {
+        // Push any referenced chunk blobs first
+        for (hash, data) in chunks {
+            let blob_url = format!(
+                "{}/v1/blobs/{}",
+                follow_cfg.primary_url.trim_end_matches('/'),
+                hash.to_hex()
+            );
+            let mut req = client.put(&blob_url).body(data);
+            if let Some(token) = &follow_cfg.token {
+                req = req.header("Authorization", format!("Bearer {token}"));
+            }
+            let resp = req.send().await.map_err(|e| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "sync_replication_timeout",
+                    e.to_string(),
+                )
+            })?;
+            if !resp.status().is_success() {
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "sync_replication_error",
+                    format!("follower rejected blob: {}", resp.status()),
+                ));
+            }
+        }
+
+        // Push synchronous commit record
+        let kind = record.kind();
+        let payload = record
+            .encode()
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        let commit_url = format!(
+            "{}/v1/replication/sync-commit",
+            follow_cfg.primary_url.trim_end_matches('/')
         );
-        let mut req = client.put(&blob_url).body(data);
+        let mut req = client
+            .post(&commit_url)
+            .json(&SyncCommitPayload { lsn: rec_lsn, kind, payload });
         if let Some(token) = &follow_cfg.token {
             req = req.header("Authorization", format!("Bearer {token}"));
         }
+
         let resp = req.send().await.map_err(|e| {
             ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -834,45 +900,14 @@ pub async fn push_sync_replication(state: &AppState, lsn: u64) -> ApiResult<()> 
                 e.to_string(),
             )
         })?;
+
         if !resp.status().is_success() {
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "sync_replication_error",
-                format!("follower rejected blob: {}", resp.status()),
+                format!("follower rejected sync commit: {}", resp.status()),
             ));
         }
-    }
-
-    // 2. Push synchronous commit record
-    let kind = record.kind();
-    let payload = record
-        .encode()
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let commit_url = format!(
-        "{}/v1/replication/sync-commit",
-        follow_cfg.primary_url.trim_end_matches('/')
-    );
-    let mut req = client
-        .post(&commit_url)
-        .json(&SyncCommitPayload { lsn, kind, payload });
-    if let Some(token) = &follow_cfg.token {
-        req = req.header("Authorization", format!("Bearer {token}"));
-    }
-
-    let resp = req.send().await.map_err(|e| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "sync_replication_timeout",
-            e.to_string(),
-        )
-    })?;
-
-    if !resp.status().is_success() {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "sync_replication_error",
-            format!("follower rejected sync commit: {}", resp.status()),
-        ));
     }
 
     Ok(())
