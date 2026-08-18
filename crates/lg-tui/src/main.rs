@@ -419,13 +419,43 @@ async fn trigger_tool(app: &mut App, idx: usize) {
         0 => {
             let http = HttpClient::new();
             let url = format!("{}/v1/system/pack", app.endpoint.trim_end_matches('/'));
-            let mut req = http.post(&url);
+            let mut req = http.post(&url).header("Content-Type", "application/json");
             if let Some(t) = &app.token {
                 req = req.header("Authorization", format!("Bearer {t}"));
             }
-            match req.send().await {
+            match req.json(&serde_json::json!({})).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    app.set_status("Packfile consolidation pass completed successfully!", false);
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        let packed = val
+                            .get("blobs_packed")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let bytes = val
+                            .get("bytes_packed")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let packs = val
+                            .get("packs_created")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        if packed == 0 {
+                            app.set_status(
+                                "Packfile pass complete: 0 small blobs needed consolidation.",
+                                false,
+                            );
+                        } else {
+                            app.set_status(
+                                format!(
+                                    "Packed {packed} blobs ({}) into {packs} packfile(s)!",
+                                    ui::format_bytes(bytes)
+                                ),
+                                false,
+                            );
+                        }
+                    } else {
+                        app.set_status("Packfile consolidation completed successfully!", false);
+                    }
+                    app.refresh_data().await;
                 }
                 Ok(resp) => app.set_status(format!("Pack error: HTTP {}", resp.status()), true),
                 Err(e) => app.set_status(format!("Pack request failed: {e}"), true),

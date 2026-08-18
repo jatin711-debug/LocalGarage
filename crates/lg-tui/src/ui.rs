@@ -44,22 +44,22 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     let header_chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Length(19), // Logo
-            Constraint::Min(44),    // Navigation Tabs
-            Constraint::Length(40), // Telemetry & Resource Badge
+            Constraint::Length(16), // Logo
+            Constraint::Min(46),    // Navigation Tabs
+            Constraint::Length(34), // Telemetry & Resource Badge
         ])
         .split(area);
 
     // 1. Logo
     let logo = Paragraph::new(Line::from(vec![
         Span::styled(
-            " Local",
+            " LG",
             Style::default()
                 .fg(COLOR_ACCENT)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "Garage ",
+            "arage ",
             Style::default().fg(COLOR_WARN).add_modifier(Modifier::BOLD),
         ),
         Span::styled("v0.3", Style::default().fg(COLOR_MUTED)),
@@ -74,10 +74,10 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
 
     // 2. Navigation Tabs
     let tab_titles = vec![
-        " 📁 1. Explorer ",
-        " 🛠️ 2. Operations ",
-        " 📊 3. Telemetry ",
-        " 🚀 4. Launcher ",
+        " 📁 Explorer ",
+        " 🛠️ Operations ",
+        " 📊 Telemetry ",
+        " 🚀 Launcher ",
     ];
     let selected_tab = app.active_tab as usize;
     let tabs = Tabs::new(tab_titles)
@@ -100,19 +100,19 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     // 3. Node Telemetry & Resource Badge
     let (role_label, role_color) = if let Some(h) = &app.health {
         if h.role == "primary" {
-            ("PRIMARY", COLOR_SUCCESS)
+            ("PRI", COLOR_SUCCESS)
         } else {
-            ("FOLLOWER", COLOR_WARN)
+            ("REP", COLOR_WARN)
         }
     } else {
-        ("OFFLINE", Color::Red)
+        ("OFF", Color::Red)
     };
 
     let lsn_str = app
         .health
         .as_ref()
         .map(|h| format!("#{}", h.next_lsn))
-        .unwrap_or_else(|| "-".into());
+        .unwrap_or_else(|| "#-".into());
 
     let disk_used = app
         .sys_stats
@@ -127,9 +127,9 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     let ram_str = format_bytes(app.sys_stats.process_memory);
 
     let status_indicator = if app.is_loading {
-        Span::styled("⟳ SYNC", Style::default().fg(COLOR_WARN))
+        Span::styled("⟳", Style::default().fg(COLOR_WARN))
     } else {
-        Span::styled("● ON", Style::default().fg(COLOR_SUCCESS))
+        Span::styled("●", Style::default().fg(COLOR_SUCCESS))
     };
 
     let badge_line = Line::from(vec![
@@ -148,6 +148,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::styled(format!("| 🧠{ram_str} "), Style::default().fg(COLOR_WARN)),
         status_indicator,
+        Span::raw(" "),
     ]);
 
     let badge = Paragraph::new(badge_line)
@@ -1152,7 +1153,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub fn format_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = KB * 1024;
     const GB: u64 = MB * 1024;

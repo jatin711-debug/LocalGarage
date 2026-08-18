@@ -1069,7 +1069,7 @@ pub struct PackApiResponse {
 pub async fn pack_blobs(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<Option<PackRequest>>,
+    req: Option<Json<PackRequest>>,
 ) -> ApiResult<Response> {
     authorize(&state, &headers)?;
     check_writable(&state)?;
@@ -1077,7 +1077,7 @@ pub async fn pack_blobs(
 
     let max_size = req
         .as_ref()
-        .and_then(|r| r.max_blob_size)
+        .and_then(|Json(r)| r.max_blob_size)
         .unwrap_or(256 * 1024); // 256 KiB default
 
     let engine = state.engine();
