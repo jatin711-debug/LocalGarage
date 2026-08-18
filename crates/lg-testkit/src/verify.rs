@@ -1,0 +1,217 @@
+//! The invariant checker.
+//!
+//! Two assertions, and everything else in this crate exists to make them
+//! meaningful:
+//!
+//! 1. **No acknowledged object is ever missing, partial, or corrupt.** Every
+//!    completed operation in the oracle must be reflected in the store, byte for
+//!    byte.
+//! 2. **No unacknowledged object ever appears half-formed.** Every object the
+//!    store does hold must read back in full and hash to the content hash it
+//!    recorded for itself, whether or not anybody was told about it.
+//!
+//! The second is the one that catches the subtle failures. An engine that loses
+//! an unacknowledged write is behaving correctly; an engine that surfaces one
+//! with three of its four chunks is not.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use lg_core::{Blake3, Result};
+
+use crate::oracle::{AckLog, Op};
+use crate::workload;
+
+#[derive(Debug, Clone, Default)]
+pub struct Verdict {
+    pub attempts: usize,
+    pub completed: usize,
+    /// Names held to an exact expected state.
+    pub enforced: usize,
+    pub objects_in_store: usize,
+    /// The operation that was in flight when the process died, if any. Its
+    /// outcome is unknowable, so its name is exempt from enforcement.
+    pub indeterminate: Option<String>,
+    pub violations: Vec<String>,
+}
+
+impl Verdict {
+    pub fn is_clean(&self) -> bool {
+        self.violations.is_empty()
+    }
+
+    /// True when the run actually died mid-operation, rather than finishing.
+    pub fn crashed_mid_operation(&self) -> bool {
+        self.indeterminate.is_some()
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Expected {
+    Present { size: u64, hash: Blake3 },
+    Absent,
+}
+
+/// Open the data directory and hold it to the oracle.
+///
+/// Opening is itself part of the test: recovery runs here, and a store that
+/// cannot be opened has already failed.
+pub fn verify(root: &Path, ack_path: &Path) -> Result<Verdict> {
+    let attempts = AckLog::read(ack_path).map_err(|e| lg_core::Error::io(ack_path, e))?;
+    let mut verdict = Verdict {
+        attempts: attempts.len(),
+        completed: attempts.iter().filter(|a| a.completed).count(),
+        ..Verdict::default()
+    };
+
+    // Only the final operation can be in flight, because the workload is
+    // sequential. Its name is exempt: both outcomes are legitimate.
+    if let Some(last) = attempts.last() {
+        if !last.completed {
+            verdict.indeterminate = Some(last.op.name().to_string());
+        }
+    }
+
+    let mut expected: BTreeMap<String, Expected> = BTreeMap::new();
+    for attempt in attempts.iter().filter(|a| a.completed) {
+        match &attempt.op {
+            Op::Put { name, size, hash } => {
+                expected.insert(
+                    name.clone(),
+                    Expected::Present {
+                        size: *size,
+                        hash: *hash,
+                    },
+                );
+            }
+            Op::Delete { name } => {
+                expected.insert(name.clone(), Expected::Absent);
+            }
+        }
+    }
+    if let Some(name) = &verdict.indeterminate {
+        expected.remove(name);
+    }
+    verdict.enforced = expected.len();
+
+    let engine = workload::open(root)?;
+
+    // 1. Everything acknowledged is exactly where it was left.
+    for (name, want) in &expected {
+        let mut got = Vec::new();
+        let read = engine.get(name, &mut got);
+
+        match (want, read) {
+            (Expected::Present { size, hash }, Ok(Some(_))) => {
+                if got.len() as u64 != *size {
+                    verdict.violations.push(format!(
+                        "{name}: acknowledged {size} bytes, read back {}",
+                        got.len()
+                    ));
+                } else if Blake3::of(&got) != *hash {
+                    verdict.violations.push(format!(
+                        "{name}: content differs from what was acknowledged"
+                    ));
+                }
+            }
+            (Expected::Present { .. }, Ok(None)) => {
+                verdict
+                    .violations
+                    .push(format!("{name}: acknowledged, but missing after recovery"));
+            }
+            (Expected::Present { .. }, Err(e)) => {
+                verdict
+                    .violations
+                    .push(format!("{name}: acknowledged, but unreadable: {e}"));
+            }
+            (Expected::Absent, Ok(None)) => {}
+            (Expected::Absent, Ok(Some(_))) => {
+                verdict.violations.push(format!(
+                    "{name}: acknowledged as deleted, but still present"
+                ));
+            }
+            (Expected::Absent, Err(e)) => {
+                verdict.violations.push(format!(
+                    "{name}: acknowledged as deleted, but errors on read: {e}"
+                ));
+            }
+        }
+    }
+
+    // 2. Everything the store holds is whole, acknowledged or not.
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = engine.list("", cursor.as_deref(), 256)?;
+        if page.is_empty() {
+            break;
+        }
+        for name in &page {
+            verdict.objects_in_store += 1;
+
+            let Some(head) = engine.head(name)? else {
+                verdict
+                    .violations
+                    .push(format!("{name}: listed but has no head"));
+                continue;
+            };
+
+            let mut got = Vec::new();
+            match engine.get(name, &mut got) {
+                Ok(Some(_)) => {
+                    if got.len() as u64 != head.size {
+                        verdict.violations.push(format!(
+                            "{name}: manifest says {} bytes, read back {}",
+                            head.size,
+                            got.len()
+                        ));
+                    }
+                    if Blake3::of(&got) != head.content_hash {
+                        verdict.violations.push(format!(
+                            "{name}: bytes do not match the content hash it recorded"
+                        ));
+                    }
+                }
+                Ok(None) => verdict
+                    .violations
+                    .push(format!("{name}: has a head but no body")),
+                Err(e) => verdict
+                    .violations
+                    .push(format!("{name}: present but unreadable: {e}")),
+            }
+        }
+        cursor = page.last().cloned();
+    }
+
+    // 3. Nothing on disk is quietly damaged.
+    let scrub = engine.scrub()?;
+    for hash in &scrub.corrupt {
+        verdict
+            .violations
+            .push(format!("blob {hash} does not match its own name"));
+    }
+
+    Ok(verdict)
+}
+
+/// Verify, then prove the store is still usable rather than merely readable.
+pub fn verify_and_reuse(root: &Path, ack_path: &Path) -> Result<Verdict> {
+    let verdict = verify(root, ack_path)?;
+    if !verdict.is_clean() {
+        return Ok(verdict);
+    }
+
+    let mut engine = workload::open(root)?;
+    let data = workload::content(9_999);
+    engine.put("after-recovery/probe", &data[..])?;
+
+    let mut got = Vec::new();
+    engine.get("after-recovery/probe", &mut got)?;
+
+    let mut verdict = verdict;
+    if got != data {
+        verdict
+            .violations
+            .push("the store did not accept a write after recovery".to_string());
+    }
+    Ok(verdict)
+}

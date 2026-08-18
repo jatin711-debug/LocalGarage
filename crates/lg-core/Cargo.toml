@@ -1,0 +1,22 @@
+[package]
+name = "lg-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+# Off by default: the shipping binary carries no failpoint cost or risk.
+failpoints = []
+
+[dependencies]
+thiserror.workspace = true
+crc32c.workspace = true
+blake3.workspace = true
+serde.workspace = true
+postcard.workspace = true
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+fs4 = "1.1.0"
+getrandom = "0.4.3"
+
+[dev-dependencies]
+tempfile.workspace = true

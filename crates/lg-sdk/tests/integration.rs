@@ -1,0 +1,153 @@
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use lg_core::durability::PlatformDurability;
+use lg_core::engine::{init, Engine, EngineConfig};
+use lg_daemon::auth::{mint, TokenStore};
+use lg_daemon::{router, AppState, DaemonConfig};
+use lg_sdk::Client;
+
+async fn spawn_test_server() -> (tempfile::TempDir, SocketAddr, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    init(&root).unwrap();
+
+    let secret = {
+        let (mut engine, _) =
+            Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
+        mint(&mut engine, "primary").unwrap().secret
+    };
+
+    let (engine, _) = Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
+    let tokens = TokenStore::load(&engine).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let config = DaemonConfig {
+        bind: addr,
+        scrub_interval: None,
+        gc_interval: None,
+        session_sweep_interval: None,
+        ..DaemonConfig::default()
+    };
+    let state = AppState::new(engine, tokens, config);
+
+    tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.unwrap();
+    });
+
+    // Give server a moment to accept
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    (tmp, addr, secret)
+}
+
+#[tokio::test]
+async fn sdk_put_get_head_delete_round_trip() {
+    let (_tmp, addr, token) = spawn_test_server().await;
+    let endpoint = format!("http://{addr}");
+    let client = Client::with_token(&endpoint, &token).unwrap();
+
+    // 1. Health check
+    let health = client.health().await.unwrap();
+    assert_eq!(health.status, "ok");
+
+    // 2. Put object
+    let payload = b"Hello from LocalGarage Rust SDK!";
+    let meta = client.put("sdk/greeting.txt", &payload[..]).await.unwrap();
+    assert_eq!(meta.name, "sdk/greeting.txt");
+    assert_eq!(meta.size, payload.len() as u64);
+
+    // 3. Head object
+    let head = client.head("sdk/greeting.txt").await.unwrap().unwrap();
+    assert_eq!(head.name, "sdk/greeting.txt");
+    assert_eq!(head.size, payload.len() as u64);
+    assert_eq!(head.content_hash, meta.content_hash);
+
+    // 4. Get object
+    let got = client.get("sdk/greeting.txt").await.unwrap();
+    assert_eq!(got, payload);
+
+    // 5. List objects
+    let list = client.list("sdk/", None, None).await.unwrap();
+    assert_eq!(list.names, vec!["sdk/greeting.txt"]);
+
+    // 6. Delete object
+    let deleted = client.delete("sdk/greeting.txt").await.unwrap();
+    assert!(deleted);
+
+    let head_after = client.head("sdk/greeting.txt").await.unwrap();
+    assert!(head_after.is_none());
+}
+
+#[tokio::test]
+async fn sdk_multipart_upload_session_workflow() {
+    let (_tmp, addr, token) = spawn_test_server().await;
+    let endpoint = format!("http://{addr}");
+    let client = Client::with_token(&endpoint, &token).unwrap();
+
+    let chunk0 = vec![65u8; 100_000]; // 100KB of 'A'
+    let chunk1 = vec![66u8; 150_000]; // 150KB of 'B'
+
+    // 1. Create session
+    let session_id = client
+        .create_upload_session("multipart_sdk.bin")
+        .await
+        .unwrap();
+
+    // 2. Stage chunks
+    let c0 = client
+        .stage_chunk(&session_id, 0, chunk0.clone())
+        .await
+        .unwrap();
+    assert_eq!(c0.seq, 0);
+    assert_eq!(c0.len, 100_000);
+
+    let c1 = client
+        .stage_chunk(&session_id, 1, chunk1.clone())
+        .await
+        .unwrap();
+    assert_eq!(c1.seq, 1);
+    assert_eq!(c1.len, 150_000);
+
+    // 3. Status check
+    let stat = client.get_session(&session_id).await.unwrap();
+    assert_eq!(stat.bytes, 250_000);
+    assert_eq!(stat.chunk_count, 2);
+
+    // 4. Commit session
+    let meta = client.commit_upload_session(&session_id).await.unwrap();
+    assert_eq!(meta.name, "multipart_sdk.bin");
+    assert_eq!(meta.size, 250_000);
+
+    // 5. Download and verify
+    let mut expected = chunk0;
+    expected.extend_from_slice(&chunk1);
+    let downloaded = client.get("multipart_sdk.bin").await.unwrap();
+    assert_eq!(downloaded, expected);
+
+    // 6. Range read via SDK
+    let partial = client
+        .get_range("multipart_sdk.bin", 99_995, Some(100_004))
+        .await
+        .unwrap();
+    assert_eq!(partial.len(), 10);
+    assert_eq!(&partial[0..5], &[65u8; 5]); // last 5 bytes of chunk 0
+    assert_eq!(&partial[5..10], &[66u8; 5]); // first 5 bytes of chunk 1
+}
+
+#[tokio::test]
+async fn sdk_get_range_inline_and_suffix() {
+    let (_tmp, addr, token) = spawn_test_server().await;
+    let endpoint = format!("http://{addr}");
+    let client = Client::with_token(&endpoint, &token).unwrap();
+
+    let data = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    client.put("alphabet.txt", &data[..]).await.unwrap();
+
+    let slice1 = client.get_range("alphabet.txt", 0, Some(9)).await.unwrap();
+    assert_eq!(slice1, b"0123456789");
+
+    let slice2 = client.get_range("alphabet.txt", 10, None).await.unwrap();
+    assert_eq!(slice2, b"abcdefghijklmnopqrstuvwxyz");
+}

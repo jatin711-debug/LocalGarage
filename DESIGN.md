@@ -1,0 +1,522 @@
+# LocalGarage — Design
+
+**Status:** pre-implementation. This document is the locked architecture for v0.1.
+Anything not written here is not decided. Anything written here changes only by
+editing this file first.
+
+---
+
+## What this is
+
+A single-binary daemon that turns an ordinary machine — Windows PC, Linux box,
+macOS, NAS, Raspberry Pi — into a durable network storage endpoint.
+
+```
+lg init D:\Storage --quota 500G
+lg serve
+→ https://192.168.1.20:7700
+```
+
+Other devices and apps on the LAN store and retrieve objects through a REST API
+or the Rust SDK. The application-facing API is identical whether there is one
+node or several.
+
+**The pitch:** SQLite for network storage. Install it, point it at a disk, get an
+endpoint, stop thinking about storage.
+
+**What that pitch obligates us to:** SQLite is trusted because of its test rig,
+not its API. The crash-injection harness is the product. The daemon is the thing
+it validates.
+
+## Prime directive
+
+> Correctness first, simplicity second, performance third.
+
+When these conflict, the order is not negotiable.
+
+## Non-goals for v0.1
+
+Multi-node replication · distributed consensus · erasure coding · S3
+compatibility · encryption at rest · compression · content-defined chunking ·
+search · mobile as a storage node (mobile is a client) · multi-tenancy · web UI
+beyond a read-only status page.
+
+**S3 is not a deferred feature. It is a deliberate absence.** Because we do not
+speak S3, we own the client side: the SDK and the CLI are core deliverables, not
+accessories. If an app developer cannot be storing bytes five minutes after
+installing the client, the daemon does not matter.
+
+---
+
+## Vocabulary: where truth lives
+
+Four stores, three different kinds of authority. Getting these labels right is
+the difference between a design and a diagram.
+
+| Store | Authority | On loss |
+|---|---|---|
+| `journal/` | Authoritative logical history — what exists, what it points to, what was deleted | Fatal |
+| `blobs/` | Self-verifying immutable payloads — cannot be silently wrong, can be absent, has no opinions | Bounded and legible |
+| `index.db` | Materialized view of the journal, plus node-local upload sessions | Rebuild, minus in-flight uploads |
+| `staging/` | Transient, non-authoritative | Expected; swept every boot |
+
+Two consequences that fall out of this and should drive real decisions:
+
+- **The ignorance is mutual.** The blob store cannot tell you what is live. The
+  journal cannot tell you whether bytes are still intact. Only the scrubber,
+  reading blobs, knows that. Neither store can audit itself.
+- **Loss is asymmetric.** Blob loss is bounded — you know exactly which objects
+  are affected, by hash, and can repair them. Journal loss leaves a directory of
+  anonymous verified bytes with no names, versions, or delete history. So:
+  journal replicates first and eagerly, blobs lazily; journal fsync is never
+  batched away for latency, blob fsync may be; on mixed media the journal goes on
+  the more reliable device.
+
+## The invariant
+
+> An object is readable **iff** its commit record is durable in the journal
+> **AND** every chunk it references is present and verifying in the blob store.
+
+Neither store is "the" truth. Truth is the conjunction.
+
+This is what produces the state that makes the design worth having: journal says
+the object exists, blobs are missing or failing verification, therefore the
+object is **known-lost** — named, enumerable, reportable, and repairable from a
+peer. That state only exists because the two stores are separate and each is
+ignorant of the other.
+
+## The delete test
+
+Stop the node, delete `index.db` and everything under `staging/`, restart. You
+lose in-flight uploads and nothing else.
+
+Any box in the architecture that does not survive that test and is not labelled
+derived or transient is mislabelled.
+
+---
+
+## Architecture
+
+```
+                              CLIENTS
+                PC · mobile · web · CLI · Rust SDK
+                                 │
+                                 │  HTTPS + bearer token
+                                 ▼
+╔════════════════════════════════════════════════════════════════════════╗
+║  STORAGE NODE        node_id 7f3a…        https://192.168.1.20:7700    ║
+╠════════════════════════════════════════════════════════════════════════╣
+║                                                                        ║
+║  ┌──────────────────────────────────────────────────────────────────┐  ║
+║  │ API LAYER                              axum · tokio · rustls     │  ║
+║  │ REST · streaming bodies · tokens · limits · health · metrics     │  ║
+║  └──────────────────────────────────────────────────────────────────┘  ║
+║                                                                        ║
+║  ┌───────────────────────────────┐  ┌───────────────────────────────┐  ║
+║  │ OBJECT ENGINE        control  │  │ CHUNK ENGINE            data  │  ║
+║  │ object ids                    │  │ 4 MiB fixed split             │  ║
+║  │ name → object → version       │  │ BLAKE3 per chunk, standalone  │  ║
+║  │ manifests · delete markers    │  │ verify on read, always        │  ║
+║  │ quota rules                   │  │ range reads                   │  ║
+║  │ chunker behind a trait        │  │ ≤ 4 KiB inline, skips here    │  ║
+║  └───────────────────────────────┘  └───────────────────────────────┘  ║
+║                                                                        ║
+║  ┌──────────────────────────────────────────────────────────────────┐  ║
+║  │ COMMIT ENGINE                                         control    │  ║
+║  │ no bytes pass through — it only orders durability                │  ║
+║  │ sessions · idempotency keys · fsync barriers · group commit      │  ║
+║  │ journal append · startup replay · orphan recovery                │  ║
+║  └──────────────────────────────────────────────────────────────────┘  ║
+║                                                                        ║
+║  ┌───────────────────────────────┐  ┌───────────────────────────────┐  ║
+║  │ JOURNAL                       │  │ BLOB STORE                    │  ║
+║  │ authoritative logical         │  │ self-verifying immutable      │  ║
+║  │ history — what exists, what   │  │ payloads — cannot be silently │  ║
+║  │ it points to, what was gone   │  │ wrong, can be absent,         │  ║
+║  │                               │  │ has no opinions               │  ║
+║  │ /journal/*.jrn                │  │ /blobs/ab/cd/<blake3>         │  ║
+║  │ 64 MiB segments, append-only  │  │ immutable, content-addressed  │  ║
+║  │ crc32c framed, LSN by offset  │  │                               │  ║
+║  │                               │  │                               │  ║
+║  │ loss = fatal                  │  │ loss = bounded and legible    │  ║
+║  │ replicate first, eagerly      │  │ replicate lazily              │  ║
+║  └───────────────────────────────┘  └───────────────────────────────┘  ║
+║                                                                        ║
+║  ┌───────────────────────────────┐  ┌───────────────────────────────┐  ║
+║  │ INDEX DB                      │  │ STAGING                       │  ║
+║  │ materialized view of the      │  │ transient, non-authoritative  │  ║
+║  │ journal, plus node-local      │  │                               │  ║
+║  │ upload sessions               │  │ /staging/<session>/<seq>      │  ║
+║  │                               │  │                               │  ║
+║  │ /index.db   sqlite · wal      │  │ a crash may destroy this      │  ║
+║  │ last_applied_lsn              │  │ freely — nothing here was     │  ║
+║  │ refcounts · tombstones        │  │ ever acknowledged             │  ║
+║  │                               │  │                               │  ║
+║  │ loss = rebuild, minus         │  │ loss = expected               │  ║
+║  │ in-flight uploads             │  │ swept on every boot           │  ║
+║  └───────────────────────────────┘  └───────────────────────────────┘  ║
+║                                                                        ║
+║  ┌──────────────────────────────────────────────────────────────────┐  ║
+║  │ BACKGROUND WORKERS                                               │  ║
+║  │ scrubber (rate-limited, marks bad blobs, never repairs alone)    │  ║
+║  │ GC — tombstone + grace + atomic resurrect · never journaled      │  ║
+║  │ orphan staging cleaner · quota monitor · version retention       │  ║
+║  │ journal compaction — copy-forward, not truncate                  │  ║
+║  │ health reporter                    later: replication · repair   │  ║
+║  └──────────────────────────────────────────────────────────────────┘  ║
+║                                                                        ║
+║  ┌──────────────────────────────────────────────────────────────────┐  ║
+║  │ REPLICATION            v0.1 absent · v0.2 mDNS + journal ship    │  ║
+║  │ retention floor = min(checkpoint, slowest follower ack), 24h min │  ║
+║  │ follower past the floor does a full resync                       │  ║
+║  │ later: iroh for QUIC · NAT traversal · off-LAN nodes             │  ║
+║  └──────────────────────────────────────────────────────────────────┘  ║
+║                                                                        ║
+║  LOCK   single-instance guard · free-space floor · fs capability probe ║
+╚════════════════════════════════════════════════════════════════════════╝
+```
+
+**The structural rule this diagram encodes:** the commit engine is a control
+plane. No bytes ever pass through it. Bytes go API → chunk engine → staging →
+blobs. The commit engine only decides *when* things become durable and visible.
+Implementing it as a stream wrapper is the wrong shape and will hurt.
+
+---
+
+## The two paths
+
+```
+WRITE                                            touches
+  POST /v1/objects
+  → session opened                               index.db  (session row)
+  → stream · split 4 MiB · BLAKE3                chunk engine
+  → chunks fsynced                               staging/
+  → linked into place                            blobs/
+  ══ journal append + fsync ═══════════ COMMIT POINT ══════════
+  → 200 OK to client
+  → index applied, batched, LSN-tracked          index.db
+
+READ
+  GET /v1/objects/{id}
+  → resolve name → object → version              index.db
+  → manifest → chunk list                        index.db
+  → read chunks, verify BLAKE3, stream           blobs/
+  never touches the commit engine or the journal
+```
+
+Crash **above** the commit point leaves only garbage — orphan staging
+directories and unreferenced blobs, both GC-reclaimable, with no client having
+been told anything succeeded. Crash **below** it means the index is merely behind
+the journal, which replay from `last_applied_lsn` repairs on the next boot.
+
+Because blobs are content-addressed, a torn blob write is self-detecting — the
+bytes will not hash to their filename. Blob writes therefore need atomic rename
+for tidiness, not for correctness. This meaningfully shrinks Windows exposure,
+where the journal append is covered cleanly by `FlushFileBuffers` with no
+directory fsync required.
+
+---
+
+## Journal format
+
+### Segments
+
+```
+/journal/
+├── 0000000000000001.jrn      first_lsn encoded in the name
+├── 0000000000004096.jrn
+└── 0000000000008192.jrn      ← open for append
+```
+
+Roll at 64 MiB or 1 hour, whichever comes first. Each segment opens with a header
+so a segment is self-describing if it is ever copied off the machine alone.
+
+```rust
+struct SegmentHeader {
+    magic: [u8; 8],        // b"LGJRNL01"
+    format_version: u16,
+    node_id: [u8; 16],
+    first_lsn: u64,
+    created_at_unix_ms: u64,
+}
+```
+
+### Frame
+
+```
+┌────────┬────────┬──────┬──────┬──────────────────────┐
+│ len u32│crc32c  │kind  │flags │ payload (postcard)   │
+│        │  u32   │ u8   │ u8   │                      │
+└────────┴────────┴──────┴──────┴──────────────────────┘
+   crc32c covers kind + flags + payload
+```
+
+`len` caps at 1 MiB; larger is rejected at append time.
+
+**LSN is not stored in the frame.** It is implied by position:
+`first_lsn + record_ordinal`. One less thing that can disagree with itself.
+
+**Kind numbering carries forward compatibility.** `0..=127` are critical — an
+unknown one aborts replay with a clear error. `128..=255` are optional — an
+unknown one is skipped. One convention now, one avoided format break later.
+
+### Record kinds
+
+| Kind | Name | Purpose |
+|---|---|---|
+| 1 | `ObjectCommit` | An object version exists. The only record that creates data. |
+| 2 | `ObjectDelete` | Tombstone for an object version, or the whole object. |
+| 3 | `ConfigSet` | Quotas, tokens, retention policy — journaled so rebuild restores them. |
+| 4 | `Checkpoint` | Index is materialized through this LSN. Enables retention. |
+| 5 | *reserved* | `NameRebind` — rename/copy without moving bytes. |
+| 128 | `Annotation` | Free-form operator notes, safely ignorable. |
+
+```rust
+struct ObjectCommit {
+    object_id: [u8; 16],
+    name: String,
+    version: u64,
+    size: u64,
+    content_hash: [u8; 32],       // BLAKE3 of the whole object
+    body: Body,
+    user_meta: Vec<(String, String)>,
+    created_at_unix_ms: u64,
+}
+
+enum Body {
+    Inline(Vec<u8>),                        // <= 4 KiB
+    Chunked(Vec<(/*hash*/ [u8; 32], /*len*/ u32)>),
+}
+```
+
+Chunk offsets are implied by order and length. Storing them invites a manifest
+whose offsets disagree with its lengths.
+
+### GC does not journal
+
+Deleting a blob is physical reclamation, not a logical state transition, and
+refcounts are derivable from `ObjectCommit` and `ObjectDelete` history. The
+tombstone table and pending-delete grace timers therefore live entirely in the
+index as derived, node-local state.
+
+A crash mid-GC needs no replay: blobs are content-addressed, so a half-finished
+sweep leaves either a valid blob or an absent one, both of which the next pass
+handles. This keeps the journal purely logical, which is what makes shipping it
+to another node meaningful.
+
+---
+
+## Replay
+
+Run on **every** boot, not only after a crash. Running it unconditionally is what
+keeps the recovery path from rotting.
+
+```
+open LOCK
+read index.last_applied_lsn        (0 if index absent → full rebuild)
+for each segment with last_lsn >= last_applied_lsn:
+    verify header, node_id, format_version
+    for each frame:
+        len implausible, or short read, or crc mismatch
+            → truncate segment at last good offset, stop replay entirely
+        lsn <= last_applied_lsn → skip
+        apply to index in a transaction, with last_applied_lsn set
+          in the same transaction
+drop staging dirs with no session row
+drop session rows older than TTL
+```
+
+Three rules that matter more than they look:
+
+1. **Stop at the first bad frame and never scan past it.** Some devices retire
+   sectors out of order, so a valid-looking record can sit beyond a torn one.
+   Reading it would resurrect state that was never acknowledged.
+2. **Truncate the file on reopen, not just in memory.** Otherwise the next append
+   writes past the garbage and permanently embeds it.
+3. **Apply and advance `last_applied_lsn` in the same index transaction.** That
+   is what makes replay idempotent.
+
+`rebuild-index` is the same code path with `last_applied_lsn = 0`. It is allowed
+to drop in-flight sessions and then sweep their staging directories — nothing was
+acknowledged, so nothing is lost. This must be a decision, not an accident: the
+index is a materialized view **plus** node-local session state, and only the
+first half is reconstructible.
+
+---
+
+## Compaction and retention
+
+Compaction is **copy-forward, not truncation**: read the oldest segments,
+re-append records still live per the index, then drop the originals. Truncation
+alone would suffice if the journal held only pointers, but it holds inline
+bodies, so live records have to move.
+
+Retention floor is `min(checkpoint_lsn, oldest_follower_ack_lsn)` with a hard
+minimum of 24 hours or 1 GiB, whichever is larger. A follower that falls behind
+the floor does a full resync rather than an incremental catch-up.
+
+**Fix these constants before v0.1 ships.** Once a second node exists, changing
+them changes the replication protocol.
+
+---
+
+## Locked decisions
+
+| Decision | Locked as | Why |
+|---|---|---|
+| Truth | Journal + blobs. `index.db` is derived and disposable. | Makes DB corruption a rebuild; makes replication a log-shipping problem |
+| Commit point | Journal fsync. Nothing else acknowledges. | One sequential append + fsync beats a `synchronous=FULL` SQLite commit |
+| Index engine | SQLite, WAL, `synchronous=FULL`, one writer + read pool | Downgraded from load-bearing to replaceable, so this is now a cheap decision |
+| Chunking | 4 MiB fixed, standalone BLAKE3 per chunk, chunker behind a trait | See below |
+| Inline threshold | 4 KiB, not 64 KiB | See below |
+| Group commit | Yes, from the start | ~50 lines, no correctness cost, 10x on concurrent small writes; retrofitting means churning the one path you least want to touch |
+| Sessions | Node-local, never journaled | In-flight upload state belongs to one machine and must not replicate |
+| Deletes | Grace-period tombstones with atomic resurrection | GC never unlinks in the same transaction that drops a reference |
+| Durability | Platform trait from commit one | Unix fsync-and-rename; Windows `FlushFileBuffers` + `MOVEFILE_WRITE_THROUGH` |
+| Identity | `node_id` in the journal record format from migration one | Free now, expensive later |
+| Client | SDK and CLI are the only interface | No S3 unless someone contributes a gateway |
+| Resumable uploads | tus-style (`HEAD` returns offset, `PATCH` appends) | Do not invent a protocol; clients exist in every language |
+
+### Why standalone chunk hashes, not BLAKE3 subtree hashes
+
+Aligning chunk boundaries to the BLAKE3 tree so a chunk hash is an interior node
+of the object hash tree does not work here. BLAKE3 mixes a chunk counter into
+leaf compression, so a subtree chaining value depends on its byte offset within
+the object — identical bytes at different offsets hash differently, and a subtree
+CV is not the same value as hashing those bytes standalone.
+
+The choice is therefore: offset-dependent subtree hashes (elegant verification,
+no dedup) **or** standalone per-chunk BLAKE3 (dedup, content-addressed store,
+trivial scrub). We take the second. Verification granularity is one chunk, which
+is fine — a range read fetches the covering chunks, verifies them, serves the
+slice.
+
+**No bao / bao-tree in v1.**
+
+### Why the inline threshold is 4 KiB
+
+Inline bodies live in the journal, and compaction is copy-forward, so every live
+inline byte is rewritten on every compaction pass. At 64 KiB, ten million small
+objects means 640 GB of journal getting rewritten periodically. At 4 KiB it is
+40 GB, and 4 KiB still captures the case where inlining actually pays —
+sub-block objects where a whole filesystem block and inode would be wasted on a
+500-byte payload.
+
+If small-object workloads turn out to dominate in practice, the graduation path
+is pack blobs (the restic model: many small objects appended into one
+content-addressed 64 MiB pack, manifest points at pack hash plus offset).
+**Do not build that in v1.**
+
+---
+
+## Platform durability
+
+A `Durability` trait, implemented per platform, from the first commit.
+
+| | Unix | Windows |
+|---|---|---|
+| File flush | `fsync` | `FlushFileBuffers` |
+| Directory flush | `fsync` on parent dir | **Does not exist** — rely on NTFS metadata journaling |
+| Atomic replace | `rename` | `MoveFileExW(MOVEFILE_REPLACE_EXISTING \| MOVEFILE_WRITE_THROUGH)` |
+
+Windows-specific landmines:
+
+- **`MAX_PATH` 260** unless long paths are enabled. Use `\\?\`-prefixed paths.
+- **Antivirus transiently locks freshly written files.** Renames *will*
+  intermittently fail with `ERROR_SHARING_VIOLATION`. Bounded retry with backoff,
+  and document an exclusion recommendation.
+
+Filesystem capability probe at `init`:
+
+- **Refuse** SMB/NFS-mounted data directories. The daemon must own local storage.
+- **Refuse or loudly warn** on FAT32/exFAT (non-atomic rename-over-existing, no
+  hardlinks) — common on Pi SD cards and cheap NAS boxes.
+- Use lowercase hex consistently; the data directory may be case-insensitive.
+
+---
+
+## Known risks, ranked
+
+1. **Single disk, no redundancy.** We detect rot; we cannot fix it. This must be
+   stated in the README, in `--help`, and in the health endpoint. Overpromising
+   here is the fastest way to lose credibility.
+2. **The GC/delete path.** Historically the top source of catastrophic bugs in
+   every content-addressed store ever built. The specific race: uploader sees
+   chunk X already exists and skips writing it; GC deletes X; uploader commits a
+   manifest pointing at a deleted chunk. Mitigation is the grace-period plus
+   atomic-resurrect rule, and `--dry-run` GC as the default for the first year.
+3. **fsync lies.** Consumer SSDs, USB-SATA bridges, SD cards, some NAS firmware.
+   Unfixable; probe and report, and never claim durability we do not have.
+4. **ENOSPC mid-write.** Free-space floor of `max(1 GiB, 2% of volume)`. Running
+   a filesystem to zero is a classic corruption trigger and SQLite needs headroom
+   to commit.
+5. **Two daemons, one directory.** Mandatory lockfile, day one.
+6. **Wall-clock skew** driving TTLs and version ordering. Monotonic commit
+   counter for ordering; wall clock only for display and retention policy.
+7. **Silent partial reads.** Never stream unverified bytes and discover the
+   problem at the end. When a chunk fails verification, return an error — never
+   the corrupt bytes.
+
+---
+
+## Roadmap
+
+**v0.1 — trustworthy single node.** `init` / `serve` / `status` / `fsck` /
+`scrub` / `rebuild-index` / `gc`. One volume, one tenant, bearer tokens hashed at
+rest, TLS with a generated CA plus fingerprint pinning. PUT (streaming) / GET
+(ranged) / HEAD / DELETE / LIST (prefix + cursor). Resumable uploads. Versioning
+and retention. Quotas, free-space floor, scrubber, health, metrics. Rust SDK and
+CLI. Single static binary with Windows Service / systemd / launchd installers.
+**And the crash-injection harness.**
+
+**v0.2 — second node.** mDNS discovery, journal shipping, chunk pull by hash,
+repair from peer. Async replication to a follower — not consensus. Reads from
+either node, writes to primary, manual failover.
+
+**v0.3+ — as warranted.** Optional sync write-to-2-before-ack. FUSE / WinFsp
+mount. Pack blobs if small-object workloads demand it. S3 gateway if someone
+contributes one.
+
+**Explicitly not on the roadmap:** Raft. For object storage you need consistent
+*placement*, not a consistent *log*, and hash-based placement plus anti-entropy
+gets you very far. Garage chose CRDTs over consensus for exactly the unreliable,
+heterogeneous links this project targets.
+
+---
+
+## Constants to fix before v0.1
+
+| Constant | Proposed | Changing it later costs |
+|---|---|---|
+| Chunk size | 4 MiB | Re-chunking every object |
+| Inline threshold | 4 KiB | Journal rewrite |
+| Segment size | 64 MiB | Retention math |
+| Segment roll interval | 1 hour | Retention math |
+| Retention floor | max(24h, 1 GiB) | **The replication protocol** |
+| GC grace period | > max upload duration; start at 24h | Correctness of the resurrect rule |
+| Session TTL | 24 h | Client resume expectations |
+| Free-space floor | max(1 GiB, 2%) | Nothing; safe to tune |
+| Scrub rate | 10 MB/s default | Nothing; safe to tune |
+
+---
+
+## Prior art worth studying
+
+**Formats and engines:** restic (repository format, packfiles, check/repair —
+closest thing to a reference implementation of our storage layer) · kopia
+(small-blob packing, maintenance scheduling) · Perkeep/Camlistore (the conceptual
+ancestor of this idea) · SeaweedFS (needle/volume design; the definitive answer
+to what happens with a billion small files) · Garage (read the changelog around
+their sled to LMDB/SQLite metadata migration) · OpenZFS (scrub semantics,
+checksum-everything, `zpool status` as a model for honest health reporting) ·
+Litestream (incremental SQLite shipping).
+
+**Protocols and clients:** tus (resumable upload spec — adopt, do not invent) ·
+Syncthing (device pairing UX, discovery, cross-platform packaging — our hardest
+non-engineering problem) · rclone (what a gateway would have to satisfy).
+
+**Correctness literature — read before writing the write path:** *All File
+Systems Are Not Created Equal* (ALICE, OSDI 2014) · *Can Applications Recover
+from fsync Failures?* (ATC 2020) and the PostgreSQL fsyncgate thread ·
+*Protocol-Aware Recovery for Consensus-Based Storage* · SQLite "How SQLite Is
+Tested" · the FoundationDB deterministic simulation talk.

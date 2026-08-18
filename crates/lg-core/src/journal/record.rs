@@ -1,0 +1,197 @@
+//! Typed journal records.
+//!
+//! Kinds below [`crate::journal::frame::FIRST_OPTIONAL_KIND`] are critical: a
+//! build that does not understand one must refuse to replay rather than skip it.
+//! Kinds at or above it are safely ignorable.
+
+use serde::{Deserialize, Serialize};
+
+use crate::hash::Blake3;
+use crate::journal::frame::is_critical;
+use crate::{Error, Lsn, Result};
+
+pub const KIND_OBJECT_COMMIT: u8 = 1;
+pub const KIND_OBJECT_DELETE: u8 = 2;
+pub const KIND_CONFIG_SET: u8 = 3;
+pub const KIND_CHECKPOINT: u8 = 4;
+pub const KIND_ANNOTATION: u8 = 128;
+
+/// Bodies at or below this go inline in the journal rather than to the blob
+/// store. Kept small on purpose: compaction copies live records forward, so
+/// every inline byte is rewritten on every compaction pass. See DESIGN.md.
+pub const INLINE_MAX: usize = 4096;
+
+/// Reserved user-meta key carrying a client idempotency token.
+///
+/// It rides in the commit record rather than in a node-local table so that a
+/// rebuilt index still recognises a retried request. Clients may not set it
+/// themselves; the commit engine owns this key.
+pub const IDEMPOTENCY_META_KEY: &str = "lg:idempotency-key";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ObjectId(pub [u8; 16]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkRef {
+    pub hash: Blake3,
+    pub len: u32,
+}
+
+/// Where the bytes of an object version live.
+///
+/// Chunk offsets are deliberately absent: they are implied by order and length.
+/// Storing them invites a manifest whose offsets disagree with its lengths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Body {
+    Inline(Vec<u8>),
+    Chunked(Vec<ChunkRef>),
+}
+
+/// The only record that creates data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectCommit {
+    pub object_id: ObjectId,
+    pub name: String,
+    pub version: u64,
+    pub size: u64,
+    pub content_hash: Blake3,
+    pub body: Body,
+    pub user_meta: Vec<(String, String)>,
+    pub created_at_unix_ms: u64,
+}
+
+impl ObjectCommit {
+    /// Reject a manifest that contradicts itself before it can reach the disk.
+    ///
+    /// This is cheap and it runs on the write path on purpose: a manifest whose
+    /// lengths do not sum to its size is a bug that would otherwise only surface
+    /// as a short read months later.
+    pub fn validate(&self) -> Result<()> {
+        match &self.body {
+            Body::Inline(bytes) => {
+                if bytes.len() > INLINE_MAX {
+                    return Err(Error::InlineTooLarge {
+                        len: bytes.len(),
+                        max: INLINE_MAX,
+                    });
+                }
+                if bytes.len() as u64 != self.size {
+                    return Err(Error::Encode(format!(
+                        "inline body is {} bytes but size says {}",
+                        bytes.len(),
+                        self.size
+                    )));
+                }
+            }
+            Body::Chunked(chunks) => {
+                let total: u64 = chunks.iter().map(|c| u64::from(c.len)).sum();
+                if total != self.size {
+                    return Err(Error::Encode(format!(
+                        "chunk lengths sum to {} but size says {}",
+                        total, self.size
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectDelete {
+    pub object_id: ObjectId,
+    pub name: String,
+    /// `None` tombstones every version of the object.
+    pub version: Option<u64>,
+    pub deleted_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigSet {
+    pub key: String,
+    pub value: String,
+    pub set_at_unix_ms: u64,
+}
+
+/// Marks that the index has been durably materialized through `up_to_lsn`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub up_to_lsn: Lsn,
+    pub created_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Annotation {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Record {
+    ObjectCommit(ObjectCommit),
+    ObjectDelete(ObjectDelete),
+    ConfigSet(ConfigSet),
+    Checkpoint(Checkpoint),
+    Annotation(Annotation),
+}
+
+impl Record {
+    pub fn kind(&self) -> u8 {
+        match self {
+            Record::ObjectCommit(_) => KIND_OBJECT_COMMIT,
+            Record::ObjectDelete(_) => KIND_OBJECT_DELETE,
+            Record::ConfigSet(_) => KIND_CONFIG_SET,
+            Record::Checkpoint(_) => KIND_CHECKPOINT,
+            Record::Annotation(_) => KIND_ANNOTATION,
+        }
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let encoded = match self {
+            Record::ObjectCommit(r) => {
+                r.validate()?;
+                postcard::to_stdvec(r)
+            }
+            Record::ObjectDelete(r) => postcard::to_stdvec(r),
+            Record::ConfigSet(r) => postcard::to_stdvec(r),
+            Record::Checkpoint(r) => postcard::to_stdvec(r),
+            Record::Annotation(r) => postcard::to_stdvec(r),
+        };
+        encoded.map_err(|e| Error::Encode(e.to_string()))
+    }
+
+    /// Decode a framed payload.
+    ///
+    /// Returns `Ok(None)` for an unknown optional kind, which replay skips.
+    /// Returns an error for an unknown critical kind, which aborts replay: a
+    /// newer build wrote state this one cannot represent, and continuing would
+    /// silently drop it.
+    pub fn decode(kind: u8, payload: &[u8], lsn: Lsn) -> Result<Option<Record>> {
+        let decode_error = |e: postcard::Error| Error::Decode {
+            lsn,
+            reason: e.to_string(),
+        };
+
+        let record = match kind {
+            KIND_OBJECT_COMMIT => {
+                Record::ObjectCommit(postcard::from_bytes(payload).map_err(decode_error)?)
+            }
+            KIND_OBJECT_DELETE => {
+                Record::ObjectDelete(postcard::from_bytes(payload).map_err(decode_error)?)
+            }
+            KIND_CONFIG_SET => {
+                Record::ConfigSet(postcard::from_bytes(payload).map_err(decode_error)?)
+            }
+            KIND_CHECKPOINT => {
+                Record::Checkpoint(postcard::from_bytes(payload).map_err(decode_error)?)
+            }
+            KIND_ANNOTATION => {
+                Record::Annotation(postcard::from_bytes(payload).map_err(decode_error)?)
+            }
+            unknown if is_critical(unknown) => {
+                return Err(Error::UnknownCriticalKind { kind: unknown, lsn })
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(record))
+    }
+}

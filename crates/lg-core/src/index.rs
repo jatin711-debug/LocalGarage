@@ -1,0 +1,878 @@
+//! The derived index.
+//!
+//! Everything here except upload sessions is a materialized view of the journal.
+//! Delete this file and restart, and replay rebuilds it. That is the whole point:
+//! it makes the database a performance decision rather than a durability one.
+//!
+//! Two consequences follow, and both are load-bearing.
+//!
+//! **Applying a record and advancing the cursor happen in one transaction.** Not
+//! as a nicety — it is what makes replay idempotent, which is what lets recovery
+//! run on every boot instead of only after a crash. A recovery path that only
+//! runs after crashes is a recovery path nobody has tested.
+//!
+//! **`synchronous = NORMAL` is correct here, not a shortcut.** On power loss WAL
+//! at NORMAL may lose recent transactions, but it cannot corrupt the database.
+//! Losing them rolls back the data *and* the cursor together, because they were
+//! committed together, so replay puts back exactly what was lost. Paying for FULL
+//! would buy nothing the journal is not already buying. See DESIGN.md.
+
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+
+use crate::hash::Blake3;
+use crate::journal::{
+    Body, ChunkRef, ObjectCommit, ObjectDelete, ObjectId, Record, IDEMPOTENCY_META_KEY,
+};
+use crate::{Error, Lsn, NodeId, Result};
+
+pub const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS object_versions (
+    object_id    BLOB    NOT NULL,
+    version      INTEGER NOT NULL,
+    name         TEXT    NOT NULL,
+    size         INTEGER NOT NULL,
+    content_hash BLOB    NOT NULL,
+    inline_body  BLOB,
+    user_meta    BLOB    NOT NULL,
+    created_at   INTEGER NOT NULL,
+    lsn          INTEGER NOT NULL,
+    deleted_at   INTEGER,
+    PRIMARY KEY (object_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_versions_name ON object_versions(name, lsn DESC);
+CREATE INDEX IF NOT EXISTS idx_versions_lsn  ON object_versions(lsn);
+
+CREATE TABLE IF NOT EXISTS version_chunks (
+    object_id BLOB    NOT NULL,
+    version   INTEGER NOT NULL,
+    seq       INTEGER NOT NULL,
+    hash      BLOB    NOT NULL,
+    len       INTEGER NOT NULL,
+    PRIMARY KEY (object_id, version, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_version_chunks_hash ON version_chunks(hash);
+
+CREATE TABLE IF NOT EXISTS names (
+    name      TEXT PRIMARY KEY,
+    object_id BLOB    NOT NULL,
+    version   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chunk_refs (
+    hash          BLOB PRIMARY KEY,
+    refcount      INTEGER NOT NULL,
+    tombstoned_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_chunk_refs_tombstoned ON chunk_refs(tombstoned_at);
+
+-- Derived from the reserved meta key on commit records, so a rebuild
+-- reconstructs it and a retry after a rebuild still deduplicates.
+CREATE TABLE IF NOT EXISTS idempotency (
+    key       TEXT PRIMARY KEY,
+    object_id BLOB    NOT NULL,
+    version   INTEGER NOT NULL,
+    lsn       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS config (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    lsn   INTEGER NOT NULL
+);
+
+-- Node-local and never journaled. Rebuilding the index drops these on purpose:
+-- an in-flight upload was never acknowledged, so losing it loses nothing.
+CREATE TABLE IF NOT EXISTS upload_sessions (
+    session_id TEXT PRIMARY KEY,
+    name       TEXT    NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    bytes      INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS session_chunks (
+    session_id TEXT    NOT NULL,
+    seq        INTEGER NOT NULL,
+    hash       BLOB    NOT NULL,
+    len        INTEGER NOT NULL,
+    PRIMARY KEY (session_id, seq)
+);
+"#;
+
+/// One object version as the index holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectVersion {
+    pub object_id: ObjectId,
+    pub version: u64,
+    pub name: String,
+    pub size: u64,
+    pub content_hash: Blake3,
+    pub created_at_unix_ms: u64,
+    pub lsn: Lsn,
+    pub deleted_at_unix_ms: Option<u64>,
+}
+
+/// An upload in flight on this node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub session_id: String,
+    pub name: String,
+    pub created_at_unix_ms: u64,
+    pub updated_at_unix_ms: u64,
+    pub bytes: u64,
+}
+
+/// Reference state for one chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkState {
+    pub refcount: i64,
+    pub tombstoned_at_unix_ms: Option<u64>,
+}
+
+pub struct Index {
+    conn: Connection,
+    path: PathBuf,
+}
+
+impl Index {
+    /// Open or create the index at `path`.
+    ///
+    /// Use `:memory:` for tests that do not care about persistence.
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+
+        // WAL returns the resulting mode, so it needs a query rather than a
+        // plain execute.
+        let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;",
+        )?;
+        conn.execute_batch(SCHEMA)?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+
+        Ok(Index {
+            conn,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Highest LSN materialized so far, or `None` if nothing has been applied.
+    pub fn last_applied_lsn(&self) -> Result<Option<Lsn>> {
+        let value: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'last_applied_lsn'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.map(|v| v as Lsn))
+    }
+
+    /// The LSN replay should resume from. Hand this straight to
+    /// `JournalWriter::open_with`.
+    pub fn resume_from(&self) -> Result<Lsn> {
+        Ok(self.last_applied_lsn()?.map_or(0, |lsn| lsn + 1))
+    }
+
+    /// LSN of the most recent checkpoint record, which is what journal retention
+    /// is measured against.
+    pub fn checkpoint_lsn(&self) -> Result<Option<Lsn>> {
+        let value: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'checkpoint_lsn'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.map(|v| v as Lsn))
+    }
+
+    /// Stamp the owning node. Refuses to adopt an index built by another node.
+    pub fn bind_node(&mut self, node_id: NodeId) -> Result<()> {
+        let existing: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'node_id'", [], |row| {
+                row.get(0)
+            })
+            .optional()?;
+
+        match existing {
+            Some(found) if found != node_id.to_string() => Err(Error::ForeignIndex {
+                path: self.path.clone(),
+                found,
+                expected: node_id.to_string(),
+            }),
+            Some(_) => Ok(()),
+            None => {
+                self.conn.execute(
+                    "INSERT INTO meta (key, value) VALUES ('node_id', ?1)",
+                    params![node_id.to_string()],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Apply one record and advance the cursor, atomically.
+    ///
+    /// Returns `false` when the record is at or below the cursor, which means it
+    /// has already been materialized. Callers may replay freely.
+    pub fn apply(&mut self, lsn: Lsn, record: &Record) -> Result<bool> {
+        crate::failpoint!("index.before_apply");
+
+        let tx = self.conn.transaction()?;
+        let applied = apply_in(&tx, lsn, record)?;
+        tx.commit()?;
+
+        crate::failpoint!("index.after_apply");
+        Ok(applied)
+    }
+
+    /// Apply many records in one transaction.
+    ///
+    /// Either the whole batch lands with the cursor advanced past it, or none of
+    /// it does. This is how replay materializes, and how the commit engine
+    /// applies a group commit.
+    pub fn apply_all(&mut self, records: &[(Lsn, Record)]) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        let mut applied = 0;
+        for (lsn, record) in records {
+            if apply_in(&tx, *lsn, record)? {
+                applied += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(applied)
+    }
+
+    /// Live head for a name, or `None` if it never existed or was deleted.
+    pub fn head(&self, name: &str) -> Result<Option<ObjectVersion>> {
+        self.conn
+            .query_row(
+                "SELECT v.object_id, v.version, v.name, v.size, v.content_hash,
+                        v.created_at, v.lsn, v.deleted_at
+                 FROM names n
+                 JOIN object_versions v
+                   ON v.object_id = n.object_id AND v.version = n.version
+                 WHERE n.name = ?1",
+                params![name],
+                read_version,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    pub fn version(&self, object_id: &ObjectId, version: u64) -> Result<Option<ObjectVersion>> {
+        self.conn
+            .query_row(
+                "SELECT object_id, version, name, size, content_hash,
+                        created_at, lsn, deleted_at
+                 FROM object_versions WHERE object_id = ?1 AND version = ?2",
+                params![&object_id.0[..], i64_of(version)],
+                read_version,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    /// Every version of a name, newest first, including deleted ones.
+    pub fn versions_of(&self, name: &str) -> Result<Vec<ObjectVersion>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT object_id, version, name, size, content_hash,
+                    created_at, lsn, deleted_at
+             FROM object_versions WHERE name = ?1 ORDER BY lsn DESC",
+        )?;
+        let rows = stmt.query_map(params![name], read_version)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .collect()
+    }
+
+    /// Live names under a prefix, ordered, starting after `after`.
+    pub fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name FROM names
+             WHERE name >= ?1 AND name < ?1 || CHAR(0x10FFFF)
+               AND (?2 IS NULL OR name > ?2)
+             ORDER BY name LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![prefix, after, i64_of(limit as u64)], |row| {
+            row.get(0)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+    }
+
+    /// Reassemble the manifest for a version.
+    pub fn body(&self, object_id: &ObjectId, version: u64) -> Result<Option<Body>> {
+        let inline: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT inline_body FROM object_versions WHERE object_id = ?1 AND version = ?2",
+                params![&object_id.0[..], i64_of(version)],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let Some(inline) = inline else {
+            return Ok(None);
+        };
+        if let Some(bytes) = inline {
+            return Ok(Some(Body::Inline(bytes)));
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT hash, len FROM version_chunks
+             WHERE object_id = ?1 AND version = ?2 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![&object_id.0[..], i64_of(version)], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+        })?;
+
+        let mut chunks = Vec::new();
+        for row in rows {
+            let (hash, len) = row?;
+            chunks.push(ChunkRef {
+                hash: Blake3::from_bytes(bytes32(&hash)?),
+                len: len as u32,
+            });
+        }
+        Ok(Some(Body::Chunked(chunks)))
+    }
+
+    pub fn chunk_state(&self, hash: &Blake3) -> Result<Option<ChunkState>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT refcount, tombstoned_at FROM chunk_refs WHERE hash = ?1",
+                params![&hash.as_bytes()[..]],
+                |row| {
+                    Ok(ChunkState {
+                        refcount: row.get(0)?,
+                        tombstoned_at_unix_ms: row.get::<_, Option<i64>>(1)?.map(|v| v as u64),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// What an earlier request carrying this token produced, if any.
+    ///
+    /// A retry that finds a hit must return the original result rather than
+    /// writing a second version.
+    pub fn idempotent_result(&self, token: &str) -> Result<Option<(ObjectId, u64)>> {
+        self.conn
+            .query_row(
+                "SELECT object_id, version FROM idempotency WHERE key = ?1",
+                params![token],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .map(|(id, version)| Ok((ObjectId(bytes16(&id)?), version as u64)))
+            .transpose()
+    }
+
+    pub fn config(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM config WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Config entries sharing a prefix, in key order.
+    pub fn config_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key, value FROM config
+             WHERE key >= ?1 AND key < ?1 || CHAR(0x10FFFF)
+             ORDER BY key",
+        )?;
+        let rows = stmt.query_map(params![prefix], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Claim every chunk whose grace period has expired.
+    ///
+    /// The returned handle holds the index write transaction open. Unlink the
+    /// blobs while holding it, then commit. That ordering is what makes the
+    /// classic resurrection race impossible: no commit can take a new reference
+    /// on a claimed chunk until this transaction resolves.
+    ///
+    /// If the process dies mid-collection the transaction rolls back, the chunks
+    /// stay claimable, and any blob that was already unlinked shows up as a
+    /// tombstoned chunk with no blob, which is harmless and nothing references.
+    pub fn begin_collection(&mut self, tombstoned_before_ms: u64) -> Result<Collection<'_>> {
+        let tx = self.conn.transaction()?;
+
+        let hashes = {
+            let mut stmt = tx.prepare(
+                "SELECT hash FROM chunk_refs
+                 WHERE refcount <= 0 AND tombstoned_at IS NOT NULL AND tombstoned_at <= ?1",
+            )?;
+            let rows = stmt.query_map(params![i64_of(tombstoned_before_ms)], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(Blake3::from_bytes(bytes32(&row?)?));
+            }
+            out
+        };
+
+        for hash in &hashes {
+            tx.execute(
+                "DELETE FROM chunk_refs
+                 WHERE hash = ?1 AND refcount <= 0 AND tombstoned_at IS NOT NULL",
+                params![&hash.as_bytes()[..]],
+            )?;
+        }
+
+        Ok(Collection { tx, hashes })
+    }
+
+    // ---- sessions: node-local, never journaled ----
+
+    pub fn create_session(&mut self, session_id: &str, name: &str, now_ms: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO upload_sessions (session_id, name, created_at, updated_at, bytes)
+             VALUES (?1, ?2, ?3, ?3, 0)",
+            params![session_id, name, i64_of(now_ms)],
+        )?;
+        Ok(())
+    }
+
+    pub fn touch_session(&mut self, session_id: &str, bytes: u64, now_ms: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE upload_sessions SET bytes = ?2, updated_at = ?3 WHERE session_id = ?1",
+            params![session_id, i64_of(bytes), i64_of(now_ms)],
+        )?;
+        Ok(())
+    }
+
+    pub fn session(&self, session_id: &str) -> Result<Option<Session>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT session_id, name, created_at, updated_at, bytes
+                 FROM upload_sessions WHERE session_id = ?1",
+                params![session_id],
+                read_session,
+            )
+            .optional()?)
+    }
+
+    pub fn sessions(&self) -> Result<Vec<Session>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, name, created_at, updated_at, bytes
+             FROM upload_sessions ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map([], read_session)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Sessions untouched since `cutoff_ms`. The boot sweep drops these and the
+    /// staging directories behind them.
+    pub fn sessions_idle_since(&self, cutoff_ms: u64) -> Result<Vec<Session>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, name, created_at, updated_at, bytes
+             FROM upload_sessions WHERE updated_at <= ?1 ORDER BY updated_at",
+        )?;
+        let rows = stmt.query_map(params![i64_of(cutoff_ms)], read_session)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn record_session_chunk(
+        &mut self,
+        session_id: &str,
+        seq: u32,
+        hash: &Blake3,
+        len: u32,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO session_chunks (session_id, seq, hash, len)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![session_id, seq, &hash.as_bytes()[..], len],
+        )?;
+        self.conn.execute(
+            "UPDATE upload_sessions
+             SET bytes = (SELECT COALESCE(SUM(len), 0) FROM session_chunks WHERE session_id = ?1),
+                 updated_at = ?2
+             WHERE session_id = ?1",
+            params![session_id, i64_of(now_ms)],
+        )?;
+        Ok(())
+    }
+
+    pub fn session_chunks(&self, session_id: &str) -> Result<Vec<(u32, Blake3, u32)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, hash, len FROM session_chunks
+             WHERE session_id = ?1 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            let seq: u32 = row.get(0)?;
+            let hash_bytes: Vec<u8> = row.get(1)?;
+            let len: u32 = row.get(2)?;
+            Ok((seq, hash_bytes, len))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, hash_bytes, len) = row?;
+            out.push((seq, Blake3::from_bytes(bytes32(&hash_bytes)?), len));
+        }
+        Ok(out)
+    }
+
+    pub fn drop_session(&mut self, session_id: &str) -> Result<bool> {
+        self.conn.execute(
+            "DELETE FROM session_chunks WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        let n = self.conn.execute(
+            "DELETE FROM upload_sessions WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// SQLite self-check. Cheap enough for every boot in `quick` mode.
+    pub fn integrity_check(&self, quick: bool) -> Result<String> {
+        let pragma = if quick {
+            "PRAGMA quick_check"
+        } else {
+            "PRAGMA integrity_check"
+        };
+        Ok(self.conn.query_row(pragma, [], |row| row.get(0))?)
+    }
+}
+
+/// A set of chunks claimed for collection, holding the index write transaction.
+pub struct Collection<'a> {
+    tx: Transaction<'a>,
+    hashes: Vec<Blake3>,
+}
+
+impl Collection<'_> {
+    /// Chunks that may now be unlinked from the blob store.
+    pub fn hashes(&self) -> &[Blake3] {
+        &self.hashes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hashes.is_empty()
+    }
+
+    /// Give up the claim, leaving every chunk collectable again.
+    pub fn abort(self) -> Result<()> {
+        self.tx.rollback()?;
+        Ok(())
+    }
+
+    /// Release the claim, after the blobs are gone.
+    pub fn commit(self) -> Result<()> {
+        self.tx.commit()?;
+        Ok(())
+    }
+}
+
+// ---- record application ----
+
+fn apply_in(tx: &Transaction, lsn: Lsn, record: &Record) -> Result<bool> {
+    let cursor: Option<i64> = tx
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'last_applied_lsn'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    if let Some(cursor) = cursor {
+        if lsn <= cursor as Lsn {
+            return Ok(false);
+        }
+    }
+
+    match record {
+        Record::ObjectCommit(commit) => apply_commit(tx, lsn, commit)?,
+        Record::ObjectDelete(delete) => apply_delete(tx, delete)?,
+        Record::ConfigSet(set) => {
+            tx.execute(
+                "INSERT INTO config (key, value, lsn) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, lsn = excluded.lsn",
+                params![set.key, set.value, i64_of(lsn)],
+            )?;
+        }
+        Record::Checkpoint(checkpoint) => {
+            set_meta(tx, "checkpoint_lsn", &checkpoint.up_to_lsn.to_string())?;
+        }
+        Record::Annotation(_) => {}
+    }
+
+    set_meta(tx, "last_applied_lsn", &lsn.to_string())?;
+    Ok(true)
+}
+
+fn apply_commit(tx: &Transaction, lsn: Lsn, commit: &ObjectCommit) -> Result<()> {
+    let inline = match &commit.body {
+        Body::Inline(bytes) => Some(bytes.as_slice()),
+        Body::Chunked(_) => None,
+    };
+    let user_meta =
+        postcard::to_stdvec(&commit.user_meta).map_err(|e| Error::Encode(e.to_string()))?;
+
+    tx.execute(
+        "INSERT INTO object_versions
+            (object_id, version, name, size, content_hash, inline_body, user_meta,
+             created_at, lsn, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)
+         ON CONFLICT(object_id, version) DO UPDATE SET
+            name = excluded.name, size = excluded.size,
+            content_hash = excluded.content_hash, inline_body = excluded.inline_body,
+            user_meta = excluded.user_meta, created_at = excluded.created_at,
+            lsn = excluded.lsn, deleted_at = NULL",
+        params![
+            &commit.object_id.0[..],
+            i64_of(commit.version),
+            commit.name,
+            i64_of(commit.size),
+            &commit.content_hash.as_bytes()[..],
+            inline,
+            user_meta,
+            i64_of(commit.created_at_unix_ms),
+            i64_of(lsn),
+        ],
+    )?;
+
+    if let Body::Chunked(chunks) = &commit.body {
+        tx.execute(
+            "DELETE FROM version_chunks WHERE object_id = ?1 AND version = ?2",
+            params![&commit.object_id.0[..], i64_of(commit.version)],
+        )?;
+        for (seq, chunk) in chunks.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO version_chunks (object_id, version, seq, hash, len)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    &commit.object_id.0[..],
+                    i64_of(commit.version),
+                    seq as i64,
+                    &chunk.hash.as_bytes()[..],
+                    chunk.len as i64,
+                ],
+            )?;
+            take_reference(tx, &chunk.hash)?;
+        }
+    }
+
+    if let Some((_, token)) = commit
+        .user_meta
+        .iter()
+        .find(|(key, _)| key == IDEMPOTENCY_META_KEY)
+    {
+        tx.execute(
+            "INSERT INTO idempotency (key, object_id, version, lsn) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(key) DO UPDATE SET
+                object_id = excluded.object_id, version = excluded.version, lsn = excluded.lsn",
+            params![
+                token,
+                &commit.object_id.0[..],
+                i64_of(commit.version),
+                i64_of(lsn)
+            ],
+        )?;
+    }
+
+    refresh_head(tx, &commit.name)?;
+    Ok(())
+}
+
+fn apply_delete(tx: &Transaction, delete: &ObjectDelete) -> Result<()> {
+    // A delete naming no version tombstones every live version of the object.
+    let versions: Vec<i64> = match delete.version {
+        Some(version) => {
+            let mut stmt = tx.prepare(
+                "SELECT version FROM object_versions
+                 WHERE object_id = ?1 AND version = ?2 AND deleted_at IS NULL",
+            )?;
+            let rows = stmt
+                .query_map(params![&delete.object_id.0[..], i64_of(version)], |row| {
+                    row.get(0)
+                })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        None => {
+            let mut stmt = tx.prepare(
+                "SELECT version FROM object_versions
+                 WHERE object_id = ?1 AND deleted_at IS NULL",
+            )?;
+            let rows = stmt.query_map(params![&delete.object_id.0[..]], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        }
+    };
+
+    for version in versions {
+        // Only the transition from live to deleted releases references, so a
+        // repeated delete cannot drive a refcount negative.
+        let changed = tx.execute(
+            "UPDATE object_versions SET deleted_at = ?3
+             WHERE object_id = ?1 AND version = ?2 AND deleted_at IS NULL",
+            params![
+                &delete.object_id.0[..],
+                version,
+                i64_of(delete.deleted_at_unix_ms)
+            ],
+        )?;
+        if changed == 0 {
+            continue;
+        }
+
+        let hashes: Vec<Vec<u8>> = {
+            let mut stmt = tx
+                .prepare("SELECT hash FROM version_chunks WHERE object_id = ?1 AND version = ?2")?;
+            let rows =
+                stmt.query_map(params![&delete.object_id.0[..], version], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for hash in hashes {
+            release_reference(
+                tx,
+                &Blake3::from_bytes(bytes32(&hash)?),
+                delete.deleted_at_unix_ms,
+            )?;
+        }
+    }
+
+    refresh_head(tx, &delete.name)?;
+    Ok(())
+}
+
+/// Take a reference, clearing any tombstone in the same statement.
+///
+/// This is the atomic resurrection rule: a chunk cannot be both referenced and
+/// awaiting collection, and the transition happens without a window.
+fn take_reference(tx: &Transaction, hash: &Blake3) -> Result<()> {
+    tx.execute(
+        "INSERT INTO chunk_refs (hash, refcount, tombstoned_at) VALUES (?1, 1, NULL)
+         ON CONFLICT(hash) DO UPDATE SET
+            refcount = chunk_refs.refcount + 1,
+            tombstoned_at = NULL",
+        params![&hash.as_bytes()[..]],
+    )?;
+    Ok(())
+}
+
+/// Release a reference, starting the grace period if it was the last one.
+fn release_reference(tx: &Transaction, hash: &Blake3, now_ms: u64) -> Result<()> {
+    tx.execute(
+        "UPDATE chunk_refs SET refcount = refcount - 1 WHERE hash = ?1",
+        params![&hash.as_bytes()[..]],
+    )?;
+    tx.execute(
+        "UPDATE chunk_refs SET tombstoned_at = ?2
+         WHERE hash = ?1 AND refcount <= 0 AND tombstoned_at IS NULL",
+        params![&hash.as_bytes()[..], i64_of(now_ms)],
+    )?;
+    Ok(())
+}
+
+/// Recompute the live head for a name from the journal order already recorded.
+///
+/// Derived rather than tracked incrementally, so a commit and a delete cannot
+/// leave the head disagreeing with the versions behind it.
+fn refresh_head(tx: &Transaction, name: &str) -> Result<()> {
+    tx.execute("DELETE FROM names WHERE name = ?1", params![name])?;
+    tx.execute(
+        "INSERT INTO names (name, object_id, version)
+         SELECT name, object_id, version FROM object_versions
+         WHERE name = ?1 AND deleted_at IS NULL
+         ORDER BY lsn DESC LIMIT 1",
+        params![name],
+    )?;
+    Ok(())
+}
+
+fn set_meta(tx: &Transaction, key: &str, value: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+// ---- row decoding ----
+
+fn read_version(row: &rusqlite::Row) -> rusqlite::Result<Result<ObjectVersion>> {
+    let object_id: Vec<u8> = row.get(0)?;
+    let content_hash: Vec<u8> = row.get(4)?;
+    let version: i64 = row.get(1)?;
+    let name: String = row.get(2)?;
+    let size: i64 = row.get(3)?;
+    let created_at: i64 = row.get(5)?;
+    let lsn: i64 = row.get(6)?;
+    let deleted_at: Option<i64> = row.get(7)?;
+
+    Ok((|| {
+        Ok(ObjectVersion {
+            object_id: ObjectId(bytes16(&object_id)?),
+            version: version as u64,
+            name,
+            size: size as u64,
+            content_hash: Blake3::from_bytes(bytes32(&content_hash)?),
+            created_at_unix_ms: created_at as u64,
+            lsn: lsn as Lsn,
+            deleted_at_unix_ms: deleted_at.map(|v| v as u64),
+        })
+    })())
+}
+
+fn read_session(row: &rusqlite::Row) -> rusqlite::Result<Session> {
+    Ok(Session {
+        session_id: row.get(0)?,
+        name: row.get(1)?,
+        created_at_unix_ms: row.get::<_, i64>(2)? as u64,
+        updated_at_unix_ms: row.get::<_, i64>(3)? as u64,
+        bytes: row.get::<_, i64>(4)? as u64,
+    })
+}
+
+/// SQLite stores signed 64-bit integers.
+///
+/// Saturate rather than wrap. A caller passing `u64::MAX` as "no cutoff" is a
+/// reasonable idiom, and wrapping would turn it into -1, which matches nothing
+/// and would quietly make a collection sweep do nothing at all.
+fn i64_of(value: u64) -> i64 {
+    value.min(i64::MAX as u64) as i64
+}
+
+fn bytes16(raw: &[u8]) -> Result<[u8; 16]> {
+    raw.try_into().map_err(|_| Error::IndexCorrupt {
+        detail: format!("expected a 16 byte id, found {} bytes", raw.len()),
+    })
+}
+
+fn bytes32(raw: &[u8]) -> Result<[u8; 32]> {
+    raw.try_into().map_err(|_| Error::IndexCorrupt {
+        detail: format!("expected a 32 byte hash, found {} bytes", raw.len()),
+    })
+}

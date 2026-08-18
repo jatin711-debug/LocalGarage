@@ -1,0 +1,49 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local test storage directories & databases
+my-storage/
+data/
+storage/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.jrn
+*.orphan
+
+# Local test scratch files
+test.txt
+downloaded.txt
+large_test.bin
+*.dat
+*.tmp
+*.log
+
+# IDE & Editor configurations
+.idea/
+.vscode/
+*.sublime-project
+*.sublime-workspace
+*.swp
+*.swo
+*~
+
+# Operating System files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+Desktop.ini
+
+# Environment and secrets
+.env
+.env.*
+!*.env.example
+*.pem
+!tls/*.example.pem

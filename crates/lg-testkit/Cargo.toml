@@ -1,0 +1,16 @@
+[package]
+name = "lg-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+lg-core = { path = "../lg-core", features = ["failpoints"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "lg-crash-victim"
+path = "src/bin/crash_victim.rs"

@@ -1,0 +1,107 @@
+//! Turning engine failures into honest HTTP.
+//!
+//! The mapping that matters most is [`lg_core::Error::IndexBehind`]. It means
+//! the commit point was passed and the object is durable, but this node cannot
+//! serve it until it restarts. Reporting that as a plain failure would tell the
+//! client its write was lost when it was not, so the response says exactly what
+//! happened and carries the LSN.
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use lg_core::Error;
+use serde_json::json;
+
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    /// Stable machine-readable slug. Clients should branch on this, not on prose.
+    pub kind: &'static str,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, kind: &'static str, message: impl Into<String>) -> Self {
+        ApiError {
+            status,
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        ApiError::new(StatusCode::BAD_REQUEST, "bad_request", message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        ApiError::new(StatusCode::NOT_FOUND, "not_found", message)
+    }
+
+    /// The engine lock was poisoned by a panic. In-memory writer state may no
+    /// longer match the disk, so the node refuses to serve rather than guess.
+    pub fn engine_unusable() -> Self {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine_unusable",
+            "the storage engine panicked and this process must be restarted",
+        )
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = Json(json!({
+            "error": self.message,
+            "kind": self.kind,
+        }));
+        (self.status, body).into_response()
+    }
+}
+
+impl From<Error> for ApiError {
+    fn from(error: Error) -> Self {
+        use StatusCode as S;
+
+        let (status, kind) = match &error {
+            // The write landed. Saying otherwise would be a lie about durability.
+            Error::IndexBehind { .. } => (S::SERVICE_UNAVAILABLE, "index_behind"),
+
+            // Damage the caller cannot do anything about, but must not be told
+            // is merely "not found".
+            Error::BlobCorrupt { .. } => (S::INTERNAL_SERVER_ERROR, "data_corrupt"),
+            Error::BlobMissing { .. } => (S::INTERNAL_SERVER_ERROR, "data_missing"),
+            Error::ChunkLenMismatch { .. } => (S::INTERNAL_SERVER_ERROR, "manifest_mismatch"),
+            Error::IndexCorrupt { .. } => (S::INTERNAL_SERVER_ERROR, "index_corrupt"),
+            Error::Journal(_) => (S::INTERNAL_SERVER_ERROR, "journal_damaged"),
+
+            Error::OutOfSpace { .. } => (S::INSUFFICIENT_STORAGE, "out_of_space"),
+
+            Error::ReservedMetaKey { .. } => (S::BAD_REQUEST, "reserved_meta_key"),
+            Error::InlineTooLarge { .. } | Error::RecordTooLarge { .. } => {
+                (S::PAYLOAD_TOO_LARGE, "too_large")
+            }
+
+            Error::Stream(_) => (S::BAD_REQUEST, "stream_failed"),
+
+            _ => (S::INTERNAL_SERVER_ERROR, "internal"),
+        };
+
+        let message = if matches!(error, Error::IndexBehind { .. }) {
+            format!("{error}")
+        } else {
+            error.to_string()
+        };
+
+        ApiError {
+            status,
+            kind,
+            message,
+        }
+    }
+}
+
+pub type ApiResult<T> = std::result::Result<T, ApiError>;

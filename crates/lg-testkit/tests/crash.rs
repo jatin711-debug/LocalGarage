@@ -1,0 +1,323 @@
+//! The crash tests.
+//!
+//! Each case spawns a real child process, arms one failpoint, lets the workload
+//! run until the process is aborted mid-write, then reopens the data directory
+//! and holds it to the oracle.
+//!
+//! Two properties are asserted every time:
+//!
+//! - nothing acknowledged is missing, short, or corrupt,
+//! - nothing the store holds is half-formed, acknowledged or not.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use lg_core::engine::init;
+use lg_testkit::{verify, verify_and_reuse, Verdict};
+
+/// Enough operations to cross every boundary the workload cares about, several
+/// times, without making the suite slow.
+const OBJECTS: u32 = 40;
+
+struct Case {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    ack: PathBuf,
+    /// False when the child was killed rather than running to completion.
+    child_exited_cleanly: bool,
+}
+
+fn run_workload(failpoints: &str) -> Case {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    let ack = tmp.path().join("acks.log");
+    init(&root).unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+        .arg(&root)
+        .arg(&ack)
+        .arg(OBJECTS.to_string())
+        .env("LG_FAILPOINTS", failpoints)
+        .status()
+        .expect("the victim binary should spawn");
+
+    Case {
+        _tmp: tmp,
+        root,
+        ack,
+        child_exited_cleanly: status.success(),
+    }
+}
+
+fn check(case: &Case, context: &str) -> Verdict {
+    let verdict = verify_and_reuse(&case.root, &case.ack)
+        .unwrap_or_else(|e| panic!("{context}: the store could not even be opened: {e}"));
+
+    assert!(
+        verdict.is_clean(),
+        "{context}: {} violation(s)\n  {}",
+        verdict.violations.len(),
+        verdict.violations.join("\n  ")
+    );
+    verdict
+}
+
+/// Sanity: with nothing armed, the workload completes and everything it
+/// acknowledged is present. If this fails, no other result here means anything.
+#[test]
+fn an_uninterrupted_run_is_fully_durable() {
+    let case = run_workload("");
+    assert!(case.child_exited_cleanly);
+
+    let verdict = check(&case, "clean run");
+    assert!(verdict.completed > 0);
+    assert_eq!(
+        verdict.attempts, verdict.completed,
+        "an uninterrupted run leaves nothing in flight"
+    );
+    assert!(verdict.indeterminate.is_none());
+    assert!(verdict.objects_in_store > 0);
+}
+
+/// The main event: every declared failpoint, killed at several different depths
+/// into the run.
+#[test]
+fn every_failpoint_survives_being_killed() {
+    let mut killed = 0;
+    let mut checked = 0;
+
+    for point in lg_core::failpoint::ALL {
+        for nth in [1u32, 4, 17] {
+            let spec = format!("{point}=abort:{nth}");
+            let case = run_workload(&spec);
+            let verdict = check(&case, &spec);
+
+            checked += 1;
+            if !case.child_exited_cleanly {
+                killed += 1;
+            }
+
+            // A kill that landed mid-operation must leave exactly one
+            // indeterminate name, never a torn store.
+            if verdict.crashed_mid_operation() {
+                assert!(!case.child_exited_cleanly, "{spec}: in flight but exited 0");
+            }
+        }
+    }
+
+    assert!(checked > 0);
+    assert!(
+        killed >= checked / 2,
+        "only {killed} of {checked} cases actually crashed; the harness is not \
+         exercising what it claims to"
+    );
+}
+
+/// The commit point specifically: the object is durable, the index has not been
+/// told, and the process dies in that window. Recovery must find it.
+#[test]
+fn a_kill_between_the_commit_point_and_the_index_loses_nothing() {
+    for nth in [1u32, 2, 3, 5, 8, 13, 21] {
+        let spec = format!("engine.after_commit_point=abort:{nth}");
+        let case = run_workload(&spec);
+
+        assert!(
+            !case.child_exited_cleanly,
+            "{spec}: expected the commit point to be reached at least {nth} times"
+        );
+
+        let verdict = check(&case, &spec);
+        assert!(
+            verdict.completed > 0 || verdict.attempts > 0,
+            "{spec}: the workload did nothing"
+        );
+    }
+}
+
+/// Killing during the journal sync is the sharpest case: the record may or may
+/// not have reached the platter, and either answer has to be safe.
+#[test]
+fn a_kill_around_the_journal_sync_never_produces_a_torn_object() {
+    for point in [
+        "journal.before_append",
+        "journal.after_append",
+        "journal.after_sync",
+    ] {
+        for nth in [1u32, 6, 19] {
+            let spec = format!("{point}=abort:{nth}");
+            let case = run_workload(&spec);
+            check(&case, &spec);
+        }
+    }
+}
+
+/// Recovery is not one-shot: a store crashed, recovered, and crashed again must
+/// still hold. This is where a recovery path that only half-repairs shows up.
+#[test]
+fn repeated_crashes_on_the_same_data_directory_stay_consistent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    init(&root).unwrap();
+
+    for (round, point) in [
+        "engine.after_commit_point",
+        "blob.after_seal",
+        "index.after_apply",
+        "journal.after_sync",
+        "blob.after_link",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let ack = tmp.path().join(format!("acks-{round}.log"));
+        let spec = format!("{point}=abort:3");
+
+        Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+            .arg(&root)
+            .arg(&ack)
+            .arg("12")
+            .env("LG_FAILPOINTS", &spec)
+            .status()
+            .expect("victim spawns");
+
+        let case = Case {
+            _tmp: tempfile::tempdir().unwrap(),
+            root: root.clone(),
+            ack,
+            child_exited_cleanly: false,
+        };
+        check(&case, &format!("round {round} ({spec})"));
+    }
+}
+
+/// A failpoint that never fires still has to leave a clean store; otherwise a
+/// green run tells us nothing about whether the point was reachable.
+#[test]
+fn an_unreachable_failpoint_leaves_a_clean_store() {
+    let case = run_workload("journal.after_roll=abort:9999");
+    assert!(case.child_exited_cleanly);
+    check(&case, "unreachable failpoint");
+}
+
+#[test]
+fn the_harness_declares_a_failpoint_for_every_durability_boundary() {
+    // Guards against a boundary being added to the engine without the harness
+    // learning to kill there.
+    for expected in [
+        "journal.after_sync",
+        "blob.after_seal",
+        "blob.after_link",
+        "engine.after_commit_point",
+        "index.after_apply",
+    ] {
+        assert!(
+            lg_core::failpoint::ALL.contains(&expected),
+            "{expected} is not declared in failpoint::ALL"
+        );
+    }
+}
+
+/// Any blob file under the store, for planting damage.
+fn some_blob(root: &Path) -> Option<PathBuf> {
+    fn walk(dir: &Path) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()? {
+            let path = entry.ok()?.path();
+            if path.is_dir() {
+                if let Some(found) = walk(&path) {
+                    return Some(found);
+                }
+            } else {
+                return Some(path);
+            }
+        }
+        None
+    }
+    walk(&root.join("blobs"))
+}
+
+// ---- meta-tests: the checker has to be able to fail ----
+//
+// A harness that cannot detect a broken store is worse than no harness, because
+// it converts silence into false confidence. These plant real damage and require
+// the checker to notice.
+
+#[test]
+fn the_checker_notices_a_blob_that_has_gone_missing() {
+    let case = run_workload("");
+    check(&case, "baseline must be clean first");
+
+    // Has to be a chunk a *live* object depends on. Removing an unreferenced
+    // blob is not data loss, and the checker is right to stay quiet about it.
+    let chunk = {
+        let engine = lg_testkit::workload::open(&case.root).unwrap();
+        let mut found = None;
+        for name in engine.list("", None, 1_000).unwrap() {
+            let head = engine
+                .head(&name)
+                .unwrap()
+                .expect("listed names have heads");
+            if let Some(lg_core::journal::Body::Chunked(chunks)) =
+                engine.index().body(&head.object_id, head.version).unwrap()
+            {
+                if let Some(first) = chunks.first() {
+                    found = Some(*first);
+                    break;
+                }
+            }
+        }
+        found.expect("the workload writes objects past the inline threshold")
+    };
+
+    let hex = chunk.hash.to_hex();
+    let path = case
+        .root
+        .join("blobs")
+        .join(&hex[0..2])
+        .join(&hex[2..4])
+        .join(&hex);
+    std::fs::remove_file(&path).unwrap();
+
+    let verdict = verify(&case.root, &case.ack).unwrap();
+    assert!(
+        !verdict.is_clean(),
+        "the checker reported a clean store after a live object lost a chunk"
+    );
+}
+
+#[test]
+fn the_checker_notices_a_blob_whose_bytes_were_changed() {
+    let case = run_workload("");
+    check(&case, "baseline must be clean first");
+
+    let blob = some_blob(&case.root).expect("the workload writes blobs");
+    let original = std::fs::read(&blob).unwrap();
+    let mut tampered = original.clone();
+    tampered[0] ^= 0xff;
+    std::fs::write(&blob, &tampered).unwrap();
+
+    let verdict = verify(&case.root, &case.ack).unwrap();
+    assert!(
+        !verdict.is_clean(),
+        "the checker reported a clean store after a blob was corrupted"
+    );
+}
+
+#[test]
+fn the_checker_notices_an_acknowledged_object_that_vanished() {
+    let case = run_workload("");
+    check(&case, "baseline must be clean first");
+
+    // Roll the index back to empty and remove the journal, so the store forgets
+    // everything it promised. Nothing subtle: the checker must say so.
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(case.root.join(format!("index.db{suffix}")));
+    }
+    let _ = std::fs::remove_dir_all(case.root.join("journal"));
+    std::fs::create_dir_all(case.root.join("journal")).unwrap();
+
+    let verdict = verify(&case.root, &case.ack).unwrap();
+    assert!(
+        !verdict.is_clean(),
+        "the checker reported a clean store after the journal was destroyed"
+    );
+}

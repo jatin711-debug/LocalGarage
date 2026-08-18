@@ -1,0 +1,619 @@
+//! HTTP API tests.
+//!
+//! Driven through the router directly rather than over a socket. The transport
+//! is not what is under test; the mapping from HTTP onto engine semantics is,
+//! and in particular that the API never claims something about durability that
+//! the engine did not.
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use http_body_util::BodyExt;
+use lg_core::durability::PlatformDurability;
+use lg_core::engine::{init, Engine, EngineConfig};
+use lg_daemon::auth::{mint, TokenStore};
+use lg_daemon::{router, AppState, DaemonConfig};
+use tower::ServiceExt;
+
+struct Harness {
+    _tmp: tempfile::TempDir,
+    app: axum::Router,
+    token: Option<String>,
+}
+
+fn engine_config() -> EngineConfig {
+    EngineConfig {
+        free_bytes_floor: 0,
+        free_fraction_floor: 0.0,
+        ..EngineConfig::default()
+    }
+}
+
+/// A daemon that accepts anything, for exercising object semantics.
+fn open_daemon() -> Harness {
+    build(false)
+}
+
+/// A daemon that requires a bearer token.
+fn secured_daemon() -> Harness {
+    build(true)
+}
+
+fn build(secured: bool) -> Harness {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    init(&root).unwrap();
+
+    let (mut engine, _) = Engine::open(&root, PlatformDurability, engine_config()).unwrap();
+
+    let token = if secured {
+        Some(mint(&mut engine, "test").unwrap().secret)
+    } else {
+        None
+    };
+    let tokens = TokenStore::load(&engine).unwrap();
+
+    let config = DaemonConfig {
+        allow_anonymous: !secured,
+        ..DaemonConfig::default()
+    };
+
+    Harness {
+        _tmp: tmp,
+        app: router(AppState::new(engine, tokens, config)),
+        token,
+    }
+}
+
+impl Harness {
+    fn request(&self, method: &str, uri: &str) -> RequestBuilder {
+        RequestBuilder {
+            builder: Request::builder().method(method).uri(uri),
+            token: self.token.clone(),
+            body: Body::empty(),
+        }
+    }
+
+    async fn send(&self, request: Request<Body>) -> (StatusCode, Vec<u8>, axum::http::HeaderMap) {
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = match response.into_body().collect().await {
+            Ok(collected) => collected.to_bytes().to_vec(),
+            Err(_) => Vec::new(),
+        };
+        (status, bytes, headers)
+    }
+
+    async fn put(&self, name: &str, data: &[u8]) -> (StatusCode, serde_json::Value) {
+        let request = self
+            .request("PUT", &format!("/v1/objects/{name}"))
+            .body(data.to_vec())
+            .build();
+        let (status, body, _) = self.send(request).await;
+        (status, json(&body))
+    }
+
+    async fn get(&self, name: &str) -> (StatusCode, Vec<u8>, axum::http::HeaderMap) {
+        let request = self.request("GET", &format!("/v1/objects/{name}")).build();
+        self.send(request).await
+    }
+}
+
+struct RequestBuilder {
+    builder: axum::http::request::Builder,
+    token: Option<String>,
+    body: Body,
+}
+
+impl RequestBuilder {
+    fn body(mut self, bytes: Vec<u8>) -> Self {
+        self.body = Body::from(bytes);
+        self
+    }
+
+    fn header(mut self, key: &'static str, value: &str) -> Self {
+        self.builder = self.builder.header(key, value);
+        self
+    }
+
+    fn build(self) -> Request<Body> {
+        let mut builder = self.builder;
+        if let Some(token) = self.token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        builder.body(self.body).unwrap()
+    }
+
+    fn build_without_auth(self) -> Request<Body> {
+        self.builder.body(self.body).unwrap()
+    }
+}
+
+fn json(bytes: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(bytes).unwrap_or(serde_json::Value::Null)
+}
+
+fn payload(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 31 % 251) as u8).collect()
+}
+
+// ---- objects ----
+
+#[tokio::test]
+async fn an_object_round_trips_over_http() {
+    let h = open_daemon();
+    let data = payload(20_000);
+
+    let (status, body) = h.put("photos/a.jpg", &data).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(body["name"], "photos/a.jpg");
+    assert_eq!(body["version"], 1);
+    assert_eq!(body["size"], 20_000);
+    assert_eq!(body["deduplicated"], false);
+
+    let (status, got, headers) = h.get("photos/a.jpg").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got, data);
+    assert_eq!(headers["content-length"], "20000");
+    assert_eq!(
+        headers["etag"],
+        format!("\"{}\"", body["content_hash"].as_str().unwrap())
+    );
+    assert_eq!(headers["x-lg-version"], "1");
+}
+
+#[tokio::test]
+async fn an_empty_object_round_trips() {
+    let h = open_daemon();
+    let (status, _) = h.put("empty", b"").await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, got, headers) = h.get("empty").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(got.is_empty());
+    assert_eq!(headers["content-length"], "0");
+}
+
+#[tokio::test]
+async fn a_missing_object_is_a_404_with_a_machine_readable_kind() {
+    let h = open_daemon();
+    let (status, body, _) = h.get("nope").await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json(&body)["kind"], "not_found");
+}
+
+#[tokio::test]
+async fn head_reports_metadata_without_a_body() {
+    let h = open_daemon();
+    h.put("doc", &payload(5_000)).await;
+
+    let request = h.request("HEAD", "/v1/objects/doc").build();
+    let (status, body, headers) = h.send(request).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_empty());
+    assert_eq!(headers["content-length"], "5000");
+    assert!(headers.contains_key("x-lg-object-id"));
+}
+
+#[tokio::test]
+async fn overwriting_bumps_the_version_and_keeps_the_object_id() {
+    let h = open_daemon();
+
+    let (_, first) = h.put("doc", &payload(1_000)).await;
+    let (_, second) = h.put("doc", &payload(2_000)).await;
+
+    assert_eq!(first["object_id"], second["object_id"]);
+    assert_eq!(second["version"], 2);
+
+    let (_, got, _) = h.get("doc").await;
+    assert_eq!(got, payload(2_000));
+}
+
+#[tokio::test]
+async fn identical_content_is_reported_as_deduplicated() {
+    let h = open_daemon();
+    let data = payload(30_000);
+
+    let (_, first) = h.put("a", &data).await;
+    let (_, second) = h.put("b", &data).await;
+
+    assert_eq!(first["deduplicated"], false);
+    assert_eq!(second["deduplicated"], true);
+    assert_eq!(first["content_hash"], second["content_hash"]);
+}
+
+#[tokio::test]
+async fn deleting_returns_no_content_then_not_found() {
+    let h = open_daemon();
+    h.put("doomed", &payload(100)).await;
+
+    let request = h.request("DELETE", "/v1/objects/doomed").build();
+    let (status, _, _) = h.send(request).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _, _) = h.get("doomed").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let request = h.request("DELETE", "/v1/objects/doomed").build();
+    let (status, _, _) = h.send(request).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn names_with_slashes_survive_the_route() {
+    let h = open_daemon();
+    let name = "deeply/nested/path/to/a/file.bin";
+
+    let (status, body) = h.put(name, &payload(64)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(body["name"], name);
+
+    let (status, got, _) = h.get(name).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got, payload(64));
+}
+
+// ---- idempotency ----
+
+#[tokio::test]
+async fn a_retry_with_the_same_idempotency_key_does_not_write_twice() {
+    let h = open_daemon();
+    let data = payload(9_000);
+
+    let send = || async {
+        let request = h
+            .request("PUT", "/v1/objects/doc")
+            .header("x-lg-idempotency-key", "token-1")
+            .body(data.clone())
+            .build();
+        let (status, body, _) = h.send(request).await;
+        (status, json(&body))
+    };
+
+    let (first_status, first) = send().await;
+    let (retry_status, retry) = send().await;
+
+    assert_eq!(first_status, StatusCode::CREATED);
+    assert_eq!(retry_status, StatusCode::CREATED);
+    assert_eq!(first["lsn"], retry["lsn"], "no second commit was written");
+    assert_eq!(first["version"], retry["version"]);
+}
+
+// ---- listing ----
+
+#[tokio::test]
+async fn listing_filters_by_prefix_and_paginates() {
+    let h = open_daemon();
+    for name in ["photos/a", "photos/b", "photos/c", "docs/d"] {
+        h.put(name, b"x").await;
+    }
+
+    let request = h.request("GET", "/v1/objects?prefix=photos/").build();
+    let (status, body, _) = h.send(request).await;
+    assert_eq!(status, StatusCode::OK);
+    let names = json(&body)["names"].clone();
+    assert_eq!(
+        names,
+        serde_json::json!(["photos/a", "photos/b", "photos/c"])
+    );
+
+    let request = h
+        .request("GET", "/v1/objects?prefix=photos/&limit=2")
+        .build();
+    let (_, body, _) = h.send(request).await;
+    let page = json(&body);
+    assert_eq!(page["names"], serde_json::json!(["photos/a", "photos/b"]));
+    assert_eq!(page["next_after"], "photos/b");
+
+    let request = h
+        .request("GET", "/v1/objects?prefix=photos/&after=photos/b")
+        .build();
+    let (_, body, _) = h.send(request).await;
+    assert_eq!(json(&body)["names"], serde_json::json!(["photos/c"]));
+}
+
+// ---- auth ----
+
+#[tokio::test]
+async fn a_secured_daemon_refuses_requests_without_a_token() {
+    let h = secured_daemon();
+
+    let request = h.request("GET", "/v1/objects?prefix=").build_without_auth();
+    let (status, body, _) = h.send(request).await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(json(&body)["kind"], "unauthorized");
+}
+
+#[tokio::test]
+async fn a_secured_daemon_refuses_a_wrong_token() {
+    let h = secured_daemon();
+
+    let request = h
+        .request("GET", "/v1/objects?prefix=")
+        .header(header::AUTHORIZATION.as_str(), "Bearer not-the-token")
+        .build_without_auth();
+    let (status, _, _) = h.send(request).await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_secured_daemon_accepts_the_minted_token() {
+    let h = secured_daemon();
+
+    let (status, _) = h.put("secret", &payload(500)).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, got, _) = h.get("secret").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got, payload(500));
+}
+
+#[tokio::test]
+async fn a_token_survives_being_reloaded_from_journaled_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    init(&root).unwrap();
+
+    let secret = {
+        let (mut engine, _) = Engine::open(&root, PlatformDurability, engine_config()).unwrap();
+        mint(&mut engine, "primary").unwrap().secret
+    };
+
+    // Reopen: the hash came back from the journal, not from memory.
+    let (engine, _) = Engine::open(&root, PlatformDurability, engine_config()).unwrap();
+    let tokens = TokenStore::load(&engine).unwrap();
+
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens.labels(), vec!["primary"]);
+    assert_eq!(tokens.verify(&secret), Some("primary"));
+    assert_eq!(tokens.verify("wrong"), None);
+}
+
+// ---- health and metrics ----
+
+#[tokio::test]
+async fn health_reports_the_node_and_the_single_node_caveat() {
+    let h = open_daemon();
+    let request = h.request("GET", "/v1/health").build();
+    let (status, body, _) = h.send(request).await;
+
+    assert_eq!(status, StatusCode::OK);
+    let health = json(&body);
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["node_id"].as_str().unwrap().len(), 32);
+    assert_eq!(health["uploads_in_flight"], 0);
+
+    // DESIGN.md risk #1: this warning must be visible, not buried in a README.
+    let durability = health["durability"].as_str().unwrap();
+    assert!(durability.contains("detected"));
+    assert!(durability.contains("not repairable"));
+}
+
+#[tokio::test]
+async fn health_needs_no_credentials() {
+    let h = secured_daemon();
+    let request = h.request("GET", "/v1/health").build_without_auth();
+    let (status, _, _) = h.send(request).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn metrics_count_what_happened() {
+    let h = open_daemon();
+    h.put("a", &payload(1_000)).await;
+    h.put("b", &payload(2_000)).await;
+    h.get("a").await;
+
+    let request = h.request("GET", "/v1/metrics").build();
+    let (status, body, headers) = h.send(request).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/plain"));
+
+    let text = String::from_utf8(body).unwrap();
+    assert!(text.contains("lg_puts_total"));
+    assert!(text.contains("lg_bytes_in_total"));
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("lg_puts_total{") && l.ends_with(" 2")),
+        "expected two puts in:\n{text}"
+    );
+}
+
+// ---- error mapping ----
+
+#[tokio::test]
+async fn a_reserved_metadata_key_cannot_be_forged_through_the_api() {
+    // The header is the only way in, and the engine owns the reserved key, so
+    // there is no request that can set it directly. This pins that the header
+    // route goes through put_idempotent rather than raw user metadata.
+    let h = open_daemon();
+    let request = h
+        .request("PUT", "/v1/objects/doc")
+        .header("x-lg-idempotency-key", "lg:idempotency-key")
+        .body(b"x".to_vec())
+        .build();
+    let (status, _, _) = h.send(request).await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn a_corrupt_blob_fails_the_download_rather_than_truncating_it_silently() {
+    let h = open_daemon();
+    let data = payload(30_000);
+    h.put("target", &data).await;
+
+    // Damage every blob under the store.
+    let root = h._tmp.path().join("data").join("blobs");
+    fn wreck(dir: &std::path::Path) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                wreck(&path);
+            } else {
+                std::fs::write(&path, b"wrecked").unwrap();
+            }
+        }
+    }
+    wreck(&root);
+
+    let (status, got, headers) = h.get("target").await;
+
+    // The status and length were already committed before verification could
+    // fail, so the client sees a short body against a declared length. That is
+    // detectable; serving unverified bytes would not be.
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-length"], "30000");
+    assert!(
+        got.len() < data.len(),
+        "a damaged object must not be served in full"
+    );
+}
+
+// ---- multipart upload sessions ----
+
+#[tokio::test]
+async fn multipart_upload_session_stages_and_commits_over_http() {
+    let h = open_daemon();
+
+    // 1. Create session
+    let request = h
+        .request("POST", "/v1/uploads/sessions")
+        .body(serde_json::to_vec(&serde_json::json!({ "name": "large.dat" })).unwrap())
+        .header("content-type", "application/json")
+        .build();
+    let (status, body, _) = h.send(request).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let session = json(&body);
+    let session_id = session["session_id"].as_str().unwrap();
+
+    // 2. Stage chunks
+    let chunk0 = payload(50_000);
+    let chunk1 = payload(60_000);
+
+    let req0 = h
+        .request(
+            "PUT",
+            &format!("/v1/uploads/sessions/{session_id}/chunks/0"),
+        )
+        .body(chunk0.clone())
+        .build();
+    let (s0, b0, _) = h.send(req0).await;
+    assert_eq!(s0, StatusCode::OK);
+    assert_eq!(json(&b0)["seq"], 0);
+
+    let req1 = h
+        .request(
+            "PUT",
+            &format!("/v1/uploads/sessions/{session_id}/chunks/1"),
+        )
+        .body(chunk1.clone())
+        .build();
+    let (s1, b1, _) = h.send(req1).await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(json(&b1)["seq"], 1);
+
+    // 3. Inspect session status
+    let req_status = h
+        .request("GET", &format!("/v1/uploads/sessions/{session_id}"))
+        .build();
+    let (s_stat, b_stat, _) = h.send(req_status).await;
+    assert_eq!(s_stat, StatusCode::OK);
+    let stat = json(&b_stat);
+    assert_eq!(stat["bytes"], 110_000);
+    assert_eq!(stat["chunk_count"], 2);
+
+    // 4. Commit session
+    let req_commit = h
+        .request("POST", &format!("/v1/uploads/sessions/{session_id}/commit"))
+        .build();
+    let (s_commit, b_commit, _) = h.send(req_commit).await;
+    assert_eq!(s_commit, StatusCode::CREATED);
+    let committed = json(&b_commit);
+    assert_eq!(committed["size"], 110_000);
+    assert_eq!(committed["name"], "large.dat");
+
+    // 5. Read back object
+    let (status, got, headers) = h.get("large.dat").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-length"], "110000");
+
+    let mut expected = chunk0;
+    expected.extend_from_slice(&chunk1);
+    assert_eq!(got, expected);
+}
+
+#[tokio::test]
+async fn aborting_a_session_removes_it() {
+    let h = open_daemon();
+
+    let request = h
+        .request("POST", "/v1/uploads/sessions")
+        .body(serde_json::to_vec(&serde_json::json!({ "name": "aborted.dat" })).unwrap())
+        .header("content-type", "application/json")
+        .build();
+    let (status, body, _) = h.send(request).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let session_val = json(&body);
+    let session_id = session_val["session_id"].as_str().unwrap();
+
+    let abort_req = h
+        .request("DELETE", &format!("/v1/uploads/sessions/{session_id}"))
+        .build();
+    let (s_del, _, _) = h.send(abort_req).await;
+    assert_eq!(s_del, StatusCode::NO_CONTENT);
+
+    let get_req = h
+        .request("GET", &format!("/v1/uploads/sessions/{session_id}"))
+        .build();
+    let (s_get, _, _) = h.send(get_req).await;
+    assert_eq!(s_get, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn range_get_returns_partial_content() {
+    let h = open_daemon();
+
+    // 1. Put an inline object
+    let (status, _) = h.put("greeting.txt", b"hello world").await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // 2. Request range bytes=2-6 ("llo w")
+    let req = h
+        .request("GET", "/v1/objects/greeting.txt")
+        .header("range", "bytes=2-6")
+        .build();
+    let (status, body, headers) = h.send(req).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(headers["content-length"], "5");
+    assert_eq!(headers["content-range"], "bytes 2-6/11");
+    assert_eq!(headers["accept-ranges"], "bytes");
+    assert_eq!(body, b"llo w");
+
+    // 3. Request suffix range bytes=-5 ("world")
+    let req_suffix = h
+        .request("GET", "/v1/objects/greeting.txt")
+        .header("range", "bytes=-5")
+        .build();
+    let (status, body, headers) = h.send(req_suffix).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(headers["content-length"], "5");
+    assert_eq!(headers["content-range"], "bytes 6-10/11");
+    assert_eq!(body, b"world");
+
+    // 4. Out of bounds range returns 416
+    let req_oob = h
+        .request("GET", "/v1/objects/greeting.txt")
+        .header("range", "bytes=20-30")
+        .build();
+    let (status, _, headers) = h.send(req_oob).await;
+    assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(headers["content-range"], "bytes */11");
+}

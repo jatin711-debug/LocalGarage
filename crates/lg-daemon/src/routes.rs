@@ -1,0 +1,658 @@
+//! Handlers.
+//!
+//! Every engine call runs on a blocking task. Uploads stream through a bounded
+//! channel into the engine; downloads stream back out of one.
+//!
+//! On downloads, `Content-Length` is always set from the manifest. That is not
+//! decoration: chunks are verified as they are served, so damage found partway
+//! through can only manifest as a short body. With the length declared, the
+//! client detects the truncation instead of accepting a silently incomplete
+//! object. HTTP gives no way to retract a 200 once it is sent, and serving
+//! unverified bytes to avoid that is the one thing this design refuses to do.
+
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use http_body_util::BodyExt;
+use lg_core::engine::Committed;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::mpsc;
+
+use crate::api_error::{ApiError, ApiResult};
+use crate::body::{ChannelReader, CHANNEL_DEPTH};
+use crate::metrics::Metrics;
+use crate::{AppState, DaemonEngine};
+
+/// Header carrying a client idempotency token.
+pub const IDEMPOTENCY_HEADER: &str = "x-lg-idempotency-key";
+
+#[derive(Debug, Serialize)]
+pub struct ObjectResponse {
+    pub name: String,
+    pub object_id: String,
+    pub version: u64,
+    pub size: u64,
+    pub content_hash: String,
+    pub lsn: u64,
+    pub deduplicated: bool,
+}
+
+impl From<Committed> for ObjectResponse {
+    fn from(c: Committed) -> Self {
+        ObjectResponse {
+            object_id: hex16(&c.object_id.0),
+            name: c.name,
+            version: c.version,
+            size: c.size,
+            content_hash: c.content_hash.to_hex(),
+            lsn: c.lsn,
+            deduplicated: c.deduplicated,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    #[serde(default)]
+    pub prefix: String,
+    pub after: Option<String>,
+    pub limit: Option<usize>,
+}
+
+// ---- handlers ----
+
+pub async fn health(State(state): State<AppState>) -> ApiResult<Response> {
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let engine = state.engine();
+    let (next_lsn, sessions) = blocking(move || {
+        let guard = engine_lock(&engine)?;
+        Ok((guard.next_lsn(), guard.sessions()?.len()))
+    })
+    .await?;
+
+    Ok(Json(json!({
+        "status": "ok",
+        "node_id": state.node_id().to_string(),
+        "uptime_seconds": state.uptime_secs(),
+        "next_lsn": next_lsn,
+        "uploads_in_flight": sessions,
+        // DESIGN.md is emphatic that this must be visible, not buried in a
+        // README. A single node detects damage; it cannot repair it.
+        "durability": "single-node: corruption is detected, not repairable. Add a second node for redundancy.",
+    }))
+    .into_response())
+}
+
+pub async fn metrics(State(state): State<AppState>) -> Response {
+    state.metrics().requests.fetch_add(1, RELAXED);
+    let body = state
+        .metrics()
+        .render(&state.node_id().to_string(), state.uptime_secs());
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
+}
+
+pub async fn list_objects(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let limit = query.limit.unwrap_or(1000).clamp(1, 10_000);
+    let engine = state.engine();
+    let names = blocking(move || {
+        let guard = engine_lock(&engine)?;
+        Ok(guard.list(&query.prefix, query.after.as_deref(), limit)?)
+    })
+    .await?;
+
+    let next = if names.len() == limit {
+        names.last().cloned()
+    } else {
+        None
+    };
+
+    Ok(Json(json!({ "names": names, "next_after": next })).into_response())
+}
+
+pub async fn put_object(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+    validate_name(&name)?;
+
+    let token = headers
+        .get(IDEMPOTENCY_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
+    let engine = state.engine();
+    let task_name = name.clone();
+
+    // Start the consumer first: the channel is bounded, so the producer below
+    // needs somebody draining it.
+    let commit = tokio::task::spawn_blocking(move || -> Result<Committed, ApiError> {
+        let mut guard = engine_lock(&engine)?;
+        let reader = ChannelReader::new(rx);
+        let committed = match token {
+            Some(token) => guard.put_idempotent(&task_name, &token, reader)?,
+            None => guard.put(&task_name, reader)?,
+        };
+        Ok(committed)
+    });
+
+    let mut body = body;
+    let mut bytes_in = 0u64;
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(frame) => {
+                if let Ok(data) = frame.into_data() {
+                    bytes_in += data.len() as u64;
+                    if tx.send(Ok(data)).await.is_err() {
+                        // The engine stopped reading, which means it failed.
+                        // Its error is the one worth reporting.
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Err(io::Error::other(e.to_string()))).await;
+                break;
+            }
+        }
+    }
+    drop(tx);
+
+    let committed = commit.await.map_err(|_| ApiError::engine_unusable())??;
+
+    Metrics::incr(&state.metrics().puts, 1);
+    Metrics::incr(&state.metrics().bytes_in, bytes_in);
+
+    Ok((StatusCode::CREATED, Json(ObjectResponse::from(committed))).into_response())
+}
+
+pub async fn get_object(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let Some(head) = head_of(&state, &name).await? else {
+        return Err(ApiError::not_found(format!("no live object named {name}")));
+    };
+
+    let range_header = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
+    let engine = state.engine();
+    let task_name = name.clone();
+
+    if let Some(range_raw) = range_header {
+        match parse_range(&range_raw, head.size) {
+            Some(Ok((start, end))) => {
+                let range_len = end - start + 1;
+                tokio::task::spawn_blocking(move || {
+                    let guard = match engine_lock(&engine) {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            let _ = tx.blocking_send(Err(io::Error::other("engine unusable")));
+                            return;
+                        }
+                    };
+                    let mut writer = ChannelWriter { tx };
+                    if let Err(e) = guard.get_range(&task_name, start, end, &mut writer) {
+                        let _ = writer
+                            .tx
+                            .blocking_send(Err(io::Error::other(e.to_string())));
+                    }
+                });
+
+                Metrics::incr(&state.metrics().gets, 1);
+                Metrics::incr(&state.metrics().bytes_out, range_len);
+
+                let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+                let mut response = Body::from_stream(stream).into_response();
+                *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+                apply_object_headers(response.headers_mut(), &head);
+                set_header(
+                    response.headers_mut(),
+                    "content-length",
+                    range_len.to_string(),
+                );
+                set_header(
+                    response.headers_mut(),
+                    "content-range",
+                    format!("bytes {start}-{end}/{}", head.size),
+                );
+                return Ok(response);
+            }
+            _ => {
+                let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                set_header(
+                    response.headers_mut(),
+                    "content-range",
+                    format!("bytes */{}", head.size),
+                );
+                set_header(response.headers_mut(), "accept-ranges", "bytes".to_string());
+                return Ok(response);
+            }
+        }
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let guard = match engine_lock(&engine) {
+            Ok(guard) => guard,
+            Err(_) => {
+                let _ = tx.blocking_send(Err(io::Error::other("engine unusable")));
+                return;
+            }
+        };
+        let mut writer = ChannelWriter { tx };
+        if let Err(e) = guard.get(&task_name, &mut writer) {
+            // Verification failed partway. The response is already committed to
+            // a 200, so the body simply stops short of Content-Length and the
+            // client rejects it.
+            let _ = writer
+                .tx
+                .blocking_send(Err(io::Error::other(e.to_string())));
+        }
+    });
+
+    Metrics::incr(&state.metrics().gets, 1);
+    Metrics::incr(&state.metrics().bytes_out, head.size);
+
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let mut response = Body::from_stream(stream).into_response();
+    *response.status_mut() = StatusCode::OK;
+    apply_object_headers(response.headers_mut(), &head);
+    Ok(response)
+}
+
+pub async fn head_object(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let Some(head) = head_of(&state, &name).await? else {
+        return Err(ApiError::not_found(format!("no live object named {name}")));
+    };
+
+    let mut response = StatusCode::OK.into_response();
+    apply_object_headers(response.headers_mut(), &head);
+    Ok(response)
+}
+
+pub async fn delete_object(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let engine = state.engine();
+    let existed = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        Ok(guard.delete(&name)?)
+    })
+    .await?;
+
+    if existed {
+        Metrics::incr(&state.metrics().deletes, 1);
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        Err(ApiError::not_found("no live object by that name"))
+    }
+}
+
+// ---- session upload handlers ----
+
+#[derive(Debug, Deserialize)]
+pub struct CreateSessionRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreateSessionResponse {
+    pub session_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StageChunkResponse {
+    pub session_id: String,
+    pub seq: u32,
+    pub hash: String,
+    pub len: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionStatusResponse {
+    pub session_id: String,
+    pub name: String,
+    pub bytes: u64,
+    pub chunk_count: usize,
+    pub created_at_unix_ms: u64,
+    pub updated_at_unix_ms: u64,
+}
+
+pub async fn create_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateSessionRequest>,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    validate_name(&req.name)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let engine = state.engine();
+    let name = req.name.clone();
+    let session_id = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        Ok(guard.create_upload_session(&name)?)
+    })
+    .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateSessionResponse {
+            session_id,
+            name: req.name,
+        }),
+    )
+        .into_response())
+}
+
+pub async fn stage_chunk(
+    State(state): State<AppState>,
+    Path((session_id, seq)): Path<(String, u32)>,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
+    let engine = state.engine();
+    let id = session_id.clone();
+
+    let stage = tokio::task::spawn_blocking(move || -> Result<(lg_core::Blake3, u32), ApiError> {
+        let mut guard = engine_lock(&engine)?;
+        let reader = ChannelReader::new(rx);
+        Ok(guard.stage_upload_chunk(&id, seq, reader)?)
+    });
+
+    let mut body = body;
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(frame) => {
+                if let Ok(data) = frame.into_data() {
+                    if tx.send(Ok(data)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Err(io::Error::other(e.to_string()))).await;
+                break;
+            }
+        }
+    }
+    drop(tx);
+
+    let (hash, len) = stage.await.map_err(|_| ApiError::engine_unusable())??;
+
+    Ok(Json(StageChunkResponse {
+        session_id,
+        seq,
+        hash: hash.to_hex(),
+        len,
+    })
+    .into_response())
+}
+
+pub async fn get_session(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let engine = state.engine();
+    let id = session_id.clone();
+    let (session, chunks) = blocking(move || {
+        let guard = engine_lock(&engine)?;
+        let sess = guard.session(&id)?;
+        let chunks = guard.session_chunks(&id)?;
+        Ok((sess, chunks))
+    })
+    .await?;
+
+    let Some(sess) = session else {
+        return Err(ApiError::not_found("upload session not found"));
+    };
+
+    Ok(Json(SessionStatusResponse {
+        session_id: sess.session_id,
+        name: sess.name,
+        bytes: sess.bytes,
+        chunk_count: chunks.len(),
+        created_at_unix_ms: sess.created_at_unix_ms,
+        updated_at_unix_ms: sess.updated_at_unix_ms,
+    })
+    .into_response())
+}
+
+pub async fn commit_session(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let engine = state.engine();
+    let id = session_id.clone();
+    let committed = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        Ok(guard.commit_upload_session(&id, Vec::new())?)
+    })
+    .await?;
+
+    Metrics::incr(&state.metrics().puts, 1);
+    Metrics::incr(&state.metrics().bytes_in, committed.size);
+
+    Ok((StatusCode::CREATED, Json(ObjectResponse::from(committed))).into_response())
+}
+
+pub async fn abort_session(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let engine = state.engine();
+    let id = session_id.clone();
+    let aborted = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        Ok(guard.abort_upload_session(&id)?)
+    })
+    .await?;
+
+    if aborted {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        Err(ApiError::not_found("upload session not found"))
+    }
+}
+
+// ---- helpers ----
+
+const RELAXED: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxed;
+
+/// A blocking writer feeding the response stream.
+struct ChannelWriter {
+    tx: mpsc::Sender<io::Result<Bytes>>,
+}
+
+impl io::Write for ChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tx
+            .blocking_send(Ok(Bytes::copy_from_slice(buf)))
+            .map_err(|_| io::Error::other("client disconnected"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn authorize(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
+    let value = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    state.authorize(value).inspect_err(|_| {
+        Metrics::incr(&state.metrics().errors, 1);
+    })
+}
+
+/// Names are the caller's, but a few shapes cannot be stored coherently.
+fn validate_name(name: &str) -> ApiResult<()> {
+    if name.is_empty() {
+        return Err(ApiError::bad_request("an object name is required"));
+    }
+    if name.len() > 1024 {
+        return Err(ApiError::bad_request(
+            "object names are limited to 1024 bytes",
+        ));
+    }
+    if name.contains('\0') {
+        return Err(ApiError::bad_request("object names may not contain nul"));
+    }
+    Ok(())
+}
+
+async fn head_of(state: &AppState, name: &str) -> ApiResult<Option<lg_core::index::ObjectVersion>> {
+    let engine = state.engine();
+    let name = name.to_string();
+    blocking(move || {
+        let guard = engine_lock(&engine)?;
+        Ok(guard.head(&name)?)
+    })
+    .await
+}
+
+fn set_header(headers: &mut HeaderMap, key: &'static str, value: String) {
+    if let Ok(value) = value.parse() {
+        headers.insert(key, value);
+    }
+}
+
+fn apply_object_headers(headers: &mut HeaderMap, head: &lg_core::index::ObjectVersion) {
+    set_header(headers, "content-length", head.size.to_string());
+    set_header(
+        headers,
+        "content-type",
+        "application/octet-stream".to_string(),
+    );
+    set_header(
+        headers,
+        "etag",
+        format!("\"{}\"", head.content_hash.to_hex()),
+    );
+    set_header(headers, "x-lg-version", head.version.to_string());
+    set_header(headers, "x-lg-object-id", hex16(&head.object_id.0));
+    set_header(headers, "x-lg-lsn", head.lsn.to_string());
+    set_header(headers, "accept-ranges", "bytes".to_string());
+}
+
+fn parse_range(range_header: &str, total_size: u64) -> Option<Result<(u64, u64), ()>> {
+    let range_str = range_header.strip_prefix("bytes=")?;
+    if range_str.contains(',') {
+        return Some(Err(()));
+    }
+    if let Some((start_str, end_str)) = range_str.split_once('-') {
+        if start_str.is_empty() {
+            let suffix: u64 = end_str.parse().ok()?;
+            if suffix == 0 || total_size == 0 {
+                return Some(Err(()));
+            }
+            let start = total_size.saturating_sub(suffix);
+            let end = total_size.saturating_sub(1);
+            Some(Ok((start, end)))
+        } else {
+            let start: u64 = start_str.parse().ok()?;
+            if total_size == 0 || start >= total_size {
+                return Some(Err(()));
+            }
+            let end = if end_str.is_empty() {
+                total_size.saturating_sub(1)
+            } else {
+                let parsed_end: u64 = end_str.parse().ok()?;
+                parsed_end.min(total_size.saturating_sub(1))
+            };
+            if start > end {
+                return Some(Err(()));
+            }
+            Some(Ok((start, end)))
+        }
+    } else {
+        Some(Err(()))
+    }
+}
+
+fn hex16(bytes: &[u8; 16]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Run an engine call off the async runtime.
+async fn blocking<T, F>(f: F) -> ApiResult<T>
+where
+    F: FnOnce() -> ApiResult<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| ApiError::engine_unusable())?
+}
+
+/// Take the engine.
+///
+/// A poisoned lock means a panic happened mid-operation, so the writer position
+/// in memory may no longer match the disk. The node refuses to serve rather than
+/// guess; the journal is intact and a restart repairs it.
+fn engine_lock(
+    engine: &Arc<Mutex<DaemonEngine>>,
+) -> ApiResult<std::sync::MutexGuard<'_, DaemonEngine>> {
+    engine.lock().map_err(|_| ApiError::engine_unusable())
+}

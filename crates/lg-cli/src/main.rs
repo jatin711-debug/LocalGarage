@@ -1,0 +1,509 @@
+//! LocalGarage command-line interface.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clap::{Parser, Subcommand};
+use lg_core::durability::PlatformDurability;
+use lg_core::engine::{Engine, EngineConfig};
+use lg_daemon::auth::{mint, TokenStore};
+use lg_daemon::tls::{ensure_node_certificate, TlsConfig};
+use lg_daemon::{serve, AppState, DaemonConfig};
+use lg_sdk::Client;
+
+#[derive(Parser)]
+#[command(
+    name = "lg",
+    about = "LocalGarage: single-binary durable storage endpoint for the LAN",
+    version
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Initialize a new LocalGarage data directory.
+    Init {
+        /// Path to the data directory to create.
+        path: PathBuf,
+    },
+    /// Start the LocalGarage storage daemon.
+    Serve {
+        /// Path to the data directory.
+        path: PathBuf,
+        /// Address to bind HTTP server to.
+        #[arg(long, default_value = "127.0.0.1:7700")]
+        bind: SocketAddr,
+        /// Allow anonymous requests without bearer tokens (tests / initial setup).
+        #[arg(long)]
+        allow_anonymous: bool,
+        /// Enable TLS / HTTPS serving with local self-signed certificate.
+        #[arg(long)]
+        tls: bool,
+    },
+    /// Manage authentication bearer tokens.
+    Token {
+        #[command(subcommand)]
+        cmd: TokenCommands,
+    },
+    /// Inspect local data directory status, LSN, and health.
+    Status {
+        /// Path to the data directory.
+        path: PathBuf,
+    },
+    /// Rebuild the materialized index.db from scratch by replaying the journal from LSN 0.
+    RebuildIndex {
+        /// Path to the data directory.
+        path: PathBuf,
+    },
+    /// Copy live records forward and reclaim completed old journal segments.
+    Compact {
+        /// Path to the data directory.
+        path: PathBuf,
+        /// Compact segments older than this many seconds (default: 86400 = 24h).
+        #[arg(long, default_value = "86400")]
+        older_than_secs: u64,
+    },
+    /// Inspect or manage TLS certificates and fingerprints.
+    Tls {
+        #[command(subcommand)]
+        cmd: TlsCommands,
+    },
+    /// Run an immediate background integrity scrub on local blobs.
+    Scrub {
+        /// Path to the data directory.
+        path: PathBuf,
+    },
+    /// Run garbage collection to reclaim unreferenced tombstoned chunks.
+    Gc {
+        /// Path to the data directory.
+        path: PathBuf,
+    },
+    /// Upload a file to a LocalGarage node.
+    Put {
+        /// Endpoint URL (e.g. http://127.0.0.1:7700 or https://127.0.0.1:7700).
+        endpoint: String,
+        /// Object name on the node (e.g. models/llama.bin).
+        name: String,
+        /// Local file to upload.
+        file: PathBuf,
+        /// Bearer authentication token.
+        #[arg(long)]
+        token: Option<String>,
+        /// Trust self-signed TLS certificates without validation.
+        #[arg(long)]
+        insecure: bool,
+        /// Path to custom CA certificate PEM file.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+    },
+    /// Download an object from a LocalGarage node.
+    Get {
+        /// Endpoint URL (e.g. http://127.0.0.1:7700 or https://127.0.0.1:7700).
+        endpoint: String,
+        /// Object name on the node.
+        name: String,
+        /// Destination local file path.
+        out: PathBuf,
+        /// Bearer authentication token.
+        #[arg(long)]
+        token: Option<String>,
+        /// Trust self-signed TLS certificates without validation.
+        #[arg(long)]
+        insecure: bool,
+        /// Path to custom CA certificate PEM file.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+    },
+    /// Delete an object from a LocalGarage node.
+    Delete {
+        /// Endpoint URL (e.g. http://127.0.0.1:7700 or https://127.0.0.1:7700).
+        endpoint: String,
+        /// Object name on the node.
+        name: String,
+        /// Bearer authentication token.
+        #[arg(long)]
+        token: Option<String>,
+        /// Trust self-signed TLS certificates without validation.
+        #[arg(long)]
+        insecure: bool,
+        /// Path to custom CA certificate PEM file.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+    },
+    /// List objects stored on a LocalGarage node.
+    List {
+        /// Endpoint URL (e.g. http://127.0.0.1:7700 or https://127.0.0.1:7700).
+        endpoint: String,
+        /// Prefix filter.
+        #[arg(long, default_value = "")]
+        prefix: String,
+        /// Bearer authentication token.
+        #[arg(long)]
+        token: Option<String>,
+        /// Trust self-signed TLS certificates without validation.
+        #[arg(long)]
+        insecure: bool,
+        /// Path to custom CA certificate PEM file.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+    },
+    /// Query node health.
+    Health {
+        /// Endpoint URL (e.g. http://127.0.0.1:7700 or https://127.0.0.1:7700).
+        endpoint: String,
+        /// Trust self-signed TLS certificates without validation.
+        #[arg(long)]
+        insecure: bool,
+        /// Path to custom CA certificate PEM file.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+    },
+    /// Query node metrics.
+    Metrics {
+        /// Endpoint URL (e.g. http://127.0.0.1:7700 or https://127.0.0.1:7700).
+        endpoint: String,
+        /// Trust self-signed TLS certificates without validation.
+        #[arg(long)]
+        insecure: bool,
+        /// Path to custom CA certificate PEM file.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCommands {
+    /// Mint a new bearer token and persist its hash in the journal.
+    Mint {
+        /// Path to the data directory.
+        path: PathBuf,
+        /// Human-readable label for this token.
+        label: String,
+    },
+    /// List active token labels.
+    List {
+        /// Path to the data directory.
+        path: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum TlsCommands {
+    /// Display or generate the SHA-256 certificate fingerprint of the node.
+    Fingerprint {
+        /// Path to the data directory.
+        path: PathBuf,
+    },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "lg=info,lg_daemon=info,lg_core=info".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    if let Err(e) = run(cli).await {
+        eprintln!("error: {e}");
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn create_client(
+    endpoint: &str,
+    token: Option<String>,
+    insecure: bool,
+    ca_cert: Option<&PathBuf>,
+) -> Result<Client, Box<dyn std::error::Error>> {
+    if let Some(ca) = ca_cert {
+        let pem = std::fs::read(ca)?;
+        Ok(Client::with_root_certificate(endpoint, token, &pem)?)
+    } else if insecure {
+        Ok(Client::danger_insecure_tls(endpoint, token)?)
+    } else if let Some(t) = token {
+        Ok(Client::with_token(endpoint, t)?)
+    } else {
+        Ok(Client::new(endpoint)?)
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    match cli.command {
+        Commands::Init { path } => {
+            let node_id = init(&path)?;
+            println!("Initialized data directory at: {}", path.display());
+            println!("Node Identity: {node_id}");
+            Ok(())
+        }
+        Commands::Serve {
+            path,
+            bind,
+            allow_anonymous,
+            tls,
+        } => {
+            let (engine, recovery) =
+                Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+            if recovery.was_dirty() {
+                tracing::warn!(
+                    records_applied = recovery.records_applied,
+                    sessions_swept = recovery.sessions_swept,
+                    staging_swept = recovery.staging_swept,
+                    truncated = recovery.journal.truncation.is_some(),
+                    "recovered from an unclean shutdown"
+                );
+            }
+
+            let tokens = TokenStore::load(&engine)?;
+            if tokens.is_empty() && !allow_anonymous {
+                return Err(
+                    "no tokens configured; run `lg token mint <PATH> <LABEL>` or use `--allow-anonymous`"
+                        .into(),
+                );
+            }
+
+            let tls_config = if tls {
+                let cert_path = path.join("tls").join("cert.pem");
+                let key_path = path.join("tls").join("key.pem");
+                let fp =
+                    ensure_node_certificate(&engine.node_id().to_string(), &cert_path, &key_path)?;
+                println!("TLS Enabled (HTTPS)");
+                println!("Certificate:  {}", cert_path.display());
+                println!("Fingerprint:  SHA256:{fp}");
+                Some(TlsConfig::new(cert_path, key_path))
+            } else {
+                None
+            };
+
+            let config = DaemonConfig {
+                bind,
+                allow_anonymous,
+                tls: tls_config,
+                ..DaemonConfig::default()
+            };
+            let state = AppState::new(engine, tokens, config);
+
+            let proto = if tls { "https" } else { "http" };
+            println!("LocalGarage serving on {proto}://{bind}");
+            println!("Data directory: {}", path.display());
+            serve(state).await?;
+            Ok(())
+        }
+        Commands::Token { cmd } => match cmd {
+            TokenCommands::Mint { path, label } => {
+                let (mut engine, _) =
+                    Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+                let minted = mint(&mut engine, &label)?;
+                println!("Token minted successfully!");
+                println!("Label:  {}", minted.label);
+                println!("Token:  {}", minted.secret);
+                println!(
+                    "\nStore this token securely; only its cryptographic hash is saved in the journal."
+                );
+                Ok(())
+            }
+            TokenCommands::List { path } => {
+                let (engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+                let tokens = TokenStore::load(&engine)?;
+                println!("Active tokens ({}):", tokens.len());
+                for label in tokens.labels() {
+                    println!("  - {label}");
+                }
+                Ok(())
+            }
+        },
+        Commands::Tls { cmd } => match cmd {
+            TlsCommands::Fingerprint { path } => {
+                let cert_path = path.join("tls").join("cert.pem");
+                let key_path = path.join("tls").join("key.pem");
+                let (engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+                let fp =
+                    ensure_node_certificate(&engine.node_id().to_string(), &cert_path, &key_path)?;
+                println!("TLS Certificate Fingerprint: SHA256:{fp}");
+                println!("Certificate Path:            {}", cert_path.display());
+                Ok(())
+            }
+        },
+        Commands::Status { path } => {
+            let (engine, recovery) =
+                Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+            println!("LocalGarage Data Directory Status");
+            println!("---------------------------------");
+            println!("Node ID:             {}", engine.node_id());
+            println!("Next LSN:            {}", engine.next_lsn());
+            println!("Sessions in flight:  {}", engine.sessions()?.len());
+            println!("DB Integrity:        {}", recovery.index_check);
+            if recovery.was_dirty() {
+                println!(
+                    "Previous shutdown:   Unclean (replayed {} records)",
+                    recovery.records_applied
+                );
+            } else {
+                println!("Previous shutdown:   Clean");
+            }
+            Ok(())
+        }
+        Commands::RebuildIndex { path } => {
+            println!(
+                "Rebuilding index for {} from journal history...",
+                path.display()
+            );
+            let (engine, recovery) =
+                Engine::rebuild_index(&path, PlatformDurability, EngineConfig::default())?;
+            println!("Index rebuild complete!");
+            println!("Replayed records:    {}", recovery.records_applied);
+            println!("Next LSN:            {}", engine.next_lsn());
+            println!("DB Integrity:        {}", recovery.index_check);
+            Ok(())
+        }
+        Commands::Compact {
+            path,
+            older_than_secs,
+        } => {
+            let (mut engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+            println!("Running copy-forward compaction on {}...", path.display());
+            let stats = engine.compact(older_than_secs * 1000)?;
+            println!("Compaction completed!");
+            println!("Segments examined:   {}", stats.segments_examined);
+            println!("Segments compacted:  {}", stats.segments_compacted);
+            println!("Records copied:      {}", stats.records_copied);
+            println!("Bytes reclaimed:     {}", stats.bytes_reclaimed);
+            Ok(())
+        }
+        Commands::Scrub { path } => {
+            let (engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+            println!("Running integrity scrub on {}...", path.display());
+            let report = engine.scrub()?;
+            println!("Blobs checked: {}", report.blobs_checked);
+            println!("Bytes checked: {}", report.bytes_checked);
+            if report.is_clean() {
+                println!("Integrity: 100% HEALTHY (0 corrupt blobs)");
+            } else {
+                println!("Integrity: CORRUPTION DETECTED!");
+                println!("Corrupt blobs ({}):", report.corrupt.len());
+                for hash in &report.corrupt {
+                    println!("  - {}", hash.to_hex());
+                }
+            }
+            Ok(())
+        }
+        Commands::Gc { path } => {
+            let (mut engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let stats = engine.collect_garbage(now)?;
+            println!("Garbage Collection completed.");
+            println!("Chunks claimed:  {}", stats.chunks_claimed);
+            println!("Blobs removed:   {}", stats.blobs_removed);
+            Ok(())
+        }
+        Commands::Put {
+            endpoint,
+            name,
+            file,
+            token,
+            insecure,
+            ca_cert,
+        } => {
+            let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
+            let data = tokio::fs::read(&file).await?;
+            let meta = client.put(&name, data).await?;
+            println!("Uploaded successfully!");
+            println!("Object ID:     {}", meta.object_id);
+            println!("Name:          {}", meta.name);
+            println!("Version:       {}", meta.version);
+            println!("Size (bytes):  {}", meta.size);
+            println!("BLAKE3 Hash:   {}", meta.content_hash);
+            println!("LSN:           {}", meta.lsn);
+            if meta.deduplicated {
+                println!("Deduplicated:  Yes");
+            }
+            Ok(())
+        }
+        Commands::Get {
+            endpoint,
+            name,
+            out,
+            token,
+            insecure,
+            ca_cert,
+        } => {
+            let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
+            let bytes = client.get(&name).await?;
+            tokio::fs::write(&out, &bytes).await?;
+            println!("Downloaded {} bytes to {}", bytes.len(), out.display());
+            Ok(())
+        }
+        Commands::Delete {
+            endpoint,
+            name,
+            token,
+            insecure,
+            ca_cert,
+        } => {
+            let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
+            if client.delete(&name).await? {
+                println!("Tombstoned object '{name}'");
+            } else {
+                println!("Object '{name}' was not found.");
+            }
+            Ok(())
+        }
+        Commands::List {
+            endpoint,
+            prefix,
+            token,
+            insecure,
+            ca_cert,
+        } => {
+            let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
+            let res = client.list(&prefix, None, None).await?;
+            println!("Objects ({}):", res.names.len());
+            for name in res.names {
+                println!("  - {name}");
+            }
+            Ok(())
+        }
+        Commands::Health {
+            endpoint,
+            insecure,
+            ca_cert,
+        } => {
+            let client = create_client(&endpoint, None, insecure, ca_cert.as_ref())?;
+            let health = client.health().await?;
+            println!("Node Status:         {}", health.status);
+            println!("Node ID:             {}", health.node_id);
+            println!("Uptime:              {} seconds", health.uptime_seconds);
+            println!("Next LSN:            {}", health.next_lsn);
+            println!("In-flight Uploads:   {}", health.uploads_in_flight);
+            println!("Durability Policy:   {}", health.durability);
+            Ok(())
+        }
+        Commands::Metrics {
+            endpoint,
+            insecure,
+            ca_cert,
+        } => {
+            let client = create_client(&endpoint, None, insecure, ca_cert.as_ref())?;
+            let metrics = client.metrics().await?;
+            print!("{metrics}");
+            Ok(())
+        }
+    }
+}
+
+fn init(path: &std::path::Path) -> Result<lg_core::NodeId, Box<dyn std::error::Error>> {
+    let node_id = lg_core::engine::init(path)?;
+    Ok(node_id)
+}

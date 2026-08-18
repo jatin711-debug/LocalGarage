@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lg-core",
+    "crates/lg-daemon",
+    "crates/lg-sdk",
+    "crates/lg-cli",
+    "crates/lg-testkit",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.89"
+repository = "https://github.com/jatin711-debug/localgarage"
+
+[workspace.dependencies]
+thiserror = "2"
+crc32c = "0.6"
+blake3 = "1"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+tempfile = "3"
+
+[profile.release]
+debug = 1

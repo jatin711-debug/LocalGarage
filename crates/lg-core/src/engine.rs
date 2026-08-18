@@ -1,0 +1,1048 @@
+//! The commit engine: where the invariant is enforced end to end.
+//!
+//! Everything below this module knows how to do one job well and knows nothing
+//! about ordering. This module owns the ordering, and the ordering is the
+//! product:
+//!
+//! ```text
+//! session opened            index.db  (node-local, never journaled)
+//! stream, split, hash       chunk engine
+//! chunks fsynced            staging/
+//! chunks linked into place  blobs/
+//! ══ journal append + fsync ══ COMMIT POINT ══
+//! success returned to the caller
+//! index applied                             index.db
+//! ```
+//!
+//! Above the commit point, a crash leaves only garbage: orphan staging
+//! directories and unreferenced blobs, with no caller having been told anything
+//! succeeded. Below it, a crash leaves the index merely behind the journal,
+//! which replay repairs on the next open.
+//!
+//! No bytes pass through this module. It moves no data; it only decides when
+//! data becomes durable and visible.
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::blob::{BlobStore, Verification};
+use crate::chunk::{self, ChunkEngine, Chunker, FixedChunker};
+use crate::durability::Durability;
+use crate::hash::Blake3;
+use crate::index::{Index, ObjectVersion, Session};
+use crate::journal::{
+    Body, ConfigSet, JournalConfig, JournalWriter, ObjectCommit, ObjectDelete, ObjectId, Record,
+    ReplayOutcome, IDEMPOTENCY_META_KEY,
+};
+use crate::{Error, Lsn, NodeId, Result};
+
+/// Records materialized per index transaction during replay.
+const REPLAY_BATCH: usize = 1024;
+
+/// Where everything lives under the data directory.
+#[derive(Debug, Clone)]
+pub struct Layout {
+    root: PathBuf,
+}
+
+impl Layout {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Layout { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn journal(&self) -> PathBuf {
+        self.root.join("journal")
+    }
+
+    pub fn blobs(&self) -> PathBuf {
+        self.root.join("blobs")
+    }
+
+    /// Staging must share a filesystem with blobs: the write path ends in a
+    /// rename between them, and a cross-device rename is not a rename.
+    pub fn staging(&self) -> PathBuf {
+        self.root.join("staging")
+    }
+
+    pub fn index(&self) -> PathBuf {
+        self.root.join("index.db")
+    }
+
+    pub fn lock(&self) -> PathBuf {
+        self.root.join("LOCK")
+    }
+
+    pub fn node_file(&self) -> PathBuf {
+        self.root.join("node_id")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub journal: JournalConfig,
+    /// Upload sessions untouched for longer than this are swept at open.
+    pub session_ttl: Duration,
+    /// How long a chunk sits tombstoned before it may be collected. Must exceed
+    /// the longest upload the node will accept, or the collector could remove a
+    /// chunk an in-flight commit is about to reference.
+    pub gc_grace: Duration,
+    /// Absolute free-space floor. Writes are refused below it.
+    pub free_bytes_floor: u64,
+    /// Proportional free-space floor, whichever is larger.
+    pub free_fraction_floor: f64,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        EngineConfig {
+            journal: JournalConfig::default(),
+            session_ttl: Duration::from_secs(24 * 60 * 60),
+            gc_grace: Duration::from_secs(24 * 60 * 60),
+            free_bytes_floor: 1024 * 1024 * 1024,
+            free_fraction_floor: 0.02,
+        }
+    }
+}
+
+/// What opening the data directory had to put right.
+#[derive(Debug, Clone)]
+pub struct Recovery {
+    pub journal: ReplayOutcome,
+    pub records_applied: u64,
+    pub sessions_swept: u64,
+    pub staging_swept: u64,
+    pub index_check: String,
+}
+
+impl Recovery {
+    /// True when the previous run did not shut down cleanly.
+    pub fn was_dirty(&self) -> bool {
+        self.journal.truncation.is_some()
+            || self.records_applied > 0
+            || self.sessions_swept > 0
+            || self.staging_swept > 0
+    }
+}
+
+/// A durable object version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Committed {
+    pub object_id: ObjectId,
+    pub name: String,
+    pub version: u64,
+    pub size: u64,
+    pub content_hash: Blake3,
+    pub lsn: Lsn,
+    /// True when every chunk was already resident, so this write added no bytes.
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcStats {
+    pub chunks_claimed: u64,
+    pub blobs_removed: u64,
+    /// Claimed chunks whose blob was already gone. Normal after an interrupted
+    /// collection, not a problem.
+    pub blobs_absent: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScrubReport {
+    pub blobs_checked: u64,
+    pub bytes_checked: u64,
+    pub corrupt: Vec<Blake3>,
+    pub strays: Vec<PathBuf>,
+}
+
+impl ScrubReport {
+    pub fn is_clean(&self) -> bool {
+        self.corrupt.is_empty() && self.strays.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactionStats {
+    pub segments_examined: usize,
+    pub segments_compacted: usize,
+    pub records_copied: u64,
+    pub bytes_reclaimed: u64,
+}
+
+pub struct Engine<D: Durability + Clone, C: Chunker> {
+    layout: Layout,
+    node_id: NodeId,
+    config: EngineConfig,
+    journal: JournalWriter<D>,
+    blobs: BlobStore<D>,
+    chunks: ChunkEngine<C>,
+    index: Index,
+    // Dropped last, releasing the data directory.
+    _lock: DataDirLock,
+}
+
+impl<D: Durability + Clone> Engine<D, FixedChunker> {
+    /// Open with the default 4 MiB fixed chunker.
+    pub fn open(root: &Path, durability: D, config: EngineConfig) -> Result<(Self, Recovery)> {
+        Engine::open_with_chunker(root, durability, ChunkEngine::default(), config)
+    }
+
+    /// Rebuild the materialized index from scratch by removing `index.db` and
+    /// replaying all historical journal segments from LSN 0.
+    pub fn rebuild_index(
+        root: &Path,
+        durability: D,
+        config: EngineConfig,
+    ) -> Result<(Self, Recovery)> {
+        Self::rebuild_index_with_chunker(root, durability, ChunkEngine::default(), config)
+    }
+}
+
+/// Prepare a fresh data directory and mint its node identity.
+pub fn init(root: &Path) -> Result<NodeId> {
+    std::fs::create_dir_all(root).map_err(|e| Error::io(root, e))?;
+    let layout = Layout::new(root);
+
+    if layout.node_file().exists() {
+        return Err(Error::AlreadyInitialized {
+            root: root.to_path_buf(),
+        });
+    }
+
+    let node_id = NodeId::from_bytes(random_bytes::<16>()?);
+    std::fs::write(layout.node_file(), node_id.to_string())
+        .map_err(|e| Error::io(layout.node_file(), e))?;
+
+    for dir in [layout.journal(), layout.blobs(), layout.staging()] {
+        std::fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
+    }
+    Ok(node_id)
+}
+
+impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
+    /// Open an initialized data directory, recovering it in the process.
+    ///
+    /// Recovery runs unconditionally, not only after a crash. A recovery path
+    /// that runs only after crashes is a recovery path nobody has tested.
+    pub fn open_with_chunker(
+        root: &Path,
+        durability: D,
+        chunks: ChunkEngine<C>,
+        config: EngineConfig,
+    ) -> Result<(Self, Recovery)> {
+        let layout = Layout::new(root);
+        if !layout.node_file().exists() {
+            return Err(Error::NotInitialized {
+                root: root.to_path_buf(),
+            });
+        }
+
+        // Before anything else: no two daemons may share a data directory.
+        let lock = DataDirLock::acquire(&layout.lock())?;
+
+        let node_id = read_node_id(&layout.node_file())?;
+
+        let mut index = Index::open(&layout.index())?;
+        index.bind_node(node_id)?;
+        let index_check = index.integrity_check(true)?;
+        if index_check != "ok" {
+            return Err(Error::IndexCorrupt {
+                detail: index_check,
+            });
+        }
+
+        let blobs = BlobStore::open(&layout.blobs(), &layout.staging(), durability.clone())?;
+
+        // One pass: recover the journal and materialize whatever the index has
+        // not seen. The writer position and the index cursor come from the same
+        // scan, so they cannot drift.
+        let resume_from = index.resume_from()?;
+        let mut pending: Vec<(Lsn, Record)> = Vec::new();
+        let mut records_applied = 0u64;
+
+        let (journal, replay) = JournalWriter::open_with(
+            &layout.journal(),
+            node_id,
+            durability,
+            config.journal.clone(),
+            resume_from,
+            |lsn, kind, _flags, payload| {
+                if let Some(record) = Record::decode(kind, payload, lsn)? {
+                    pending.push((lsn, record));
+                    if pending.len() >= REPLAY_BATCH {
+                        records_applied += index.apply_all(&pending)?;
+                        pending.clear();
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if !pending.is_empty() {
+            records_applied += index.apply_all(&pending)?;
+        }
+
+        let mut engine = Engine {
+            layout,
+            node_id,
+            config,
+            journal,
+            blobs,
+            chunks,
+            index,
+            _lock: lock,
+        };
+
+        let (sessions_swept, staging_swept) = engine.sweep_staging(now_unix_ms())?;
+
+        let recovery = Recovery {
+            journal: replay,
+            records_applied,
+            sessions_swept,
+            staging_swept,
+            index_check,
+        };
+        Ok((engine, recovery))
+    }
+
+    /// Rebuild the materialized index from scratch by removing `index.db` and
+    /// replaying all historical journal segments from LSN 0.
+    pub fn rebuild_index_with_chunker(
+        root: &Path,
+        durability: D,
+        chunks: ChunkEngine<C>,
+        config: EngineConfig,
+    ) -> Result<(Self, Recovery)> {
+        let layout = Layout::new(root);
+        let index_path = layout.index();
+        let wal_path = layout.root().join("index.db-wal");
+        let shm_path = layout.root().join("index.db-shm");
+        let _ = std::fs::remove_file(&index_path);
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&shm_path);
+
+        Self::open_with_chunker(root, durability, chunks, config)
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+
+    pub fn next_lsn(&self) -> Lsn {
+        self.journal.next_lsn()
+    }
+
+    // ---- write path ----
+
+    /// Stream an object in and commit it.
+    pub fn put<R: Read>(&mut self, name: &str, reader: R) -> Result<Committed> {
+        self.put_with(name, reader, Vec::new(), None)
+    }
+
+    /// Stream an object in and commit it, unless this token has been seen.
+    ///
+    /// A retry after a lost response returns the original result rather than
+    /// writing a second version. The token rides in the commit record, so it
+    /// survives an index rebuild.
+    pub fn put_idempotent<R: Read>(
+        &mut self,
+        name: &str,
+        token: &str,
+        reader: R,
+    ) -> Result<Committed> {
+        if let Some((object_id, version)) = self.index.idempotent_result(token)? {
+            if let Some(existing) = self.index.version(&object_id, version)? {
+                return Ok(Committed {
+                    object_id: existing.object_id,
+                    name: existing.name,
+                    version: existing.version,
+                    size: existing.size,
+                    content_hash: existing.content_hash,
+                    lsn: existing.lsn,
+                    deduplicated: true,
+                });
+            }
+        }
+        self.put_with(name, reader, Vec::new(), Some(token))
+    }
+
+    /// Stream an object in with caller metadata attached.
+    pub fn put_with<R: Read>(
+        &mut self,
+        name: &str,
+        reader: R,
+        mut user_meta: Vec<(String, String)>,
+        idempotency_token: Option<&str>,
+    ) -> Result<Committed> {
+        if user_meta.iter().any(|(key, _)| key == IDEMPOTENCY_META_KEY) {
+            return Err(Error::ReservedMetaKey {
+                key: IDEMPOTENCY_META_KEY.to_string(),
+            });
+        }
+        self.ensure_free_space()?;
+
+        let now = now_unix_ms();
+        let session_id = new_session_id()?;
+        self.index.create_session(&session_id, name, now)?;
+
+        let outcome = match self.chunks.write_stream(&self.blobs, &session_id, reader) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                self.discard_session(&session_id);
+                return Err(e);
+            }
+        };
+
+        let (object_id, version) = self.next_identity(name)?;
+        if let Some(token) = idempotency_token {
+            user_meta.push((IDEMPOTENCY_META_KEY.to_string(), token.to_string()));
+        }
+
+        let deduplicated = matches!(outcome.body, Body::Chunked(_)) && outcome.new_chunks == 0;
+
+        let record = Record::ObjectCommit(ObjectCommit {
+            object_id,
+            name: name.to_string(),
+            version,
+            size: outcome.size,
+            content_hash: outcome.content_hash,
+            body: outcome.body,
+            user_meta,
+            created_at_unix_ms: now,
+        });
+
+        // ------------------------- COMMIT POINT -------------------------
+        let lsn = self.journal.commit(&record)?;
+        // Past this line the object exists. Nothing below may report a failure
+        // that suggests otherwise.
+        crate::failpoint!("engine.after_commit_point");
+
+        if let Err(source) = self.index.apply(lsn, &record) {
+            self.discard_session(&session_id);
+            return Err(Error::IndexBehind {
+                lsn,
+                source: Box::new(source),
+            });
+        }
+
+        crate::failpoint!("engine.before_session_cleanup");
+        self.discard_session(&session_id);
+
+        Ok(Committed {
+            object_id,
+            name: name.to_string(),
+            version,
+            size: outcome.size,
+            content_hash: outcome.content_hash,
+            lsn,
+            deduplicated,
+        })
+    }
+
+    /// Record a configuration value in the journal.
+    ///
+    /// Journaled rather than kept node-local so that a rebuilt index still knows
+    /// the quotas and credentials the operator set.
+    pub fn set_config(&mut self, key: &str, value: &str) -> Result<Lsn> {
+        let record = Record::ConfigSet(ConfigSet {
+            key: key.to_string(),
+            value: value.to_string(),
+            set_at_unix_ms: now_unix_ms(),
+        });
+        let lsn = self.journal.commit(&record)?;
+        if let Err(source) = self.index.apply(lsn, &record) {
+            return Err(Error::IndexBehind {
+                lsn,
+                source: Box::new(source),
+            });
+        }
+        Ok(lsn)
+    }
+
+    pub fn config(&self, key: &str) -> Result<Option<String>> {
+        self.index.config(key)
+    }
+
+    pub fn config_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        self.index.config_prefix(prefix)
+    }
+
+    /// Tombstone every live version of a name.
+    pub fn delete(&mut self, name: &str) -> Result<bool> {
+        let Some(head) = self.index.head(name)? else {
+            return Ok(false);
+        };
+
+        let record = Record::ObjectDelete(ObjectDelete {
+            object_id: head.object_id,
+            name: name.to_string(),
+            version: None,
+            deleted_at_unix_ms: now_unix_ms(),
+        });
+
+        let lsn = self.journal.commit(&record)?;
+        if let Err(source) = self.index.apply(lsn, &record) {
+            return Err(Error::IndexBehind {
+                lsn,
+                source: Box::new(source),
+            });
+        }
+        Ok(true)
+    }
+
+    /// Append several records and force them all with a single fsync.
+    ///
+    /// The group commit primitive. The async layer batches concurrent requests
+    /// through this rather than paying one fsync per request.
+    pub fn commit_batch(&mut self, records: &[Record]) -> Result<Vec<Lsn>> {
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut lsns = Vec::with_capacity(records.len());
+        for record in records {
+            lsns.push(self.journal.append_record(record)?);
+        }
+
+        // ------------------------- COMMIT POINT -------------------------
+        self.journal.sync()?;
+
+        let pairs: Vec<(Lsn, Record)> = lsns.iter().copied().zip(records.iter().cloned()).collect();
+        if let Err(source) = self.index.apply_all(&pairs) {
+            return Err(Error::IndexBehind {
+                lsn: *lsns.last().unwrap_or(&0),
+                source: Box::new(source),
+            });
+        }
+        Ok(lsns)
+    }
+
+    // ---- read path ----
+
+    /// Stream the live version of a name. Returns the byte count, or `None` if
+    /// there is no live version.
+    ///
+    /// Never touches the journal or the commit engine, and never emits a byte
+    /// that has not been verified against its chunk hash.
+    pub fn get<W: Write>(&self, name: &str, out: &mut W) -> Result<Option<u64>> {
+        let Some(head) = self.index.head(name)? else {
+            return Ok(None);
+        };
+        let Some(body) = self.index.body(&head.object_id, head.version)? else {
+            return Ok(None);
+        };
+        Ok(Some(chunk::read_body(&self.blobs, &body, out)?))
+    }
+
+    /// Stream a byte subrange [start, end] (inclusive) of the live version of a name.
+    /// Returns the number of bytes written, or `None` if there is no live version.
+    pub fn get_range<W: Write>(
+        &self,
+        name: &str,
+        start: u64,
+        end: u64,
+        out: &mut W,
+    ) -> Result<Option<u64>> {
+        let Some(head) = self.index.head(name)? else {
+            return Ok(None);
+        };
+        let Some(body) = self.index.body(&head.object_id, head.version)? else {
+            return Ok(None);
+        };
+        Ok(Some(chunk::read_body_range(
+            &self.blobs,
+            &body,
+            start,
+            end,
+            out,
+        )?))
+    }
+
+    pub fn head(&self, name: &str) -> Result<Option<ObjectVersion>> {
+        self.index.head(name)
+    }
+
+    pub fn versions(&self, name: &str) -> Result<Vec<ObjectVersion>> {
+        self.index.versions_of(name)
+    }
+
+    pub fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>> {
+        self.index.list(prefix, after, limit)
+    }
+
+    pub fn sessions(&self) -> Result<Vec<Session>> {
+        self.index.sessions()
+    }
+
+    pub fn session(&self, session_id: &str) -> Result<Option<Session>> {
+        self.index.session(session_id)
+    }
+
+    pub fn session_chunks(&self, session_id: &str) -> Result<Vec<(u32, Blake3, u32)>> {
+        self.index.session_chunks(session_id)
+    }
+
+    /// Create a new resumable upload session.
+    pub fn create_upload_session(&mut self, name: &str) -> Result<String> {
+        self.ensure_free_space()?;
+        let now = now_unix_ms();
+        let session_id = new_session_id()?;
+        self.index.create_session(&session_id, name, now)?;
+        Ok(session_id)
+    }
+
+    /// Stage a chunk for an in-flight upload session.
+    pub fn stage_upload_chunk<R: Read>(
+        &mut self,
+        session_id: &str,
+        seq: u32,
+        mut reader: R,
+    ) -> Result<(Blake3, u32)> {
+        let _session = self
+            .index
+            .session(session_id)?
+            .ok_or_else(|| Error::SessionNotFound {
+                session_id: session_id.to_string(),
+            })?;
+        let mut staged = self.blobs.stage(session_id, seq)?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut len = 0u32;
+        loop {
+            let n = reader.read(&mut buf).map_err(Error::Stream)?;
+            if n == 0 {
+                break;
+            }
+            staged.write(&buf[..n])?;
+            len += n as u32;
+        }
+        let sealed = self.blobs.seal(staged)?;
+        let hash = sealed.hash;
+        self.blobs.link(sealed)?;
+        self.index
+            .record_session_chunk(session_id, seq, &hash, len, now_unix_ms())?;
+        Ok((hash, len))
+    }
+
+    /// Commit a staged upload session into an object version.
+    pub fn commit_upload_session(
+        &mut self,
+        session_id: &str,
+        user_meta: Vec<(String, String)>,
+    ) -> Result<Committed> {
+        if user_meta.iter().any(|(key, _)| key == IDEMPOTENCY_META_KEY) {
+            return Err(Error::ReservedMetaKey {
+                key: IDEMPOTENCY_META_KEY.to_string(),
+            });
+        }
+        let session = self
+            .index
+            .session(session_id)?
+            .ok_or_else(|| Error::SessionNotFound {
+                session_id: session_id.to_string(),
+            })?;
+        let chunks = self.index.session_chunks(session_id)?;
+        if chunks.is_empty() {
+            return Err(Error::InvalidSessionSequence {
+                session_id: session_id.to_string(),
+                detail: "no chunks staged".to_string(),
+            });
+        }
+        for (i, (seq, _, _)) in chunks.iter().enumerate() {
+            if *seq as usize != i {
+                return Err(Error::InvalidSessionSequence {
+                    session_id: session_id.to_string(),
+                    detail: format!("expected chunk seq {i}, found {seq}"),
+                });
+            }
+        }
+
+        let total_size: u64 = chunks.iter().map(|(_, _, len)| u64::from(*len)).sum();
+        let now = now_unix_ms();
+
+        let mut content_hasher = crate::hash::Blake3Hasher::new();
+        let mut body_chunks = Vec::with_capacity(chunks.len());
+        for (_, hash, len) in &chunks {
+            let chunk_bytes = self.blobs.get(hash)?;
+            content_hasher.update(&chunk_bytes);
+            body_chunks.push(crate::journal::ChunkRef {
+                hash: *hash,
+                len: *len,
+            });
+        }
+        let content_hash = content_hasher.finish();
+
+        let (object_id, version) = self.next_identity(&session.name)?;
+        let record = Record::ObjectCommit(ObjectCommit {
+            object_id,
+            name: session.name.clone(),
+            version,
+            size: total_size,
+            content_hash,
+            body: Body::Chunked(body_chunks),
+            user_meta,
+            created_at_unix_ms: now,
+        });
+
+        // ------------------------- COMMIT POINT -------------------------
+        let lsn = self.journal.commit(&record)?;
+        crate::failpoint!("engine.after_commit_point");
+
+        if let Err(source) = self.index.apply(lsn, &record) {
+            self.discard_session(session_id);
+            return Err(Error::IndexBehind {
+                lsn,
+                source: Box::new(source),
+            });
+        }
+
+        crate::failpoint!("engine.before_session_cleanup");
+        self.discard_session(session_id);
+
+        Ok(Committed {
+            object_id,
+            name: session.name,
+            version,
+            size: total_size,
+            content_hash,
+            lsn,
+            deduplicated: false,
+        })
+    }
+
+    /// Abort an upload session and discard its staging data.
+    pub fn abort_upload_session(&mut self, session_id: &str) -> Result<bool> {
+        let _ = self.blobs.drop_session_staging(session_id);
+        self.index.drop_session(session_id)
+    }
+
+    // ---- maintenance ----
+
+    /// Reclaim chunks whose grace period has expired.
+    ///
+    /// The index claim is held across the unlinks, so no commit can take a
+    /// reference on a chunk being collected. If this fails partway the claim
+    /// rolls back and the chunks stay collectable.
+    pub fn collect_garbage(&mut self, now_ms: u64) -> Result<GcStats> {
+        let grace_ms = self.config.gc_grace.as_millis().min(u128::from(u64::MAX)) as u64;
+        let cutoff = now_ms.saturating_sub(grace_ms);
+
+        let collection = self.index.begin_collection(cutoff)?;
+        let mut stats = GcStats {
+            chunks_claimed: collection.hashes().len() as u64,
+            ..GcStats::default()
+        };
+
+        for hash in collection.hashes() {
+            match self.blobs.remove(hash) {
+                Ok(true) => stats.blobs_removed += 1,
+                Ok(false) => stats.blobs_absent += 1,
+                Err(e) => {
+                    // Give the claim back rather than losing track of chunks we
+                    // could not remove.
+                    collection.abort()?;
+                    return Err(e);
+                }
+            }
+        }
+
+        collection.commit()?;
+        Ok(stats)
+    }
+
+    /// Verify every blob against its own name.
+    ///
+    /// A single node can detect damage but cannot repair it. The report names
+    /// what is broken so an operator, or eventually a peer, can act on it.
+    pub fn scrub(&self) -> Result<ScrubReport> {
+        let mut report = ScrubReport {
+            strays: self.blobs.strays()?,
+            ..ScrubReport::default()
+        };
+
+        let mut corrupt = Vec::new();
+        let mut checked = 0u64;
+        let mut bytes = 0u64;
+        self.blobs.for_each_blob(|hash, _len| {
+            match self.blobs.verify(&hash)? {
+                Verification::Ok { len } => bytes += len,
+                Verification::Corrupt { len, .. } => {
+                    bytes += len;
+                    corrupt.push(hash);
+                }
+                // Vanished between enumeration and verification: a concurrent
+                // collection, not damage.
+                Verification::Missing => {}
+            }
+            checked += 1;
+            Ok(())
+        })?;
+
+        report.blobs_checked = checked;
+        report.bytes_checked = bytes;
+        report.corrupt = corrupt;
+        Ok(report)
+    }
+
+    /// Drop staging that no live session claims, and sessions past their TTL.
+    ///
+    /// Nothing here was ever acknowledged, so nothing here can be lost.
+    pub fn sweep_staging(&mut self, now_ms: u64) -> Result<(u64, u64)> {
+        let ttl_ms = self
+            .config
+            .session_ttl
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        let cutoff = now_ms.saturating_sub(ttl_ms);
+
+        let mut sessions_swept = 0u64;
+        for session in self.index.sessions_idle_since(cutoff)? {
+            self.blobs.drop_session_staging(&session.session_id)?;
+            self.index.drop_session(&session.session_id)?;
+            sessions_swept += 1;
+        }
+
+        let live: Vec<String> = self
+            .index
+            .sessions()?
+            .into_iter()
+            .map(|s| s.session_id)
+            .collect();
+
+        let mut staging_swept = 0u64;
+        for dir in self.blobs.staging_sessions()? {
+            if !live.contains(&dir) {
+                self.blobs.drop_session_staging(&dir)?;
+                staging_swept += 1;
+            }
+        }
+
+        Ok((sessions_swept, staging_swept))
+    }
+
+    /// Copy live records forward from old segments and delete compacted segments.
+    pub fn compact(&mut self, older_than_ms: u64) -> Result<CompactionStats> {
+        let all_segments = crate::journal::replay::list_segments(&self.layout.journal())?;
+        let now = now_unix_ms();
+        let cutoff = now.saturating_sub(older_than_ms);
+        let current_active_path = self.journal.current_segment_path().to_path_buf();
+
+        let mut stats = CompactionStats {
+            segments_examined: all_segments.len(),
+            ..Default::default()
+        };
+
+        for segment_info in all_segments {
+            if segment_info.path == current_active_path {
+                continue;
+            }
+
+            let mut header_buf = [0u8; crate::journal::SEGMENT_HEADER_LEN];
+            let mut file = match File::open(&segment_info.path) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            if file.read_exact(&mut header_buf).is_err() {
+                continue;
+            }
+            let header =
+                match crate::journal::SegmentHeader::decode(&header_buf, &segment_info.path) {
+                    Ok(h) => h,
+                    Err(_) => continue,
+                };
+
+            if header.created_at_unix_ms > cutoff {
+                continue;
+            }
+
+            let mut reader = std::io::BufReader::new(file);
+            let mut current_lsn = header.first_lsn;
+            let mut scratch = Vec::new();
+            let mut records_to_copy = Vec::new();
+
+            while let Ok(outcome) = crate::journal::frame::read_frame(&mut reader, &mut scratch) {
+                match outcome {
+                    crate::journal::FrameOutcome::Record { kind, .. } => {
+                        if let Ok(Some(record)) = Record::decode(kind, &scratch, current_lsn) {
+                            match &record {
+                                Record::ObjectCommit(commit) => {
+                                    if let Ok(Some(head)) = self.index.head(&commit.name) {
+                                        if head.object_id == commit.object_id
+                                            && head.version == commit.version
+                                        {
+                                            records_to_copy.push(record);
+                                        }
+                                    }
+                                }
+                                Record::ConfigSet(cfg) => {
+                                    if let Ok(Some(val)) = self.index.config(&cfg.key) {
+                                        if val == cfg.value {
+                                            records_to_copy.push(record);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        current_lsn += 1;
+                    }
+                    crate::journal::FrameOutcome::Incomplete
+                    | crate::journal::FrameOutcome::Corrupt(_) => break,
+                }
+            }
+
+            // Copy-forward live records
+            for record in records_to_copy {
+                let new_lsn = self.journal.append_record(&record)?;
+                self.index.apply(new_lsn, &record)?;
+                stats.records_copied += 1;
+            }
+            self.journal.sync()?;
+
+            let file_size = std::fs::metadata(&segment_info.path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let _ = std::fs::remove_file(&segment_info.path);
+            stats.segments_compacted += 1;
+            stats.bytes_reclaimed += file_size;
+        }
+
+        Ok(stats)
+    }
+
+    /// Force active segment to roll to a new segment.
+    pub fn roll_journal(&mut self) -> Result<()> {
+        self.journal.force_roll()
+    }
+
+    /// Reuse the object identity a name already has, so version history stays
+    /// coherent even across a delete.
+    fn next_identity(&self, name: &str) -> Result<(ObjectId, u64)> {
+        if let Some(head) = self.index.head(name)? {
+            return Ok((head.object_id, head.version + 1));
+        }
+        if let Some(previous) = self.index.versions_of(name)?.first() {
+            return Ok((previous.object_id, previous.version + 1));
+        }
+        Ok((ObjectId(random_bytes::<16>()?), 1))
+    }
+
+    /// Refuse to write when the volume is nearly full.
+    ///
+    /// Running a filesystem to zero is a classic corruption trigger, and SQLite
+    /// needs headroom to commit at all.
+    fn ensure_free_space(&self) -> Result<()> {
+        let stats =
+            fs4::statvfs(self.layout.root()).map_err(|e| Error::io(self.layout.root(), e))?;
+
+        let proportional = (stats.total_space() as f64 * self.config.free_fraction_floor) as u64;
+        let floor = self.config.free_bytes_floor.max(proportional);
+
+        if stats.available_space() < floor {
+            return Err(Error::OutOfSpace {
+                available: stats.available_space(),
+                floor,
+            });
+        }
+        Ok(())
+    }
+
+    /// Best-effort cleanup of a finished or abandoned session.
+    ///
+    /// Failures are deliberately swallowed: the session row and its staging are
+    /// both garbage by this point, and the boot sweep is the backstop. Turning a
+    /// cleanup failure into a request failure would be a lie about durability.
+    fn discard_session(&mut self, session_id: &str) {
+        let _ = self.blobs.drop_session_staging(session_id);
+        let _ = self.index.drop_session(session_id);
+    }
+}
+
+/// Exclusive claim on the data directory, held for the life of the engine.
+struct DataDirLock {
+    file: File,
+}
+
+impl DataDirLock {
+    fn acquire(path: &Path) -> Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| Error::io(path, e))?;
+
+        // std::fs advisory locking, native since 1.89. Released when the
+        // engine drops, and by the OS if the process dies holding it.
+        file.try_lock().map_err(|_| Error::DataDirLocked {
+            path: path.to_path_buf(),
+        })?;
+
+        Ok(DataDirLock { file })
+    }
+}
+
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn read_node_id(path: &Path) -> Result<NodeId> {
+    let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+    let mut bytes = [0u8; 16];
+    let trimmed = text.trim();
+    if trimmed.len() != 32 {
+        return Err(Error::BadNodeFile {
+            path: path.to_path_buf(),
+        });
+    }
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        let pair = trimmed
+            .get(i * 2..i * 2 + 2)
+            .ok_or_else(|| Error::BadNodeFile {
+                path: path.to_path_buf(),
+            })?;
+        *byte = u8::from_str_radix(pair, 16).map_err(|_| Error::BadNodeFile {
+            path: path.to_path_buf(),
+        })?;
+    }
+    Ok(NodeId::from_bytes(bytes))
+}
+
+fn new_session_id() -> Result<String> {
+    let bytes = random_bytes::<16>()?;
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N]> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).map_err(|e| Error::Entropy {
+        detail: e.to_string(),
+    })?;
+    Ok(bytes)
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}

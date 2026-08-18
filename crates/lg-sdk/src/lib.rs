@@ -1,0 +1,525 @@
+//! LocalGarage Rust Client SDK.
+//!
+//! Provides an ergonomic asynchronous client to interact with LocalGarage nodes.
+
+pub mod error;
+pub mod types;
+
+pub use error::{Error, Result};
+pub use types::{HealthResponse, ListResponse, ObjectMeta, SessionStatus, StageChunkMeta};
+
+use bytes::Bytes;
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::{Client as HttpClient, StatusCode};
+use serde_json::json;
+
+/// Client for communicating with a LocalGarage daemon endpoint.
+#[derive(Clone, Debug)]
+pub struct Client {
+    endpoint: String,
+    token: Option<String>,
+    http: HttpClient,
+}
+
+impl Client {
+    /// Create a client without authentication (for open local daemons).
+    pub fn new(endpoint: impl Into<String>) -> Result<Self> {
+        let endpoint = endpoint.into().trim_end_matches('/').to_string();
+        Ok(Client {
+            endpoint,
+            token: None,
+            http: HttpClient::builder().build()?,
+        })
+    }
+
+    /// Create a client with a bearer token.
+    pub fn with_token(endpoint: impl Into<String>, token: impl Into<String>) -> Result<Self> {
+        let endpoint = endpoint.into().trim_end_matches('/').to_string();
+        Ok(Client {
+            endpoint,
+            token: Some(token.into()),
+            http: HttpClient::builder().build()?,
+        })
+    }
+
+    /// Create a client for an HTTPS endpoint with a trusted root certificate in PEM format.
+    pub fn with_root_certificate(
+        endpoint: impl Into<String>,
+        token: Option<String>,
+        cert_pem: &[u8],
+    ) -> Result<Self> {
+        let endpoint = endpoint.into().trim_end_matches('/').to_string();
+        let cert = reqwest::Certificate::from_pem(cert_pem)?;
+        let http = HttpClient::builder().add_root_certificate(cert).build()?;
+        Ok(Client {
+            endpoint,
+            token,
+            http,
+        })
+    }
+
+    /// Create a client that accepts self-signed certificates.
+    pub fn danger_insecure_tls(endpoint: impl Into<String>, token: Option<String>) -> Result<Self> {
+        let endpoint = endpoint.into().trim_end_matches('/').to_string();
+        let http = HttpClient::builder()
+            .danger_accept_invalid_certs(true)
+            .build()?;
+        Ok(Client {
+            endpoint,
+            token,
+            http,
+        })
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.endpoint)
+    }
+
+    fn auth_headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(token) = &self.token {
+            if let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}")) {
+                headers.insert(AUTHORIZATION, val);
+            }
+        }
+        headers
+    }
+
+    /// Put an object, streaming raw binary data.
+    pub async fn put(&self, name: &str, data: impl Into<Bytes>) -> Result<ObjectMeta> {
+        self.put_with_idempotency(name, data, None).await
+    }
+
+    /// Put an object with an optional idempotency key.
+    pub async fn put_with_idempotency(
+        &self,
+        name: &str,
+        data: impl Into<Bytes>,
+        idempotency_key: Option<&str>,
+    ) -> Result<ObjectMeta> {
+        let mut req = self
+            .http
+            .put(self.url(&format!("/v1/objects/{name}")))
+            .headers(self.auth_headers())
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(data.into());
+
+        if let Some(key) = idempotency_key {
+            req = req.header("x-lg-idempotency-key", key);
+        }
+
+        let res = req.send().await?;
+        handle_error(res.status(), name, res).await
+    }
+
+    /// Download the content of an object.
+    ///
+    /// Verifies that Content-Length is satisfied. On a damaged chunk, the daemon
+    /// cuts the transfer short and this method returns [`Error::TruncatedDownload`].
+    pub async fn get(&self, name: &str) -> Result<Vec<u8>> {
+        let res = self
+            .http
+            .get(self.url(&format!("/v1/objects/{name}")))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+
+        if res.status() == StatusCode::NOT_FOUND {
+            return Err(Error::NotFound {
+                name: name.to_string(),
+            });
+        }
+        if res.status() == StatusCode::UNAUTHORIZED {
+            return Err(Error::Unauthorized {
+                message: "unauthorized".to_string(),
+            });
+        }
+        if !res.status().is_success() {
+            let status = res.status();
+            let text = res.text().await.unwrap_or_default();
+            return Err(Error::Api {
+                status,
+                kind: "error".to_string(),
+                message: text,
+            });
+        }
+
+        let expected_len = res
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+
+        let bytes = res.bytes().await?;
+        if let Some(expected) = expected_len {
+            if bytes.len() as u64 != expected {
+                return Err(Error::TruncatedDownload {
+                    expected,
+                    actual: bytes.len() as u64,
+                });
+            }
+        }
+
+        Ok(bytes.to_vec())
+    }
+
+    /// Download a byte subrange of an object using HTTP Range header.
+    pub async fn get_range(&self, name: &str, start: u64, end: Option<u64>) -> Result<Vec<u8>> {
+        let range_val = match end {
+            Some(e) => format!("bytes={start}-{e}"),
+            None => format!("bytes={start}-"),
+        };
+
+        let res = self
+            .http
+            .get(self.url(&format!("/v1/objects/{name}")))
+            .headers(self.auth_headers())
+            .header("range", range_val)
+            .send()
+            .await?;
+
+        if res.status() == StatusCode::NOT_FOUND {
+            return Err(Error::NotFound {
+                name: name.to_string(),
+            });
+        }
+        if res.status() == StatusCode::UNAUTHORIZED {
+            return Err(Error::Unauthorized {
+                message: "unauthorized".to_string(),
+            });
+        }
+        if res.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            return Err(Error::Api {
+                status: res.status(),
+                kind: "range_not_satisfiable".to_string(),
+                message: "requested byte range not satisfiable".to_string(),
+            });
+        }
+        if !res.status().is_success() {
+            let status = res.status();
+            let text = res.text().await.unwrap_or_default();
+            return Err(Error::Api {
+                status,
+                kind: "error".to_string(),
+                message: text,
+            });
+        }
+
+        let expected_len = res
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+
+        let bytes = res.bytes().await?;
+        if let Some(expected) = expected_len {
+            if bytes.len() as u64 != expected {
+                return Err(Error::TruncatedDownload {
+                    expected,
+                    actual: bytes.len() as u64,
+                });
+            }
+        }
+
+        Ok(bytes.to_vec())
+    }
+
+    /// Retrieve object metadata via HEAD without downloading bytes.
+    pub async fn head(&self, name: &str) -> Result<Option<ObjectMeta>> {
+        let res = self
+            .http
+            .head(self.url(&format!("/v1/objects/{name}")))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if res.status() == StatusCode::UNAUTHORIZED {
+            return Err(Error::Unauthorized {
+                message: "unauthorized".to_string(),
+            });
+        }
+        if !res.status().is_success() {
+            return Err(Error::Api {
+                status: res.status(),
+                kind: "error".to_string(),
+                message: "head request failed".to_string(),
+            });
+        }
+
+        let headers = res.headers();
+        let size = headers
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let content_hash = headers
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim_matches('"').to_string())
+            .unwrap_or_default();
+        let version = headers
+            .get("x-lg-version")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let object_id = headers
+            .get("x-lg-object-id")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let lsn = headers
+            .get("x-lg-lsn")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+
+        Ok(Some(ObjectMeta {
+            name: name.to_string(),
+            object_id,
+            version,
+            size,
+            content_hash,
+            lsn,
+            deduplicated: false,
+        }))
+    }
+
+    /// Delete an object (idempotent tombstone). Returns true if deleted.
+    pub async fn delete(&self, name: &str) -> Result<bool> {
+        let res = self
+            .http
+            .delete(self.url(&format!("/v1/objects/{name}")))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+
+        if res.status() == StatusCode::NO_CONTENT {
+            Ok(true)
+        } else if res.status() == StatusCode::NOT_FOUND {
+            Ok(false)
+        } else {
+            let status = res.status();
+            let text = res.text().await.unwrap_or_default();
+            Err(Error::Api {
+                status,
+                kind: "error".to_string(),
+                message: text,
+            })
+        }
+    }
+
+    /// List objects under a prefix with optional pagination.
+    pub async fn list(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<ListResponse> {
+        let mut req = self
+            .http
+            .get(self.url("/v1/objects"))
+            .headers(self.auth_headers())
+            .query(&[("prefix", prefix)]);
+
+        if let Some(after) = after {
+            req = req.query(&[("after", after)]);
+        }
+        if let Some(limit) = limit {
+            req = req.query(&[("limit", limit.to_string())]);
+        }
+
+        let res = req.send().await?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let text = res.text().await.unwrap_or_default();
+            return Err(Error::Api {
+                status,
+                kind: "error".to_string(),
+                message: text,
+            });
+        }
+
+        Ok(res.json().await?)
+    }
+
+    /// Inspect daemon health.
+    pub async fn health(&self) -> Result<HealthResponse> {
+        let res = self.http.get(self.url("/v1/health")).send().await?;
+        if !res.status().is_success() {
+            return Err(Error::Api {
+                status: res.status(),
+                kind: "error".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(res.json().await?)
+    }
+
+    /// Fetch Prometheus exposition metrics.
+    pub async fn metrics(&self) -> Result<String> {
+        let res = self.http.get(self.url("/v1/metrics")).send().await?;
+        if !res.status().is_success() {
+            return Err(Error::Api {
+                status: res.status(),
+                kind: "error".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(res.text().await?)
+    }
+
+    // ---- multipart session APIs ----
+
+    /// Start a new multipart upload session.
+    pub async fn create_upload_session(&self, name: &str) -> Result<String> {
+        let res = self
+            .http
+            .post(self.url("/v1/uploads/sessions"))
+            .headers(self.auth_headers())
+            .json(&json!({ "name": name }))
+            .send()
+            .await?;
+
+        if !res.status().is_success() {
+            return Err(Error::Api {
+                status: res.status(),
+                kind: "error".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            });
+        }
+
+        let body: serde_json::Value = res.json().await?;
+        let session_id = body["session_id"]
+            .as_str()
+            .ok_or_else(|| Error::Api {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                kind: "invalid_response".to_string(),
+                message: "missing session_id in response".to_string(),
+            })?
+            .to_string();
+        Ok(session_id)
+    }
+
+    /// Upload one chunk of a multipart upload session.
+    pub async fn stage_chunk(
+        &self,
+        session_id: &str,
+        seq: u32,
+        data: impl Into<Bytes>,
+    ) -> Result<StageChunkMeta> {
+        let res = self
+            .http
+            .put(self.url(&format!("/v1/uploads/sessions/{session_id}/chunks/{seq}")))
+            .headers(self.auth_headers())
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(data.into())
+            .send()
+            .await?;
+
+        if !res.status().is_success() {
+            return Err(Error::Api {
+                status: res.status(),
+                kind: "error".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            });
+        }
+
+        Ok(res.json().await?)
+    }
+
+    /// Get current status of a multipart upload session.
+    pub async fn get_session(&self, session_id: &str) -> Result<SessionStatus> {
+        let res = self
+            .http
+            .get(self.url(&format!("/v1/uploads/sessions/{session_id}")))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+
+        if res.status() == StatusCode::NOT_FOUND {
+            return Err(Error::NotFound {
+                name: session_id.to_string(),
+            });
+        }
+        if !res.status().is_success() {
+            return Err(Error::Api {
+                status: res.status(),
+                kind: "error".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            });
+        }
+
+        Ok(res.json().await?)
+    }
+
+    /// Commit a completed multipart upload session into an object version.
+    pub async fn commit_upload_session(&self, session_id: &str) -> Result<ObjectMeta> {
+        let res = self
+            .http
+            .post(self.url(&format!("/v1/uploads/sessions/{session_id}/commit")))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+
+        if !res.status().is_success() {
+            return Err(Error::Api {
+                status: res.status(),
+                kind: "error".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            });
+        }
+
+        Ok(res.json().await?)
+    }
+
+    /// Abort a multipart upload session. Returns true if aborted.
+    pub async fn abort_upload_session(&self, session_id: &str) -> Result<bool> {
+        let res = self
+            .http
+            .delete(self.url(&format!("/v1/uploads/sessions/{session_id}")))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+
+        if res.status() == StatusCode::NO_CONTENT {
+            Ok(true)
+        } else if res.status() == StatusCode::NOT_FOUND {
+            Ok(false)
+        } else {
+            Err(Error::Api {
+                status: res.status(),
+                kind: "error".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            })
+        }
+    }
+}
+
+async fn handle_error(
+    status: StatusCode,
+    name: &str,
+    res: reqwest::Response,
+) -> Result<ObjectMeta> {
+    if status.is_success() {
+        return Ok(res.json().await?);
+    }
+    if status == StatusCode::NOT_FOUND {
+        return Err(Error::NotFound {
+            name: name.to_string(),
+        });
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(Error::Unauthorized {
+            message: "unauthorized".to_string(),
+        });
+    }
+    let text = res.text().await.unwrap_or_default();
+    Err(Error::Api {
+        status,
+        kind: "error".to_string(),
+        message: text,
+    })
+}

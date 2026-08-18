@@ -1,0 +1,627 @@
+//! End-to-end engine tests.
+//!
+//! These exercise the whole write path against a real data directory, and they
+//! are where the DESIGN.md delete test finally becomes executable: throw away
+//! the index and staging, reopen, and lose nothing but in-flight uploads.
+
+use std::path::Path;
+use std::time::Duration;
+
+use lg_core::durability::PlatformDurability;
+use lg_core::engine::{init, Engine, EngineConfig};
+use lg_core::journal::{self, INLINE_MAX};
+use lg_core::{Blake3, Error};
+
+type TestEngine = Engine<PlatformDurability, lg_core::chunk::FixedChunker>;
+
+/// Floors disabled and no grace period, so tests exercise behaviour rather than
+/// waiting on clocks or the size of the developer disk.
+fn config() -> EngineConfig {
+    EngineConfig {
+        gc_grace: Duration::ZERO,
+        free_bytes_floor: 0,
+        free_fraction_floor: 0.0,
+        ..EngineConfig::default()
+    }
+}
+
+fn open(root: &Path) -> TestEngine {
+    Engine::open(root, PlatformDurability, config()).unwrap().0
+}
+
+fn fresh() -> (tempfile::TempDir, TestEngine) {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    let engine = open(tmp.path());
+    (tmp, engine)
+}
+
+/// Comfortably past the inline threshold, so the object reaches the blob store.
+fn big(seed: u8) -> Vec<u8> {
+    (0..(INLINE_MAX as u32 * 2))
+        .map(|i| i as u8 ^ seed)
+        .collect()
+}
+
+fn read(engine: &TestEngine, name: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    engine.get(name, &mut out).unwrap().map(|_| out)
+}
+
+fn wipe_index(root: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let path = root.join(format!("index.db{suffix}"));
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+// ---- lifecycle ----
+
+#[test]
+fn an_uninitialized_directory_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let result = Engine::open(tmp.path(), PlatformDurability, config());
+    assert!(matches!(result, Err(Error::NotInitialized { .. })));
+}
+
+#[test]
+fn initializing_twice_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    assert!(matches!(
+        init(tmp.path()),
+        Err(Error::AlreadyInitialized { .. })
+    ));
+}
+
+#[test]
+fn the_node_identity_survives_a_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let minted = init(tmp.path()).unwrap();
+
+    let first = open(tmp.path());
+    assert_eq!(first.node_id(), minted);
+    drop(first);
+
+    assert_eq!(open(tmp.path()).node_id(), minted);
+}
+
+/// Two daemons sharing a data directory is a guaranteed corruption bug, so it is
+/// made impossible rather than discouraged.
+#[test]
+fn a_second_engine_cannot_open_the_same_directory() {
+    let (tmp, held) = fresh();
+
+    let second = Engine::open(tmp.path(), PlatformDurability, config());
+    assert!(matches!(second, Err(Error::DataDirLocked { .. })));
+
+    // Releasing the first hands the directory over.
+    drop(held);
+    assert!(Engine::open(tmp.path(), PlatformDurability, config()).is_ok());
+}
+
+// ---- write and read ----
+
+#[test]
+fn an_object_round_trips() {
+    let (_tmp, mut engine) = fresh();
+    let data = big(1);
+
+    let committed = engine.put("photos/a.jpg", &data[..]).unwrap();
+    assert_eq!(committed.version, 1);
+    assert_eq!(committed.size, data.len() as u64);
+    assert_eq!(committed.content_hash, Blake3::of(&data));
+    assert!(!committed.deduplicated);
+
+    assert_eq!(read(&engine, "photos/a.jpg").as_deref(), Some(&data[..]));
+    assert_eq!(read(&engine, "photos/missing.jpg"), None);
+}
+
+#[test]
+fn a_small_object_never_reaches_the_blob_store() {
+    let (tmp, mut engine) = fresh();
+    engine.put("note.txt", &b"hello"[..]).unwrap();
+
+    assert_eq!(read(&engine, "note.txt").as_deref(), Some(&b"hello"[..]));
+
+    let blobs = std::fs::read_dir(tmp.path().join("blobs")).unwrap().count();
+    assert_eq!(blobs, 0, "inline objects add no blobs");
+}
+
+#[test]
+fn overwriting_creates_a_new_version_under_the_same_object_id() {
+    let (_tmp, mut engine) = fresh();
+
+    let first = engine.put("doc", &big(1)[..]).unwrap();
+    let second = engine.put("doc", &big(2)[..]).unwrap();
+
+    assert_eq!(first.object_id, second.object_id, "identity is stable");
+    assert_eq!(second.version, 2);
+    assert_eq!(read(&engine, "doc").as_deref(), Some(&big(2)[..]));
+    assert_eq!(engine.versions("doc").unwrap().len(), 2);
+}
+
+#[test]
+fn identical_content_written_twice_deduplicates() {
+    let (_tmp, mut engine) = fresh();
+    let data = big(3);
+
+    let first = engine.put("a", &data[..]).unwrap();
+    let second = engine.put("b", &data[..]).unwrap();
+
+    assert!(!first.deduplicated);
+    assert!(second.deduplicated, "the second write added no bytes");
+    assert_eq!(first.content_hash, second.content_hash);
+    assert_eq!(read(&engine, "b").as_deref(), Some(&data[..]));
+}
+
+#[test]
+fn deleting_hides_the_object_but_keeps_its_history() {
+    let (_tmp, mut engine) = fresh();
+    engine.put("doomed", &big(4)[..]).unwrap();
+
+    assert!(engine.delete("doomed").unwrap());
+    assert_eq!(read(&engine, "doomed"), None);
+    assert!(engine.head("doomed").unwrap().is_none());
+    assert_eq!(engine.versions("doomed").unwrap().len(), 1);
+
+    assert!(
+        !engine.delete("doomed").unwrap(),
+        "deleting again is a no-op"
+    );
+}
+
+#[test]
+fn a_name_rewritten_after_deletion_keeps_its_object_identity() {
+    let (_tmp, mut engine) = fresh();
+
+    let first = engine.put("recycled", &big(5)[..]).unwrap();
+    engine.delete("recycled").unwrap();
+    let second = engine.put("recycled", &big(6)[..]).unwrap();
+
+    assert_eq!(first.object_id, second.object_id);
+    assert_eq!(second.version, 2, "version history continues");
+}
+
+#[test]
+fn listing_walks_live_names_under_a_prefix() {
+    let (_tmp, mut engine) = fresh();
+    engine.put("photos/a.jpg", &b"a"[..]).unwrap();
+    engine.put("photos/b.jpg", &b"b"[..]).unwrap();
+    engine.put("docs/c.txt", &b"c"[..]).unwrap();
+
+    assert_eq!(
+        engine.list("photos/", None, 10).unwrap(),
+        vec!["photos/a.jpg", "photos/b.jpg"]
+    );
+
+    engine.delete("photos/a.jpg").unwrap();
+    assert_eq!(
+        engine.list("photos/", None, 10).unwrap(),
+        vec!["photos/b.jpg"]
+    );
+}
+
+// ---- recovery ----
+
+#[test]
+fn a_clean_reopen_replays_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    {
+        let mut engine = open(tmp.path());
+        engine.put("a", &big(1)[..]).unwrap();
+    }
+
+    let (engine, recovery) = Engine::open(tmp.path(), PlatformDurability, config()).unwrap();
+    assert_eq!(recovery.records_applied, 0, "the index was already current");
+    assert!(!recovery.was_dirty());
+    assert_eq!(read(&engine, "a").as_deref(), Some(&big(1)[..]));
+}
+
+/// The DESIGN.md delete test, end to end. Throw away the index and staging,
+/// reopen, lose nothing.
+#[test]
+fn discarding_the_index_and_staging_loses_nothing_durable() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+
+    let (before_a, before_b, before_list) = {
+        let mut engine = open(tmp.path());
+        engine.put("photos/a.jpg", &big(1)[..]).unwrap();
+        engine.put("photos/b.jpg", &big(2)[..]).unwrap();
+        engine.put("photos/a.jpg", &big(3)[..]).unwrap();
+        engine.put("notes/tiny.txt", &b"inline!"[..]).unwrap();
+        engine.put("doomed", &big(4)[..]).unwrap();
+        engine.delete("doomed").unwrap();
+        (
+            engine.head("photos/a.jpg").unwrap(),
+            engine.head("photos/b.jpg").unwrap(),
+            engine.list("", None, 100).unwrap(),
+        )
+    };
+
+    wipe_index(tmp.path());
+    let _ = std::fs::remove_dir_all(tmp.path().join("staging"));
+
+    let (engine, recovery) = Engine::open(tmp.path(), PlatformDurability, config()).unwrap();
+
+    assert!(
+        recovery.records_applied > 0,
+        "the whole journal was replayed"
+    );
+    assert_eq!(engine.head("photos/a.jpg").unwrap(), before_a);
+    assert_eq!(engine.head("photos/b.jpg").unwrap(), before_b);
+    assert_eq!(engine.list("", None, 100).unwrap(), before_list);
+
+    assert_eq!(read(&engine, "photos/a.jpg").as_deref(), Some(&big(3)[..]));
+    assert_eq!(read(&engine, "photos/b.jpg").as_deref(), Some(&big(2)[..]));
+    assert_eq!(
+        read(&engine, "notes/tiny.txt").as_deref(),
+        Some(&b"inline!"[..])
+    );
+    assert_eq!(read(&engine, "doomed"), None, "the delete survived too");
+}
+
+/// A crash while the journal was open leaves a torn tail. Everything
+/// acknowledged before it must survive; nothing after it may appear.
+#[test]
+fn a_torn_journal_tail_is_repaired_on_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    {
+        let mut engine = open(tmp.path());
+        engine.put("survivor", &big(1)[..]).unwrap();
+        engine.put("also-survivor", &b"small"[..]).unwrap();
+    }
+
+    // Simulate the tail of a write that never finished.
+    let segment = journal::list_segments(&tmp.path().join("journal"))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .path;
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&segment)
+            .unwrap();
+        file.write_all(&[0xff, 0x13, 0x00, 0x00, 0x7f]).unwrap();
+    }
+
+    wipe_index(tmp.path());
+    let (engine, recovery) = Engine::open(tmp.path(), PlatformDurability, config()).unwrap();
+
+    assert!(recovery.journal.truncation.is_some(), "the tear was found");
+    assert!(recovery.was_dirty());
+    assert_eq!(read(&engine, "survivor").as_deref(), Some(&big(1)[..]));
+    assert_eq!(
+        read(&engine, "also-survivor").as_deref(),
+        Some(&b"small"[..])
+    );
+}
+
+#[test]
+fn staging_left_behind_by_a_crash_is_swept_on_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    {
+        let mut engine = open(tmp.path());
+        engine.put("a", &big(1)[..]).unwrap();
+    }
+
+    // A session directory that no session row claims: exactly what a crash
+    // mid-upload leaves behind.
+    let orphan = tmp.path().join("staging").join("abandoned-session");
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("00000000"), b"half an upload").unwrap();
+
+    let (engine, recovery) = Engine::open(tmp.path(), PlatformDurability, config()).unwrap();
+    assert_eq!(recovery.staging_swept, 1);
+    assert!(!orphan.exists(), "orphan staging is removed");
+    assert_eq!(read(&engine, "a").as_deref(), Some(&big(1)[..]));
+}
+
+// ---- idempotency ----
+
+#[test]
+fn an_idempotent_retry_returns_the_original_result() {
+    let (_tmp, mut engine) = fresh();
+    let data = big(7);
+
+    let first = engine.put_idempotent("doc", "token-1", &data[..]).unwrap();
+    let retry = engine.put_idempotent("doc", "token-1", &data[..]).unwrap();
+
+    assert_eq!(first.object_id, retry.object_id);
+    assert_eq!(first.version, retry.version);
+    assert_eq!(first.lsn, retry.lsn, "no second commit was written");
+    assert_eq!(engine.versions("doc").unwrap().len(), 1);
+}
+
+/// The token rides in the commit record rather than a node-local table, so a
+/// rebuilt index still recognises the retry.
+#[test]
+fn idempotency_survives_an_index_rebuild() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+
+    let first = {
+        let mut engine = open(tmp.path());
+        engine
+            .put_idempotent("doc", "token-1", &big(8)[..])
+            .unwrap()
+    };
+
+    wipe_index(tmp.path());
+    let mut engine = open(tmp.path());
+
+    let retry = engine
+        .put_idempotent("doc", "token-1", &big(8)[..])
+        .unwrap();
+    assert_eq!(retry.lsn, first.lsn);
+    assert_eq!(engine.versions("doc").unwrap().len(), 1);
+}
+
+#[test]
+fn a_caller_may_not_set_the_reserved_meta_key() {
+    let (_tmp, mut engine) = fresh();
+    let result = engine.put_with(
+        "doc",
+        &b"x"[..],
+        vec![("lg:idempotency-key".into(), "forged".into())],
+        None,
+    );
+    assert!(matches!(result, Err(Error::ReservedMetaKey { .. })));
+}
+
+// ---- maintenance ----
+
+#[test]
+fn collection_reclaims_chunks_once_nothing_references_them() {
+    let (tmp, mut engine) = fresh();
+    engine.put("doomed", &big(9)[..]).unwrap();
+
+    let blob_dirs = |root: &Path| std::fs::read_dir(root.join("blobs")).unwrap().count();
+    assert!(blob_dirs(tmp.path()) > 0);
+
+    // Nothing to collect while the object is live, however far past the grace
+    // period we look.
+    let idle = engine.collect_garbage(u64::MAX).unwrap();
+    assert_eq!(idle.chunks_claimed, 0);
+
+    engine.delete("doomed").unwrap();
+    let stats = engine.collect_garbage(u64::MAX).unwrap();
+
+    assert_eq!(stats.chunks_claimed, 1);
+    assert_eq!(stats.blobs_removed, 1);
+    assert_eq!(stats.blobs_absent, 0);
+    assert_eq!(engine.scrub().unwrap().blobs_checked, 0);
+}
+
+/// The race that eats data in content-addressed stores: a chunk in its grace
+/// period gets referenced again before the collector runs.
+#[test]
+fn collection_never_removes_a_chunk_that_was_referenced_again() {
+    let (_tmp, mut engine) = fresh();
+    let data = big(10);
+
+    engine.put("first", &data[..]).unwrap();
+    engine.delete("first").unwrap();
+
+    // Same bytes arrive under a new name while the chunk is tombstoned.
+    let revived = engine.put("second", &data[..]).unwrap();
+    assert!(revived.deduplicated, "the chunk was still on disk");
+
+    let stats = engine.collect_garbage(u64::MAX).unwrap();
+    assert_eq!(
+        stats.chunks_claimed, 0,
+        "the reference cleared the tombstone"
+    );
+    assert_eq!(read(&engine, "second").as_deref(), Some(&data[..]));
+}
+
+#[test]
+fn a_scrub_finds_a_damaged_blob_and_names_it() {
+    let (tmp, mut engine) = fresh();
+    engine.put("target", &big(11)[..]).unwrap();
+
+    let clean = engine.scrub().unwrap();
+    assert!(clean.is_clean());
+    assert_eq!(clean.blobs_checked, 1);
+    assert!(clean.strays.is_empty());
+
+    // Corrupt the stored bytes underneath the engine.
+    let head = engine.head("target").unwrap().unwrap();
+    let journal::Body::Chunked(chunks) = engine
+        .index()
+        .body(&head.object_id, head.version)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected a chunked body");
+    };
+    let path = tmp
+        .path()
+        .join("blobs")
+        .join(&chunks[0].hash.to_hex()[0..2])
+        .join(&chunks[0].hash.to_hex()[2..4])
+        .join(chunks[0].hash.to_hex());
+    std::fs::write(&path, b"not the original bytes").unwrap();
+
+    let damaged = engine.scrub().unwrap();
+    assert!(!damaged.is_clean());
+    assert_eq!(damaged.corrupt, vec![chunks[0].hash]);
+
+    // And the read path refuses to serve it rather than returning short.
+    let mut out = Vec::new();
+    assert!(matches!(
+        engine.get("target", &mut out),
+        Err(Error::BlobCorrupt { .. })
+    ));
+}
+
+#[test]
+fn a_batch_commit_assigns_contiguous_lsns() {
+    let (_tmp, mut engine) = fresh();
+    let start = engine.next_lsn();
+
+    let records: Vec<_> = (0..4)
+        .map(|i| {
+            lg_core::journal::Record::Annotation(lg_core::journal::Annotation {
+                text: format!("note {i}"),
+            })
+        })
+        .collect();
+
+    let lsns = engine.commit_batch(&records).unwrap();
+    assert_eq!(lsns, vec![start, start + 1, start + 2, start + 3]);
+    assert_eq!(engine.next_lsn(), start + 4);
+
+    assert!(engine.commit_batch(&[]).unwrap().is_empty());
+}
+
+#[test]
+fn writes_are_refused_when_the_volume_is_too_full() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+
+    let greedy = EngineConfig {
+        free_bytes_floor: u64::MAX,
+        ..config()
+    };
+    let (mut engine, _) = Engine::open(tmp.path(), PlatformDurability, greedy).unwrap();
+
+    assert!(matches!(
+        engine.put("doc", &b"x"[..]),
+        Err(Error::OutOfSpace { .. })
+    ));
+}
+
+#[test]
+fn resumable_upload_session_stages_and_commits() {
+    let (_tmp, mut engine) = fresh();
+    let chunk0 = vec![1u8; 100_000];
+    let chunk1 = vec![2u8; 100_000];
+
+    let session_id = engine.create_upload_session("multipart.bin").unwrap();
+    assert_eq!(engine.sessions().unwrap().len(), 1);
+
+    let (hash0, len0) = engine
+        .stage_upload_chunk(&session_id, 0, &chunk0[..])
+        .unwrap();
+    assert_eq!(len0, 100_000);
+    assert_eq!(hash0, lg_core::Blake3::of(&chunk0));
+
+    let (hash1, len1) = engine
+        .stage_upload_chunk(&session_id, 1, &chunk1[..])
+        .unwrap();
+    assert_eq!(len1, 100_000);
+    assert_eq!(hash1, lg_core::Blake3::of(&chunk1));
+
+    let sess = engine.session(&session_id).unwrap().unwrap();
+    assert_eq!(sess.bytes, 200_000);
+
+    let committed = engine
+        .commit_upload_session(&session_id, Vec::new())
+        .unwrap();
+    assert_eq!(committed.name, "multipart.bin");
+    assert_eq!(committed.size, 200_000);
+    assert_eq!(engine.sessions().unwrap().len(), 0);
+
+    let mut combined = chunk0;
+    combined.extend_from_slice(&chunk1);
+    assert_eq!(committed.content_hash, lg_core::Blake3::of(&combined));
+
+    let mut read_back = Vec::new();
+    engine.get("multipart.bin", &mut read_back).unwrap();
+    assert_eq!(read_back, combined);
+}
+
+#[test]
+fn get_range_reads_exact_subranges_for_inline_and_chunked() {
+    let (_tmp, mut engine) = fresh();
+
+    // 1. Inline object
+    let inline_data = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    engine.put("inline.txt", &inline_data[..]).unwrap();
+
+    let mut buf = Vec::new();
+    let count = engine
+        .get_range("inline.txt", 5, 14, &mut buf)
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 10);
+    assert_eq!(buf, b"56789ABCDE");
+
+    // 2. Chunked object
+    let chunked_data = big(42);
+    engine.put("big.bin", &chunked_data[..]).unwrap();
+
+    let mut buf2 = Vec::new();
+    let count2 = engine
+        .get_range("big.bin", 1000, 2999, &mut buf2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(count2, 2000);
+    assert_eq!(buf2, &chunked_data[1000..3000]);
+}
+
+#[test]
+fn rebuild_index_reconstructs_view_deterministically() {
+    let (tmp, mut engine) = fresh();
+
+    engine.put("a.txt", &b"apple"[..]).unwrap();
+    engine.put("b.txt", &b"banana"[..]).unwrap();
+    engine.put("c.txt", &big(1)[..]).unwrap();
+    engine.delete("a.txt").unwrap();
+    engine.set_config("test_key", "test_value").unwrap();
+
+    drop(engine);
+
+    // Rebuild index
+    let (rebuilt, report) =
+        Engine::rebuild_index(tmp.path(), PlatformDurability, config()).unwrap();
+    assert!(report.records_applied > 0);
+
+    // Assert state
+    assert_eq!(read(&rebuilt, "a.txt"), None);
+    assert_eq!(read(&rebuilt, "b.txt"), Some(b"banana".to_vec()));
+    assert_eq!(read(&rebuilt, "c.txt"), Some(big(1)));
+    assert_eq!(
+        rebuilt.index().config("test_key").unwrap().as_deref(),
+        Some("test_value")
+    );
+}
+
+#[test]
+fn compaction_copies_live_records_and_reclaims_segments() {
+    let (tmp, mut engine) = fresh();
+
+    engine.put("obj1.txt", &b"first object"[..]).unwrap();
+    engine.roll_journal().unwrap();
+
+    engine.put("obj2.txt", &b"second object"[..]).unwrap();
+    engine.delete("obj1.txt").unwrap();
+    engine.roll_journal().unwrap();
+
+    engine.put("obj3.txt", &b"third object"[..]).unwrap();
+
+    // Compacting with older_than_ms = 0 considers all rolled segments
+    let stats = engine.compact(0).unwrap();
+    assert!(stats.segments_compacted >= 1);
+    assert!(stats.records_copied >= 1);
+    assert!(stats.bytes_reclaimed > 0);
+
+    // Live objects survive and deleted objects remain absent
+    assert_eq!(read(&engine, "obj1.txt"), None);
+    assert_eq!(read(&engine, "obj2.txt"), Some(b"second object".to_vec()));
+    assert_eq!(read(&engine, "obj3.txt"), Some(b"third object".to_vec()));
+
+    // Survives node restart
+    drop(engine);
+    let reopened = open(tmp.path());
+    assert_eq!(read(&reopened, "obj1.txt"), None);
+    assert_eq!(read(&reopened, "obj2.txt"), Some(b"second object".to_vec()));
+    assert_eq!(read(&reopened, "obj3.txt"), Some(b"third object".to_vec()));
+}

@@ -1,0 +1,47 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectMeta {
+    pub name: String,
+    pub object_id: String,
+    pub version: u64,
+    pub size: u64,
+    pub content_hash: String,
+    pub lsn: u64,
+    #[serde(default)]
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListResponse {
+    pub names: Vec<String>,
+    pub next_after: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub node_id: String,
+    pub uptime_seconds: u64,
+    pub next_lsn: u64,
+    pub uploads_in_flight: usize,
+    pub durability: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStatus {
+    pub session_id: String,
+    pub name: String,
+    pub bytes: u64,
+    pub chunk_count: usize,
+    pub created_at_unix_ms: u64,
+    pub updated_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageChunkMeta {
+    pub session_id: String,
+    pub seq: u32,
+    pub hash: String,
+    pub len: u32,
+}

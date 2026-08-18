@@ -1,0 +1,159 @@
+use std::path::{Path, PathBuf};
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("io error on {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("{path} is not a LocalGarage journal segment")]
+    BadMagic { path: PathBuf },
+
+    #[error("{path} has journal format version {found}, this build understands {supported}")]
+    UnsupportedFormat {
+        path: PathBuf,
+        found: u16,
+        supported: u16,
+    },
+
+    #[error("{path} has a corrupt segment header")]
+    CorruptSegmentHeader { path: PathBuf },
+
+    #[error(
+        "{path} was written by node {found}, but this data directory belongs to node {expected}"
+    )]
+    ForeignSegment {
+        path: PathBuf,
+        found: String,
+        expected: String,
+    },
+
+    #[error("record of {len} bytes exceeds the {max} byte journal record cap")]
+    RecordTooLarge { len: usize, max: usize },
+
+    #[error("unknown critical record kind {kind} at lsn {lsn}: this journal was written by a newer build")]
+    UnknownCriticalKind { kind: u8, lsn: u64 },
+
+    #[error("could not decode record at lsn {lsn}: {reason}")]
+    Decode { lsn: u64, reason: String },
+
+    #[error("could not encode record: {0}")]
+    Encode(String),
+
+    #[error("inline body of {len} bytes exceeds the {max} byte inline threshold")]
+    InlineTooLarge { len: usize, max: usize },
+
+    #[error("blob {hash} is missing")]
+    BlobMissing { hash: String },
+
+    #[error("blob at {path} does not match its own name: expected {expected}, computed {actual}")]
+    BlobCorrupt {
+        path: PathBuf,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("error on the object stream: {0}")]
+    Stream(#[source] std::io::Error),
+
+    #[error("manifest names chunk {hash} as {expected} bytes but the stored blob is {actual}")]
+    ChunkLenMismatch {
+        hash: String,
+        expected: u64,
+        actual: u64,
+    },
+
+    #[error("index at {path} belongs to node {found}, this data directory belongs to {expected}")]
+    ForeignIndex {
+        path: PathBuf,
+        found: String,
+        expected: String,
+    },
+
+    #[error("index holds a value it cannot have written: {detail}")]
+    IndexCorrupt { detail: String },
+
+    #[error("index database error: {0}")]
+    Db(#[from] rusqlite::Error),
+
+    #[error("{root} is not a LocalGarage data directory; run init first")]
+    NotInitialized { root: PathBuf },
+
+    #[error("{root} is already a LocalGarage data directory")]
+    AlreadyInitialized { root: PathBuf },
+
+    #[error("{path} could not be read as a node identity")]
+    BadNodeFile { path: PathBuf },
+
+    #[error("another process holds {path}; only one daemon may own a data directory")]
+    DataDirLocked { path: PathBuf },
+
+    #[error("refusing to write: {available} bytes free, floor is {floor}")]
+    OutOfSpace { available: u64, floor: u64 },
+
+    #[error("{key} is reserved and may not be set by a caller")]
+    ReservedMetaKey { key: String },
+
+    #[error("committed at lsn {lsn}, but the index could not be updated: {source}. The object is durable; reopening the data directory will materialize it")]
+    IndexBehind {
+        lsn: u64,
+        #[source]
+        source: Box<Error>,
+    },
+
+    #[error("could not obtain randomness: {detail}")]
+    Entropy { detail: String },
+
+    #[error("upload session {session_id} not found")]
+    SessionNotFound { session_id: String },
+
+    #[error("upload session {session_id} has invalid chunk sequence: {detail}")]
+    InvalidSessionSequence { session_id: String, detail: String },
+
+    #[error(transparent)]
+    Journal(#[from] JournalIntegrity),
+}
+
+impl Error {
+    /// Attach a path to an io failure.
+    ///
+    /// Public because `Error::Io` is already constructible by anyone: the helper
+    /// exposes nothing the struct variant does not, and callers outside the
+    /// crate (the crash harness, in particular) need to report io failures in
+    /// the same shape.
+    pub fn io(path: impl AsRef<Path>, source: std::io::Error) -> Self {
+        Error::Io {
+            path: path.as_ref().to_path_buf(),
+            source,
+        }
+    }
+}
+
+/// Errors that mean the journal on disk is not a journal we can trust.
+///
+/// These are deliberately loud. A gap in the LSN sequence means a segment was
+/// removed by something outside this process, which is data loss, not a
+/// recoverable tail.
+#[derive(Debug, thiserror::Error)]
+pub enum JournalIntegrity {
+    #[error(
+        "journal gap: {path} starts at lsn {found} but the previous segment ended at {expected}"
+    )]
+    Gap {
+        path: PathBuf,
+        expected: u64,
+        found: u64,
+    },
+
+    #[error("{path} is named for lsn {name_lsn} but its header says {header_lsn}")]
+    LsnMismatch {
+        path: PathBuf,
+        name_lsn: u64,
+        header_lsn: u64,
+    },
+}
