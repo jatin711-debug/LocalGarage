@@ -5,6 +5,11 @@
 
 # Local test storage directories & databases
 my-storage/
+test-storage/
+follower-storage/
+node*-storage/
+*-storage/
+test-*/
 data/
 storage/
 *.db
