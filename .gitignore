@@ -17,6 +17,8 @@ storage/
 # Local test scratch files
 test.txt
 downloaded.txt
+my_extracted_file.txt
+*downloaded*
 large_test.bin
 *.dat
 *.tmp

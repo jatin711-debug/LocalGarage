@@ -877,7 +877,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "lg-cli"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "clap",
  "lg-core",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "lg-core"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "crc32c",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "lg-daemon"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "lg-sdk"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bytes",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "lg-testkit"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "lg-core",
  "tempfile",
