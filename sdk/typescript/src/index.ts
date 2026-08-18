@@ -182,11 +182,11 @@ export class LocalGarageClient {
       headers: this.headers(),
     });
 
-    if (!res.ok) {
-      throw new Error(`List failed with status ${res.status}`);
+    const data = await res.json();
+    if (data && Array.isArray(data.names)) {
+      return data.names;
     }
-
-    return res.json();
+    return Array.isArray(data) ? data : [];
   }
 
   // Resumable Multipart Upload Sessions

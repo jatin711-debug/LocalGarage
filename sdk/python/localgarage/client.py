@@ -152,7 +152,10 @@ class LocalGarageClient:
         query = f"?{'&'.join(params)}" if params else ""
         req = self._request("GET", f"/v1/objects{query}")
         with urllib.request.urlopen(req, context=self.ssl_context) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict):
+                return data.get("names", [])
+            return data
 
     # Multipart Session Operations
 

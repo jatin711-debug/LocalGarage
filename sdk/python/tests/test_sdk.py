@@ -1,0 +1,134 @@
+import os
+import sys
+import time
+import subprocess
+import tempfile
+import unittest
+
+# Add sdk/python to path
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+from localgarage import LocalGarageClient
+
+
+class TestLocalGaragePythonSDK(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp_dir = tempfile.TemporaryDirectory()
+        cls.storage_path = os.path.join(cls.tmp_dir.name, "data")
+        cls.port = 7788
+        cls.endpoint = f"http://127.0.0.1:{cls.port}"
+
+        # Find lg executable
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
+        lg_bin = os.path.join(repo_root, "target", "release", "lg.exe")
+        if not os.path.exists(lg_bin):
+            lg_bin = os.path.join(repo_root, "target", "debug", "lg.exe")
+
+        # 1. Initialize data directory
+        subprocess.run([lg_bin, "init", cls.storage_path], check=True, capture_output=True)
+
+        # 2. Start daemon in background
+        cls.daemon_proc = subprocess.Popen(
+            [lg_bin, "serve", cls.storage_path, "--bind", f"127.0.0.1:{cls.port}", "--allow-anonymous"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        # Wait for daemon to be ready
+        cls.client = LocalGarageClient(cls.endpoint)
+        ready = False
+        for _ in range(50):
+            try:
+                h = cls.client.health()
+                if h.status == "ok":
+                    ready = True
+                    break
+            except Exception:
+                time.sleep(0.1)
+
+        if not ready:
+            cls.daemon_proc.kill()
+            raise RuntimeError("LocalGarage daemon failed to start for Python SDK tests")
+
+    @classmethod
+    def tearDownClass(cls):
+        if hasattr(cls, "daemon_proc"):
+            cls.daemon_proc.terminate()
+            try:
+                cls.daemon_proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                cls.daemon_proc.kill()
+        cls.tmp_dir.cleanup()
+
+    def test_01_health_and_metrics(self):
+        health = self.client.health()
+        self.assertEqual(health.status, "ok")
+        self.assertGreater(len(health.node_id), 0)
+        self.assertIn("single-node", health.durability)
+
+        metrics = self.client.metrics()
+        self.assertIn("lg_requests_total", metrics)
+
+    def test_02_put_get_roundtrip(self):
+        data = b"Hello from Python SDK testing suite!"
+        meta = self.client.put("docs/test.txt", data)
+        self.assertEqual(meta.name, "docs/test.txt")
+        self.assertEqual(meta.size, len(data))
+        self.assertEqual(meta.version, 1)
+
+        downloaded = self.client.get("docs/test.txt")
+        self.assertEqual(downloaded, data)
+
+    def test_03_get_range(self):
+        # Full is "Hello from Python SDK testing suite!"
+        # Range 0-4 should be "Hello"
+        partial = self.client.get_range("docs/test.txt", 0, 4)
+        self.assertEqual(partial, b"Hello")
+
+        # Range 11-16 should be "Python"
+        partial_py = self.client.get_range("docs/test.txt", 11, 16)
+        self.assertEqual(partial_py, b"Python")
+
+    def test_04_list_and_delete(self):
+        # Put another object
+        self.client.put("docs/sub/item.txt", b"item content")
+
+        # List with prefix
+        items = self.client.list(prefix="docs/")
+        self.assertIn("docs/test.txt", items)
+        self.assertIn("docs/sub/item.txt", items)
+
+        # Delete object
+        deleted = self.client.delete("docs/sub/item.txt")
+        self.assertTrue(deleted)
+
+        # Verify not in list
+        items_after = self.client.list(prefix="docs/")
+        self.assertNotIn("docs/sub/item.txt", items_after)
+
+    def test_05_multipart_upload_session(self):
+        # 1. Create session
+        session_id = self.client.create_upload_session("multipart_dataset.bin")
+        self.assertTrue(len(session_id) > 0)
+
+        # 2. Stage chunks (e.g. 2 chunks of 10KB each)
+        chunk0 = b"A" * 10240
+        chunk1 = b"B" * 10240
+        res0 = self.client.stage_chunk(session_id, 0, chunk0)
+        self.assertEqual(res0["seq"], 0)
+        res1 = self.client.stage_chunk(session_id, 1, chunk1)
+        self.assertEqual(res1["seq"], 1)
+
+        # 3. Commit session
+        meta = self.client.commit_upload_session(session_id)
+        self.assertEqual(meta.name, "multipart_dataset.bin")
+        self.assertEqual(meta.size, 20480)
+
+        # 4. Download and verify
+        downloaded = self.client.get("multipart_dataset.bin")
+        self.assertEqual(downloaded, chunk0 + chunk1)
+
+
+if __name__ == "__main__":
+    unittest.main()
