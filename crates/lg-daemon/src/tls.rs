@@ -47,7 +47,8 @@ pub fn ensure_node_certificate(
     dn.push(DnType::CommonName, format!("localgarage-{node_id}"));
     dn.push(DnType::OrganizationName, "LocalGarage");
     params.distinguished_name = dn;
-    params.subject_alt_names = vec![
+
+    let mut sans = vec![
         SanType::DnsName(
             "localhost"
                 .to_string()
@@ -56,6 +57,7 @@ pub fn ensure_node_certificate(
         ),
         SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
         SanType::IpAddress(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+        SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
         SanType::DnsName(
             format!("{node_id}.local")
                 .try_into()
@@ -63,7 +65,13 @@ pub fn ensure_node_certificate(
         ),
     ];
 
-    let key_pair = KeyPair::generate_for(&rcgen::PKCS_ED25519)
+    if let Some(local_ip) = crate::nat::get_local_ip() {
+        sans.push(SanType::IpAddress(local_ip));
+    }
+
+    params.subject_alt_names = sans;
+
+    let key_pair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     let cert = params
         .self_signed(&key_pair)
