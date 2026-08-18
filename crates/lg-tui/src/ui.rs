@@ -44,9 +44,9 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     let header_chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Length(16), // Logo
+            Constraint::Length(15), // Logo
             Constraint::Min(40),    // Navigation Tabs
-            Constraint::Length(25), // Compact Status Badge
+            Constraint::Length(36), // Compact Status Badge
         ])
         .split(area);
 
@@ -99,12 +99,12 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     // 3. Compact Node Telemetry Badge
     let (role_label, role_color) = if let Some(h) = &app.health {
         if h.role == "primary" {
-            ("PRIMARY", COLOR_SUCCESS)
+            ("PRI", COLOR_SUCCESS)
         } else {
-            ("FOLLOWER", COLOR_WARN)
+            ("REP", COLOR_WARN)
         }
     } else {
-        ("OFFLINE", Color::Red)
+        ("OFF", Color::Red)
     };
 
     let lsn_str = app
@@ -113,12 +113,29 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         .map(|h| format!("#{}", h.next_lsn))
         .unwrap_or_else(|| "#-".into());
 
-    let status_indicator = if app.is_loading {
-        Span::styled(" ⟳ SYNC", Style::default().fg(COLOR_WARN))
-    } else if app.health.is_some() {
-        Span::styled(" ● ON", Style::default().fg(COLOR_SUCCESS))
+    let disk_used = app
+        .sys_stats
+        .disk_total
+        .saturating_sub(app.sys_stats.disk_free);
+    let disk_pct = if app.sys_stats.disk_total > 0 {
+        ((disk_used as f64 / app.sys_stats.disk_total as f64) * 100.0) as u16
     } else {
-        Span::styled(" ● OFF", Style::default().fg(Color::Red))
+        0
+    };
+
+    let ram_mb = app.sys_stats.process_memory / (1024 * 1024);
+    let ram_str = if ram_mb > 0 {
+        format!("{ram_mb}MB")
+    } else {
+        format_bytes(app.sys_stats.process_memory)
+    };
+
+    let status_indicator = if app.is_loading {
+        Span::styled("⟳", Style::default().fg(COLOR_WARN))
+    } else if app.health.is_some() {
+        Span::styled("●", Style::default().fg(COLOR_SUCCESS))
+    } else {
+        Span::styled("●", Style::default().fg(Color::Red))
     };
 
     let badge_line = Line::from(vec![
@@ -127,6 +144,15 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(role_color).add_modifier(Modifier::BOLD),
         ),
         Span::styled(format!("{lsn_str} "), Style::default().fg(Color::White)),
+        Span::styled(
+            format!("| 💾 {disk_pct}% "),
+            Style::default().fg(if disk_pct > 80 {
+                Color::Red
+            } else {
+                COLOR_ACCENT
+            }),
+        ),
+        Span::styled(format!("| 🧠 {ram_str} "), Style::default().fg(COLOR_WARN)),
         status_indicator,
         Span::raw(" "),
     ]);
