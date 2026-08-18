@@ -13,8 +13,7 @@ LocalGarage is a single-binary Rust daemon that turns an ordinary machine into a
 durable network storage endpoint. Content-addressed chunks, an append-only
 journal as the source of truth, and a derived SQLite index.
 
-**Status: pre-implementation.** No code exists yet. The layout below is the
-intended shape, not a description of what is there.
+**Status: v0.2.0 implemented and verified.** The layout below is the active codebase architecture.
 
 ## Prime directive
 
@@ -71,7 +70,7 @@ If your change makes that untrue, it is wrong.
 
 ---
 
-## Intended layout
+## Active layout
 
 ```
 crates/
@@ -90,7 +89,7 @@ crash harness cheap to run.
 
 ## Commands
 
-Not yet wired up. When they exist, keep them working and keep this list current.
+All wired up and enforced in CI:
 
 ```
 cargo build --workspace

@@ -431,14 +431,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Commands::Promote { path } => {
-            let (engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+            let (mut engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
             let node_id = engine.node_id();
             let next_lsn = engine.next_lsn();
+            engine.set_config("replication.role", "primary")?;
+            engine.set_config("replication.promoted_at_lsn", &next_lsn.to_string())?;
+            engine.set_config("replication.follow_url", "")?;
             println!(
                 "Node {node_id} at {} successfully verified and promoted to Primary.",
                 path.display()
             );
-            println!("Current durable LSN: {next_lsn}");
+            println!("Recorded durable promotion in journal at LSN {next_lsn}.");
             println!(
                 "Start as primary with: lg serve {} --bind <ADDR>",
                 path.display()

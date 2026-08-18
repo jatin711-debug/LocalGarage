@@ -9,24 +9,33 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() != 4 {
+    if args.len() == 4 && args[1] == "--replica" {
+        match lg_testkit::workload::run_replication(Path::new(&args[2]), Path::new(&args[3])) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("replica victim failed: {e}");
+                ExitCode::from(70)
+            }
+        }
+    } else if args.len() == 4 {
+        let objects: u32 = match args[3].parse() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("object count must be a number");
+                return ExitCode::from(64);
+            }
+        };
+
+        match lg_testkit::workload::run(Path::new(&args[1]), Path::new(&args[2]), objects) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("victim failed: {e}");
+                ExitCode::from(70)
+            }
+        }
+    } else {
         eprintln!("usage: lg-crash-victim <data-dir> <ack-log> <object-count>");
-        return ExitCode::from(64);
-    }
-
-    let objects: u32 = match args[3].parse() {
-        Ok(n) => n,
-        Err(_) => {
-            eprintln!("object count must be a number");
-            return ExitCode::from(64);
-        }
-    };
-
-    match lg_testkit::workload::run(Path::new(&args[1]), Path::new(&args[2]), objects) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("victim failed: {e}");
-            ExitCode::from(70)
-        }
+        eprintln!("   or: lg-crash-victim --replica <primary-dir> <replica-dir>");
+        ExitCode::from(64)
     }
 }

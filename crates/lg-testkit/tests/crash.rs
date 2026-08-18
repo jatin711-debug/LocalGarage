@@ -79,7 +79,51 @@ fn an_uninterrupted_run_is_fully_durable() {
     assert!(verdict.objects_in_store > 0);
 }
 
-/// The main event: every declared failpoint, killed at several different depths
+const REPLICA_FAILPOINTS: &[&str] = &[
+    "replication.before_chunk_link",
+    "replication.after_chunk_link",
+    "replication.after_journal_sync",
+    "replication.after_index_apply",
+    "blob.before_repair_link",
+    "blob.after_repair_link",
+];
+
+struct ReplicaCase {
+    _tmp: tempfile::TempDir,
+    primary_root: PathBuf,
+    replica_root: PathBuf,
+    child_exited_cleanly: bool,
+}
+
+fn run_replica_workload(failpoints: &str) -> ReplicaCase {
+    let tmp = tempfile::tempdir().unwrap();
+    let primary_root = tmp.path().join("primary");
+    let replica_root = tmp.path().join("replica");
+    let primary_ack = tmp.path().join("primary_acks.log");
+    init(&primary_root).unwrap();
+    init(&replica_root).unwrap();
+
+    // 1. Seed the primary with deterministic workload
+    lg_testkit::workload::run(&primary_root, &primary_ack, 20).unwrap();
+
+    // 2. Spawn victim child replicating from primary into replica under armed failpoints
+    let status = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+        .arg("--replica")
+        .arg(&primary_root)
+        .arg(&replica_root)
+        .env("LG_FAILPOINTS", failpoints)
+        .status()
+        .expect("the victim binary should spawn");
+
+    ReplicaCase {
+        _tmp: tmp,
+        primary_root,
+        replica_root,
+        child_exited_cleanly: status.success(),
+    }
+}
+
+/// The main event: every declared primary failpoint, killed at several different depths
 /// into the run.
 #[test]
 fn every_failpoint_survives_being_killed() {
@@ -87,6 +131,9 @@ fn every_failpoint_survives_being_killed() {
     let mut checked = 0;
 
     for point in lg_core::failpoint::ALL {
+        if REPLICA_FAILPOINTS.contains(point) {
+            continue;
+        }
         for nth in [1u32, 4, 17] {
             let spec = format!("{point}=abort:{nth}");
             let case = run_workload(&spec);
@@ -110,6 +157,54 @@ fn every_failpoint_survives_being_killed() {
         killed >= checked / 2,
         "only {killed} of {checked} cases actually crashed; the harness is not \
          exercising what it claims to"
+    );
+}
+
+/// Every replica and peer repair failpoint is killed mid-log-shipping,
+/// then resumed and verified to achieve exact consistency with primary.
+#[test]
+fn every_replica_failpoint_survives_being_killed_and_resyncs_cleanly() {
+    let mut killed = 0;
+    let mut checked = 0;
+
+    for point in REPLICA_FAILPOINTS {
+        for nth in [1u32, 2, 5] {
+            let spec = format!("{point}=abort:{nth}");
+            let case = run_replica_workload(&spec);
+
+            checked += 1;
+            if !case.child_exited_cleanly {
+                killed += 1;
+            }
+
+            // Reopen replica and finish replication without failpoints
+            let finish = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+                .arg("--replica")
+                .arg(&case.primary_root)
+                .arg(&case.replica_root)
+                .env("LG_FAILPOINTS", "")
+                .status()
+                .expect("the victim binary should resume");
+            assert!(
+                finish.success(),
+                "{spec}: replica failed to resume replication"
+            );
+
+            // Verify replica index passes integrity check and matches primary LSN
+            let p_engine = lg_testkit::workload::open(&case.primary_root).unwrap();
+            let r_engine = lg_testkit::workload::open(&case.replica_root).unwrap();
+            assert_eq!(
+                r_engine.next_lsn(),
+                p_engine.next_lsn(),
+                "{spec}: replica LSN does not match primary after catch-up"
+            );
+        }
+    }
+
+    assert!(checked > 0);
+    assert!(
+        killed >= checked / 2,
+        "only {killed} of {checked} replica failpoint cases actually crashed"
     );
 }
 

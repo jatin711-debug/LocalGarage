@@ -734,3 +734,53 @@ fn read_blob_verifies_before_streaming_on_corrupted_chunk() {
         "never stream unverified bytes on corrupt chunk"
     );
 }
+
+#[test]
+fn compaction_does_not_leak_chunk_refcounts() {
+    let (_tmp, mut engine) = fresh();
+
+    // Large multi-chunk object (> inline threshold)
+    let payload = vec![42u8; 100_000];
+    let committed = engine.put("large_file.bin", &payload[..]).unwrap();
+    engine.roll_journal().unwrap();
+
+    // Verify chunk refcounts before compaction
+    let body = engine
+        .index()
+        .body(&committed.object_id, committed.version)
+        .unwrap()
+        .unwrap();
+    let lg_core::journal::Body::Chunked(chunks) = body else {
+        panic!("expected chunked body");
+    };
+    for chunk in &chunks {
+        let state = engine.index().chunk_state(&chunk.hash).unwrap().unwrap();
+        assert_eq!(state.refcount, 1, "initial refcount should be 1");
+    }
+
+    // Run compaction (copies live record forward)
+    let stats = engine.compact(0).unwrap();
+    assert!(stats.records_copied >= 1);
+
+    // Verify chunk refcounts after compaction are STILL 1 (NOT 2)
+    for chunk in &chunks {
+        let state = engine.index().chunk_state(&chunk.hash).unwrap().unwrap();
+        assert_eq!(
+            state.refcount, 1,
+            "refcount should remain 1 after compaction"
+        );
+    }
+
+    // Delete the object
+    engine.delete("large_file.bin").unwrap();
+
+    // Verify chunk refcount dropped to 0 and tombstone is set
+    for chunk in &chunks {
+        let state = engine.index().chunk_state(&chunk.hash).unwrap().unwrap();
+        assert_eq!(state.refcount, 0, "refcount should drop to 0 on deletion");
+        assert!(
+            state.tombstoned_at_unix_ms.is_some(),
+            "chunk should be tombstoned"
+        );
+    }
+}

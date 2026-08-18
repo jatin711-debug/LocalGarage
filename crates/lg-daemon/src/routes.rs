@@ -804,3 +804,79 @@ pub async fn put_blob(
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CompactRequest {
+    pub older_than_ms: Option<u64>,
+    pub retention_floor_lsn: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CompactResponse {
+    pub segments_examined: usize,
+    pub segments_compacted: usize,
+    pub records_copied: u64,
+    pub bytes_reclaimed: u64,
+}
+
+pub async fn compact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<Option<CompactRequest>>,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    check_writable(&state)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let older_than_ms = req
+        .as_ref()
+        .and_then(|r| r.older_than_ms)
+        .unwrap_or(86_400_000);
+    let retention_floor = req.as_ref().and_then(|r| r.retention_floor_lsn);
+
+    let engine = state.engine();
+    let stats = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        let floor = retention_floor.or_else(|| guard.index().checkpoint_lsn().unwrap_or(None));
+        Ok(guard.compact_with_retention(older_than_ms, floor)?)
+    })
+    .await?;
+
+    Ok(Json(CompactResponse {
+        segments_examined: stats.segments_examined,
+        segments_compacted: stats.segments_compacted,
+        records_copied: stats.records_copied,
+        bytes_reclaimed: stats.bytes_reclaimed,
+    })
+    .into_response())
+}
+
+#[derive(Debug, Serialize)]
+pub struct PromoteResponse {
+    pub node_id: String,
+    pub role: String,
+    pub promoted_at_lsn: u64,
+}
+
+pub async fn promote(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let engine = state.engine();
+    let (node_id, next_lsn) = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        let next_lsn = guard.next_lsn();
+        guard.set_config("replication.role", "primary")?;
+        guard.set_config("replication.promoted_at_lsn", &next_lsn.to_string())?;
+        guard.set_config("replication.follow_url", "")?;
+        Ok((guard.node_id().to_string(), next_lsn))
+    })
+    .await?;
+
+    Ok(Json(PromoteResponse {
+        node_id,
+        role: "primary".to_string(),
+        promoted_at_lsn: next_lsn,
+    })
+    .into_response())
+}

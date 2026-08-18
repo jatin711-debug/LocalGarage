@@ -134,3 +134,33 @@ pub fn run(root: &Path, ack_path: &Path, objects: u32) -> Result<()> {
 
     Ok(())
 }
+
+/// Replicate records from primary to replica engine.
+///
+/// Log-ships chunks (via repair_blob) and journal records (via apply_replicated_record).
+/// Exercises replication failpoints (`replication.*` and `blob.*repair*`) under crash injection.
+pub fn run_replication(primary_root: &Path, replica_root: &Path) -> Result<u64> {
+    let primary = open(primary_root)?;
+    let mut replica = open(replica_root)?;
+
+    let resume_lsn = replica.next_lsn();
+    let records = primary.read_records_from(resume_lsn, 1000)?;
+    let mut replicated = 0;
+
+    for (lsn, record) in records {
+        if let lg_core::journal::Record::ObjectCommit(commit) = &record {
+            if let lg_core::journal::Body::Chunked(chunks) = &commit.body {
+                for chunk in chunks {
+                    let mut data = Vec::new();
+                    if let Some(_len) = primary.read_blob(&chunk.hash, &mut data)? {
+                        replica.repair_blob(&chunk.hash, &data)?;
+                    }
+                }
+            }
+        }
+        replica.apply_replicated_record(lsn, &record)?;
+        replicated += 1;
+    }
+
+    Ok(replicated)
+}

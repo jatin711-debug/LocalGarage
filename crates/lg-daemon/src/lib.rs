@@ -60,6 +60,8 @@ pub struct DaemonConfig {
     pub gc_interval: Option<Duration>,
     /// Interval between sweeping idle upload sessions. Set to None to disable.
     pub session_sweep_interval: Option<Duration>,
+    /// Interval between automatic journal compaction passes. Set to None to disable.
+    pub compaction_interval: Option<Duration>,
     /// Optional TLS configuration. When provided, serves over HTTPS.
     pub tls: Option<TlsConfig>,
     /// Optional replication follower configuration. When set, replicates from Primary.
@@ -75,6 +77,7 @@ impl Default for DaemonConfig {
             scrub_interval: Some(Duration::from_secs(3600)),
             gc_interval: Some(Duration::from_secs(3600)),
             session_sweep_interval: Some(Duration::from_secs(600)),
+            compaction_interval: Some(Duration::from_secs(6 * 3600)),
             tls: None,
             follow: None,
         }
@@ -185,6 +188,8 @@ pub fn router(state: AppState) -> axum::Router {
             "/v1/uploads/sessions/{session_id}/commit",
             post(routes::commit_session),
         )
+        .route("/v1/system/compact", post(routes::compact))
+        .route("/v1/system/promote", post(routes::promote))
         .layer(RequestBodyLimitLayer::new(max))
         .with_state(state)
 }
@@ -199,6 +204,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
     let (shutdown_tx, mut shutdown_rx1) = tokio::sync::broadcast::channel::<()>(1);
     let mut shutdown_rx2 = shutdown_tx.subscribe();
     let mut shutdown_rx3 = shutdown_tx.subscribe();
+    let mut shutdown_rx_comp = shutdown_tx.subscribe();
     let shutdown_rx_rep = shutdown_tx.subscribe();
     let shutdown_rx_disc = shutdown_tx.subscribe();
 
@@ -352,6 +358,45 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                 }
             }
         });
+    }
+
+    // Background Compaction Worker (Primary mode)
+    if let Some(interval) = state.config.compaction_interval {
+        if state.config.follow.is_none() {
+            let state_worker = state.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(interval);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => {
+                            let engine = state_worker.engine();
+                            let res = tokio::task::spawn_blocking(move || {
+                                let mut guard = engine.lock().map_err(|_| "engine lock poisoned")?;
+                                let older_than_ms = 86_400_000; // 24 hours
+                                let checkpoint_lsn = guard.index().checkpoint_lsn().unwrap_or(None);
+                                guard.compact_with_retention(older_than_ms, checkpoint_lsn).map_err(|e| e.to_string())
+                            }).await;
+                            match res {
+                                Ok(Ok(stats)) => {
+                                    if stats.segments_compacted > 0 {
+                                        tracing::info!(
+                                            compacted = stats.segments_compacted,
+                                            copied = stats.records_copied,
+                                            reclaimed = stats.bytes_reclaimed,
+                                            "periodic compaction: reclaimed segments"
+                                        );
+                                    }
+                                }
+                                Ok(Err(e)) => tracing::warn!("periodic compaction error: {e}"),
+                                Err(e) => tracing::warn!("periodic compaction task panicked: {e}"),
+                            }
+                        }
+                        _ = shutdown_rx_comp.recv() => break,
+                    }
+                }
+            });
+        }
     }
 
     let mut shutdown_rx_main = shutdown_tx.subscribe();

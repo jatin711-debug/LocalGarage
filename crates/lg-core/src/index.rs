@@ -639,6 +639,14 @@ fn apply_commit(tx: &Transaction, lsn: Lsn, commit: &ObjectCommit) -> Result<()>
     };
     let user_meta =
         postcard::to_stdvec(&commit.user_meta).map_err(|e| Error::Encode(e.to_string()))?;
+    let already_existed: bool = tx
+        .query_row(
+            "SELECT 1 FROM object_versions WHERE object_id = ?1 AND version = ?2",
+            params![&commit.object_id.0[..], i64_of(commit.version)],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
 
     tx.execute(
         "INSERT INTO object_versions
@@ -664,23 +672,25 @@ fn apply_commit(tx: &Transaction, lsn: Lsn, commit: &ObjectCommit) -> Result<()>
     )?;
 
     if let Body::Chunked(chunks) = &commit.body {
-        tx.execute(
-            "DELETE FROM version_chunks WHERE object_id = ?1 AND version = ?2",
-            params![&commit.object_id.0[..], i64_of(commit.version)],
-        )?;
-        for (seq, chunk) in chunks.iter().enumerate() {
+        if !already_existed {
             tx.execute(
-                "INSERT INTO version_chunks (object_id, version, seq, hash, len)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    &commit.object_id.0[..],
-                    i64_of(commit.version),
-                    seq as i64,
-                    &chunk.hash.as_bytes()[..],
-                    chunk.len as i64,
-                ],
+                "DELETE FROM version_chunks WHERE object_id = ?1 AND version = ?2",
+                params![&commit.object_id.0[..], i64_of(commit.version)],
             )?;
-            take_reference(tx, &chunk.hash)?;
+            for (seq, chunk) in chunks.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO version_chunks (object_id, version, seq, hash, len)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        &commit.object_id.0[..],
+                        i64_of(commit.version),
+                        seq as i64,
+                        &chunk.hash.as_bytes()[..],
+                        chunk.len as i64,
+                    ],
+                )?;
+                take_reference(tx, &chunk.hash)?;
+            }
         }
     }
 
