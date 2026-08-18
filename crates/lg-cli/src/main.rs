@@ -167,6 +167,7 @@ enum Commands {
         ca_cert: Option<PathBuf>,
     },
     /// List objects stored on a LocalGarage node.
+    #[command(alias = "ls")]
     List {
         /// Endpoint URL (e.g. http://127.0.0.1:7700 or https://127.0.0.1:7700).
         endpoint: String,
