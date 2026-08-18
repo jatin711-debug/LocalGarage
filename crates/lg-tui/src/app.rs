@@ -2,6 +2,7 @@ use lg_sdk::{Client, ObjectMeta};
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
+use sysinfo::{Disks, System};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -52,6 +53,16 @@ pub struct NodeMetrics {
     pub bytes_in_total: u64,
     pub bytes_out_total: u64,
     pub active_sessions: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SystemStats {
+    pub total_memory: u64,
+    pub used_memory: u64,
+    pub process_memory: u64,
+    pub disk_total: u64,
+    pub disk_free: u64,
+    pub cpu_usage: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +127,7 @@ pub struct App {
     pub active_tab: ActiveTab,
     pub health: Option<NodeHealth>,
     pub metrics: NodeMetrics,
+    pub sys_stats: SystemStats,
     pub objects: Vec<ObjectItem>,
     pub selected_index: usize,
     pub selected_tool_index: usize,
@@ -138,6 +150,7 @@ impl App {
             active_tab: ActiveTab::Explorer,
             health: None,
             metrics: NodeMetrics::default(),
+            sys_stats: SystemStats::default(),
             objects: Vec::new(),
             selected_index: 0,
             selected_tool_index: 0,
@@ -157,6 +170,30 @@ impl App {
 
     pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
         self.status_message = Some((msg.into(), is_error, Instant::now()));
+    }
+
+    pub fn total_stored_bytes(&self) -> u64 {
+        self.objects
+            .iter()
+            .filter_map(|o| o.meta.as_ref().map(|m| m.size))
+            .sum()
+    }
+
+    pub fn dedup_savings_bytes(&self) -> u64 {
+        self.objects
+            .iter()
+            .filter_map(|o| {
+                if let Some(m) = &o.meta {
+                    if m.deduplicated {
+                        Some(m.size)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .sum()
     }
 
     pub fn filtered_objects(&self) -> Vec<(usize, &ObjectItem)> {
@@ -248,6 +285,33 @@ impl App {
                 }
             }
         }
+
+        // 4. Fetch Hardware System Stats (RAM, Disk, CPU)
+        let mut sys = System::new_all();
+        sys.refresh_all();
+        let disks = Disks::new_with_refreshed_list();
+
+        let mut disk_total = 0;
+        let mut disk_free = 0;
+        for disk in disks.list() {
+            disk_total += disk.total_space();
+            disk_free += disk.available_space();
+        }
+
+        let pid = sysinfo::get_current_pid().ok();
+        let process_memory = pid
+            .and_then(|p| sys.process(p))
+            .map(|p| p.memory())
+            .unwrap_or(0);
+
+        self.sys_stats = SystemStats {
+            total_memory: sys.total_memory(),
+            used_memory: sys.used_memory(),
+            process_memory,
+            disk_total,
+            disk_free,
+            cpu_usage: sys.global_cpu_usage(),
+        };
 
         self.is_loading = false;
     }

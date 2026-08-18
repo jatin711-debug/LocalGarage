@@ -2,7 +2,7 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Row, Table, Tabs, Wrap,
+    Block, BorderType, Borders, Clear, Gauge, List, ListItem, Paragraph, Row, Table, Tabs, Wrap,
 };
 use ratatui::Frame;
 
@@ -44,9 +44,9 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     let header_chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Length(20), // Logo
-            Constraint::Min(45),    // Navigation Tabs
-            Constraint::Length(34), // Node Telemetry Badge
+            Constraint::Length(19), // Logo
+            Constraint::Min(44),    // Navigation Tabs
+            Constraint::Length(40), // Telemetry & Resource Badge
         ])
         .split(area);
 
@@ -97,7 +97,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         );
     f.render_widget(tabs, header_chunks[1]);
 
-    // 3. Node Telemetry Badge
+    // 3. Node Telemetry & Resource Badge
     let (role_label, role_color) = if let Some(h) = &app.health {
         if h.role == "primary" {
             ("PRIMARY", COLOR_SUCCESS)
@@ -111,13 +111,25 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     let lsn_str = app
         .health
         .as_ref()
-        .map(|h| format!("LSN #{}", h.next_lsn))
-        .unwrap_or_else(|| "LSN: -".into());
+        .map(|h| format!("#{}", h.next_lsn))
+        .unwrap_or_else(|| "-".into());
+
+    let disk_used = app
+        .sys_stats
+        .disk_total
+        .saturating_sub(app.sys_stats.disk_free);
+    let disk_pct = if app.sys_stats.disk_total > 0 {
+        ((disk_used as f64 / app.sys_stats.disk_total as f64) * 100.0) as u16
+    } else {
+        0
+    };
+
+    let ram_str = format_bytes(app.sys_stats.process_memory);
 
     let status_indicator = if app.is_loading {
-        Span::styled(" ⟳ SYNC ", Style::default().fg(COLOR_WARN))
+        Span::styled("⟳ SYNC", Style::default().fg(COLOR_WARN))
     } else {
-        Span::styled(" ● ONLINE ", Style::default().fg(COLOR_SUCCESS))
+        Span::styled("● ON", Style::default().fg(COLOR_SUCCESS))
     };
 
     let badge_line = Line::from(vec![
@@ -126,6 +138,15 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(role_color).add_modifier(Modifier::BOLD),
         ),
         Span::styled(format!("{lsn_str} "), Style::default().fg(Color::White)),
+        Span::styled(
+            format!("| 💾{disk_pct}% "),
+            Style::default().fg(if disk_pct > 80 {
+                Color::Red
+            } else {
+                COLOR_ACCENT
+            }),
+        ),
+        Span::styled(format!("| 🧠{ram_str} "), Style::default().fg(COLOR_WARN)),
         status_indicator,
     ]);
 
@@ -462,9 +483,117 @@ fn render_tools_grid(f: &mut Frame, app: &App, area: Rect) {
 fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(9), Constraint::Min(8)])
+        .constraints([
+            Constraint::Length(10), // Hardware Capacity & Memory Gauges
+            Constraint::Length(8),  // Diagnostic State Table
+            Constraint::Min(5),     // Operation Breakdown Cards
+        ])
         .split(area);
 
+    // 1. Hardware Capacity & Memory Gauges (3-way column split)
+    let gauge_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(34),
+            Constraint::Percentage(33),
+            Constraint::Percentage(33),
+        ])
+        .split(chunks[0]);
+
+    // A. Storage Disk Gauge
+    let disk_used = app
+        .sys_stats
+        .disk_total
+        .saturating_sub(app.sys_stats.disk_free);
+    let disk_pct = if app.sys_stats.disk_total > 0 {
+        ((disk_used as f64 / app.sys_stats.disk_total as f64) * 100.0) as u16
+    } else {
+        0
+    };
+    let disk_color = if disk_pct > 85 {
+        Color::Red
+    } else if disk_pct > 65 {
+        COLOR_WARN
+    } else {
+        COLOR_SUCCESS
+    };
+
+    let disk_gauge = Gauge::default()
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(COLOR_BORDER))
+                .title(" 💾 Storage Disk Space "),
+        )
+        .gauge_style(Style::default().fg(disk_color).bg(COLOR_SELECT))
+        .percent(disk_pct.min(100))
+        .label(format!(
+            "{} / {} ({}% Used - {} Free)",
+            format_bytes(disk_used),
+            format_bytes(app.sys_stats.disk_total),
+            disk_pct,
+            format_bytes(app.sys_stats.disk_free)
+        ));
+    f.render_widget(disk_gauge, gauge_cols[0]);
+
+    // B. RAM Memory Gauge
+    let ram_used = app.sys_stats.used_memory;
+    let ram_total = app.sys_stats.total_memory;
+    let ram_pct = if ram_total > 0 {
+        ((ram_used as f64 / ram_total as f64) * 100.0) as u16
+    } else {
+        0
+    };
+    let proc_ram_str = format_bytes(app.sys_stats.process_memory);
+
+    let ram_gauge_title = format!(" 🧠 Memory & CPU ({:.0}% CPU) ", app.sys_stats.cpu_usage);
+    let ram_gauge = Gauge::default()
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(COLOR_BORDER))
+                .title(ram_gauge_title),
+        )
+        .gauge_style(Style::default().fg(COLOR_ACCENT).bg(COLOR_SELECT))
+        .percent(ram_pct.min(100))
+        .label(format!(
+            "{} Process RSS / {} Sys ({}%)",
+            proc_ram_str,
+            format_bytes(ram_total),
+            ram_pct
+        ));
+    f.render_widget(ram_gauge, gauge_cols[1]);
+
+    // C. Deduplication Savings Gauge
+    let logical_bytes = app.total_stored_bytes();
+    let saved_bytes = app.dedup_savings_bytes();
+    let dedup_pct = if logical_bytes > 0 {
+        ((saved_bytes as f64 / logical_bytes as f64) * 100.0) as u16
+    } else {
+        0
+    };
+
+    let dedup_gauge = Gauge::default()
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(COLOR_BORDER))
+                .title(" 🗜️ Deduplication Savings "),
+        )
+        .gauge_style(Style::default().fg(COLOR_WARN).bg(COLOR_SELECT))
+        .percent(dedup_pct.min(100))
+        .label(format!(
+            "{} Saved / {} Logical ({}%)",
+            format_bytes(saved_bytes),
+            format_bytes(logical_bytes),
+            dedup_pct
+        ));
+    f.render_widget(dedup_gauge, gauge_cols[2]);
+
+    // 2. Diagnostic & Cluster State Table
     let h = app.health.as_ref();
     let node_id_str = h.map(|x| x.node_id.as_str()).unwrap_or("-");
     let active_uploads_str = app.metrics.active_sessions.to_string();
@@ -479,6 +608,8 @@ fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
         .unwrap_or_else(|| "-".into());
     let bytes_out_str = format_bytes(app.metrics.bytes_out_total);
     let durability_str = h.map(|x| x.durability.as_str()).unwrap_or("Standard");
+
+    let stored_objects_str = app.objects.len().to_string();
 
     let rows = vec![
         Row::new(vec![
@@ -508,8 +639,8 @@ fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
         Row::new(vec![
             "Durability:",
             durability_str,
-            "Deduplication:",
-            "Active (BLAKE3)",
+            "Stored Objects:",
+            &stored_objects_str,
         ]),
     ];
 
@@ -527,11 +658,11 @@ fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(COLOR_BORDER))
-            .title(" 📊 Node Telemetry & Storage Cockpit "),
+            .title(" 📋 Node Diagnostic & Durability State "),
     );
-    f.render_widget(table, chunks[0]);
+    f.render_widget(table, chunks[1]);
 
-    // Breakdown Cards
+    // 3. Breakdown Operation Cards
     let op_chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -539,7 +670,7 @@ fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
             Constraint::Percentage(34),
             Constraint::Percentage(33),
         ])
-        .split(chunks[1]);
+        .split(chunks[2]);
 
     let puts_box = Paragraph::new(vec![
         Line::from(""),
@@ -754,7 +885,10 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
     let (msg, is_error) = if let Some((m, err, _)) = &app.status_message {
         (m.as_str(), *err)
     } else {
-        (" [Tab] Views  [↑/↓] Select  [/] Search  [U] Upload  [D] Download  [X] Delete  [P] Preview  [C] Copy  [?] Help  [Q] Quit", false)
+        (
+            " [Tab] Views  [↑/↓] Select  [/] Search  [U] Upload  [D] Download  [X] Delete  [P] Preview  [C] Copy  [?] Help  [Q] Quit",
+            false,
+        )
     };
 
     let style = if is_error {
