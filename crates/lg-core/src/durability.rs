@@ -15,7 +15,6 @@
 use std::fs::File;
 use std::io;
 use std::path::Path;
-use std::time::Duration;
 
 /// How the engine forces data to stable storage.
 pub trait Durability: Send + Sync + 'static {
@@ -40,9 +39,6 @@ pub trait Durability: Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PlatformDurability;
 
-/// Number of attempts for a replace that loses a race with a file scanner.
-const REPLACE_ATTEMPTS: u32 = 8;
-
 #[cfg(unix)]
 impl Durability for PlatformDurability {
     fn sync_file(&self, file: &File) -> io::Result<()> {
@@ -61,6 +57,13 @@ impl Durability for PlatformDurability {
         "unix: fsync file, fsync parent dir, rename"
     }
 }
+
+#[cfg(windows)]
+use std::time::Duration;
+
+/// Number of attempts for a replace that loses a race with a file scanner.
+#[cfg(windows)]
+const REPLACE_ATTEMPTS: u32 = 8;
 
 #[cfg(windows)]
 mod win {
