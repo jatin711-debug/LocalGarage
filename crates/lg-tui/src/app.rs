@@ -92,6 +92,11 @@ pub enum Modal {
     P2pTicket {
         ticket_str: String,
     },
+    NativeMount {
+        endpoint: String,
+        drive: String,
+        command: String,
+    },
     Search {
         query: String,
     },
@@ -555,16 +560,18 @@ pub const CLI_DOCS: &[CliDocItem] = &[
     },
     CliDocItem {
         name: "mount",
-        summary: "Mount remote storage bucket as a virtual directory",
+        summary: "Mount LocalGarage bucket as a native Windows Drive or Unix VFS",
         syntax: "lg mount <ENDPOINT> <MOUNT_POINT> [OPTIONS]",
-        description: "Exposes LocalGarage objects as a local directory tree with streaming range reads and on-demand chunk fetching.",
+        description: "Exposes LocalGarage objects as a native Windows Drive (e.g. Z:) or local directory tree with RFC 4918 WebDAV loopback and streaming HTTP 206 chunk range reads.",
         flags: &[
-            ("--read-only", "Mount in read-only mode"),
-            ("--token <TOKEN>", "Bearer authentication token"),
+            ("--read-only", "Mount in read-only mode (prevents file modification/deletion)"),
+            ("--token <TOKEN>", "Bearer authentication token for secured nodes"),
+            ("--insecure", "Accept self-signed TLS certificates without validation"),
         ],
         examples: &[
             "lg mount http://127.0.0.1:7700 Z:",
-            "lg mount https://backup.node:7700 /mnt/storage --token secret123",
+            "lg mount http://127.0.0.1:7700 ./mnt/storage",
+            "lg mount https://backup.node:7700 Z: --token sec_abc123 --read-only",
         ],
     },
     CliDocItem {

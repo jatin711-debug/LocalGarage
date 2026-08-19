@@ -239,6 +239,18 @@ async fn handle_key(app: &mut App, code: KeyCode) {
             }
             _ => {}
         },
+        Modal::NativeMount { command, .. } => match code {
+            KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
+            KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Enter => {
+                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                    let _ = clipboard.set_text(command.clone());
+                    status_update =
+                        Some(("Native mount command copied to clipboard!".into(), false));
+                }
+                app.modal = Modal::None;
+            }
+            _ => {}
+        },
         Modal::Search { query } => match code {
             KeyCode::Esc => {
                 app.search_filter.clear();
@@ -373,8 +385,19 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
             KeyCode::Char('s') | KeyCode::Char('S') => trigger_tool(app, 1).await,
             KeyCode::Char('g') | KeyCode::Char('G') => trigger_tool(app, 2).await,
             KeyCode::Char('c') | KeyCode::Char('C') => trigger_tool(app, 3).await,
-            KeyCode::Char('t') | KeyCode::Char('T') => trigger_tool(app, 4).await,
-            KeyCode::Char('k') | KeyCode::Char('K') => trigger_tool(app, 5).await,
+            KeyCode::Char('m') | KeyCode::Char('M') => trigger_tool(app, 5).await,
+            KeyCode::Char('k') | KeyCode::Char('K') => {
+                let node_id = app
+                    .health
+                    .as_ref()
+                    .map(|h| h.node_id.as_str())
+                    .unwrap_or("node_local");
+                let ep = &app.endpoint;
+                let sample_ticket = format!("lg-ticket://{node_id}@{ep}");
+                app.modal = Modal::P2pTicket {
+                    ticket_str: sample_ticket,
+                };
+            }
             _ => {}
         },
         ActiveTab::Metrics => {
@@ -512,15 +535,12 @@ async fn trigger_tool(app: &mut App, idx: usize) {
             };
         }
         5 => {
-            let node_id = app
-                .health
-                .as_ref()
-                .map(|h| h.node_id.as_str())
-                .unwrap_or("node_local");
             let ep = &app.endpoint;
-            let sample_ticket = format!("lg-ticket://{node_id}@{ep}");
-            app.modal = Modal::P2pTicket {
-                ticket_str: sample_ticket,
+            let cmd = format!("lg mount {ep} Z:");
+            app.modal = Modal::NativeMount {
+                endpoint: ep.clone(),
+                drive: "Z:".to_string(),
+                command: cmd,
             };
         }
         _ => {}

@@ -428,11 +428,11 @@ fn render_tools_grid(f: &mut Frame, app: &App, area: Rect) {
         ),
         (
             5,
-            " [K] P2P Replication Ticket ",
-            "🌐",
-            "Generate or import portable lg-ticket:// strings for direct peer sync over the WAN.",
-            "Available",
-            COLOR_ACCENT,
+            " [M] Native OS Drive Mount ",
+            "💽",
+            "Mount LocalGarage bucket as a native Windows Drive (Z:) or Unix VFS with streaming byte-range reads.",
+            "Ready",
+            Color::Rgb(56, 189, 248),
         ),
     ];
 
@@ -1080,6 +1080,51 @@ fn render_modal(f: &mut Frame, app: &App, area: Rect) {
                     .border_type(BorderType::Rounded)
                     .border_style(Style::default().fg(COLOR_ACCENT))
                     .title(" 🌐 P2P Replication Ticket "),
+            );
+            f.render_widget(block, popup);
+        }
+        Modal::NativeMount {
+            endpoint,
+            drive,
+            command,
+        } => {
+            let popup = centered_rect(72, 45, area);
+            f.render_widget(Clear, popup);
+
+            let text = vec![
+                Line::from(vec![
+                    Span::styled("Remote Endpoint:  ", Style::default().fg(COLOR_MUTED)),
+                    Span::styled(endpoint, Style::default().fg(COLOR_ACCENT).add_modifier(Modifier::BOLD)),
+                ]),
+                Line::from(vec![
+                    Span::styled("Native Drive:     ", Style::default().fg(COLOR_MUTED)),
+                    Span::styled(format!("{drive}\\ (Windows Explorer Direct Access)"), Style::default().fg(COLOR_SUCCESS).add_modifier(Modifier::BOLD)),
+                ]),
+                Line::from(vec![
+                    Span::styled("Loopback VFS:     ", Style::default().fg(COLOR_MUTED)),
+                    Span::styled("RFC 4918 WebDAV with HTTP 206 Streaming Byte Ranges", Style::default().fg(COLOR_WARN)),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled("Equivalent Shell Mount Command:", Style::default().fg(COLOR_MUTED))),
+                Line::from(Span::styled(
+                    format!("  {command}"),
+                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from("This allows browsing, streaming videos, and drag-and-drop operations directly in File Explorer."),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " [C / Enter] Copy Command to Clipboard   [Esc] Close ",
+                    Style::default().fg(COLOR_ACCENT),
+                )),
+            ];
+
+            let block = Paragraph::new(text).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::Rgb(56, 189, 248)))
+                    .title(" 💽 Native OS Mount (Drive Z:) "),
             );
             f.render_widget(block, popup);
         }
