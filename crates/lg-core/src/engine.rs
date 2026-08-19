@@ -1319,9 +1319,23 @@ impl DataDirLock {
 
         // std::fs advisory locking, native since 1.89. Released when the
         // engine drops, and by the OS if the process dies holding it.
-        file.try_lock().map_err(|_| Error::DataDirLocked {
-            path: path.to_path_buf(),
-        })?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(Error::DataDirLocked {
+                    path: path.to_path_buf(),
+                });
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                let is_unsupported = e.kind() == std::io::ErrorKind::Unsupported
+                    || matches!(e.raw_os_error(), Some(38) | Some(95) | Some(22));
+                if !is_unsupported {
+                    return Err(Error::DataDirLocked {
+                        path: path.to_path_buf(),
+                    });
+                }
+            }
+        }
 
         Ok(DataDirLock { file })
     }
