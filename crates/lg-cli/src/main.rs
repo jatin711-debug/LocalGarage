@@ -109,6 +109,11 @@ enum Commands {
         #[command(subcommand)]
         cmd: P2pCommands,
     },
+    /// Manage ephemeral "Magic Drop" links for mobile and web file uploads.
+    Drop {
+        #[command(subcommand)]
+        cmd: DropCommands,
+    },
     /// Inspect local data directory status, LSN, and health.
     Status {
         /// Path to the data directory.
@@ -320,6 +325,52 @@ enum P2pCommands {
         path: PathBuf,
         /// Peer connection ticket (lg-ticket://...).
         ticket: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum DropCommands {
+    /// Create an expiring "Magic Drop" upload link to share with mobile & web users.
+    Create {
+        /// Remote node endpoint URL (e.g. http://127.0.0.1:7700).
+        #[arg(default_value = "http://127.0.0.1:7700")]
+        endpoint: String,
+        /// Human-readable album/drop title (e.g. "Vacation Photos").
+        #[arg(long, default_value = "Magic Drop")]
+        label: String,
+        /// Target folder prefix inside the vault (e.g. "drops/vacation/").
+        #[arg(long, default_value = "drops/")]
+        prefix: String,
+        /// Expiration time in hours (default: 24h).
+        #[arg(long, default_value = "24")]
+        expires_hours: u64,
+        /// Optional maximum upload quota in gigabytes (e.g. 5.0).
+        #[arg(long)]
+        max_gb: Option<f64>,
+        /// Bearer authentication token for the node.
+        #[arg(long)]
+        token: Option<String>,
+        /// Trust self-signed TLS certificates without validation.
+        #[arg(long)]
+        insecure: bool,
+        /// Path to custom CA certificate PEM file.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+    },
+    /// List active Magic Drop upload links.
+    List {
+        /// Remote node endpoint URL.
+        #[arg(default_value = "http://127.0.0.1:7700")]
+        endpoint: String,
+        /// Bearer authentication token for the node.
+        #[arg(long)]
+        token: Option<String>,
+        /// Trust self-signed TLS certificates without validation.
+        #[arg(long)]
+        insecure: bool,
+        /// Path to custom CA certificate PEM file.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
     },
 }
 
@@ -748,6 +799,108 @@ Start-Service -Name "LocalGarage""#,
                 Ok(())
             }
         },
+        Commands::Drop { cmd } => {
+            match cmd {
+                DropCommands::Create {
+                    endpoint,
+                    label,
+                    prefix,
+                    expires_hours,
+                    max_gb,
+                    token,
+                    insecure,
+                    ca_cert,
+                } => {
+                    let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
+                    let max_bytes = max_gb.map(|gb| (gb * 1_000_000_000.0) as u64);
+                    let drop_token = client
+                        .create_drop_token(&label, &prefix, expires_hours * 3600, max_bytes)
+                        .await?;
+
+                    let drop_url =
+                        format!("{}/drop/{}", endpoint.trim_end_matches('/'), drop_token.id);
+
+                    println!("\n========================================================================");
+                    println!("✨ MAGIC DROP LINK CREATED");
+                    println!(
+                        "------------------------------------------------------------------------"
+                    );
+                    println!("Drop Token ID:     {}", drop_token.id);
+                    println!("Label / Title:     {}", drop_token.label);
+                    println!(
+                        "Target Prefix:     {}",
+                        if drop_token.prefix.is_empty() {
+                            "Root"
+                        } else {
+                            &drop_token.prefix
+                        }
+                    );
+                    println!("Expires In:        {} hour(s)", expires_hours);
+                    if let Some(gb) = max_gb {
+                        println!("Storage Quota:     {gb:.1} GB");
+                    } else {
+                        println!("Storage Quota:     Unlimited");
+                    }
+                    println!("\n🔗 Shareable Magic Link (Send to WhatsApp / SMS / Email):");
+                    println!("   {drop_url}");
+                    println!("\n📱 Recipients can open this link in any browser (iOS Safari / Android Chrome)");
+                    println!("   and select photos/videos straight from their gallery!");
+                    println!("========================================================================\n");
+                    Ok(())
+                }
+                DropCommands::List {
+                    endpoint,
+                    token,
+                    insecure,
+                    ca_cert,
+                } => {
+                    let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
+                    let drops = client.list_drop_tokens().await?;
+                    if drops.is_empty() {
+                        println!("No active Magic Drop links found on {endpoint}.");
+                    } else {
+                        println!("\nActive Magic Drop Links ({}):\n", drops.len());
+                        println!(
+                            "{:<20}  {:<20}  {:<20}  {:<12}  {:<15}",
+                            "TOKEN ID", "LABEL", "PREFIX", "UPLOADED", "EXPIRES IN"
+                        );
+                        println!(
+                            "{:-<20}  {:-<20}  {:-<20}  {:-<12}  {:-<15}",
+                            "", "", "", "", ""
+                        );
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64;
+                        for d in drops {
+                            let expires_str = if d.expires_at_unix_ms <= now_ms {
+                                "EXPIRED".to_string()
+                            } else {
+                                let left_secs = (d.expires_at_unix_ms - now_ms) / 1000;
+                                let hrs = left_secs / 3600;
+                                let mins = (left_secs % 3600) / 60;
+                                format!("{hrs}h {mins}m")
+                            };
+                            let uploaded_mb = d.bytes_uploaded as f64 / 1_000_000.0;
+                            println!(
+                                "{:<20}  {:<20}  {:<20}  {:<12}  {:<15}",
+                                d.id,
+                                d.label,
+                                if d.prefix.is_empty() {
+                                    "Root"
+                                } else {
+                                    &d.prefix
+                                },
+                                format!("{uploaded_mb:.1} MB"),
+                                expires_str
+                            );
+                        }
+                        println!();
+                    }
+                    Ok(())
+                }
+            }
+        }
         Commands::Status { path } => {
             let (engine, recovery) =
                 Engine::open(&path, PlatformDurability, EngineConfig::default())?;

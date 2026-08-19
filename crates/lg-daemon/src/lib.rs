@@ -22,6 +22,7 @@ pub mod api_error;
 pub mod auth;
 pub mod body;
 pub mod discovery;
+pub mod drop_ui;
 pub mod metrics;
 pub mod nat;
 pub mod p2p;
@@ -33,7 +34,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use lg_core::chunk::FixedChunker;
 use lg_core::durability::PlatformDurability;
@@ -96,7 +97,7 @@ impl Default for DaemonConfig {
 #[derive(Clone)]
 pub struct AppState {
     engine: Arc<Mutex<DaemonEngine>>,
-    tokens: Arc<TokenStore>,
+    tokens: Arc<RwLock<TokenStore>>,
     config: Arc<DaemonConfig>,
     metrics: Arc<Metrics>,
     node_id: NodeId,
@@ -111,7 +112,7 @@ impl AppState {
         let node_id = engine.node_id();
         AppState {
             engine: Arc::new(Mutex::new(engine)),
-            tokens: Arc::new(tokens),
+            tokens: Arc::new(RwLock::new(tokens)),
             config: Arc::new(config),
             metrics: Arc::new(Metrics::default()),
             node_id,
@@ -121,6 +122,10 @@ impl AppState {
 
     pub fn engine(&self) -> Arc<Mutex<DaemonEngine>> {
         self.engine.clone()
+    }
+
+    pub fn tokens(&self) -> &Arc<RwLock<TokenStore>> {
+        &self.tokens
     }
 
     pub fn metrics(&self) -> &Metrics {
@@ -140,9 +145,6 @@ impl AppState {
     }
 
     /// Authorize a request.
-    ///
-    /// A poisoned engine lock is reported separately from a bad token: one means
-    /// "you may not", the other means "this node is broken".
     pub fn authorize(&self, header: Option<&str>) -> Result<(), ApiError> {
         if self.config.allow_anonymous {
             return Ok(());
@@ -155,7 +157,7 @@ impl AppState {
                 "authorization must be a bearer token",
             ));
         };
-        match self.tokens.verify(presented.trim()) {
+        match self.tokens.read().verify(presented.trim()) {
             Some(_) => Ok(()),
             None => Err(ApiError::unauthorized("token not recognized")),
         }
@@ -207,6 +209,12 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/v1/system/compact", post(routes::compact))
         .route("/v1/system/promote", post(routes::promote))
         .route("/v1/system/pack", post(routes::pack_blobs))
+        .route("/drop/{token_id}", get(routes::drop_page))
+        .route("/drop/{token_id}/upload", post(routes::drop_upload))
+        .route(
+            "/v1/drop-tokens",
+            get(routes::list_drop_tokens).post(routes::create_drop_token),
+        )
         .layer(RequestBodyLimitLayer::new(max))
         .with_state(state)
 }

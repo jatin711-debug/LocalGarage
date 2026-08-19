@@ -1,0 +1,136 @@
+use lg_core::durability::PlatformDurability;
+use lg_core::engine::{init, Engine, EngineConfig};
+use lg_daemon::auth::TokenStore;
+use lg_daemon::{router, AppState, DaemonConfig};
+use std::net::SocketAddr;
+use tempfile::tempdir;
+use tokio::net::TcpListener;
+
+async fn spawn_test_server(allow_anonymous: bool) -> (String, AppState, tempfile::TempDir) {
+    let dir = tempdir().unwrap();
+    init(dir.path()).unwrap();
+    let (engine, _) =
+        Engine::open(dir.path(), PlatformDurability, EngineConfig::default()).unwrap();
+    let tokens = TokenStore::load(&engine).unwrap();
+    let config = DaemonConfig {
+        allow_anonymous,
+        ..DaemonConfig::default()
+    };
+    let state = AppState::new(engine, tokens, config);
+    let app = router(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    (format!("http://{addr}"), state, dir)
+}
+
+#[tokio::test]
+async fn test_magic_drop_web_upload_and_expiry() {
+    let (url, state, _dir) = spawn_test_server(true).await;
+    let client = reqwest::Client::new();
+
+    // 1. Create a Magic Drop token via API
+    let drop_token: lg_daemon::auth::DropToken = client
+        .post(format!("{url}/v1/drop-tokens"))
+        .json(&serde_json::json!({
+            "label": "Summer Trip",
+            "prefix": "drops/summer",
+            "expires_in_secs": 3600,
+            "max_bytes": 10_000_000,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(drop_token.label, "Summer Trip");
+    assert_eq!(drop_token.prefix, "drops/summer");
+    assert!(drop_token.id.starts_with("drp_"));
+
+    // 2. GET /drop/{token_id} - Verifies HTML page is served
+    let page_resp = client
+        .get(format!("{url}/drop/{}", drop_token.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page_resp.status(), reqwest::StatusCode::OK);
+    let html = page_resp.text().await.unwrap();
+    assert!(html.contains("Summer Trip"));
+    assert!(html.contains("LocalGarage Magic Drop"));
+
+    // 3. POST /drop/{token_id}/upload?name=photo.jpg - Uploads file
+    let sample_image_bytes = vec![255u8; 64 * 1024]; // 64 KB
+    let upload_resp = client
+        .post(format!(
+            "{url}/drop/{}/upload?name=photo.jpg",
+            drop_token.id
+        ))
+        .header("Content-Type", "image/jpeg")
+        .body(sample_image_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(upload_resp.status(), reqwest::StatusCode::CREATED);
+    let json: serde_json::Value = upload_resp.json().await.unwrap();
+    assert_eq!(json["success"], true);
+    assert_eq!(json["name"], "drops/summer/photo.jpg");
+    assert_eq!(json["size"], 64 * 1024);
+
+    // 4. Verify object is readable from engine directly
+    let mut out = Vec::new();
+    let size = state
+        .engine()
+        .lock()
+        .get("drops/summer/photo.jpg", &mut out)
+        .unwrap()
+        .unwrap();
+    assert_eq!(size, 64 * 1024);
+    assert_eq!(out, sample_image_bytes);
+
+    // 5. Create an instantly-expired drop token
+    let expired_token: lg_daemon::auth::DropToken = client
+        .post(format!("{url}/v1/drop-tokens"))
+        .json(&serde_json::json!({
+            "label": "Expired Drop",
+            "prefix": "drops/expired",
+            "expires_in_secs": 0,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // GET /drop/{expired} should return 410 GONE
+    let expired_get = client
+        .get(format!("{url}/drop/{}", expired_token.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_get.status(), reqwest::StatusCode::GONE);
+
+    // POST /drop/{expired}/upload should fail with 400 Bad Request
+    let expired_post = client
+        .post(format!(
+            "{url}/drop/{}/upload?name=fail.txt",
+            expired_token.id
+        ))
+        .body(b"data".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_post.status(), reqwest::StatusCode::BAD_REQUEST);
+}

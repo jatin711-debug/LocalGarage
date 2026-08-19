@@ -97,6 +97,11 @@ pub enum Modal {
         drive: String,
         command: String,
     },
+    MagicDrop {
+        label: String,
+        prefix: String,
+        drop_url: String,
+    },
     Search {
         query: String,
     },
@@ -572,6 +577,25 @@ pub const CLI_DOCS: &[CliDocItem] = &[
             "lg mount http://127.0.0.1:7700 Z:",
             "lg mount http://127.0.0.1:7700 ./mnt/storage",
             "lg mount https://backup.node:7700 Z: --token sec_abc123 --read-only",
+        ],
+    },
+    CliDocItem {
+        name: "drop",
+        summary: "Create expiring web upload link for mobile photo/file drops",
+        syntax: "lg drop <SUBCOMMAND> [OPTIONS]",
+        description: "Mints an ephemeral Magic Drop capability link that recipients can open on mobile browsers (iOS/Android) or desktop to pick and stream gallery photos directly into your vault.",
+        flags: &[
+            ("create [ENDPOINT]", "Mint a new Magic Drop link (defaults to 24h expiration)"),
+            ("--label <NAME>", "Human-readable album title (e.g. 'Vacation Photos')"),
+            ("--prefix <DIR>", "Target destination folder inside vault (default: 'drops/')"),
+            ("--expires-hours <N>", "Expiration time in hours (default: 24)"),
+            ("--max-gb <GB>", "Optional upload quota limit in gigabytes"),
+            ("list [ENDPOINT]", "List all active Magic Drop links"),
+        ],
+        examples: &[
+            "lg drop create --label \"Wedding Photos\" --prefix \"drops/wedding/\" --expires-hours 48",
+            "lg drop create --max-gb 10.0",
+            "lg drop list",
         ],
     },
     CliDocItem {

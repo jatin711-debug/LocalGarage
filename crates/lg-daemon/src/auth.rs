@@ -15,15 +15,46 @@ use lg_core::{Blake3, Result};
 /// Config key prefix under which token hashes are stored.
 pub const TOKEN_PREFIX: &str = "auth.token.";
 
+/// Config key prefix under which drop tokens are stored.
+pub const DROP_TOKEN_PREFIX: &str = "drop.token.";
+
 /// A minted token. The secret half is returned exactly once and never stored.
 pub struct MintedToken {
     pub label: String,
     pub secret: String,
 }
 
+/// A capability token for browser-based ephemeral uploads ("Magic Drop").
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DropToken {
+    pub id: String,
+    pub label: String,
+    pub prefix: String,
+    pub created_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    pub max_bytes: Option<u64>,
+    pub bytes_uploaded: u64,
+}
+
+impl DropToken {
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        now_ms >= self.expires_at_unix_ms
+    }
+
+    pub fn has_quota(&self, incoming_bytes: u64) -> bool {
+        if let Some(max) = self.max_bytes {
+            self.bytes_uploaded.saturating_add(incoming_bytes) <= max
+        } else {
+            true
+        }
+    }
+}
+
 pub struct TokenStore {
     /// (label, hash of the secret)
     tokens: Vec<(String, Blake3)>,
+    /// Active drop tokens
+    drop_tokens: Vec<DropToken>,
 }
 
 impl TokenStore {
@@ -39,7 +70,18 @@ impl TokenStore {
                 tokens.push((label, hash));
             }
         }
-        Ok(TokenStore { tokens })
+
+        let mut drop_tokens = Vec::new();
+        for (_, value) in engine.config_prefix(DROP_TOKEN_PREFIX)? {
+            if let Ok(token) = serde_json::from_str::<DropToken>(&value) {
+                drop_tokens.push(token);
+            }
+        }
+
+        Ok(TokenStore {
+            tokens,
+            drop_tokens,
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -58,10 +100,6 @@ impl TokenStore {
     }
 
     /// Returns the label of the matching token, if any.
-    ///
-    /// Compares in constant time. The presented secret is hashed first, so an
-    /// attacker cannot steer the comparison, but a variable-time compare would
-    /// still leak how many leading bytes matched.
     pub fn verify(&self, presented: &str) -> Option<&str> {
         let presented = Blake3::of(presented.as_bytes());
         let mut found: Option<&str> = None;
@@ -71,6 +109,29 @@ impl TokenStore {
             }
         }
         found
+    }
+
+    /// Retrieve a drop token by id.
+    pub fn get_drop_token(&self, id: &str) -> Option<&DropToken> {
+        self.drop_tokens.iter().find(|t| t.id == id)
+    }
+
+    /// List all drop tokens.
+    pub fn list_drop_tokens(&self) -> &[DropToken] {
+        &self.drop_tokens
+    }
+
+    /// Record a freshly created drop token in the in-memory store.
+    pub fn add_drop_token(&mut self, token: DropToken) {
+        self.drop_tokens.retain(|t| t.id != token.id);
+        self.drop_tokens.push(token);
+    }
+
+    /// Increment uploaded bytes for a drop token.
+    pub fn record_drop_upload(&mut self, id: &str, bytes: u64) {
+        if let Some(token) = self.drop_tokens.iter_mut().find(|t| t.id == id) {
+            token.bytes_uploaded = token.bytes_uploaded.saturating_add(bytes);
+        }
     }
 }
 
@@ -87,6 +148,43 @@ where
         label: label.to_string(),
         secret,
     })
+}
+
+/// Mint a scoped, time-bounded drop token for mobile web uploads ("Magic Drop").
+pub fn mint_drop_token<D, C>(
+    engine: &mut Engine<D, C>,
+    label: &str,
+    prefix: &str,
+    expires_in_secs: u64,
+    max_bytes: Option<u64>,
+) -> Result<DropToken>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
+    let rand = random_secret()?;
+    let id = format!("drp_{}", &rand[..16]);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let expires_at_unix_ms = now_ms + (expires_in_secs * 1000);
+
+    let token = DropToken {
+        id: id.clone(),
+        label: label.to_string(),
+        prefix: prefix.trim_matches('/').to_string(),
+        created_at_unix_ms: now_ms,
+        expires_at_unix_ms,
+        max_bytes,
+        bytes_uploaded: 0,
+    };
+
+    let serialized = serde_json::to_string(&token)
+        .map_err(|e| lg_core::Error::Encode(format!("failed to serialize drop token: {e}")))?;
+    engine.set_config(&format!("{DROP_TOKEN_PREFIX}{id}"), &serialized)?;
+
+    Ok(token)
 }
 
 fn random_secret() -> Result<String> {
@@ -135,7 +233,10 @@ mod tests {
 
     #[test]
     fn an_empty_store_verifies_nothing() {
-        let store = TokenStore { tokens: Vec::new() };
+        let store = TokenStore {
+            tokens: Vec::new(),
+            drop_tokens: Vec::new(),
+        };
         assert!(store.is_empty());
         assert_eq!(store.verify("anything"), None);
     }
@@ -144,6 +245,7 @@ mod tests {
     fn a_known_token_verifies_and_others_do_not() {
         let store = TokenStore {
             tokens: vec![("primary".to_string(), Blake3::of(b"s3cret"))],
+            drop_tokens: Vec::new(),
         };
         assert_eq!(store.verify("s3cret"), Some("primary"));
         assert_eq!(store.verify("s3cre"), None);

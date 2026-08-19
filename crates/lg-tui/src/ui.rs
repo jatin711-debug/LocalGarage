@@ -428,11 +428,11 @@ fn render_tools_grid(f: &mut Frame, app: &App, area: Rect) {
         ),
         (
             5,
-            " [M] Native OS Drive Mount ",
-            "💽",
-            "Mount LocalGarage bucket as a native Windows Drive (Z:) or Unix VFS with streaming byte-range reads.",
+            " [D] Magic Drop Link ",
+            "📱",
+            "Generate expiring web links for friends to drop photos/videos directly from mobile camera roll.",
             "Ready",
-            Color::Rgb(56, 189, 248),
+            Color::Rgb(251, 191, 36),
         ),
     ];
 
@@ -1125,6 +1125,58 @@ fn render_modal(f: &mut Frame, app: &App, area: Rect) {
                     .border_type(BorderType::Rounded)
                     .border_style(Style::default().fg(Color::Rgb(56, 189, 248)))
                     .title(" 💽 Native OS Mount (Drive Z:) "),
+            );
+            f.render_widget(block, popup);
+        }
+        Modal::MagicDrop {
+            label,
+            prefix,
+            drop_url,
+        } => {
+            let popup = centered_rect(70, 52, area);
+            f.render_widget(Clear, popup);
+
+            let text = vec![
+                Line::from(Span::styled(
+                    "✨ Ephemeral Magic Drop Web Link Created!",
+                    Style::default()
+                        .fg(Color::Rgb(251, 191, 36))
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("Album / Label:   ", Style::default().fg(COLOR_MUTED)),
+                    Span::styled(label, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                ]),
+                Line::from(vec![
+                    Span::styled("Target Vault:    ", Style::default().fg(COLOR_MUTED)),
+                    Span::styled(format!("{prefix} (In-Vault Destination)"), Style::default().fg(COLOR_SUCCESS)),
+                ]),
+                Line::from(vec![
+                    Span::styled("Access Policy:   ", Style::default().fg(COLOR_MUTED)),
+                    Span::styled("24-Hour Expiration • Zero-App Mobile Browser Support", Style::default().fg(COLOR_WARN)),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled("Shareable Web Link (Send via SMS, WhatsApp, Email):", Style::default().fg(COLOR_MUTED))),
+                Line::from(Span::styled(
+                    format!("  {drop_url}"),
+                    Style::default().fg(COLOR_ACCENT).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from("Recipients can open this link on iPhone / Android and pick photos straight from their camera roll!"),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " [C / Enter] Copy Link to Clipboard   [Esc] Close ",
+                    Style::default().fg(COLOR_ACCENT),
+                )),
+            ];
+
+            let block = Paragraph::new(text).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::Rgb(251, 191, 36)))
+                    .title(" 📱 Magic Drop Web Link "),
             );
             f.render_widget(block, popup);
         }

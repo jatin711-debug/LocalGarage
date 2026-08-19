@@ -251,6 +251,17 @@ async fn handle_key(app: &mut App, code: KeyCode) {
             }
             _ => {}
         },
+        Modal::MagicDrop { drop_url, .. } => match code {
+            KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
+            KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Enter => {
+                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                    let _ = clipboard.set_text(drop_url.clone());
+                    status_update = Some(("Magic Drop link copied to clipboard!".into(), false));
+                }
+                app.modal = Modal::None;
+            }
+            _ => {}
+        },
         Modal::Search { query } => match code {
             KeyCode::Esc => {
                 app.search_filter.clear();
@@ -385,7 +396,17 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
             KeyCode::Char('s') | KeyCode::Char('S') => trigger_tool(app, 1).await,
             KeyCode::Char('g') | KeyCode::Char('G') => trigger_tool(app, 2).await,
             KeyCode::Char('c') | KeyCode::Char('C') => trigger_tool(app, 3).await,
-            KeyCode::Char('m') | KeyCode::Char('M') => trigger_tool(app, 5).await,
+            KeyCode::Char('t') | KeyCode::Char('T') => trigger_tool(app, 4).await,
+            KeyCode::Char('d') | KeyCode::Char('D') => trigger_tool(app, 5).await,
+            KeyCode::Char('m') | KeyCode::Char('M') => {
+                let ep = &app.endpoint;
+                let cmd = format!("lg mount {ep} Z:");
+                app.modal = Modal::NativeMount {
+                    endpoint: ep.clone(),
+                    drive: "Z:".to_string(),
+                    command: cmd,
+                };
+            }
             KeyCode::Char('k') | KeyCode::Char('K') => {
                 let node_id = app
                     .health
@@ -535,13 +556,30 @@ async fn trigger_tool(app: &mut App, idx: usize) {
             };
         }
         5 => {
-            let ep = &app.endpoint;
-            let cmd = format!("lg mount {ep} Z:");
-            app.modal = Modal::NativeMount {
-                endpoint: ep.clone(),
-                drive: "Z:".to_string(),
-                command: cmd,
-            };
+            if let Some(client) = &app.client {
+                match client
+                    .create_drop_token("Mobile Drop", "drops/mobile", 86400, None)
+                    .await
+                {
+                    Ok(drop) => {
+                        let ep = app.endpoint.trim_end_matches('/');
+                        let drop_url = format!("{ep}/drop/{}", drop.id);
+                        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                            let _ = clipboard.set_text(&drop_url);
+                        }
+                        app.modal = Modal::MagicDrop {
+                            label: drop.label,
+                            prefix: drop.prefix,
+                            drop_url,
+                        };
+                    }
+                    Err(e) => {
+                        app.set_status(format!("Failed to create Magic Drop link: {e}"), true);
+                    }
+                }
+            } else {
+                app.set_status("Cannot create Magic Drop: Not connected to daemon", true);
+            }
         }
         _ => {}
     }

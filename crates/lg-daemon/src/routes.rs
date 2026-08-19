@@ -1085,3 +1085,190 @@ pub async fn pack_blobs(
     })
     .into_response())
 }
+
+#[derive(Debug, Deserialize)]
+pub struct CreateDropTokenRequest {
+    pub label: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default = "default_drop_expires")]
+    pub expires_in_secs: u64,
+    pub max_bytes: Option<u64>,
+}
+
+fn default_drop_expires() -> u64 {
+    86400 // 24 hours
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DropUploadQuery {
+    pub name: String,
+}
+
+/// GET /drop/{token_id} - Serves the web upload page for mobile and desktop.
+pub async fn drop_page(State(state): State<AppState>, Path(token_id): Path<String>) -> Response {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    let token_opt = state.tokens().read().get_drop_token(&token_id).cloned();
+    let Some(token) = token_opt else {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            "<h1>404 Not Found</h1><p>The requested Magic Drop link does not exist or has been revoked.</p>",
+        ).into_response();
+    };
+
+    if token.is_expired(now) {
+        return (
+            StatusCode::GONE,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            "<h1>410 Link Expired</h1><p>This Magic Drop link has expired.</p>",
+        )
+            .into_response();
+    }
+
+    let total_str = match token.max_bytes {
+        Some(b) => format!("{:.1} GB", b as f64 / 1_000_000_000.0),
+        None => "Unlimited".to_string(),
+    };
+    let remaining_str = match token.max_bytes {
+        Some(max) => {
+            let left = max.saturating_sub(token.bytes_uploaded);
+            if left >= 1_000_000_000 {
+                format!("{:.1} GB", left as f64 / 1_000_000_000.0)
+            } else {
+                format!("{:.1} MB", left as f64 / 1_000_000.0)
+            }
+        }
+        None => "Unlimited".to_string(),
+    };
+
+    let html = crate::drop_ui::render_drop_page(&token, &total_str, &remaining_str);
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
+}
+
+/// POST /drop/{token_id}/upload?name=... - Streams incoming file directly to engine.
+pub async fn drop_upload(
+    State(state): State<AppState>,
+    Path(token_id): Path<String>,
+    Query(query): Query<DropUploadQuery>,
+    body: Body,
+) -> ApiResult<Response> {
+    check_writable(&state)?;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    let token = {
+        let guard = state.tokens().read();
+        let Some(t) = guard.get_drop_token(&token_id) else {
+            return Err(ApiError::not_found("drop token not found"));
+        };
+        if t.is_expired(now) {
+            return Err(ApiError::bad_request("magic drop link has expired"));
+        }
+        t.clone()
+    };
+
+    let clean_name = query.name.trim().trim_start_matches('/').replace('\\', "/");
+    let full_name = if token.prefix.is_empty() {
+        clean_name
+    } else {
+        format!("{}/{}", token.prefix.trim_end_matches('/'), clean_name)
+    };
+
+    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
+    let engine = state.engine();
+    let task_name = full_name.clone();
+
+    let commit = tokio::task::spawn_blocking(move || -> Result<Committed, ApiError> {
+        let mut guard = engine_lock(&engine)?;
+        let reader = ChannelReader::new(rx);
+        let committed = guard.put(&task_name, reader)?;
+        Ok(committed)
+    });
+
+    let mut body = body;
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(frame) => {
+                if let Ok(data) = frame.into_data() {
+                    if tx.send(Ok(data)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Err(io::Error::other(e.to_string()))).await;
+                break;
+            }
+        }
+    }
+    drop(tx);
+
+    let committed = commit.await.map_err(|_| ApiError::engine_unusable())??;
+
+    // Record uploaded bytes against token quota
+    state
+        .tokens()
+        .write()
+        .record_drop_upload(&token_id, committed.size);
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "success": true,
+            "name": full_name,
+            "size": committed.size,
+            "version": committed.version,
+            "content_hash": committed.content_hash.to_hex(),
+        })),
+    )
+        .into_response())
+}
+
+/// POST /v1/drop-tokens - Mint a new drop token (Authenticated).
+pub async fn create_drop_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateDropTokenRequest>,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    check_writable(&state)?;
+
+    let engine = state.engine();
+    let label = req.label;
+    let prefix = req.prefix;
+    let expires = req.expires_in_secs;
+    let max_bytes = req.max_bytes;
+
+    let token = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        crate::auth::mint_drop_token(&mut *guard, &label, &prefix, expires, max_bytes)
+            .map_err(ApiError::from)
+    })
+    .await?;
+
+    state.tokens().write().add_drop_token(token.clone());
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    Ok((StatusCode::CREATED, Json(token)).into_response())
+}
+
+/// GET /v1/drop-tokens - List all drop tokens (Authenticated).
+pub async fn list_drop_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let tokens = state.tokens().read().list_drop_tokens().to_vec();
+    Ok(Json(tokens).into_response())
+}

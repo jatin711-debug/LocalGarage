@@ -518,6 +518,72 @@ impl Client {
             })
         }
     }
+
+    /// Mint an ephemeral Magic Drop token for web/mobile uploads.
+    pub async fn create_drop_token(
+        &self,
+        label: &str,
+        prefix: &str,
+        expires_in_secs: u64,
+        max_bytes: Option<u64>,
+    ) -> Result<DropTokenInfo> {
+        let body = serde_json::json!({
+            "label": label,
+            "prefix": prefix,
+            "expires_in_secs": expires_in_secs,
+            "max_bytes": max_bytes,
+        });
+
+        let res = self
+            .http
+            .post(self.url("/v1/drop-tokens"))
+            .headers(self.auth_headers())
+            .json(&body)
+            .send()
+            .await?;
+
+        if !res.status().is_success() {
+            return Err(Error::Api {
+                status: res.status(),
+                kind: "error".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            });
+        }
+
+        Ok(res.json().await?)
+    }
+
+    /// List all active Magic Drop tokens.
+    pub async fn list_drop_tokens(&self) -> Result<Vec<DropTokenInfo>> {
+        let res = self
+            .http
+            .get(self.url("/v1/drop-tokens"))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+
+        if !res.status().is_success() {
+            return Err(Error::Api {
+                status: res.status(),
+                kind: "error".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            });
+        }
+
+        Ok(res.json().await?)
+    }
+}
+
+/// Metadata describing an ephemeral Magic Drop capability token.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DropTokenInfo {
+    pub id: String,
+    pub label: String,
+    pub prefix: String,
+    pub created_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    pub max_bytes: Option<u64>,
+    pub bytes_uploaded: u64,
 }
 
 async fn handle_error(
