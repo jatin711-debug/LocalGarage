@@ -71,6 +71,12 @@ enum Commands {
         /// Path to synchronous follower CA certificate PEM.
         #[arg(long)]
         sync_ca_cert: Option<PathBuf>,
+        /// Passphrase for zero-knowledge at-rest ChaCha20-Poly1305 encryption.
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Path to 32-byte binary or 64-char hex key file for at-rest encryption.
+        #[arg(long)]
+        key_file: Option<PathBuf>,
     },
     /// Discover LocalGarage storage nodes on the local area network.
     Discover {
@@ -373,7 +379,34 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             sync_token,
             sync_insecure,
             sync_ca_cert,
+            passphrase,
+            key_file,
         } => {
+            let master_key =
+                if let Some(p) = passphrase.or_else(|| std::env::var("LG_PASSPHRASE").ok()) {
+                    Some(lg_core::crypto::MasterKey::from_passphrase(&p, None)?)
+                } else if let Some(kf) =
+                    key_file.or_else(|| std::env::var("LG_KEY_FILE").ok().map(PathBuf::from))
+                {
+                    let content = std::fs::read_to_string(&kf)
+                        .map_err(|e| format!("Failed to read key file {}: {e}", kf.display()))?;
+                    let trimmed = content.trim();
+                    if trimmed.len() == 64 {
+                        Some(lg_core::crypto::MasterKey::from_hex(trimmed)?)
+                    } else {
+                        Some(lg_core::crypto::MasterKey::from_passphrase(trimmed, None)?)
+                    }
+                } else if let Ok(env_key) = std::env::var("LG_ENCRYPTION_KEY") {
+                    let trimmed = env_key.trim();
+                    if trimmed.len() == 64 {
+                        Some(lg_core::crypto::MasterKey::from_hex(trimmed)?)
+                    } else {
+                        Some(lg_core::crypto::MasterKey::from_passphrase(trimmed, None)?)
+                    }
+                } else {
+                    None
+                };
+
             let (engine, recovery) =
                 Engine::open(&path, PlatformDurability, EngineConfig::default())?;
             if recovery.was_dirty() {
@@ -471,12 +504,14 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "Primary"
             };
 
+            let is_enc = master_key.is_some();
             let config = DaemonConfig {
                 bind,
                 allow_anonymous,
                 tls: tls_config,
                 follow: follow_config,
                 sync_follower: sync_follower_config,
+                encryption_key: master_key,
                 ..DaemonConfig::default()
             };
             let state = AppState::new(engine, tokens, config);
@@ -484,6 +519,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let proto = if tls { "https" } else { "http" };
             println!("LocalGarage [{role_str}] serving on {proto}://{bind}");
             println!("Data directory: {}", path.display());
+            if is_enc {
+                println!(
+                    "🔐 Zero-Knowledge At-Rest Encryption: ACTIVE (ChaCha20-Poly1305 / Argon2id)"
+                );
+            }
             serve(state).await?;
             Ok(())
         }

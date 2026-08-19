@@ -67,15 +67,27 @@ impl ObjectCommit {
     /// lengths do not sum to its size is a bug that would otherwise only surface
     /// as a short read months later.
     pub fn validate(&self) -> Result<()> {
+        let crypto_overhead = crate::crypto::CRYPTO_OVERHEAD as u64;
         match &self.body {
             Body::Inline(bytes) => {
-                if bytes.len() > INLINE_MAX {
-                    return Err(Error::InlineTooLarge {
-                        len: bytes.len(),
-                        max: INLINE_MAX,
-                    });
-                }
-                if bytes.len() as u64 != self.size {
+                let byte_len = bytes.len() as u64;
+                if byte_len == self.size {
+                    if bytes.len() > INLINE_MAX {
+                        return Err(Error::InlineTooLarge {
+                            len: bytes.len(),
+                            max: INLINE_MAX,
+                        });
+                    }
+                } else if byte_len == self.size + crypto_overhead {
+                    if self.size as usize > INLINE_MAX
+                        || bytes.len() > INLINE_MAX + crate::crypto::CRYPTO_OVERHEAD
+                    {
+                        return Err(Error::InlineTooLarge {
+                            len: bytes.len(),
+                            max: INLINE_MAX + crate::crypto::CRYPTO_OVERHEAD,
+                        });
+                    }
+                } else {
                     return Err(Error::Encode(format!(
                         "inline body is {} bytes but size says {}",
                         bytes.len(),
@@ -85,7 +97,8 @@ impl ObjectCommit {
             }
             Body::Chunked(chunks) => {
                 let total: u64 = chunks.iter().map(|c| u64::from(c.len)).sum();
-                if total != self.size {
+                let expected_crypto_overhead = chunks.len() as u64 * crypto_overhead;
+                if total != self.size && total != self.size + expected_crypto_overhead {
                     return Err(Error::Encode(format!(
                         "chunk lengths sum to {} but size says {}",
                         total, self.size

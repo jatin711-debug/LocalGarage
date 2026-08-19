@@ -1,0 +1,280 @@
+//! Zero-knowledge at-rest and convergent chunk encryption for LocalGarage.
+//!
+//! Provides authenticated encryption using **AEAD ChaCha20-Poly1305** combined with
+//! deterministic convergent nonce derivation via **BLAKE3 keyed hashing**.
+//!
+//! ### Key Properties:
+//! 1. **Deduplication Preserved (Convergent)**: Identical plaintext chunks under the same
+//!    master key produce identical 12-byte nonces, ciphertexts, and disk blob hashes.
+//! 2. **Self-Contained Chunks**: Every chunk on disk stores `[12-byte Nonce] + [Ciphertext + 16-byte Tag]`,
+//!    allowing arbitrary range reads and independent $O(1)$ chunk decryption.
+//! 3. **Untrusted / Blind Server Verification**: The daemon verifies disk integrity
+//!    via `BLAKE3(stored_payload)` without needing the master key.
+//! 4. **AEAD Tamper Detection**: Any modified byte in the ciphertext immediately fails
+//!    Poly1305 MAC authentication upon decryption.
+
+use argon2::Argon2;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::hash::Blake3;
+use crate::{Error, Result};
+
+/// Nonce length for ChaCha20-Poly1305 (96 bits / 12 bytes).
+pub const NONCE_LEN: usize = 12;
+
+/// Poly1305 MAC tag length (128 bits / 16 bytes).
+pub const TAG_LEN: usize = 16;
+
+/// Total cryptographic overhead per chunk (28 bytes).
+pub const CRYPTO_OVERHEAD: usize = NONCE_LEN + TAG_LEN;
+
+/// Default salt used for passphrase key derivation if no custom salt is supplied.
+pub const DEFAULT_KDF_SALT: &[u8] = b"LocalGarage.MasterKey.Salt.v1";
+
+/// A 256-bit cryptographic master key that is automatically wiped from memory on drop.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct MasterKey {
+    bytes: [u8; 32],
+}
+
+impl std::fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MasterKey([REDACTED])")
+    }
+}
+
+impl MasterKey {
+    /// Create a master key directly from raw 32 bytes.
+    pub const fn from_raw(bytes: [u8; 32]) -> Self {
+        Self { bytes }
+    }
+
+    /// Access the raw key bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.bytes
+    }
+
+    /// Derive a 256-bit master key from a user passphrase using Argon2id.
+    pub fn from_passphrase(passphrase: &str, salt: Option<&[u8]>) -> Result<Self> {
+        let salt_bytes = salt.unwrap_or(DEFAULT_KDF_SALT);
+        if salt_bytes.len() < 8 {
+            return Err(Error::Crypto(
+                "KDF salt must be at least 8 bytes long".into(),
+            ));
+        }
+
+        let mut key_bytes = [0u8; 32];
+        let argon = Argon2::default();
+        argon
+            .hash_password_into(passphrase.as_bytes(), salt_bytes, &mut key_bytes)
+            .map_err(|e| Error::Crypto(format!("Argon2 key derivation failed: {e}")))?;
+
+        Ok(Self { bytes: key_bytes })
+    }
+
+    /// Parse a 64-character hexadecimal string into a 32-byte master key.
+    pub fn from_hex(hex_str: &str) -> Result<Self> {
+        let clean = hex_str.trim();
+        if clean.len() != 64 {
+            return Err(Error::Crypto(format!(
+                "Master key hex must be exactly 64 characters (got {})",
+                clean.len()
+            )));
+        }
+
+        let mut bytes = [0u8; 32];
+        for i in 0..32 {
+            let byte_hex = &clean[i * 2..i * 2 + 2];
+            bytes[i] = u8::from_str_radix(byte_hex, 16)
+                .map_err(|e| Error::Crypto(format!("Invalid hex character in master key: {e}")))?;
+        }
+        Ok(Self { bytes })
+    }
+
+    /// Format the master key as a 64-character lowercase hex string.
+    pub fn to_hex(&self) -> String {
+        let mut s = String::with_capacity(64);
+        for byte in &self.bytes {
+            use std::fmt::Write;
+            let _ = write!(s, "{:02x}", byte);
+        }
+        s
+    }
+
+    /// Generate a cryptographically secure random 256-bit master key.
+    pub fn generate() -> Result<Self> {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(|e| Error::Entropy {
+            detail: format!("Failed to generate secure random master key: {e}"),
+        })?;
+        Ok(Self { bytes })
+    }
+}
+
+/// Cryptographic suite executing convergent ChaCha20-Poly1305 AEAD chunk encryption.
+#[derive(Debug, Clone)]
+pub struct CryptoSuite {
+    master_key: MasterKey,
+}
+
+impl CryptoSuite {
+    /// Instantiate a new cryptographic suite bound to a master key.
+    pub fn new(master_key: MasterKey) -> Self {
+        Self { master_key }
+    }
+
+    /// Retrieve reference to master key.
+    pub fn master_key(&self) -> &MasterKey {
+        &self.master_key
+    }
+
+    /// Deterministically derive a 96-bit (12-byte) convergent nonce from (master_key, plain_chunk).
+    pub fn derive_chunk_nonce(&self, plain_bytes: &[u8]) -> [u8; NONCE_LEN] {
+        let mut hasher = blake3::Hasher::new_keyed(self.master_key.as_bytes());
+        hasher.update(b"LocalGarage.ChunkNonce.v1:");
+        hasher.update(plain_bytes);
+        let hash = hasher.finalize();
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce.copy_from_slice(&hash.as_bytes()[..NONCE_LEN]);
+        nonce
+    }
+
+    /// Encrypt a chunk payload using convergent ChaCha20-Poly1305 AEAD.
+    ///
+    /// Encrypted envelope structure: `[12-byte Nonce] + [Ciphertext + 16-byte Poly1305 Tag]`.
+    /// Returns: `(encrypted_payload, cipher_hash)`
+    pub fn encrypt_chunk(&self, plain_bytes: &[u8]) -> Result<(Vec<u8>, Blake3)> {
+        let nonce_bytes = self.derive_chunk_nonce(plain_bytes);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(self.master_key.as_bytes()));
+        let nonce = Nonce::from_slice(&nonce_bytes);
+
+        let ciphertext = cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plain_bytes,
+                    aad: b"",
+                },
+            )
+            .map_err(|e| Error::Crypto(format!("ChaCha20-Poly1305 encryption failed: {e}")))?;
+
+        let mut payload = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+        payload.extend_from_slice(&nonce_bytes);
+        payload.extend_from_slice(&ciphertext);
+
+        let cipher_hash = Blake3::of(&payload);
+        Ok((payload, cipher_hash))
+    }
+
+    /// Decrypt a chunk payload and verify the Poly1305 MAC tag.
+    ///
+    /// Input: `[12-byte Nonce] + [Ciphertext + 16-byte Poly1305 Tag]`.
+    pub fn decrypt_chunk(&self, encrypted_payload: &[u8]) -> Result<Vec<u8>> {
+        if encrypted_payload.len() < CRYPTO_OVERHEAD {
+            return Err(Error::Crypto(format!(
+                "Encrypted chunk payload is too short (got {} bytes, minimum is {CRYPTO_OVERHEAD})",
+                encrypted_payload.len()
+            )));
+        }
+
+        let nonce_bytes = &encrypted_payload[..NONCE_LEN];
+        let ciphertext = &encrypted_payload[NONCE_LEN..];
+
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(self.master_key.as_bytes()));
+        let nonce = Nonce::from_slice(nonce_bytes);
+
+        let decrypted = cipher
+            .decrypt(nonce, Payload { msg: ciphertext, aad: b"" })
+            .map_err(|_| Error::Crypto("AEAD MAC authentication verification failed: ciphertext is corrupt or key is invalid".into()))?;
+
+        Ok(decrypted)
+    }
+
+    /// Encrypt an inline payload.
+    pub fn encrypt_inline(&self, plain_bytes: &[u8]) -> Result<Vec<u8>> {
+        let (payload, _) = self.encrypt_chunk(plain_bytes)?;
+        Ok(payload)
+    }
+
+    /// Decrypt an inline payload.
+    pub fn decrypt_inline(&self, encrypted_payload: &[u8]) -> Result<Vec<u8>> {
+        self.decrypt_chunk(encrypted_payload)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_master_key_passphrase_derivation() {
+        let key1 = MasterKey::from_passphrase("super-secret-passphrase", None).unwrap();
+        let key2 = MasterKey::from_passphrase("super-secret-passphrase", None).unwrap();
+        let key3 = MasterKey::from_passphrase("different-passphrase", None).unwrap();
+
+        assert_eq!(key1.as_bytes(), key2.as_bytes());
+        assert_ne!(key1.as_bytes(), key3.as_bytes());
+    }
+
+    #[test]
+    fn test_master_key_hex_round_trip() {
+        let original = MasterKey::generate().unwrap();
+        let hex = original.to_hex();
+        assert_eq!(hex.len(), 64);
+
+        let restored = MasterKey::from_hex(&hex).unwrap();
+        assert_eq!(original.as_bytes(), restored.as_bytes());
+    }
+
+    #[test]
+    fn test_convergent_encryption_deduplication() {
+        let master_key = MasterKey::from_passphrase("vault-password", None).unwrap();
+        let suite = CryptoSuite::new(master_key);
+
+        let data = b"Hello, LocalGarage zero-knowledge encrypted world!";
+        let (c1, c_hash1) = suite.encrypt_chunk(data).unwrap();
+        let (c2, c_hash2) = suite.encrypt_chunk(data).unwrap();
+
+        // Must be deterministic for deduplication
+        assert_eq!(c1, c2);
+        assert_eq!(c_hash1, c_hash2);
+        assert_ne!(&c1[..], data); // Must not be plaintext
+
+        let decrypted = suite.decrypt_chunk(&c1).unwrap();
+        assert_eq!(decrypted, data);
+    }
+
+    #[test]
+    fn test_corrupt_ciphertext_fails_aead_tag() {
+        let master_key = MasterKey::from_passphrase("vault-password", None).unwrap();
+        let suite = CryptoSuite::new(master_key);
+
+        let data = b"Sensitive payload needing cryptographic protection";
+        let (mut payload, _) = suite.encrypt_chunk(data).unwrap();
+
+        // Flip a single bit in the ciphertext portion
+        payload[15] ^= 0x01;
+
+        let result = suite.decrypt_chunk(&payload);
+        assert!(result.is_err());
+        let err_msg = format!("{}", result.unwrap_err());
+        assert!(err_msg.contains("AEAD MAC authentication verification failed"));
+    }
+
+    #[test]
+    fn test_wrong_key_fails_decryption() {
+        let key_a = MasterKey::from_passphrase("password-alpha", None).unwrap();
+        let key_b = MasterKey::from_passphrase("password-beta", None).unwrap();
+
+        let suite_a = CryptoSuite::new(key_a);
+        let suite_b = CryptoSuite::new(key_b);
+
+        let data = b"Classified document";
+        let (payload, _) = suite_a.encrypt_chunk(data).unwrap();
+
+        let result = suite_b.decrypt_chunk(&payload);
+        assert!(result.is_err());
+    }
+}

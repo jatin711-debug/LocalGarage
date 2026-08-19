@@ -8,6 +8,7 @@
 
 pub mod blob;
 pub mod chunk;
+pub mod crypto;
 pub mod durability;
 pub mod engine;
 pub mod error;
@@ -17,6 +18,7 @@ pub mod index;
 pub mod journal;
 pub mod pack;
 
+pub use crypto::{CryptoSuite, MasterKey};
 pub use error::{Error, Result};
 pub use hash::{Blake3, Blake3Hasher};
 

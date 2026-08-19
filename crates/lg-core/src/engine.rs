@@ -193,6 +193,7 @@ pub struct Engine<D: Durability + Clone, C: Chunker> {
     blobs: BlobStore<D>,
     chunks: ChunkEngine<C>,
     index: Index,
+    crypto: Option<crate::crypto::CryptoSuite>,
     // Dropped last, releasing the data directory.
     _lock: DataDirLock,
 }
@@ -236,6 +237,27 @@ pub fn init(root: &Path) -> Result<NodeId> {
 }
 
 impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
+    /// Attach a cryptographic suite for transparent zero-knowledge at-rest encryption.
+    pub fn with_crypto(mut self, crypto: crate::crypto::CryptoSuite) -> Self {
+        self.crypto = Some(crypto);
+        self
+    }
+
+    /// Set or update the active cryptographic suite.
+    pub fn set_crypto(&mut self, crypto: Option<crate::crypto::CryptoSuite>) {
+        self.crypto = crypto;
+    }
+
+    /// Access active cryptographic suite if encryption is enabled.
+    pub fn crypto(&self) -> Option<&crate::crypto::CryptoSuite> {
+        self.crypto.as_ref()
+    }
+
+    /// True if at-rest encryption is active.
+    pub fn is_encrypted(&self) -> bool {
+        self.crypto.is_some()
+    }
+
     /// Open an initialized data directory, recovering it in the process.
     ///
     /// Recovery runs unconditionally, not only after a crash. A recovery path
@@ -305,6 +327,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             blobs,
             chunks,
             index,
+            crypto: None,
             _lock: lock,
         };
 
@@ -408,7 +431,12 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         let session_id = new_session_id()?;
         self.index.create_session(&session_id, name, now)?;
 
-        let outcome = match self.chunks.write_stream(&self.blobs, &session_id, reader) {
+        let outcome = match self.chunks.write_stream_with_crypto(
+            &self.blobs,
+            &session_id,
+            reader,
+            self.crypto.as_ref(),
+        ) {
             Ok(outcome) => outcome,
             Err(e) => {
                 self.discard_session(&session_id);
@@ -579,8 +607,14 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         };
         match &body {
             Body::Inline(bytes) => {
-                out.write_all(bytes).map_err(Error::Stream)?;
-                Ok(Some(bytes.len() as u64))
+                if let Some(c) = &self.crypto {
+                    let plain = c.decrypt_inline(bytes)?;
+                    out.write_all(&plain).map_err(Error::Stream)?;
+                    Ok(Some(plain.len() as u64))
+                } else {
+                    out.write_all(bytes).map_err(Error::Stream)?;
+                    Ok(Some(bytes.len() as u64))
+                }
             }
             Body::Chunked(chunks) => {
                 let mut total = 0u64;
@@ -593,8 +627,14 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                             actual: bytes.len() as u64,
                         });
                     }
-                    out.write_all(&bytes).map_err(Error::Stream)?;
-                    total += bytes.len() as u64;
+                    if let Some(c) = &self.crypto {
+                        let plain = c.decrypt_chunk(&bytes)?;
+                        out.write_all(&plain).map_err(Error::Stream)?;
+                        total += plain.len() as u64;
+                    } else {
+                        out.write_all(&bytes).map_err(Error::Stream)?;
+                        total += bytes.len() as u64;
+                    }
                 }
                 Ok(Some(total))
             }
@@ -618,11 +658,17 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         };
         match &body {
             Body::Inline(bytes) => {
-                if start >= bytes.len() as u64 {
+                let plain = if let Some(c) = &self.crypto {
+                    c.decrypt_inline(bytes)?
+                } else {
+                    bytes.clone()
+                };
+
+                if start >= plain.len() as u64 {
                     return Ok(Some(0));
                 }
-                let end_bounded = std::cmp::min(end as usize, bytes.len().saturating_sub(1));
-                let slice = &bytes[start as usize..=end_bounded];
+                let end_bounded = std::cmp::min(end as usize, plain.len().saturating_sub(1));
+                let slice = &plain[start as usize..=end_bounded];
                 out.write_all(slice).map_err(Error::Stream)?;
                 Ok(Some(slice.len() as u64))
             }
@@ -630,7 +676,22 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 let mut offset = 0u64;
                 let mut total_written = 0u64;
                 for chunk in chunks {
-                    let chunk_len = chunk.len as u64;
+                    let bytes = self.fetch_chunk(&chunk.hash)?;
+                    if bytes.len() as u64 != u64::from(chunk.len) {
+                        return Err(Error::ChunkLenMismatch {
+                            hash: chunk.hash.to_hex(),
+                            expected: u64::from(chunk.len),
+                            actual: bytes.len() as u64,
+                        });
+                    }
+
+                    let plain = if let Some(c) = &self.crypto {
+                        c.decrypt_chunk(&bytes)?
+                    } else {
+                        bytes
+                    };
+
+                    let chunk_len = plain.len() as u64;
                     let chunk_start = offset;
                     let chunk_end = offset + chunk_len.saturating_sub(1);
                     offset += chunk_len;
@@ -638,8 +699,6 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                     if chunk_end < start || chunk_start > end {
                         continue;
                     }
-
-                    let bytes = self.fetch_chunk(&chunk.hash)?;
 
                     let slice_start = if start > chunk_start {
                         (start - chunk_start) as usize
@@ -649,12 +708,11 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                     let slice_end = if end < chunk_end {
                         (end - chunk_start) as usize
                     } else {
-                        bytes.len().saturating_sub(1)
+                        plain.len().saturating_sub(1)
                     };
 
-                    if slice_start < bytes.len() {
-                        let end_bounded = std::cmp::min(slice_end, bytes.len().saturating_sub(1));
-                        let slice = &bytes[slice_start..=end_bounded];
+                    if slice_start <= slice_end && slice_start < plain.len() {
+                        let slice = &plain[slice_start..=slice_end];
                         out.write_all(slice).map_err(Error::Stream)?;
                         total_written += slice.len() as u64;
                     }
@@ -1320,4 +1378,81 @@ fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{CryptoSuite, MasterKey};
+    use crate::durability::PlatformDurability;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_engine_encrypted_storage_round_trip() {
+        let dir = tempdir().unwrap();
+        init(dir.path()).unwrap();
+
+        let key = MasterKey::from_passphrase("vault-pass-123", None).unwrap();
+        let crypto = CryptoSuite::new(key.clone());
+
+        let (mut engine, _) =
+            Engine::open(dir.path(), PlatformDurability, EngineConfig::default()).unwrap();
+        engine = engine.with_crypto(crypto);
+
+        let data = b"Confidential financial statement data";
+        let committed = engine.put("records/2026.txt", &data[..]).unwrap();
+
+        assert_eq!(committed.size, data.len() as u64);
+
+        // Read back with correct key
+        let mut out = Vec::new();
+        let size = engine.get("records/2026.txt", &mut out).unwrap().unwrap();
+        assert_eq!(size, data.len() as u64);
+        assert_eq!(&out[..], &data[..]);
+
+        // Range read with correct key
+        let mut range_out = Vec::new();
+        let range_size = engine
+            .get_range("records/2026.txt", 0, 11, &mut range_out)
+            .unwrap()
+            .unwrap();
+        assert_eq!(range_size, 12);
+        assert_eq!(&range_out[..], b"Confidential");
+
+        // Open engine without crypto: reading should fail or return encrypted raw bytes
+        drop(engine);
+        let (raw_engine, _) =
+            Engine::open(dir.path(), PlatformDurability, EngineConfig::default()).unwrap();
+        let mut raw_out = Vec::new();
+        let _raw_size = raw_engine
+            .get("records/2026.txt", &mut raw_out)
+            .unwrap()
+            .unwrap();
+        assert_ne!(&raw_out[..], &data[..]); // Raw bytes on disk are encrypted!
+    }
+
+    #[test]
+    fn test_engine_encrypted_deduplication() {
+        let dir = tempdir().unwrap();
+        init(dir.path()).unwrap();
+
+        let key = MasterKey::from_passphrase("vault-pass-123", None).unwrap();
+        let crypto = CryptoSuite::new(key);
+
+        let (mut engine, _) =
+            Engine::open(dir.path(), PlatformDurability, EngineConfig::default()).unwrap();
+        engine = engine.with_crypto(crypto);
+
+        // Larger than 4KB inline to test chunk deduplication
+        let chunked_data = vec![77u8; 100_000];
+
+        let c1 = engine.put("doc1.bin", &chunked_data[..]).unwrap();
+        assert!(!c1.deduplicated);
+
+        let c2 = engine.put("doc2.bin", &chunked_data[..]).unwrap();
+        assert!(
+            c2.deduplicated,
+            "Identical encrypted files must be deduplicated"
+        );
+    }
 }

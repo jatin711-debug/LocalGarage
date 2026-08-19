@@ -69,6 +69,8 @@ pub struct DaemonConfig {
     pub follow: Option<FollowConfig>,
     /// Optional synchronous follower peer configuration. When set, writes await follower ack.
     pub sync_follower: Option<FollowConfig>,
+    /// Optional cryptographic master key for zero-knowledge at-rest encryption.
+    pub encryption_key: Option<lg_core::crypto::MasterKey>,
 }
 
 impl Default for DaemonConfig {
@@ -84,6 +86,7 @@ impl Default for DaemonConfig {
             tls: None,
             follow: None,
             sync_follower: None,
+            encryption_key: None,
         }
     }
 }
@@ -99,7 +102,10 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(engine: DaemonEngine, tokens: TokenStore, config: DaemonConfig) -> Self {
+    pub fn new(mut engine: DaemonEngine, tokens: TokenStore, config: DaemonConfig) -> Self {
+        if let Some(key) = &config.encryption_key {
+            engine.set_crypto(Some(lg_core::crypto::CryptoSuite::new(key.clone())));
+        }
         let node_id = engine.node_id();
         AppState {
             engine: Arc::new(Mutex::new(engine)),

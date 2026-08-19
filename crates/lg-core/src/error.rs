@@ -67,6 +67,9 @@ pub enum Error {
     #[error("error on the object stream: {0}")]
     Stream(#[source] std::io::Error),
 
+    #[error("cryptographic operation failed: {0}")]
+    Crypto(String),
+
     #[error("manifest names chunk {hash} as {expected} bytes but the stored blob is {actual}")]
     ChunkLenMismatch {
         hash: String,

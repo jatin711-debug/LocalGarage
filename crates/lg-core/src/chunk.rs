@@ -129,7 +129,22 @@ impl<C: Chunker> ChunkEngine<C> {
         &self,
         store: &BlobStore<D>,
         session_id: &str,
+        reader: R,
+    ) -> Result<WriteOutcome>
+    where
+        D: Durability,
+        R: Read,
+    {
+        self.write_stream_with_crypto(store, session_id, reader, None)
+    }
+
+    /// Stream an object into the blob store with optional at-rest ChaCha20-Poly1305 encryption.
+    pub fn write_stream_with_crypto<D, R>(
+        &self,
+        store: &BlobStore<D>,
+        session_id: &str,
         mut reader: R,
+        crypto: Option<&crate::crypto::CryptoSuite>,
     ) -> Result<WriteOutcome>
     where
         D: Durability,
@@ -142,10 +157,18 @@ impl<C: Chunker> ChunkEngine<C> {
 
         if probed <= self.inline_max {
             probe.truncate(probed);
+            let content_hash = Blake3::of(&probe);
+            let body = if let Some(c) = crypto {
+                let cipher_payload = c.encrypt_inline(&probe)?;
+                Body::Inline(cipher_payload)
+            } else {
+                Body::Inline(probe)
+            };
+
             return Ok(WriteOutcome {
                 size: probed as u64,
-                content_hash: Blake3::of(&probe),
-                body: Body::Inline(probe),
+                content_hash,
+                body,
                 new_chunks: 0,
                 bytes_added: 0,
             });
@@ -169,12 +192,21 @@ impl<C: Chunker> ChunkEngine<C> {
 
                 let hash;
                 let is_new;
+                let chunk_len;
                 {
                     let chunk = &buffered[..len];
                     hasher.update(chunk);
 
                     let mut staged = store.stage(session_id, seq)?;
-                    staged.write(chunk)?;
+                    if let Some(c) = crypto {
+                        let (cipher_payload, _) = c.encrypt_chunk(chunk)?;
+                        chunk_len = cipher_payload.len() as u32;
+                        staged.write(&cipher_payload)?;
+                    } else {
+                        chunk_len = len as u32;
+                        staged.write(chunk)?;
+                    }
+
                     let sealed = store.seal(staged)?;
                     hash = sealed.hash;
                     is_new = store.link(sealed)?;
@@ -182,11 +214,11 @@ impl<C: Chunker> ChunkEngine<C> {
 
                 if is_new {
                     new_chunks += 1;
-                    bytes_added += len as u64;
+                    bytes_added += u64::from(chunk_len);
                 }
                 chunks.push(ChunkRef {
                     hash,
-                    len: len as u32,
+                    len: chunk_len,
                 });
                 size += len as u64;
                 seq += 1;
@@ -221,18 +253,35 @@ impl<C: Chunker> ChunkEngine<C> {
 }
 
 /// Reassemble an object, verifying every chunk on the way out.
-///
-/// Returns the number of bytes written. A chunk that fails verification is an
-/// error, never a short or corrupt response.
 pub fn read_body<D, W>(store: &BlobStore<D>, body: &Body, out: &mut W) -> Result<u64>
+where
+    D: Durability,
+    W: Write,
+{
+    read_body_with_crypto(store, body, out, None)
+}
+
+/// Reassemble an object with optional decryption.
+pub fn read_body_with_crypto<D, W>(
+    store: &BlobStore<D>,
+    body: &Body,
+    out: &mut W,
+    crypto: Option<&crate::crypto::CryptoSuite>,
+) -> Result<u64>
 where
     D: Durability,
     W: Write,
 {
     match body {
         Body::Inline(bytes) => {
-            out.write_all(bytes).map_err(Error::Stream)?;
-            Ok(bytes.len() as u64)
+            if let Some(c) = crypto {
+                let decrypted = c.decrypt_inline(bytes)?;
+                out.write_all(&decrypted).map_err(Error::Stream)?;
+                Ok(decrypted.len() as u64)
+            } else {
+                out.write_all(bytes).map_err(Error::Stream)?;
+                Ok(bytes.len() as u64)
+            }
         }
         Body::Chunked(chunks) => {
             let mut total = 0u64;
@@ -240,23 +289,27 @@ where
                 // get() verifies the blob against its own name before returning.
                 let bytes = store.get(&chunk.hash)?;
                 if bytes.len() as u64 != u64::from(chunk.len) {
-                    // The blob is intact but the manifest disagrees about it,
-                    // which means the manifest is wrong.
                     return Err(Error::ChunkLenMismatch {
                         hash: chunk.hash.to_hex(),
                         expected: u64::from(chunk.len),
                         actual: bytes.len() as u64,
                     });
                 }
-                out.write_all(&bytes).map_err(Error::Stream)?;
-                total += bytes.len() as u64;
+                if let Some(c) = crypto {
+                    let decrypted = c.decrypt_chunk(&bytes)?;
+                    out.write_all(&decrypted).map_err(Error::Stream)?;
+                    total += decrypted.len() as u64;
+                } else {
+                    out.write_all(&bytes).map_err(Error::Stream)?;
+                    total += bytes.len() as u64;
+                }
             }
             Ok(total)
         }
     }
 }
 
-/// Reassemble a byte range [start, end] (inclusive) of an object, verifying every covering chunk.
+/// Reassemble a byte range [start, end] (inclusive) of an object.
 pub fn read_body_range<D, W>(
     store: &BlobStore<D>,
     body: &Body,
@@ -268,41 +321,68 @@ where
     D: Durability,
     W: Write,
 {
+    read_body_range_with_crypto(store, body, start, end, out, None)
+}
+
+/// Reassemble a byte range [start, end] (inclusive) of an object with optional decryption.
+pub fn read_body_range_with_crypto<D, W>(
+    store: &BlobStore<D>,
+    body: &Body,
+    start: u64,
+    end: u64,
+    out: &mut W,
+    crypto: Option<&crate::crypto::CryptoSuite>,
+) -> Result<u64>
+where
+    D: Durability,
+    W: Write,
+{
     if start > end {
         return Ok(0);
     }
     match body {
         Body::Inline(bytes) => {
-            if start >= bytes.len() as u64 {
+            let plain_bytes = if let Some(c) = crypto {
+                c.decrypt_inline(bytes)?
+            } else {
+                bytes.clone()
+            };
+
+            if start >= plain_bytes.len() as u64 {
                 return Ok(0);
             }
             let s = start as usize;
-            let e = (end as usize + 1).min(bytes.len());
-            let slice = &bytes[s..e];
+            let e = (end as usize + 1).min(plain_bytes.len());
+            let slice = &plain_bytes[s..e];
             out.write_all(slice).map_err(Error::Stream)?;
             Ok(slice.len() as u64)
         }
         Body::Chunked(chunks) => {
-            let mut chunk_offset = 0u64;
+            let mut offset = 0u64;
             let mut total_written = 0u64;
             for chunk in chunks {
-                let chunk_len = u64::from(chunk.len);
-                let chunk_start = chunk_offset;
-                let chunk_end = chunk_offset.saturating_add(chunk_len).saturating_sub(1);
-                chunk_offset += chunk_len;
-
-                // Check overlap with [start, end]
-                if chunk_end < start || chunk_start > end {
-                    continue;
-                }
-
                 let bytes = store.get(&chunk.hash)?;
-                if bytes.len() as u64 != chunk_len {
+                if bytes.len() as u64 != u64::from(chunk.len) {
                     return Err(Error::ChunkLenMismatch {
                         hash: chunk.hash.to_hex(),
-                        expected: chunk_len,
+                        expected: u64::from(chunk.len),
                         actual: bytes.len() as u64,
                     });
+                }
+
+                let plain_bytes = if let Some(c) = crypto {
+                    c.decrypt_chunk(&bytes)?
+                } else {
+                    bytes
+                };
+
+                let chunk_len = plain_bytes.len() as u64;
+                let chunk_start = offset;
+                let chunk_end = offset + chunk_len.saturating_sub(1);
+                offset += chunk_len;
+
+                if chunk_end < start || chunk_start > end {
+                    continue;
                 }
 
                 let s = if start > chunk_start {
@@ -313,10 +393,10 @@ where
                 let e = if end < chunk_end {
                     (end - chunk_start + 1) as usize
                 } else {
-                    bytes.len()
+                    plain_bytes.len()
                 };
 
-                let slice = &bytes[s..e];
+                let slice = &plain_bytes[s..e];
                 out.write_all(slice).map_err(Error::Stream)?;
                 total_written += slice.len() as u64;
             }
@@ -338,4 +418,74 @@ fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize>
         }
     }
     Ok(filled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{CryptoSuite, MasterKey};
+    use crate::durability::PlatformDurability;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_encrypted_inline_streaming_round_trip() {
+        let dir = tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let store = BlobStore::open(dir.path(), &staging, PlatformDurability).unwrap();
+        let engine = ChunkEngine::default();
+        let key = MasterKey::from_passphrase("inline-secret", None).unwrap();
+        let crypto = CryptoSuite::new(key);
+
+        let data = b"Small inline secret payload under 4KB";
+        let outcome = engine
+            .write_stream_with_crypto(&store, "session-1", &data[..], Some(&crypto))
+            .unwrap();
+
+        assert_eq!(outcome.size, data.len() as u64);
+        assert!(matches!(outcome.body, Body::Inline(_)));
+
+        let mut out = Vec::new();
+        let read_len =
+            read_body_with_crypto(&store, &outcome.body, &mut out, Some(&crypto)).unwrap();
+        assert_eq!(read_len, data.len() as u64);
+        assert_eq!(&out[..], &data[..]);
+    }
+
+    #[test]
+    fn test_encrypted_chunk_streaming_round_trip() {
+        let dir = tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let store = BlobStore::open(dir.path(), &staging, PlatformDurability).unwrap();
+        let engine = ChunkEngine::new(FixedChunker::new(1024), 64);
+        let key = MasterKey::from_passphrase("chunked-secret", None).unwrap();
+        let crypto = CryptoSuite::new(key);
+
+        let data = vec![42u8; 5000];
+        let outcome = engine
+            .write_stream_with_crypto(&store, "session-2", &data[..], Some(&crypto))
+            .unwrap();
+
+        assert_eq!(outcome.size, 5000);
+        assert!(matches!(outcome.body, Body::Chunked(_)));
+
+        let mut out = Vec::new();
+        let read_len =
+            read_body_with_crypto(&store, &outcome.body, &mut out, Some(&crypto)).unwrap();
+        assert_eq!(read_len, 5000);
+        assert_eq!(out, data);
+
+        // Test ranged read on encrypted chunks
+        let mut range_out = Vec::new();
+        let range_len = read_body_range_with_crypto(
+            &store,
+            &outcome.body,
+            500,
+            1499,
+            &mut range_out,
+            Some(&crypto),
+        )
+        .unwrap();
+        assert_eq!(range_len, 1000);
+        assert_eq!(&range_out[..], &data[500..=1499]);
+    }
 }
