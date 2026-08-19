@@ -82,13 +82,7 @@ pub async fn run_replication_loop(
 
         let engine = state.engine();
         let local_lsn = {
-            let guard = match engine.lock() {
-                Ok(g) => g,
-                Err(e) => {
-                    error!(error = %e, "engine mutex poisoned in replication worker");
-                    break;
-                }
-            };
+            let guard = engine.lock();
             guard.next_lsn()
         };
 
@@ -163,10 +157,7 @@ pub async fn run_replication_loop(
                     for chunk_ref in chunks {
                         let hash = chunk_ref.hash;
                         let missing = {
-                            let guard = match engine.lock() {
-                                Ok(g) => g,
-                                Err(_) => break,
-                            };
+                            let guard = engine.lock();
                             let mut buf = Vec::new();
                             guard.read_blob(&hash, &mut buf).unwrap_or(None).is_none()
                         };
@@ -201,10 +192,7 @@ pub async fn run_replication_loop(
                             };
 
                             // Verify and store chunk locally
-                            let mut guard = match engine.lock() {
-                                Ok(g) => g,
-                                Err(_) => break,
-                            };
+                            let mut guard = engine.lock();
                             if let Err(e) = guard.repair_blob(&hash, &bytes) {
                                 error!(hash = %hash.to_hex(), error = %e, "failed to link pulled chunk into local blob store");
                                 break;
@@ -216,10 +204,7 @@ pub async fn run_replication_loop(
 
             // 3. Atomically apply replicated record to local journal and index.db
             {
-                let mut guard = match engine.lock() {
-                    Ok(g) => g,
-                    Err(_) => break,
-                };
+                let mut guard = engine.lock();
                 if let Err(e) = guard.apply_replicated_record(item.lsn, &record) {
                     error!(lsn = item.lsn, error = %e, "failed to apply replicated record to follower");
                     break;

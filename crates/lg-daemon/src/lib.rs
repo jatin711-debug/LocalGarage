@@ -30,8 +30,10 @@ pub mod routes;
 pub mod tls;
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
 
 use lg_core::chunk::FixedChunker;
 use lg_core::durability::PlatformDurability;
@@ -262,7 +264,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                     _ = ticker.tick() => {
                         let engine = state_worker.engine();
                         let res = tokio::task::spawn_blocking(move || {
-                            let guard = engine.lock().map_err(|_| "engine lock poisoned")?;
+                            let guard = engine.lock();
                             guard.scrub().map_err(|e| e.to_string())
                         }).await;
                         match res {
@@ -287,10 +289,9 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                                                             let eng = state_worker.engine();
                                                             let hash = *corrupt_hash;
                                                             let _ = tokio::task::spawn_blocking(move || {
-                                                                if let Ok(mut g) = eng.lock() {
-                                                                    if let Ok(()) = g.repair_blob(&hash, &bytes) {
-                                                                        tracing::info!(hash = %hash.to_hex(), "self-healing: successfully repaired damaged blob from peer!");
-                                                                    }
+                                                                let mut g = eng.lock();
+                                                                if let Ok(()) = g.repair_blob(&hash, &bytes) {
+                                                                    tracing::info!(hash = %hash.to_hex(), "self-healing: successfully repaired damaged blob from peer!");
                                                                 }
                                                             }).await;
                                                         }
@@ -322,7 +323,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                     _ = ticker.tick() => {
                         let engine = state_worker.engine();
                         let res = tokio::task::spawn_blocking(move || {
-                            let mut guard = engine.lock().map_err(|_| "engine lock poisoned")?;
+                            let mut guard = engine.lock();
                             let now = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
                                 .unwrap_or_default()
@@ -356,7 +357,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                     _ = ticker.tick() => {
                         let engine = state_worker.engine();
                         let res = tokio::task::spawn_blocking(move || {
-                            let mut guard = engine.lock().map_err(|_| "engine lock poisoned")?;
+                            let mut guard = engine.lock();
                             let now = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
                                 .unwrap_or_default()
@@ -387,7 +388,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                         _ = ticker.tick() => {
                             let engine = state_worker.engine();
                             let res = tokio::task::spawn_blocking(move || {
-                                let mut guard = engine.lock().map_err(|_| "engine lock poisoned")?;
+                                let mut guard = engine.lock();
                                 let older_than_ms = 86_400_000; // 24 hours
                                 let checkpoint_lsn = guard.index().checkpoint_lsn().unwrap_or(None);
                                 guard.compact_with_retention(older_than_ms, checkpoint_lsn).map_err(|e| e.to_string())

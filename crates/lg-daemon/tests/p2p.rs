@@ -117,7 +117,7 @@ async fn test_p2p_sync_across_nodes() {
 
     // 2. Mint P2P ticket for Node 1
     let ticket = P2pTicket::new(
-        state1.engine().lock().unwrap().node_id().to_string(),
+        state1.engine().lock().node_id().to_string(),
         vec![url1.clone()],
         None,
         None,

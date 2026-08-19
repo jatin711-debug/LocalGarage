@@ -63,14 +63,14 @@ impl SegmentHeader {
             });
         }
 
-        let stored_crc = u32::from_le_bytes(bytes[42..46].try_into().expect("4 bytes"));
+        let stored_crc = u32::from_le_bytes([bytes[42], bytes[43], bytes[44], bytes[45]]);
         if crc32c::crc32c(&bytes[0..42]) != stored_crc {
             return Err(Error::CorruptSegmentHeader {
                 path: path.to_path_buf(),
             });
         }
 
-        let format_version = u16::from_le_bytes(bytes[8..10].try_into().expect("2 bytes"));
+        let format_version = u16::from_le_bytes([bytes[8], bytes[9]]);
         if format_version != FORMAT_VERSION {
             return Err(Error::UnsupportedFormat {
                 path: path.to_path_buf(),
@@ -82,11 +82,18 @@ impl SegmentHeader {
         let mut node = [0u8; 16];
         node.copy_from_slice(&bytes[10..26]);
 
+        let first_lsn = u64::from_le_bytes([
+            bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31], bytes[32], bytes[33],
+        ]);
+        let created_at_unix_ms = u64::from_le_bytes([
+            bytes[34], bytes[35], bytes[36], bytes[37], bytes[38], bytes[39], bytes[40], bytes[41],
+        ]);
+
         Ok(SegmentHeader {
             format_version,
             node_id: NodeId::from_bytes(node),
-            first_lsn: u64::from_le_bytes(bytes[26..34].try_into().expect("8 bytes")),
-            created_at_unix_ms: u64::from_le_bytes(bytes[34..42].try_into().expect("8 bytes")),
+            first_lsn,
+            created_at_unix_ms,
         })
     }
 }

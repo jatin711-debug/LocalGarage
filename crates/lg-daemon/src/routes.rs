@@ -11,7 +11,7 @@
 //! unverified bytes to avoid that is the one thing this design refuses to do.
 
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
@@ -21,6 +21,7 @@ use axum::Json;
 use http_body_util::BodyExt;
 use lg_core::engine::Committed;
 use lg_core::journal::{Body as JournalBody, Record};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -681,15 +682,11 @@ where
         .map_err(|_| ApiError::engine_unusable())?
 }
 
-/// Take the engine.
-///
-/// A poisoned lock means a panic happened mid-operation, so the writer position
-/// in memory may no longer match the disk. The node refuses to serve rather than
-/// guess; the journal is intact and a restart repairs it.
+/// Take the engine lock.
 fn engine_lock(
     engine: &Arc<Mutex<DaemonEngine>>,
-) -> ApiResult<std::sync::MutexGuard<'_, DaemonEngine>> {
-    engine.lock().map_err(|_| ApiError::engine_unusable())
+) -> ApiResult<parking_lot::MutexGuard<'_, DaemonEngine>> {
+    Ok(engine.lock())
 }
 
 #[derive(Debug, Deserialize)]
@@ -931,13 +928,7 @@ pub async fn get_blob(
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
 
     tokio::task::spawn_blocking(move || {
-        let guard = match engine.lock() {
-            Ok(g) => g,
-            Err(e) => {
-                let _ = tx.blocking_send(Err(io::Error::other(e.to_string())));
-                return;
-            }
-        };
+        let guard = engine.lock();
         let mut writer = ChannelWriter { tx };
         if let Err(e) = guard.read_blob(&hash, &mut writer) {
             let _ = writer

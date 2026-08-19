@@ -71,8 +71,8 @@ pub fn read_frame(reader: &mut impl Read, scratch: &mut Vec<u8>) -> io::Result<F
         return Ok(FrameOutcome::Incomplete);
     }
 
-    let len = u32::from_le_bytes(header[0..4].try_into().expect("4 bytes")) as usize;
-    let crc = u32::from_le_bytes(header[4..8].try_into().expect("4 bytes"));
+    let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    let crc = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
     let kind = header[8];
     let flags = header[9];
 

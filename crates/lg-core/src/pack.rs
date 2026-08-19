@@ -114,7 +114,7 @@ pub fn read_pack_blob(
         });
     }
 
-    let stored_len = u32::from_le_bytes(header[36..40].try_into().unwrap());
+    let stored_len = u32::from_le_bytes([header[36], header[37], header[38], header[39]]);
     if stored_len != expected_len {
         return Err(Error::BlobCorrupt {
             path: pack_path,

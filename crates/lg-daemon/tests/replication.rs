@@ -230,7 +230,7 @@ async fn peer_self_healing_from_primary() {
     // 5. Run a scrub pass on follower and trigger self-healing
     let engine = state_f.engine();
     let report = tokio::task::spawn_blocking(move || {
-        let guard = engine.lock().unwrap();
+        let guard = engine.lock();
         guard.scrub().unwrap()
     })
     .await
@@ -249,7 +249,7 @@ async fn peer_self_healing_from_primary() {
         let eng = state_f.engine();
         let hash = *corrupt_hash;
         tokio::task::spawn_blocking(move || {
-            let mut g = eng.lock().unwrap();
+            let mut g = eng.lock();
             g.repair_blob(&hash, &good_bytes).unwrap();
         })
         .await
@@ -259,7 +259,7 @@ async fn peer_self_healing_from_primary() {
     // 6. Assert subsequent scrub is completely clean
     let engine = state_f.engine();
     let clean_report = tokio::task::spawn_blocking(move || {
-        let guard = engine.lock().unwrap();
+        let guard = engine.lock();
         guard.scrub().unwrap()
     })
     .await
@@ -379,8 +379,8 @@ async fn replication_preserves_exact_lsn_and_rejects_gaps() {
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     // 3. Assert follower next_lsn matches primary next_lsn exactly
-    let p_lsn = state_p.engine().lock().unwrap().next_lsn();
-    let f_lsn = state_f.engine().lock().unwrap().next_lsn();
+    let p_lsn = state_p.engine().lock().next_lsn();
+    let f_lsn = state_f.engine().lock().next_lsn();
     assert_eq!(p_lsn, f_lsn);
     assert_eq!(p_lsn, 3); // 3 commits (LSN 0, 1, 2) -> next_lsn is 3
 
@@ -393,7 +393,6 @@ async fn replication_preserves_exact_lsn_and_rejects_gaps() {
     let gap_res = state_f
         .engine()
         .lock()
-        .unwrap()
         .apply_replicated_record(10, &dummy_record);
     assert!(gap_res.is_err());
     assert!(matches!(
@@ -507,8 +506,8 @@ async fn synchronous_2node_replication_zero_rpo_guarantee() {
 
     // 4. By the time primary returns HTTP 201 Created, follower MUST already have the exact data and LSN
     // Zero RPO: no sleep needed!
-    let p_lsn = state_p.engine().lock().unwrap().next_lsn();
-    let f_lsn = state_f.engine().lock().unwrap().next_lsn();
+    let p_lsn = state_p.engine().lock().next_lsn();
+    let f_lsn = state_f.engine().lock().next_lsn();
     assert_eq!(p_lsn, f_lsn);
     assert_eq!(p_lsn, 2);
 

@@ -175,6 +175,7 @@ impl<C: Chunker> ChunkEngine<C> {
         }
 
         let mut buffered = probe;
+        let mut offset = 0usize;
         let mut hasher = Blake3Hasher::new();
         let mut chunks: Vec<ChunkRef> = Vec::new();
         let mut read_buf = vec![0u8; READ_BUFFER];
@@ -185,7 +186,7 @@ impl<C: Chunker> ChunkEngine<C> {
         let mut at_eof = false;
 
         loop {
-            while let Some(len) = self.chunker.next_chunk_len(&buffered, at_eof) {
+            while let Some(len) = self.chunker.next_chunk_len(&buffered[offset..], at_eof) {
                 if len == 0 {
                     break;
                 }
@@ -194,7 +195,7 @@ impl<C: Chunker> ChunkEngine<C> {
                 let is_new;
                 let chunk_len;
                 {
-                    let chunk = &buffered[..len];
+                    let chunk = &buffered[offset..offset + len];
                     hasher.update(chunk);
 
                     let mut staged = store.stage(session_id, seq)?;
@@ -222,11 +223,18 @@ impl<C: Chunker> ChunkEngine<C> {
                 });
                 size += len as u64;
                 seq += 1;
-                buffered.drain(..len);
+                offset += len;
             }
 
             if at_eof {
                 break;
+            }
+
+            if offset > 0 {
+                buffered.copy_within(offset.., 0);
+                let remaining = buffered.len() - offset;
+                buffered.truncate(remaining);
+                offset = 0;
             }
 
             let n = read_up_to(&mut reader, &mut read_buf).map_err(Error::Stream)?;
@@ -238,7 +246,7 @@ impl<C: Chunker> ChunkEngine<C> {
         }
 
         debug_assert!(
-            buffered.is_empty(),
+            buffered.len() == offset,
             "a chunker must consume everything at end of input"
         );
 

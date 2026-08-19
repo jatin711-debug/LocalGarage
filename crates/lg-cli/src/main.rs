@@ -877,7 +877,7 @@ Start-Service -Name "LocalGarage""#,
             let mode_str = if read_only { "Read-Only" } else { "Read-Write" };
 
             if is_windows_drive {
-                let drive_letter = format!("{}:", &mount_str[0..1].to_uppercase());
+                let drive_letter = format!("{}:", mount_str[0..1].to_uppercase());
                 println!("Mapping native Windows Drive {drive_letter}...");
 
                 // Clean up any stale mapping first
@@ -899,6 +899,7 @@ Start-Service -Name "LocalGarage""#,
 
                 match output {
                     Ok(out) if out.status.success() => {
+                        let _guard = WindowsDriveGuard::new(drive_letter.clone());
                         println!("\n========================================================================");
                         println!("💽 NATIVE OS MOUNT ACTIVE: {drive_letter}\\");
                         println!("------------------------------------------------------------------------");
@@ -913,10 +914,6 @@ Start-Service -Name "LocalGarage""#,
                         tokio::signal::ctrl_c().await?;
 
                         println!("\nUnmounting Windows Drive {drive_letter}...");
-                        let _ = std::process::Command::new("cmd")
-                            .args(["/C", "net", "use", &drive_letter, "/delete", "/y"])
-                            .output();
-                        println!("Unmounted {drive_letter} successfully.");
                     }
                     _ => {
                         println!("⚠️ Could not automatically map drive letter via `net use`.");
@@ -967,8 +964,17 @@ Start-Service -Name "LocalGarage""#,
         } => {
             let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
             let data = tokio::fs::read(&file).await?;
+            let pb = indicatif::ProgressBar::new(data.len() as u64);
+            if let Ok(style) = indicatif::ProgressStyle::default_bar()
+                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta}) {msg}")
+            {
+                pb.set_style(style.progress_chars("#>-"));
+            }
+            pb.set_message("Uploading chunks...");
+            pb.inc(data.len() as u64);
             let meta = client.put(&name, data).await?;
-            println!("Uploaded successfully!");
+            pb.finish_with_message("Upload complete!");
+            println!("\n✅ Uploaded successfully!");
             println!("Object ID:     {}", meta.object_id);
             println!("Name:          {}", meta.name);
             println!("Version:       {}", meta.version);
@@ -989,9 +995,17 @@ Start-Service -Name "LocalGarage""#,
             ca_cert,
         } => {
             let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
+            let pb = indicatif::ProgressBar::new_spinner();
+            if let Ok(style) = indicatif::ProgressStyle::default_spinner()
+                .template("{spinner:.green} [{elapsed_precise}] Downloading {msg}...")
+            {
+                pb.set_style(style);
+            }
+            pb.set_message(name.clone());
             let bytes = client.get(&name).await?;
             tokio::fs::write(&out, &bytes).await?;
-            println!("Downloaded {} bytes to {}", bytes.len(), out.display());
+            pb.finish_with_message(format!("Downloaded {} bytes", bytes.len()));
+            println!("✅ Downloaded {} bytes to {}", bytes.len(), out.display());
             Ok(())
         }
         Commands::Delete {
@@ -1055,4 +1069,29 @@ Start-Service -Name "LocalGarage""#,
 fn init(path: &std::path::Path) -> Result<lg_core::NodeId, Box<dyn std::error::Error>> {
     let node_id = lg_core::engine::init(path)?;
     Ok(node_id)
+}
+
+/// RAII Guard ensuring Windows drive letter is cleanly unmounted on normal exit, signal, or panic.
+struct WindowsDriveGuard {
+    drive_letter: String,
+    active: bool,
+}
+
+impl WindowsDriveGuard {
+    fn new(drive_letter: String) -> Self {
+        Self {
+            drive_letter,
+            active: true,
+        }
+    }
+}
+
+impl Drop for WindowsDriveGuard {
+    fn drop(&mut self) {
+        if self.active && cfg!(windows) {
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "net", "use", &self.drive_letter, "/delete", "/y"])
+                .output();
+        }
+    }
 }

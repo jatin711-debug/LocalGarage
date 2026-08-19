@@ -16,6 +16,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 lg-core = { path = "../lg-core" }
 lg-daemon = { path = "../lg-daemon" }
 lg-sdk = { path = "../lg-sdk" }
+indicatif = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

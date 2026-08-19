@@ -14,8 +14,8 @@
 //!    Poly1305 MAC authentication upon decryption.
 
 use argon2::Argon2;
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::hash::Blake3;
@@ -141,7 +141,7 @@ impl CryptoSuite {
         nonce
     }
 
-    /// Encrypt a chunk payload using convergent ChaCha20-Poly1305 AEAD.
+    /// Encrypt a chunk payload using convergent ChaCha20-Poly1305 AEAD in-place.
     ///
     /// Encrypted envelope structure: `[12-byte Nonce] + [Ciphertext + 16-byte Poly1305 Tag]`.
     /// Returns: `(encrypted_payload, cipher_hash)`
@@ -150,19 +150,19 @@ impl CryptoSuite {
         let cipher = ChaCha20Poly1305::new(Key::from_slice(self.master_key.as_bytes()));
         let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let ciphertext = cipher
-            .encrypt(
-                nonce,
-                Payload {
-                    msg: plain_bytes,
-                    aad: b"",
-                },
-            )
-            .map_err(|e| Error::Crypto(format!("ChaCha20-Poly1305 encryption failed: {e}")))?;
-
-        let mut payload = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+        // Pre-allocate single contiguous payload: [12-byte Nonce] + [Plaintext] + [16-byte Tag]
+        let mut payload = Vec::with_capacity(NONCE_LEN + plain_bytes.len() + TAG_LEN);
         payload.extend_from_slice(&nonce_bytes);
-        payload.extend_from_slice(&ciphertext);
+        payload.extend_from_slice(plain_bytes);
+
+        // Perform zero-copy in-place encryption over the plaintext segment
+        let tag = cipher
+            .encrypt_in_place_detached(nonce, b"", &mut payload[NONCE_LEN..])
+            .map_err(|e| {
+                Error::Crypto(format!("ChaCha20-Poly1305 in-place encryption failed: {e}"))
+            })?;
+
+        payload.extend_from_slice(tag.as_slice());
 
         let cipher_hash = Blake3::of(&payload);
         Ok((payload, cipher_hash))
@@ -180,13 +180,17 @@ impl CryptoSuite {
         }
 
         let nonce_bytes = &encrypted_payload[..NONCE_LEN];
-        let ciphertext = &encrypted_payload[NONCE_LEN..];
+        let tag_start = encrypted_payload.len() - TAG_LEN;
+        let ciphertext = &encrypted_payload[NONCE_LEN..tag_start];
+        let tag_bytes = &encrypted_payload[tag_start..];
 
         let cipher = ChaCha20Poly1305::new(Key::from_slice(self.master_key.as_bytes()));
         let nonce = Nonce::from_slice(nonce_bytes);
+        let tag = Tag::from_slice(tag_bytes);
 
-        let decrypted = cipher
-            .decrypt(nonce, Payload { msg: ciphertext, aad: b"" })
+        let mut decrypted = ciphertext.to_vec();
+        cipher
+            .decrypt_in_place_detached(nonce, b"", &mut decrypted, tag)
             .map_err(|_| Error::Crypto("AEAD MAC authentication verification failed: ciphertext is corrupt or key is invalid".into()))?;
 
         Ok(decrypted)
