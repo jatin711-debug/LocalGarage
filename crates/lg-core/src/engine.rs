@@ -1317,22 +1317,19 @@ impl DataDirLock {
             .open(path)
             .map_err(|e| Error::io(path, e))?;
 
-        // std::fs advisory locking, native since 1.89. Released when the
-        // engine drops, and by the OS if the process dies holding it.
-        let is_locked = match file.try_lock() {
-            Ok(()) => false,
-            Err(std::fs::TryLockError::WouldBlock) => true,
-            Err(std::fs::TryLockError::Error(e)) => {
-                let is_unsupported = e.kind() == std::io::ErrorKind::Unsupported
-                    || matches!(e.raw_os_error(), Some(38) | Some(95) | Some(22));
-                !is_unsupported
+        // std::fs advisory locking. Released when the engine drops,
+        // and by the OS if the process dies holding it.
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(Error::DataDirLocked {
+                    path: path.to_path_buf(),
+                });
             }
-        };
-
-        if is_locked {
-            return Err(Error::DataDirLocked {
-                path: path.to_path_buf(),
-            });
+            Err(std::fs::TryLockError::Error(_)) => {
+                // Advisory OFD locking is not supported or restricted on this OS/kernel
+                // (e.g. Android bionic sandbox / FUSE / network shares). Proceed best-effort.
+            }
         }
 
         use std::io::{Seek, SeekFrom, Write};
