@@ -1309,7 +1309,7 @@ struct DataDirLock {
 
 impl DataDirLock {
     fn acquire(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
@@ -1319,23 +1319,27 @@ impl DataDirLock {
 
         // std::fs advisory locking, native since 1.89. Released when the
         // engine drops, and by the OS if the process dies holding it.
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(Error::DataDirLocked {
-                    path: path.to_path_buf(),
-                });
-            }
+        let is_locked = match file.try_lock() {
+            Ok(()) => false,
+            Err(std::fs::TryLockError::WouldBlock) => true,
             Err(std::fs::TryLockError::Error(e)) => {
                 let is_unsupported = e.kind() == std::io::ErrorKind::Unsupported
                     || matches!(e.raw_os_error(), Some(38) | Some(95) | Some(22));
-                if !is_unsupported {
-                    return Err(Error::DataDirLocked {
-                        path: path.to_path_buf(),
-                    });
-                }
+                !is_unsupported
             }
+        };
+
+        if is_locked {
+            return Err(Error::DataDirLocked {
+                path: path.to_path_buf(),
+            });
         }
+
+        use std::io::{Seek, SeekFrom, Write};
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = file.set_len(0);
+        let _ = write!(file, "{}\n", std::process::id());
+        let _ = file.flush();
 
         Ok(DataDirLock { file })
     }
@@ -1343,6 +1347,7 @@ impl DataDirLock {
 
 impl Drop for DataDirLock {
     fn drop(&mut self) {
+        let _ = self.file.set_len(0);
         let _ = self.file.unlock();
     }
 }
