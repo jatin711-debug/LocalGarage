@@ -488,9 +488,18 @@ CLI. Single static binary with Windows Service / systemd / launchd installers.
 repair from peer. Async replication to a follower — not consensus. Reads from
 either node, writes to primary, manual failover.
 
-**v0.3+ — as warranted.** Optional sync write-to-2-before-ack. FUSE / WinFsp
-mount. Pack blobs if small-object workloads demand it. S3 gateway if someone
-contributes one.
+**v0.3 — advanced cluster & durability primitives.**
+- Synchronous 2-node replication before ACK (`--sync-replication-to`).
+- Small blob packing (`.pack` files) to eliminate inode exhaustion.
+- P2P WAN replication with portable tickets (`lg p2p ticket` & `lg-ticket://`).
+- Zero-config WAN Remote Access (UPnP IGD port mapping + STUN NAT traversal).
+- Rich interactive Terminal UI dashboard (`lg-tui`).
+- Zero-Knowledge At-Rest Encryption (ChaCha20-Poly1305 AEAD + Argon2id KDF).
+
+**v0.4+ — native OS integration & gateways.**
+- Native OS Mount via Embedded WebDAV Loopback Bridge (`lg mount Z:` / macOS / Linux).
+- Web Dashboard / Lightweight Admin Web UI.
+- S3 / WebDAV Read-Through Gateway.
 
 **Explicitly not on the roadmap:** Raft. For object storage you need consistent
 *placement*, not a consistent *log*, and hash-based placement plus anti-entropy

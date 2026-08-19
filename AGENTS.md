@@ -78,6 +78,7 @@ crates/
 ├── lg-daemon/      axum API, TLS, auth, background workers
 ├── lg-cli/         the lg binary
 ├── lg-sdk/         Rust client
+├── lg-tui/         interactive terminal dashboard & visual launcher
 └── lg-testkit/     crash harness, failpoints, invariant checker
 ```
 

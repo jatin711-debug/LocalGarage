@@ -5,10 +5,12 @@
 pub mod error;
 pub mod types;
 pub mod vfs;
+pub mod webdav;
 
 pub use error::{Error, Result};
 pub use types::{HealthResponse, ListResponse, ObjectMeta, SessionStatus, StageChunkMeta};
 pub use vfs::{VfsNode, VirtualFileSystem};
+pub use webdav::{serve_webdav, WebDavState};
 
 use bytes::Bytes;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};

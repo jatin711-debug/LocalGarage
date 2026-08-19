@@ -1648,6 +1648,7 @@ dependencies = [
  "axum",
  "bytes",
  "futures-util",
+ "getrandom 0.4.3",
  "lg-core",
  "lg-daemon",
  "reqwest",

@@ -842,21 +842,119 @@ Start-Service -Name "LocalGarage""#,
             ca_cert,
         } => {
             let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
-            let vfs = lg_sdk::VirtualFileSystem::new(client);
-            println!("Initializing LocalGarage Virtual Filesystem...");
-            vfs.refresh().await?;
-            println!(
-                "LocalGarage VFS mounted at {} -> {}",
-                mount_path.display(),
-                endpoint
-            );
-            println!(
-                "Mode: {}",
-                if read_only { "Read-Only" } else { "Read-Write" }
-            );
-            println!("Ready! Press Ctrl+C to unmount.");
-            tokio::signal::ctrl_c().await?;
-            println!("\nUnmounted LocalGarage VFS.");
+
+            // 1. Verify remote endpoint health
+            let health = client.health().await.map_err(|e| {
+                format!("Could not connect to LocalGarage endpoint at {endpoint}: {e}")
+            })?;
+
+            println!("Connected to LocalGarage node: {}", health.node_id);
+            println!("Initializing Virtual Filesystem...");
+
+            let vfs = std::sync::Arc::new(lg_sdk::VirtualFileSystem::new(client));
+            vfs.refresh()
+                .await
+                .map_err(|e| format!("Failed to initialize VFS index: {e}"))?;
+
+            // 2. Start embedded WebDAV loopback server
+            let dav_addr = lg_sdk::webdav::serve_webdav(
+                vfs.clone(),
+                "127.0.0.1:0".parse().unwrap(),
+                read_only,
+            )
+            .await
+            .map_err(|e| format!("Failed to bind WebDAV loopback server: {e}"))?;
+
+            let mount_str = mount_path.to_string_lossy().trim().to_string();
+            let is_windows_drive = cfg!(windows)
+                && mount_str.len() <= 3
+                && mount_str
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
+                && mount_str.contains(':');
+
+            let mode_str = if read_only { "Read-Only" } else { "Read-Write" };
+
+            if is_windows_drive {
+                let drive_letter = format!("{}:", &mount_str[0..1].to_uppercase());
+                println!("Mapping native Windows Drive {drive_letter}...");
+
+                // Clean up any stale mapping first
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "net", "use", &drive_letter, "/delete", "/y"])
+                    .output();
+
+                let net_use_url = format!("http://{dav_addr}/");
+                let output = std::process::Command::new("cmd")
+                    .args([
+                        "/C",
+                        "net",
+                        "use",
+                        &drive_letter,
+                        &net_use_url,
+                        "/persistent:no",
+                    ])
+                    .output();
+
+                match output {
+                    Ok(out) if out.status.success() => {
+                        println!("\n========================================================================");
+                        println!("💽 NATIVE OS MOUNT ACTIVE: {drive_letter}\\");
+                        println!("------------------------------------------------------------------------");
+                        println!("Mounted Drive:     {drive_letter}");
+                        println!("Remote Endpoint:   {endpoint}");
+                        println!("VFS Loopback:      http://{dav_addr}/");
+                        println!("Access Mode:       {mode_str}");
+                        println!("Windows Explorer:  Available in 'This PC' -> {drive_letter}\\");
+                        println!("========================================================================\n");
+                        println!("Ready! Press Ctrl+C to unmount and detach drive.");
+
+                        tokio::signal::ctrl_c().await?;
+
+                        println!("\nUnmounting Windows Drive {drive_letter}...");
+                        let _ = std::process::Command::new("cmd")
+                            .args(["/C", "net", "use", &drive_letter, "/delete", "/y"])
+                            .output();
+                        println!("Unmounted {drive_letter} successfully.");
+                    }
+                    _ => {
+                        println!("⚠️ Could not automatically map drive letter via `net use`.");
+                        println!("   You can still access the mounted WebDAV share at: http://{dav_addr}/");
+                        println!("   Or map manually in Windows Explorer: Map Network Drive -> http://{dav_addr}/\n");
+                        println!("Ready! Press Ctrl+C to stop.");
+                        tokio::signal::ctrl_c().await?;
+                    }
+                }
+            } else {
+                println!(
+                    "\n========================================================================"
+                );
+                println!("🌐 LOCALGARAGE WEBDAV MOUNT ACTIVE");
+                println!(
+                    "------------------------------------------------------------------------"
+                );
+                println!("Remote Endpoint:   {endpoint}");
+                println!("WebDAV URL:        http://{dav_addr}/");
+                println!("Target Mount:      {}", mount_path.display());
+                println!("Access Mode:       {mode_str}");
+                println!("\nPlatform Mount Instructions:");
+                println!(
+                    "  • macOS Finder:    Press Cmd+K in Finder -> Connect to http://{dav_addr}/"
+                );
+                println!(
+                    "  • Linux:           sudo mount -t davfs http://{dav_addr}/ {}",
+                    mount_path.display()
+                );
+                println!("  • Windows:         Map Network Drive -> http://{dav_addr}/");
+                println!(
+                    "========================================================================\n"
+                );
+                println!("Ready! Press Ctrl+C to stop WebDAV mount server.");
+                tokio::signal::ctrl_c().await?;
+                println!("\nStopped WebDAV mount server.");
+            }
+
             Ok(())
         }
         Commands::Put {
