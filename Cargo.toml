@@ -29,4 +29,8 @@ parking_lot = "0.12"
 indicatif = "0.17"
 
 [profile.release]
-debug = 1
+opt-level = 3
+debug = 0
+strip = true
+lto = false
+codegen-units = 16
