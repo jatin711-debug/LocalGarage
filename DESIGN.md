@@ -1,6 +1,6 @@
 # LocalGarage — Design
 
-**Status:** v0.2.0 implemented and verified. This document describes the locked architecture for LocalGarage.
+**Status:** v0.3.0 implemented and verified. This document describes the locked architecture for LocalGarage.
 Anything not written here is not decided. Anything written here changes only by
 editing this file first.
 

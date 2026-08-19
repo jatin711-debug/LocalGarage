@@ -1,6 +1,6 @@
 {
   "name": "localgarage",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "Official TypeScript/JavaScript Client SDK for LocalGarage durable storage",
   "main": "dist/index.js",

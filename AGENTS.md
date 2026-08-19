@@ -13,7 +13,7 @@ LocalGarage is a single-binary Rust daemon that turns an ordinary machine into a
 durable network storage endpoint. Content-addressed chunks, an append-only
 journal as the source of truth, and a derived SQLite index.
 
-**Status: v0.2.0 implemented and verified.** The layout below is the active codebase architecture.
+**Status: v0.3.0 implemented and verified.** The layout below is the active codebase architecture.
 
 ## Prime directive
 
