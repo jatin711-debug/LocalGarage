@@ -201,26 +201,19 @@ async fn handle_key(app: &mut App, code: KeyCode) {
                     label.push(c);
                 } else if c == 'c' || c == 'C' {
                     if let Some(t) = minted_token {
-                        if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                            let _ = clipboard.set_text(t.clone());
-                            status_update = Some(("Token copied to clipboard!".into(), false));
-                        }
+                        copy_to_clipboard(t);
+                        status_update = Some(("Token copied to clipboard!".into(), false));
                     }
                 }
             }
             KeyCode::Enter => {
                 if minted_token.is_none() {
                     let token_secret = format!("{:032x}", fastrand::u128(..));
-                    if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                        let _ = clipboard.set_text(token_secret.clone());
-                        status_update = Some((
-                            "Token copied to clipboard! Press Esc when done.".into(),
-                            false,
-                        ));
-                    } else {
-                        status_update =
-                            Some(("Token generated! Press Esc when done.".into(), false));
-                    }
+                    copy_to_clipboard(&token_secret);
+                    status_update = Some((
+                        "Token copied to clipboard! Press Esc when done.".into(),
+                        false,
+                    ));
                     *minted_token = Some(token_secret);
                 } else {
                     app.modal = Modal::None;
@@ -231,10 +224,8 @@ async fn handle_key(app: &mut App, code: KeyCode) {
         Modal::P2pTicket { ticket_str } => match code {
             KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
             KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Enter => {
-                if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                    let _ = clipboard.set_text(ticket_str.clone());
-                    status_update = Some(("P2P Ticket copied to clipboard!".into(), false));
-                }
+                copy_to_clipboard(ticket_str);
+                status_update = Some(("P2P Ticket copied to clipboard!".into(), false));
                 app.modal = Modal::None;
             }
             _ => {}
@@ -242,11 +233,9 @@ async fn handle_key(app: &mut App, code: KeyCode) {
         Modal::NativeMount { command, .. } => match code {
             KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
             KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Enter => {
-                if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                    let _ = clipboard.set_text(command.clone());
-                    status_update =
-                        Some(("Native mount command copied to clipboard!".into(), false));
-                }
+                copy_to_clipboard(command);
+                status_update =
+                    Some(("Native mount command copied to clipboard!".into(), false));
                 app.modal = Modal::None;
             }
             _ => {}
@@ -254,10 +243,8 @@ async fn handle_key(app: &mut App, code: KeyCode) {
         Modal::MagicDrop { drop_url, .. } => match code {
             KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
             KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Enter => {
-                if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                    let _ = clipboard.set_text(drop_url.clone());
-                    status_update = Some(("Magic Drop link copied to clipboard!".into(), false));
-                }
+                copy_to_clipboard(drop_url);
+                status_update = Some(("Magic Drop link copied to clipboard!".into(), false));
                 app.modal = Modal::None;
             }
             _ => {}
@@ -351,13 +338,11 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
             KeyCode::Char('c') | KeyCode::Char('C') => {
                 if let Some(obj) = app.selected_object() {
                     if let Some(m) = &obj.meta {
-                        if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                            let _ = clipboard.set_text(m.content_hash.clone());
-                            app.set_status(
-                                format!("Copied BLAKE3 hash: {}", m.content_hash),
-                                false,
-                            );
-                        }
+                        copy_to_clipboard(&m.content_hash);
+                        app.set_status(
+                            format!("Copied BLAKE3 hash: {}", m.content_hash),
+                            false,
+                        );
                     }
                 }
             }
@@ -450,10 +435,8 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
             },
             KeyCode::Char('c') | KeyCode::Char('C') => {
                 let cmd = app.format_generated_cli();
-                if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                    let _ = clipboard.set_text(cmd);
-                    app.set_status("Generated CLI command copied to clipboard!", false);
-                }
+                copy_to_clipboard(&cmd);
+                app.set_status("Generated CLI command copied to clipboard!", false);
             }
             _ => {}
         },
@@ -475,13 +458,11 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
             KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Enter => {
                 if let Some(doc) = app::CLI_DOCS.get(app.selected_doc_index) {
                     if let Some(first_ex) = doc.examples.first() {
-                        if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                            let _ = clipboard.set_text((*first_ex).to_string());
-                            app.set_status(
-                                format!("Copied example to clipboard: '{first_ex}'"),
-                                false,
-                            );
-                        }
+                        copy_to_clipboard(first_ex);
+                        app.set_status(
+                            format!("Copied example to clipboard: '{first_ex}'"),
+                            false,
+                        );
                     }
                 }
             }
@@ -496,8 +477,8 @@ async fn trigger_tool(app: &mut App, idx: usize) {
             let http = HttpClient::new();
             let url = format!("{}/v1/system/pack", app.endpoint.trim_end_matches('/'));
             let mut req = http.post(&url).header("Content-Type", "application/json");
-            if let Some(t) = &app.token {
-                req = req.header("Authorization", format!("Bearer {t}"));
+            if let Some(token) = &app.token {
+                req = req.header("Authorization", format!("Bearer {token}"));
             }
             match req.json(&serde_json::json!({})).send().await {
                 Ok(resp) if resp.status().is_success() => {
@@ -564,9 +545,7 @@ async fn trigger_tool(app: &mut App, idx: usize) {
                     Ok(drop) => {
                         let ep = app.endpoint.trim_end_matches('/');
                         let drop_url = format!("{ep}/drop/{}", drop.id);
-                        if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                            let _ = clipboard.set_text(&drop_url);
-                        }
+                        copy_to_clipboard(&drop_url);
                         app.modal = Modal::MagicDrop {
                             label: drop.label,
                             prefix: drop.prefix,
@@ -582,5 +561,20 @@ async fn trigger_tool(app: &mut App, idx: usize) {
             }
         }
         _ => {}
+    }
+}
+
+fn copy_to_clipboard(text: &str) {
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            let _ = clipboard.set_text(text.to_string());
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = std::process::Command::new("termux-clipboard-set")
+            .arg(text)
+            .status();
     }
 }
