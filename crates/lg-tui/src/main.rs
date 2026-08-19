@@ -234,8 +234,7 @@ async fn handle_key(app: &mut App, code: KeyCode) {
             KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
             KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Enter => {
                 copy_to_clipboard(command);
-                status_update =
-                    Some(("Native mount command copied to clipboard!".into(), false));
+                status_update = Some(("Native mount command copied to clipboard!".into(), false));
                 app.modal = Modal::None;
             }
             _ => {}
@@ -339,10 +338,7 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
                 if let Some(obj) = app.selected_object() {
                     if let Some(m) = &obj.meta {
                         copy_to_clipboard(&m.content_hash);
-                        app.set_status(
-                            format!("Copied BLAKE3 hash: {}", m.content_hash),
-                            false,
-                        );
+                        app.set_status(format!("Copied BLAKE3 hash: {}", m.content_hash), false);
                     }
                 }
             }
@@ -459,10 +455,7 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
                 if let Some(doc) = app::CLI_DOCS.get(app.selected_doc_index) {
                     if let Some(first_ex) = doc.examples.first() {
                         copy_to_clipboard(first_ex);
-                        app.set_status(
-                            format!("Copied example to clipboard: '{first_ex}'"),
-                            false,
-                        );
+                        app.set_status(format!("Copied example to clipboard: '{first_ex}'"), false);
                     }
                 }
             }

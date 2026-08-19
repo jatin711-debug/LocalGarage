@@ -1335,7 +1335,7 @@ impl DataDirLock {
         use std::io::{Seek, SeekFrom, Write};
         let _ = file.seek(SeekFrom::Start(0));
         let _ = file.set_len(0);
-        let _ = write!(file, "{}\n", std::process::id());
+        let _ = writeln!(file, "{}", std::process::id());
         let _ = file.flush();
 
         Ok(DataDirLock { file })
