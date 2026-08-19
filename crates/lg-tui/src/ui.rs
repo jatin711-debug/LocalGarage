@@ -792,7 +792,23 @@ fn render_launcher(f: &mut Frame, app: &App, area: Rect) {
                 if form.active_field == 2 { "▶ " } else { "  " },
                 Style::default().fg(COLOR_ACCENT),
             ),
-            Span::styled("TLS / HTTPS Serving:    ", field_style(2)),
+            Span::styled("🔐 At-Rest Encryption:  ", field_style(2)),
+            toggle_badge(form.encryption),
+            Span::styled(
+                if form.encryption {
+                    format!(" (ChaCha20-Poly1305: \"{}\")", form.passphrase)
+                } else {
+                    " (Plaintext storage)".to_string()
+                },
+                Style::default().fg(COLOR_MUTED),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                if form.active_field == 3 { "▶ " } else { "  " },
+                Style::default().fg(COLOR_ACCENT),
+            ),
+            Span::styled("TLS / HTTPS Serving:    ", field_style(3)),
             toggle_badge(form.tls),
             Span::styled(
                 if form.tls {
@@ -805,10 +821,10 @@ fn render_launcher(f: &mut Frame, app: &App, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled(
-                if form.active_field == 3 { "▶ " } else { "  " },
+                if form.active_field == 4 { "▶ " } else { "  " },
                 Style::default().fg(COLOR_ACCENT),
             ),
-            Span::styled("Allow Anonymous:        ", field_style(3)),
+            Span::styled("Allow Anonymous:        ", field_style(4)),
             toggle_badge(form.allow_anonymous),
             Span::styled(
                 if form.allow_anonymous {
@@ -821,10 +837,10 @@ fn render_launcher(f: &mut Frame, app: &App, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled(
-                if form.active_field == 4 { "▶ " } else { "  " },
+                if form.active_field == 5 { "▶ " } else { "  " },
                 Style::default().fg(COLOR_ACCENT),
             ),
-            Span::styled("Zero-Config Remote:     ", field_style(4)),
+            Span::styled("Zero-Config Remote:     ", field_style(5)),
             toggle_badge(form.auto_remote),
             Span::styled(
                 if form.auto_remote {
@@ -837,10 +853,10 @@ fn render_launcher(f: &mut Frame, app: &App, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled(
-                if form.active_field == 5 { "▶ " } else { "  " },
+                if form.active_field == 6 { "▶ " } else { "  " },
                 Style::default().fg(COLOR_ACCENT),
             ),
-            Span::styled("Sync Follower URL:      ", field_style(5)),
+            Span::styled("Sync Follower URL:      ", field_style(6)),
             Span::styled(
                 if form.sync_follower.is_empty() {
                     "(Single node)"

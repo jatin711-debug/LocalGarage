@@ -102,6 +102,8 @@ pub enum Modal {
 pub struct LauncherForm {
     pub data_dir: String,
     pub port: String,
+    pub encryption: bool,
+    pub passphrase: String,
     pub tls: bool,
     pub allow_anonymous: bool,
     pub auto_remote: bool,
@@ -114,6 +116,8 @@ impl Default for LauncherForm {
         Self {
             data_dir: "./my-storage".to_string(),
             port: "7700".to_string(),
+            encryption: false,
+            passphrase: "vault-secret-passphrase".to_string(),
             tls: false,
             allow_anonymous: true,
             auto_remote: false,
@@ -378,6 +382,9 @@ impl App {
         let mut cmd = format!("lg serve {}", self.launcher.data_dir);
         if self.launcher.port != "7700" {
             cmd.push_str(&format!(" --bind 127.0.0.1:{}", self.launcher.port));
+        }
+        if self.launcher.encryption {
+            cmd.push_str(&format!(" --passphrase \"{}\"", self.launcher.passphrase));
         }
         if self.launcher.allow_anonymous {
             cmd.push_str(" --allow-anonymous");

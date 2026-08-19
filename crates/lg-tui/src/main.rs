@@ -384,7 +384,7 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
         }
         ActiveTab::Launcher => match code {
             KeyCode::Down | KeyCode::Char('j') => {
-                if app.launcher.active_field < 5 {
+                if app.launcher.active_field < 6 {
                     app.launcher.active_field += 1;
                 } else {
                     app.launcher.active_field = 0;
@@ -394,13 +394,14 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
                 if app.launcher.active_field > 0 {
                     app.launcher.active_field -= 1;
                 } else {
-                    app.launcher.active_field = 5;
+                    app.launcher.active_field = 6;
                 }
             }
             KeyCode::Char(' ') | KeyCode::Enter => match app.launcher.active_field {
-                2 => app.launcher.tls = !app.launcher.tls,
-                3 => app.launcher.allow_anonymous = !app.launcher.allow_anonymous,
-                4 => app.launcher.auto_remote = !app.launcher.auto_remote,
+                2 => app.launcher.encryption = !app.launcher.encryption,
+                3 => app.launcher.tls = !app.launcher.tls,
+                4 => app.launcher.allow_anonymous = !app.launcher.allow_anonymous,
+                5 => app.launcher.auto_remote = !app.launcher.auto_remote,
                 _ => {}
             },
             KeyCode::Char('c') | KeyCode::Char('C') => {
