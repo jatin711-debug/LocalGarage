@@ -166,11 +166,16 @@ pub struct App {
     pub status_message: Option<(String, bool, Instant)>,
     pub should_quit: bool,
     pub is_loading: bool,
+    pub sys: System,
 }
 
 impl App {
     pub fn new(endpoint: String, token: Option<String>) -> Self {
         let client = Client::danger_insecure_tls(&endpoint, token.clone()).ok();
+        let mut sys = System::new();
+        sys.refresh_memory();
+        sys.refresh_cpu_usage();
+
         Self {
             endpoint,
             token,
@@ -194,6 +199,7 @@ impl App {
             )),
             should_quit: false,
             is_loading: false,
+            sys,
         }
     }
 
@@ -299,14 +305,18 @@ impl App {
             }
         }
 
-        // 3. Fetch Objects
+        // 3. Fetch Objects in parallel
         if let Some(client) = &self.client {
             if let Ok(resp) = client.list("", None, None).await {
-                let mut new_objects = Vec::new();
+                let mut futures = Vec::new();
                 for name in resp.names {
-                    let meta = client.head(&name).await.ok().flatten();
-                    new_objects.push(ObjectItem { name, meta });
+                    let c = client.clone();
+                    futures.push(async move {
+                        let meta = c.head(&name).await.ok().flatten();
+                        ObjectItem { name, meta }
+                    });
                 }
+                let new_objects = futures_util::future::join_all(futures).await;
                 self.objects = new_objects;
                 let filtered_len = self.filtered_objects().len();
                 if self.selected_index >= filtered_len && filtered_len > 0 {
@@ -316,8 +326,8 @@ impl App {
         }
 
         // 4. Fetch Hardware System Stats (RAM, Disk, CPU)
-        let mut sys = System::new_all();
-        sys.refresh_all();
+        self.sys.refresh_memory();
+        self.sys.refresh_cpu_usage();
         let disks = Disks::new_with_refreshed_list();
 
         let mut disk_total = 0;
@@ -329,15 +339,15 @@ impl App {
 
         let pid = sysinfo::get_current_pid().ok();
         let process_memory = pid
-            .and_then(|p| sys.process(p))
+            .and_then(|p| self.sys.process(p))
             .map(|p| p.memory())
             .unwrap_or(0);
 
-        let cpu_pct = sys.global_cpu_usage();
+        let cpu_pct = self.sys.global_cpu_usage();
 
         self.sys_stats = SystemStats {
-            total_memory: sys.total_memory(),
-            used_memory: sys.used_memory(),
+            total_memory: self.sys.total_memory(),
+            used_memory: self.sys.used_memory(),
             process_memory,
             disk_total,
             disk_free,

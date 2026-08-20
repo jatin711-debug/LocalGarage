@@ -1650,6 +1650,7 @@ dependencies = [
  "clap",
  "crossterm 0.28.1",
  "fastrand",
+ "futures-util",
  "lg-core",
  "lg-sdk",
  "ratatui",

@@ -219,7 +219,16 @@ async fn handle_get(state: &WebDavState, clean_path: &str, headers: &HeaderMap) 
 
     // Check Range header
     if let Some(range_val) = headers.get("Range").and_then(|v| v.to_str().ok()) {
-        if let Some((start, end)) = parse_range_header(range_val, total_size) {
+        if let Some((start, mut end)) = parse_range_header(range_val, total_size) {
+            // For open-ended or large streaming ranges on media, cap chunk window to 16 MiB
+            // so media players (Windows Media Player, VLC, QuickTime) start playing in 0.05s.
+            let max_chunk = 16 * 1024 * 1024;
+            if end - start + 1 > max_chunk
+                && (mime.starts_with("video/") || mime.starts_with("audio/"))
+            {
+                end = (start + max_chunk - 1).min(total_size.saturating_sub(1));
+            }
+
             let length = (end - start + 1) as usize;
             match state.vfs.read(clean_path, start, length).await {
                 Ok(data) => {
@@ -470,21 +479,34 @@ fn extract_destination_path(dest_header: &str) -> String {
 }
 
 fn parse_range_header(range_str: &str, total_size: u64) -> Option<(u64, u64)> {
+    if total_size == 0 {
+        return None;
+    }
     let s = range_str.strip_prefix("bytes=")?;
+    // Take the first range if multiple comma-separated ranges are given
+    let s = s.split(',').next()?.trim();
     let parts: Vec<&str> = s.split('-').collect();
     if parts.len() != 2 {
         return None;
     }
-    let start: u64 = parts[0].parse().ok()?;
-    let end: u64 = if parts[1].is_empty() {
-        total_size.saturating_sub(1)
+    if parts[0].is_empty() {
+        // Suffix range: bytes=-1048576 (last N bytes for video moov atom)
+        let suffix_len: u64 = parts[1].parse().ok()?;
+        let start = total_size.saturating_sub(suffix_len);
+        let end = total_size.saturating_sub(1);
+        Some((start, end))
     } else {
-        parts[1].parse().ok()?
-    };
-    if start <= end && start < total_size {
-        Some((start, end.min(total_size.saturating_sub(1))))
-    } else {
-        None
+        let start: u64 = parts[0].parse().ok()?;
+        let end: u64 = if parts[1].is_empty() {
+            total_size.saturating_sub(1)
+        } else {
+            parts[1].parse().ok()?
+        };
+        if start <= end && start < total_size {
+            Some((start, end.min(total_size.saturating_sub(1))))
+        } else {
+            None
+        }
     }
 }
 
@@ -509,18 +531,48 @@ fn guess_mime_type(filename: &str) -> &'static str {
         "image/jpeg"
     } else if lower.ends_with(".gif") {
         "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
     } else if lower.ends_with(".mp4") {
         "video/mp4"
+    } else if lower.ends_with(".mov") {
+        "video/quicktime"
+    } else if lower.ends_with(".m4v") {
+        "video/x-m4v"
     } else if lower.ends_with(".mkv") {
         "video/x-matroska"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
+    } else if lower.ends_with(".avi") {
+        "video/x-msvideo"
+    } else if lower.ends_with(".wmv") {
+        "video/x-ms-wmv"
+    } else if lower.ends_with(".flv") {
+        "video/x-flv"
     } else if lower.ends_with(".mp3") {
         "audio/mpeg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".ogg") || lower.ends_with(".oga") {
+        "audio/ogg"
+    } else if lower.ends_with(".flac") {
+        "audio/flac"
+    } else if lower.ends_with(".aac") || lower.ends_with(".m4a") {
+        "audio/aac"
     } else if lower.ends_with(".pdf") {
         "application/pdf"
-    } else if lower.ends_with(".txt") || lower.ends_with(".md") {
+    } else if lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".log") {
         "text/plain; charset=utf-8"
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html; charset=utf-8"
     } else if lower.ends_with(".json") {
         "application/json"
+    } else if lower.ends_with(".zip") {
+        "application/zip"
+    } else if lower.ends_with(".tar") || lower.ends_with(".gz") {
+        "application/gzip"
     } else {
         "application/octet-stream"
     }
