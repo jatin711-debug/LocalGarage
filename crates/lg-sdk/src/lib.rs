@@ -13,7 +13,7 @@ pub use vfs::{VfsNode, VirtualFileSystem};
 pub use webdav::{serve_webdav, WebDavState};
 
 use bytes::Bytes;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RANGE};
 use reqwest::{Client as HttpClient, StatusCode};
 use serde_json::json;
 
@@ -132,6 +132,128 @@ impl Client {
 
         let res = req.send().await?;
         handle_error(res.status(), name, res).await
+    }
+
+    /// Stream an object's payload directly to the daemon without buffering whole files in memory.
+    pub async fn put_stream<S>(
+        &self,
+        name: &str,
+        stream: S,
+        idempotency_key: Option<&str>,
+    ) -> Result<ObjectMeta>
+    where
+        S: futures_util::Stream<Item = std::result::Result<Bytes, std::io::Error>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let mut req = self
+            .http
+            .put(self.url(&format!("/v1/objects/{name}")))
+            .headers(self.auth_headers())
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(reqwest::Body::wrap_stream(stream));
+
+        if let Some(key) = idempotency_key {
+            req = req.header("x-lg-idempotency-key", key);
+        }
+
+        let res = req.send().await?;
+        handle_error(res.status(), name, res).await
+    }
+
+    /// Download an object as a non-blocking byte stream.
+    pub async fn get_stream(
+        &self,
+        name: &str,
+    ) -> Result<(
+        u64,
+        impl futures_util::Stream<Item = std::result::Result<Bytes, reqwest::Error>>,
+    )> {
+        let res = self
+            .http
+            .get(self.url(&format!("/v1/objects/{name}")))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+
+        if res.status() == StatusCode::NOT_FOUND {
+            return Err(Error::NotFound {
+                name: name.to_string(),
+            });
+        }
+        if res.status() == StatusCode::UNAUTHORIZED {
+            return Err(Error::Unauthorized {
+                message: "unauthorized".to_string(),
+            });
+        }
+        if !res.status().is_success() {
+            let status = res.status();
+            let text = res.text().await.unwrap_or_default();
+            return Err(Error::Api {
+                status,
+                kind: "error".to_string(),
+                message: text,
+            });
+        }
+
+        let expected_len = res
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+
+        Ok((expected_len, res.bytes_stream()))
+    }
+
+    /// Stream a specific byte range of an object.
+    pub async fn get_range_stream(
+        &self,
+        name: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<(
+        u64,
+        impl futures_util::Stream<Item = std::result::Result<Bytes, reqwest::Error>>,
+    )> {
+        let range_header = format!("bytes={start}-{end}");
+        let res = self
+            .http
+            .get(self.url(&format!("/v1/objects/{name}")))
+            .headers(self.auth_headers())
+            .header(RANGE, range_header)
+            .send()
+            .await?;
+
+        if res.status() == StatusCode::NOT_FOUND {
+            return Err(Error::NotFound {
+                name: name.to_string(),
+            });
+        }
+        if res.status() == StatusCode::UNAUTHORIZED {
+            return Err(Error::Unauthorized {
+                message: "unauthorized".to_string(),
+            });
+        }
+        if !res.status().is_success() {
+            let status = res.status();
+            let text = res.text().await.unwrap_or_default();
+            return Err(Error::Api {
+                status,
+                kind: "error".to_string(),
+                message: text,
+            });
+        }
+
+        let content_len = res
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+
+        Ok((content_len, res.bytes_stream()))
     }
 
     /// Download the content of an object.

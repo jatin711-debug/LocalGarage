@@ -154,3 +154,85 @@ pub fn read_pack_blob(
 
     Ok(payload)
 }
+
+/// Walk entries inside `<pack_id>.pack`, validating magic and CRC32C checksums,
+/// stopping cleanly at EOF or first corrupted frame.
+pub fn scan_pack_file(pack_path: &Path, pack_id: &str) -> Result<Vec<(Blake3, String, u64, u32)>> {
+    let mut file = match File::open(pack_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io(pack_path, e)),
+    };
+
+    let mut entries = Vec::new();
+    let mut offset = 0u64;
+
+    loop {
+        let mut header = [0u8; PACK_HEADER_LEN];
+        match file.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(Error::io(pack_path, e)),
+        }
+
+        if &header[0..4] != PACK_MAGIC {
+            // Stop at first invalid magic
+            break;
+        }
+
+        let mut hash_bytes = [0u8; 32];
+        hash_bytes.copy_from_slice(&header[4..36]);
+        let hash = Blake3::from_bytes(hash_bytes);
+        let len = u32::from_le_bytes([header[36], header[37], header[38], header[39]]);
+
+        let mut payload = vec![0u8; len as usize];
+        if file.read_exact(&mut payload).is_err() {
+            // Truncated entry, stop cleanly
+            break;
+        }
+
+        let mut footer = [0u8; PACK_FOOTER_LEN];
+        if file.read_exact(&mut footer).is_err() {
+            // Truncated footer, stop cleanly
+            break;
+        }
+
+        let expected_crc = u32::from_le_bytes(footer);
+        let mut actual_crc = crc32c::crc32c(&header);
+        actual_crc = crc32c::crc32c_append(actual_crc, &payload);
+
+        if actual_crc != expected_crc {
+            // Corrupt entry, stop cleanly
+            break;
+        }
+
+        let entry_size = PACK_HEADER_LEN as u64 + len as u64 + PACK_FOOTER_LEN as u64;
+        entries.push((hash, pack_id.to_string(), offset, len));
+        offset += entry_size;
+    }
+
+    Ok(entries)
+}
+
+/// Scan `blobs/packs/*.pack` to recover all pack index records on startup or index rebuild.
+pub fn scan_pack_dir(packs_dir: &Path) -> Result<Vec<(Blake3, String, u64, u32)>> {
+    if !packs_dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let dir = std::fs::read_dir(packs_dir).map_err(|e| Error::io(packs_dir, e))?;
+    let mut all_entries = Vec::new();
+
+    for entry in dir {
+        let entry = entry.map_err(|e| Error::io(packs_dir, e))?;
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("pack") {
+            if let Some(pack_id) = path.file_stem().and_then(|s| s.to_str()) {
+                let pack_entries = scan_pack_file(&path, pack_id)?;
+                all_entries.extend(pack_entries);
+            }
+        }
+    }
+
+    Ok(all_entries)
+}

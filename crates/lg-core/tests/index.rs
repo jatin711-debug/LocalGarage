@@ -34,6 +34,7 @@ fn commit(name: &str, object: u8, version: u64, chunks: &[ChunkRef]) -> Record {
         body: Body::Chunked(chunks.to_vec()),
         user_meta: Vec::new(),
         created_at_unix_ms: 1_000,
+        crypto_scheme: 0,
     })
 }
 
@@ -47,6 +48,7 @@ fn inline_commit(name: &str, object: u8, version: u64, bytes: &[u8]) -> Record {
         body: Body::Inline(bytes.to_vec()),
         user_meta: vec![("content-type".into(), "text/plain".into())],
         created_at_unix_ms: 1_000,
+        crypto_scheme: 0,
     })
 }
 

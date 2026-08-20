@@ -13,8 +13,20 @@ pub struct ObjectMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedObject {
+    pub name: String,
+    pub size: u64,
+    pub version: u64,
+    pub content_hash: String,
+    #[serde(default)]
+    pub created_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListResponse {
     pub names: Vec<String>,
+    #[serde(default)]
+    pub objects: Vec<ListedObject>,
     pub next_after: Option<String>,
 }
 

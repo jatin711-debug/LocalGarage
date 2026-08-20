@@ -338,6 +338,49 @@ impl Index {
         Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
     }
 
+    /// Live object versions with full metadata under a prefix, ordered.
+    pub fn list_details(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ObjectVersion>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT v.object_id, v.version, v.name, v.size, v.content_hash, v.created_at, v.lsn, v.deleted_at
+             FROM names n
+             JOIN object_versions v ON n.object_id = v.object_id AND n.version = v.version
+             WHERE n.name >= ?1 AND n.name < ?1 || CHAR(0x10FFFF)
+               AND (?2 IS NULL OR n.name > ?2)
+             ORDER BY n.name LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![prefix, after, i64_of(limit as u64)], |row| {
+            let id: Vec<u8> = row.get(0)?;
+            let version: i64 = row.get(1)?;
+            let name: String = row.get(2)?;
+            let size: i64 = row.get(3)?;
+            let hash: Vec<u8> = row.get(4)?;
+            let created_at: i64 = row.get(5)?;
+            let lsn: i64 = row.get(6)?;
+            let deleted_at: Option<i64> = row.get(7)?;
+            Ok((id, version, name, size, hash, created_at, lsn, deleted_at))
+        })?;
+        let mut results = Vec::new();
+        for r in rows {
+            let (id, version, name, size, hash, created_at, lsn, deleted_at) = r?;
+            results.push(ObjectVersion {
+                object_id: ObjectId(bytes16(&id)?),
+                version: version as u64,
+                name,
+                size: size as u64,
+                content_hash: Blake3::from_bytes(bytes32(&hash)?),
+                created_at_unix_ms: created_at as u64,
+                lsn: lsn as u64,
+                deleted_at_unix_ms: deleted_at.map(|v| v as u64),
+            });
+        }
+        Ok(results)
+    }
+
     /// Reassemble the manifest for a version.
     pub fn body(&self, object_id: &ObjectId, version: u64) -> Result<Option<Body>> {
         let inline: Option<Option<Vec<u8>>> = self
@@ -599,6 +642,45 @@ impl Index {
         Ok(entry)
     }
 
+    pub fn remove_pack_entry(&mut self, hash: &Blake3) -> Result<bool> {
+        let count = self.conn.execute(
+            "DELETE FROM pack_entries WHERE hash = ?1",
+            params![&hash.as_bytes()[..]],
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn list_pack_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT pack_id FROM pack_entries")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        let mut ids = Vec::new();
+        for r in rows {
+            ids.push(r?);
+        }
+        Ok(ids)
+    }
+
+    pub fn pack_entries_for_pack(&self, pack_id: &str) -> Result<Vec<(Blake3, u64, u32)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT hash, offset, len FROM pack_entries WHERE pack_id = ?1 ORDER BY offset ASC",
+        )?;
+        let rows = stmt.query_map(params![pack_id], |row| {
+            let hash_bytes: Vec<u8> = row.get(0)?;
+            let mut h = [0u8; 32];
+            h.copy_from_slice(&hash_bytes);
+            let offset: i64 = row.get(1)?;
+            let len: i64 = row.get(2)?;
+            Ok((Blake3::from_bytes(h), offset as u64, len as u32))
+        })?;
+        let mut entries = Vec::new();
+        for r in rows {
+            entries.push(r?);
+        }
+        Ok(entries)
+    }
+
     pub fn insert_pack_entries(&mut self, entries: &[(Blake3, String, u64, u32)]) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
@@ -638,6 +720,25 @@ impl Collection<'_> {
 
     pub fn is_empty(&self) -> bool {
         self.hashes.is_empty()
+    }
+
+    /// Check if a claimed chunk is resident in a packfile.
+    pub fn is_packed(&self, hash: &Blake3) -> Result<bool> {
+        let count: i64 = self.tx.query_row(
+            "SELECT COUNT(*) FROM pack_entries WHERE hash = ?1",
+            params![&hash.as_bytes()[..]],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Remove a pack index entry atomically within the collection transaction.
+    pub fn remove_pack_entry(&mut self, hash: &Blake3) -> Result<bool> {
+        let count = self.tx.execute(
+            "DELETE FROM pack_entries WHERE hash = ?1",
+            params![&hash.as_bytes()[..]],
+        )?;
+        Ok(count > 0)
     }
 
     /// Give up the claim, leaving every chunk collectable again.

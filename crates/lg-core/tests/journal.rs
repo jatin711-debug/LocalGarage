@@ -338,6 +338,7 @@ fn records_round_trip_through_the_codec() {
         ]),
         user_meta: vec![("content-type".into(), "image/jpeg".into())],
         created_at_unix_ms: 1_700_000_000_000,
+        crypto_scheme: 0,
     });
 
     let payload = commit.encode().unwrap();
@@ -361,6 +362,7 @@ fn a_manifest_that_contradicts_itself_is_refused() {
         }]),
         user_meta: Vec::new(),
         created_at_unix_ms: 0,
+        crypto_scheme: 0,
     });
 
     assert!(matches!(bad.encode(), Err(Error::Encode(_))));
@@ -378,6 +380,7 @@ fn an_inline_body_over_the_threshold_is_refused() {
         body: Body::Inline(too_big),
         user_meta: Vec::new(),
         created_at_unix_ms: 0,
+        crypto_scheme: 0,
     });
 
     assert!(matches!(bad.encode(), Err(Error::InlineTooLarge { .. })));

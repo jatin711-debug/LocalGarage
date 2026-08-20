@@ -57,3 +57,63 @@ fn small_blob_packing_and_verified_reading() {
         .unwrap();
     assert_eq!(range_out, vec![2u8; 11]);
 }
+
+#[test]
+fn packed_blobs_survive_the_delete_test() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    init(&root).unwrap();
+
+    let data = vec![7u8; 200_000];
+    {
+        let (mut e, _) = Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
+        e.put("doc", &data[..]).unwrap();
+        e.pack_small_blobs(1024 * 1024).unwrap();
+        let mut out = Vec::new();
+        e.get("doc", &mut out).unwrap();
+        assert_eq!(out, data, "readable before rebuild");
+    }
+
+    // THE DELETE TEST: nuke index.db and rebuild from journal and on-disk packs
+    let (e, _) = Engine::rebuild_index(&root, PlatformDurability, EngineConfig::default()).unwrap();
+    let mut out = Vec::new();
+    match e.get("doc", &mut out) {
+        Ok(_) => assert_eq!(out, data, "100% readable after index rebuild"),
+        Err(err) => panic!("DATA LOST after index rebuild: {err}"),
+    }
+}
+
+#[test]
+fn pack_gc_and_compaction_reclaims_dead_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    init(&root).unwrap();
+
+    let data1 = vec![1u8; 100_000];
+    let data2 = vec![2u8; 100_000];
+
+    let (mut e, _) = Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
+    e.put("doc1", &data1[..]).unwrap();
+    e.put("doc2", &data2[..]).unwrap();
+    e.pack_small_blobs(1024 * 1024).unwrap();
+
+    // Delete doc1
+    e.delete("doc1").unwrap();
+
+    // Run GC past the grace cutoff
+    let stats = e.collect_garbage(u64::MAX).unwrap();
+    assert_eq!(stats.packed_blobs_removed, 1, "GC unlinks pack index entry");
+
+    // Compact packs
+    let compacted = e.compact_packs().unwrap();
+    assert_eq!(compacted, 1, "compacts fragmented pack into fresh pack");
+
+    // doc2 is still perfectly readable
+    let mut out2 = Vec::new();
+    e.get("doc2", &mut out2).unwrap();
+    assert_eq!(out2, data2);
+
+    // doc1 is gone
+    let mut out1 = Vec::new();
+    assert_eq!(e.get("doc1", &mut out1).unwrap(), None);
+}

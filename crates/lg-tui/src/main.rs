@@ -1,5 +1,5 @@
 use std::io::{self, stdout};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -71,9 +71,10 @@ async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
 ) -> anyhow::Result<()> {
-    let tick_rate = Duration::from_millis(150);
+    let tick_rate = Duration::from_millis(100);
     let mut last_tick = Instant::now();
     let mut last_refresh = Instant::now();
+    let (task_tx, mut task_rx) = tokio::sync::mpsc::channel::<(String, bool)>(32);
 
     loop {
         terminal.draw(|f| ui::render(f, app))?;
@@ -84,17 +85,23 @@ async fn run_app(
 
         if event::poll(timeout)? {
             if let Event::Key(key) = event::read()? {
-                if key.kind != crossterm::event::KeyEventKind::Press {
-                    continue;
-                }
+                if key.kind == crossterm::event::KeyEventKind::Press {
+                    // Global quit
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.code == KeyCode::Char('c')
+                    {
+                        app.should_quit = true;
+                    }
 
-                // Global quit
-                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                    app.should_quit = true;
+                    handle_key(app, key.code, &task_tx).await;
                 }
-
-                handle_key(app, key.code).await;
             }
+        }
+
+        // Process any async background task messages (e.g. streaming upload completions)
+        while let Ok((msg, is_err)) = task_rx.try_recv() {
+            app.set_status(msg, is_err);
+            app.refresh_data().await;
         }
 
         if last_tick.elapsed() >= tick_rate {
@@ -115,7 +122,11 @@ async fn run_app(
     Ok(())
 }
 
-async fn handle_key(app: &mut App, code: KeyCode) {
+async fn handle_key(
+    app: &mut App,
+    code: KeyCode,
+    task_tx: &tokio::sync::mpsc::Sender<(String, bool)>,
+) {
     let mut status_update: Option<(String, bool)> = None;
 
     // 1. Handle Active Modals
@@ -146,25 +157,43 @@ async fn handle_key(app: &mut App, code: KeyCode) {
                     object_name.clone()
                 };
 
-                if let Ok(bytes) = std::fs::read(&p) {
-                    if let Some(client) = &app.client {
-                        match client.put(&n, bytes).await {
-                            Ok(meta) => {
-                                status_update = Some((
-                                    format!(
-                                        "Uploaded {} (version {}, LSN #{})",
-                                        meta.name, meta.version, meta.lsn
-                                    ),
-                                    false,
-                                ));
-                                app.modal = Modal::None;
-                                app.refresh_data().await;
+                app.modal = Modal::None;
+                app.set_status(
+                    format!("Streaming upload for '{n}' in background..."),
+                    false,
+                );
+
+                if let Some(client) = app.client.clone() {
+                    let tx = task_tx.clone();
+                    tokio::spawn(async move {
+                        let path = PathBuf::from(&p);
+                        let file = match tokio::fs::File::open(&path).await {
+                            Ok(f) => f,
+                            Err(e) => {
+                                let _ = tx
+                                    .send((format!("Could not open local file '{p}': {e}"), true))
+                                    .await;
+                                return;
                             }
-                            Err(e) => status_update = Some((format!("Upload error: {e}"), true)),
+                        };
+                        let stream = tokio_util::io::ReaderStream::new(file);
+                        match client.put_stream(&n, stream, None).await {
+                            Ok(meta) => {
+                                let _ = tx
+                                    .send((
+                                        format!(
+                                            "Uploaded {} (version {}, LSN #{})",
+                                            meta.name, meta.version, meta.lsn
+                                        ),
+                                        false,
+                                    ))
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = tx.send((format!("Upload error: {e}"), true)).await;
+                            }
                         }
-                    }
-                } else {
-                    status_update = Some((format!("Could not read local file '{p}'"), true));
+                    });
                 }
             }
             _ => {}

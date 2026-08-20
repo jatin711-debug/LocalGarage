@@ -133,4 +133,46 @@ async fn test_magic_drop_web_upload_and_expiry() {
         .await
         .unwrap();
     assert_eq!(expired_post.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 6. Path Traversal protection test: rejecting '..' segments
+    let traversal_post = client
+        .post(format!(
+            "{url}/drop/{}/upload?name=../../escape.txt",
+            drop_token.id
+        ))
+        .body(b"traversal attempt".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(traversal_post.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 7. Magic Drop Quota Enforcement: rejecting over-quota upload with 413 Payload Too Large
+    let quota_token: lg_daemon::auth::DropToken = client
+        .post(format!("{url}/v1/drop-tokens"))
+        .json(&serde_json::json!({
+            "label": "Strict Quota Drop",
+            "prefix": "drops/quota",
+            "expires_in_secs": 3600,
+            "max_bytes": 1000,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let over_quota_post = client
+        .post(format!(
+            "{url}/drop/{}/upload?name=too_big.bin",
+            quota_token.id
+        ))
+        .body(vec![0u8; 5000])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        over_quota_post.status(),
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE
+    );
 }

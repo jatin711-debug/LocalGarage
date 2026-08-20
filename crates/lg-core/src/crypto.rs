@@ -191,15 +191,15 @@ impl CryptoSuite {
         let mut decrypted = ciphertext.to_vec();
         cipher
             .decrypt_in_place_detached(nonce, b"", &mut decrypted, tag)
-            .map_err(|_| Error::Crypto("AEAD MAC authentication verification failed: ciphertext is corrupt or key is invalid".into()))?;
+            .map_err(|_| Error::WrongKey)?;
 
         Ok(decrypted)
     }
 
     /// Encrypt an inline payload.
     pub fn encrypt_inline(&self, plain_bytes: &[u8]) -> Result<Vec<u8>> {
-        let (payload, _) = self.encrypt_chunk(plain_bytes)?;
-        Ok(payload)
+        let (encrypted, _) = self.encrypt_chunk(plain_bytes)?;
+        Ok(encrypted)
     }
 
     /// Decrypt an inline payload.
@@ -262,9 +262,7 @@ mod tests {
         payload[15] ^= 0x01;
 
         let result = suite.decrypt_chunk(&payload);
-        assert!(result.is_err());
-        let err_msg = format!("{}", result.unwrap_err());
-        assert!(err_msg.contains("AEAD MAC authentication verification failed"));
+        assert!(matches!(result, Err(Error::WrongKey)));
     }
 
     #[test]

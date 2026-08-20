@@ -305,18 +305,32 @@ impl App {
             }
         }
 
-        // 3. Fetch Objects in parallel
+        // 3. Fetch Objects with inline metadata (Zero HEAD requests)
         if let Some(client) = &self.client {
             if let Ok(resp) = client.list("", None, None).await {
-                let mut futures = Vec::new();
-                for name in resp.names {
-                    let c = client.clone();
-                    futures.push(async move {
-                        let meta = c.head(&name).await.ok().flatten();
-                        ObjectItem { name, meta }
-                    });
-                }
-                let new_objects = futures_util::future::join_all(futures).await;
+                let new_objects: Vec<ObjectItem> = if !resp.objects.is_empty() {
+                    resp.objects
+                        .into_iter()
+                        .map(|o| ObjectItem {
+                            name: o.name.clone(),
+                            meta: Some(lg_sdk::ObjectMeta {
+                                name: o.name,
+                                object_id: String::new(),
+                                version: o.version,
+                                size: o.size,
+                                content_hash: o.content_hash,
+                                lsn: 0,
+                                deduplicated: false,
+                            }),
+                        })
+                        .collect()
+                } else {
+                    resp.names
+                        .into_iter()
+                        .map(|name| ObjectItem { name, meta: None })
+                        .collect()
+                };
+
                 self.objects = new_objects;
                 let filtered_len = self.filtered_objects().len();
                 if self.selected_index >= filtered_len && filtered_len > 0 {

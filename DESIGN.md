@@ -380,7 +380,7 @@ them changes the replication protocol.
 |---|---|---|
 | Truth | Journal + blobs. `index.db` is derived and disposable. | Makes DB corruption a rebuild; makes replication a log-shipping problem |
 | Commit point | Journal fsync. Nothing else acknowledges. | One sequential append + fsync beats a `synchronous=FULL` SQLite commit |
-| Index engine | SQLite, WAL, `synchronous=FULL`, one writer + read pool | Downgraded from load-bearing to replaceable, so this is now a cheap decision |
+| Index engine | SQLite, WAL, `synchronous=NORMAL`, one writer + read pool | Index is derived from journal, so crash recovery replays from last_applied_lsn. Normal fsyncs WAL on checkpoint. |
 | Chunking | 4 MiB fixed, standalone BLAKE3 per chunk, chunker behind a trait | See below |
 | Inline threshold | 4 KiB, not 64 KiB | See below |
 | Group commit | Yes, from the start | ~50 lines, no correctness cost, 10x on concurrent small writes; retrofitting means churning the one path you least want to touch |
@@ -520,6 +520,32 @@ heterogeneous links this project targets.
 | Session TTL | 24 h | Client resume expectations |
 | Free-space floor | max(1 GiB, 2%) | Nothing; safe to tune |
 | Scrub rate | 10 MB/s default | Nothing; safe to tune |
+
+---
+
+## Subsystems and Active Implementations
+
+### 1. Zero-Knowledge At-Rest Encryption
+- **Scheme**: ChaCha20-Poly1305 with Argon2id passphrase key derivation.
+- **Per-Vault Unique Salt**: Generated as 16 random bytes during `lg init` and stored in `<data_root>/SALT`.
+- **Convergent Encryption**: Nonces are deterministically derived from `BLAKE3_keyed(master_key, plaintext)[..12]`. This preserves cross-object deduplication for identical plaintext chunks under the same master key without leaking content to blind replica nodes.
+- **Security Considerations**:
+  - *Confirmation-of-File*: Any party who has read access to the encrypted blob store and already possesses candidate plaintext can verify whether that plaintext exists in the vault. This is an inherent property of all content-addressed convergent encryption schemes (restic, Tahoe-LAFS) and is the explicit trade-off for deduplication.
+  - *Record Scheme Flag*: Object commit records carry `crypto_scheme: 1`, enabling exact manifest length checks and distinct `Error::WrongKey` authentication reporting.
+
+### 2. Self-Describing Small-Blob Packfiles (`blobs/packs/`)
+- **Layout**: `[4-byte magic b"LPK1"][32-byte BLAKE3][4-byte u32 LE len][N bytes payload][4-byte CRC32C]`.
+- **The Delete Test**: Deleting `index.db` triggers a full startup scan (`scan_pack_dir`), validating all pack magic and CRC32C footers, seamlessly restoring SQLite `pack_entries` from self-describing on-disk containers.
+- **Compaction & GC**: Unreferenced packed blobs are dropped from `pack_entries` during GC, and `compact_packs()` rewrites sparsely populated packs into fresh containers, permanently erasing deleted data from disk.
+
+### 3. WebDAV Virtual Filesystem & Native OS Mount
+- **Loopback Bridge**: Embedded HTTP/1.1 WebDAV server mapping `lg-sdk::VirtualFileSystem` to native OS drive letters (`lg mount Z:`).
+- **Streaming Range Reads**: Dynamic 16 MiB window streaming with `206 Partial Content` allowing instant media playback in Windows Media Player and VLC without full-file RAM buffering.
+- **Windows WebClient Registry Notice**: WebDAV on Windows defaults to 50 MB; `lg mount` automatically inspects `FileSizeLimitInBytes` and guides operators to configure 4 GB limits.
+
+### 4. Blind Follower Replication & Self-Healing
+- **Log Shipping**: Follower pulls journal records from primary LSN, writes to local journal, links raw chunks into `blobs/`, and applies records to local index in the identical deterministic order.
+- **Blind Replication**: Followers replicate, verify BLAKE3 hashes, and store encrypted blobs without ever needing the vault master key or passphrase.
 
 ---
 

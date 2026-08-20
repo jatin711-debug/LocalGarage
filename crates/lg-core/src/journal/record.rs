@@ -58,6 +58,8 @@ pub struct ObjectCommit {
     pub body: Body,
     pub user_meta: Vec<(String, String)>,
     pub created_at_unix_ms: u64,
+    #[serde(default)]
+    pub crypto_scheme: u8,
 }
 
 impl ObjectCommit {
@@ -67,41 +69,37 @@ impl ObjectCommit {
     /// lengths do not sum to its size is a bug that would otherwise only surface
     /// as a short read months later.
     pub fn validate(&self) -> Result<()> {
-        let crypto_overhead = crate::crypto::CRYPTO_OVERHEAD as u64;
+        let crypto_overhead = match self.crypto_scheme {
+            0 => 0u64,
+            1 => crate::crypto::CRYPTO_OVERHEAD as u64,
+            s => return Err(Error::Encode(format!("unknown crypto scheme {s}"))),
+        };
         match &self.body {
             Body::Inline(bytes) => {
                 let byte_len = bytes.len() as u64;
-                if byte_len == self.size {
-                    if bytes.len() > INLINE_MAX {
-                        return Err(Error::InlineTooLarge {
-                            len: bytes.len(),
-                            max: INLINE_MAX,
-                        });
-                    }
-                } else if byte_len == self.size + crypto_overhead {
-                    if self.size as usize > INLINE_MAX
-                        || bytes.len() > INLINE_MAX + crate::crypto::CRYPTO_OVERHEAD
-                    {
-                        return Err(Error::InlineTooLarge {
-                            len: bytes.len(),
-                            max: INLINE_MAX + crate::crypto::CRYPTO_OVERHEAD,
-                        });
-                    }
-                } else {
+                let expected_len = self.size + crypto_overhead;
+                if byte_len != expected_len {
                     return Err(Error::Encode(format!(
-                        "inline body is {} bytes but size says {}",
+                        "inline body is {} bytes but scheme {} expects {}",
                         bytes.len(),
-                        self.size
+                        self.crypto_scheme,
+                        expected_len,
                     )));
+                }
+                if self.size as usize > INLINE_MAX {
+                    return Err(Error::InlineTooLarge {
+                        len: self.size as usize,
+                        max: INLINE_MAX,
+                    });
                 }
             }
             Body::Chunked(chunks) => {
                 let total: u64 = chunks.iter().map(|c| u64::from(c.len)).sum();
-                let expected_crypto_overhead = chunks.len() as u64 * crypto_overhead;
-                if total != self.size && total != self.size + expected_crypto_overhead {
+                let expected_total = self.size + (chunks.len() as u64 * crypto_overhead);
+                if total != expected_total {
                     return Err(Error::Encode(format!(
-                        "chunk lengths sum to {} but size says {}",
-                        total, self.size
+                        "chunk lengths sum to {} but scheme {} expects {}",
+                        total, self.crypto_scheme, expected_total,
                     )));
                 }
             }

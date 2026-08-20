@@ -70,6 +70,9 @@ pub enum Error {
     #[error("cryptographic operation failed: {0}")]
     Crypto(String),
 
+    #[error("decryption failed: incorrect passphrase or corrupted ciphertext")]
+    WrongKey,
+
     #[error("manifest names chunk {hash} as {expected} bytes but the stored blob is {actual}")]
     ChunkLenMismatch {
         hash: String,

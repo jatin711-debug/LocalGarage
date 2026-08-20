@@ -1096,7 +1096,8 @@ Start-Service -Name "LocalGarage""#,
                                 ])
                                 .output();
                             if let Ok(out) = reg_check {
-                                let val_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                let val_str =
+                                    String::from_utf8_lossy(&out.stdout).trim().to_string();
                                 if let Ok(val) = val_str.parse::<u64>() {
                                     if val <= 50_000_000 {
                                         println!("⚠️  NOTICE: Windows WebClient default 50MB file size limit is active.");

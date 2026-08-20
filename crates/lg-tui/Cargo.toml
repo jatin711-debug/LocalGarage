@@ -23,6 +23,7 @@ base64 = "0.22"
 fastrand = "2"
 sysinfo = "0.33"
 futures-util = "0.3"
+tokio-util = { version = "0.7", features = ["io"] }
 anyhow = "1"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]

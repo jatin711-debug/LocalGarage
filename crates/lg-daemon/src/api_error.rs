@@ -41,6 +41,10 @@ impl ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "not_found", message)
     }
 
+    pub fn payload_too_large(message: impl Into<String>) -> Self {
+        ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", message)
+    }
+
     /// The engine lock was poisoned by a panic. In-memory writer state may no
     /// longer match the disk, so the node refuses to serve rather than guess.
     pub fn engine_unusable() -> Self {

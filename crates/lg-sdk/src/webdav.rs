@@ -220,12 +220,10 @@ async fn handle_get(state: &WebDavState, clean_path: &str, headers: &HeaderMap) 
     // Check Range header
     if let Some(range_val) = headers.get("Range").and_then(|v| v.to_str().ok()) {
         if let Some((start, mut end)) = parse_range_header(range_val, total_size) {
-            // For open-ended or large streaming ranges on media, cap chunk window to 16 MiB
+            // For open-ended or large streaming ranges, cap chunk window to 16 MiB
             // so media players (Windows Media Player, VLC, QuickTime) start playing in 0.05s.
             let max_chunk = 16 * 1024 * 1024;
-            if end - start + 1 > max_chunk
-                && (mime.starts_with("video/") || mime.starts_with("audio/"))
-            {
+            if end - start + 1 > max_chunk {
                 end = (start + max_chunk - 1).min(total_size.saturating_sub(1));
             }
 

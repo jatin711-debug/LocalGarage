@@ -126,11 +126,25 @@ pub async fn list_objects(
 
     let limit = query.limit.unwrap_or(1000).clamp(1, 10_000);
     let engine = state.engine();
-    let names = blocking(move || {
+    let details = blocking(move || {
         let guard = engine_lock(&engine)?;
-        Ok(guard.list(&query.prefix, query.after.as_deref(), limit)?)
+        Ok(guard.list_details(&query.prefix, query.after.as_deref(), limit)?)
     })
     .await?;
+
+    let names: Vec<String> = details.iter().map(|d| d.name.clone()).collect();
+    let objects: Vec<serde_json::Value> = details
+        .iter()
+        .map(|d| {
+            json!({
+                "name": d.name,
+                "size": d.size,
+                "version": d.version,
+                "content_hash": d.content_hash.to_hex(),
+                "created_at_unix_ms": d.created_at_unix_ms,
+            })
+        })
+        .collect();
 
     let next = if names.len() == limit {
         names.last().cloned()
@@ -138,7 +152,7 @@ pub async fn list_objects(
         None
     };
 
-    Ok(Json(json!({ "names": names, "next_after": next })).into_response())
+    Ok(Json(json!({ "names": names, "objects": objects, "next_after": next })).into_response())
 }
 
 fn check_writable(state: &AppState) -> ApiResult<()> {
@@ -589,6 +603,13 @@ fn validate_name(name: &str) -> ApiResult<()> {
     }
     if name.contains('\0') {
         return Err(ApiError::bad_request("object names may not contain nul"));
+    }
+    for segment in name.split('/') {
+        if segment == ".." {
+            return Err(ApiError::bad_request(
+                "object names may not contain '..' path segments",
+            ));
+        }
     }
     Ok(())
 }
@@ -1172,6 +1193,11 @@ pub async fn drop_upload(
         if t.is_expired(now) {
             return Err(ApiError::bad_request("magic drop link has expired"));
         }
+        if !t.has_quota(0) {
+            return Err(ApiError::payload_too_large(
+                "magic drop upload quota exceeded",
+            ));
+        }
         t.clone()
     };
 
@@ -1181,6 +1207,7 @@ pub async fn drop_upload(
     } else {
         format!("{}/{}", token.prefix.trim_end_matches('/'), clean_name)
     };
+    validate_name(&full_name)?;
 
     let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
     let engine = state.engine();
@@ -1194,10 +1221,25 @@ pub async fn drop_upload(
     });
 
     let mut body = body;
+    let mut streamed_bytes = 0u64;
+    let mut quota_exceeded = false;
+
     while let Some(frame) = body.frame().await {
         match frame {
             Ok(frame) => {
                 if let Ok(data) = frame.into_data() {
+                    let chunk_len = data.len() as u64;
+                    streamed_bytes = streamed_bytes.saturating_add(chunk_len);
+                    if !token.has_quota(streamed_bytes) {
+                        quota_exceeded = true;
+                        let _ = tx
+                            .send(Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "magic drop upload quota exceeded",
+                            )))
+                            .await;
+                        break;
+                    }
                     if tx.send(Ok(data)).await.is_err() {
                         break;
                     }
@@ -1211,7 +1253,13 @@ pub async fn drop_upload(
     }
     drop(tx);
 
-    let committed = commit.await.map_err(|_| ApiError::engine_unusable())??;
+    let commit_res = commit.await.map_err(|_| ApiError::engine_unusable())?;
+    if quota_exceeded {
+        return Err(ApiError::payload_too_large(
+            "magic drop upload quota exceeded",
+        ));
+    }
+    let committed = commit_res?;
 
     // Record uploaded bytes against token quota
     state

@@ -151,6 +151,7 @@ pub struct Committed {
 pub struct GcStats {
     pub chunks_claimed: u64,
     pub blobs_removed: u64,
+    pub packed_blobs_removed: u64,
     /// Claimed chunks whose blob was already gone. Normal after an interrupted
     /// collection, not a problem.
     pub blobs_absent: u64,
@@ -319,6 +320,12 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             records_applied += index.apply_all(&pending)?;
         }
 
+        // Recover all packfile entries directly from self-describing blobs/packs/*.pack
+        let pack_entries = crate::pack::scan_pack_dir(&layout.packs())?;
+        if !pack_entries.is_empty() {
+            index.insert_pack_entries(&pack_entries)?;
+        }
+
         let mut engine = Engine {
             layout,
             node_id,
@@ -460,6 +467,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             body: outcome.body,
             user_meta,
             created_at_unix_ms: now,
+            crypto_scheme: if self.crypto.is_some() { 1 } else { 0 },
         });
 
         // ------------------------- COMMIT POINT -------------------------
@@ -675,7 +683,23 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             Body::Chunked(chunks) => {
                 let mut offset = 0u64;
                 let mut total_written = 0u64;
+                let overhead = if self.crypto.is_some() {
+                    crate::crypto::CRYPTO_OVERHEAD as u64
+                } else {
+                    0u64
+                };
+
                 for chunk in chunks {
+                    let chunk_len = (chunk.len as u64).saturating_sub(overhead);
+                    let chunk_start = offset;
+                    let chunk_end = offset + chunk_len.saturating_sub(1);
+                    offset += chunk_len;
+
+                    // Short-circuit: skip fetching and decrypting chunks outside the requested range
+                    if chunk_end < start || chunk_start > end {
+                        continue;
+                    }
+
                     let bytes = self.fetch_chunk(&chunk.hash)?;
                     if bytes.len() as u64 != u64::from(chunk.len) {
                         return Err(Error::ChunkLenMismatch {
@@ -690,15 +714,6 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                     } else {
                         bytes
                     };
-
-                    let chunk_len = plain.len() as u64;
-                    let chunk_start = offset;
-                    let chunk_end = offset + chunk_len.saturating_sub(1);
-                    offset += chunk_len;
-
-                    if chunk_end < start || chunk_start > end {
-                        continue;
-                    }
 
                     let slice_start = if start > chunk_start {
                         (start - chunk_start) as usize
@@ -896,6 +911,15 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         self.index.list(prefix, after, limit)
     }
 
+    pub fn list_details(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ObjectVersion>> {
+        self.index.list_details(prefix, after, limit)
+    }
+
     pub fn sessions(&self) -> Result<Vec<Session>> {
         self.index.sessions()
     }
@@ -1007,6 +1031,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             body: Body::Chunked(body_chunks),
             user_meta,
             created_at_unix_ms: now,
+            crypto_scheme: if self.crypto.is_some() { 1 } else { 0 },
         });
 
         // ------------------------- COMMIT POINT -------------------------
@@ -1052,27 +1077,81 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         let grace_ms = self.config.gc_grace.as_millis().min(u128::from(u64::MAX)) as u64;
         let cutoff = now_ms.saturating_sub(grace_ms);
 
-        let collection = self.index.begin_collection(cutoff)?;
+        let mut collection = self.index.begin_collection(cutoff)?;
         let mut stats = GcStats {
             chunks_claimed: collection.hashes().len() as u64,
             ..GcStats::default()
         };
 
-        for hash in collection.hashes() {
-            match self.blobs.remove(hash) {
-                Ok(true) => stats.blobs_removed += 1,
-                Ok(false) => stats.blobs_absent += 1,
-                Err(e) => {
-                    // Give the claim back rather than losing track of chunks we
-                    // could not remove.
-                    collection.abort()?;
-                    return Err(e);
+        for hash in collection.hashes().to_vec() {
+            if collection.is_packed(&hash)? {
+                collection.remove_pack_entry(&hash)?;
+                stats.packed_blobs_removed += 1;
+            } else {
+                match self.blobs.remove(&hash) {
+                    Ok(true) => stats.blobs_removed += 1,
+                    Ok(false) => stats.blobs_absent += 1,
+                    Err(e) => {
+                        collection.abort()?;
+                        return Err(e);
+                    }
                 }
             }
         }
 
         collection.commit()?;
         Ok(stats)
+    }
+
+    /// Compaction for packfiles: rewrites packs containing dead blobs,
+    /// permanently reclaiming disk space and removing unlinked packed data.
+    pub fn compact_packs(&mut self) -> Result<usize> {
+        let packs_dir = self.layout.packs();
+        if !packs_dir.exists() {
+            return Ok(0);
+        }
+
+        let disk_entries = crate::pack::scan_pack_dir(&packs_dir)?;
+        let mut disk_by_pack: std::collections::HashMap<String, Vec<(Blake3, u64, u32)>> =
+            std::collections::HashMap::new();
+        for (hash, pack_id, offset, len) in disk_entries {
+            disk_by_pack
+                .entry(pack_id)
+                .or_default()
+                .push((hash, offset, len));
+        }
+
+        let mut packs_compacted = 0;
+
+        for (pack_id, disk_blobs) in disk_by_pack {
+            let live_entries = self.index.pack_entries_for_pack(&pack_id)?;
+            if live_entries.is_empty() {
+                // All blobs in this pack are dead; remove packfile from disk
+                let pack_path = packs_dir.join(format!("{pack_id}.pack"));
+                let _ = std::fs::remove_file(&pack_path);
+                packs_compacted += 1;
+            } else if live_entries.len() < disk_blobs.len() {
+                // Pack contains dead blobs: rewrite live blobs into a fresh pack
+                let new_pack_id = format!("pack_{}", new_session_id()?);
+                let mut writer = crate::pack::PackWriter::create(&packs_dir, &new_pack_id)?;
+
+                for (hash, offset, len) in &live_entries {
+                    let bytes =
+                        crate::pack::read_pack_blob(&packs_dir, &pack_id, *offset, *len, hash)?;
+                    writer.append(hash, &bytes)?;
+                }
+
+                let new_index_entries = writer.finish()?;
+                self.index.insert_pack_entries(&new_index_entries)?;
+
+                // Remove old pack file now that the new pack is durable and indexed
+                let old_pack_path = packs_dir.join(format!("{pack_id}.pack"));
+                let _ = std::fs::remove_file(&old_pack_path);
+                packs_compacted += 1;
+            }
+        }
+
+        Ok(packs_compacted)
     }
 
     /// Verify every blob against its own name.
