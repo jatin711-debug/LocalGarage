@@ -688,8 +688,9 @@ pub fn render_drop_page(
     function uploadSingleFile(file, onProgress) {{
       return new Promise((resolve, reject) => {{
         const xhr = new XMLHttpRequest();
-        const url = `/drop/${{tokenId}}/upload?name=` + encodeURIComponent(file.name);
+        const url = `/drop/${{tokenId}}/upload`;
         xhr.open('POST', url, true);
+        xhr.setRequestHeader('X-LG-File-Name', encodeURIComponent(file.name));
         xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
 
         xhr.upload.onprogress = (e) => {{

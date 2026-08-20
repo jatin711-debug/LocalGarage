@@ -127,6 +127,38 @@ impl TokenStore {
         self.drop_tokens.push(token);
     }
 
+    /// Try to atomically reserve quota for an incoming drop upload.
+    pub fn try_reserve_quota(
+        &mut self,
+        id: &str,
+        incoming_bytes: u64,
+    ) -> std::result::Result<(), &'static str> {
+        let Some(token) = self.drop_tokens.iter_mut().find(|t| t.id == id) else {
+            return Err("drop token not found");
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if token.is_expired(now_ms) {
+            return Err("drop token has expired");
+        }
+        if let Some(max) = token.max_bytes {
+            if token.bytes_uploaded.saturating_add(incoming_bytes) > max {
+                return Err("drop token storage quota exceeded");
+            }
+        }
+        token.bytes_uploaded = token.bytes_uploaded.saturating_add(incoming_bytes);
+        Ok(())
+    }
+
+    /// Release previously reserved quota if an upload fails or aborts.
+    pub fn release_quota(&mut self, id: &str, bytes: u64) {
+        if let Some(token) = self.drop_tokens.iter_mut().find(|t| t.id == id) {
+            token.bytes_uploaded = token.bytes_uploaded.saturating_sub(bytes);
+        }
+    }
+
     /// Increment uploaded bytes for a drop token.
     pub fn record_drop_upload(&mut self, id: &str, bytes: u64) {
         if let Some(token) = self.drop_tokens.iter_mut().find(|t| t.id == id) {

@@ -446,9 +446,27 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if skip_lock {
                 std::env::set_var("LG_SKIP_LOCK", "1");
             }
+            let salt = lg_core::engine::Layout::new(&path)
+                .load_salt()
+                .ok()
+                .flatten();
+            if salt.is_none()
+                && (passphrase.is_some()
+                    || key_file.is_some()
+                    || std::env::var("LG_PASSPHRASE").is_ok()
+                    || std::env::var("LG_ENCRYPTION_KEY").is_ok())
+            {
+                tracing::warn!(
+                    "Vault has no unique SALT file (legacy format); falling back to default global salt"
+                );
+            }
+
             let master_key =
                 if let Some(p) = passphrase.or_else(|| std::env::var("LG_PASSPHRASE").ok()) {
-                    Some(lg_core::crypto::MasterKey::from_passphrase(&p, None)?)
+                    Some(lg_core::crypto::MasterKey::from_passphrase(
+                        &p,
+                        salt.as_deref(),
+                    )?)
                 } else if let Some(kf) =
                     key_file.or_else(|| std::env::var("LG_KEY_FILE").ok().map(PathBuf::from))
                 {
@@ -458,14 +476,20 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     if trimmed.len() == 64 {
                         Some(lg_core::crypto::MasterKey::from_hex(trimmed)?)
                     } else {
-                        Some(lg_core::crypto::MasterKey::from_passphrase(trimmed, None)?)
+                        Some(lg_core::crypto::MasterKey::from_passphrase(
+                            trimmed,
+                            salt.as_deref(),
+                        )?)
                     }
                 } else if let Ok(env_key) = std::env::var("LG_ENCRYPTION_KEY") {
                     let trimmed = env_key.trim();
                     if trimmed.len() == 64 {
                         Some(lg_core::crypto::MasterKey::from_hex(trimmed)?)
                     } else {
-                        Some(lg_core::crypto::MasterKey::from_passphrase(trimmed, None)?)
+                        Some(lg_core::crypto::MasterKey::from_passphrase(
+                            trimmed,
+                            salt.as_deref(),
+                        )?)
                     }
                 } else {
                     None
@@ -963,11 +987,15 @@ Start-Service -Name "LocalGarage""#,
             let (mut engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
             println!("Running copy-forward compaction on {}...", path.display());
             let stats = engine.compact(older_than_secs * 1000)?;
+            let packs_compacted = engine.compact_packs().unwrap_or(0);
             println!("Compaction completed!");
             println!("Segments examined:   {}", stats.segments_examined);
             println!("Segments compacted:  {}", stats.segments_compacted);
             println!("Records copied:      {}", stats.records_copied);
             println!("Bytes reclaimed:     {}", stats.bytes_reclaimed);
+            if packs_compacted > 0 {
+                println!("Packs compacted:     {}", packs_compacted);
+            }
             Ok(())
         }
         Commands::Scrub { path } => {
@@ -995,8 +1023,9 @@ Start-Service -Name "LocalGarage""#,
                 .as_millis() as u64;
             let stats = engine.collect_garbage(now)?;
             println!("Garbage Collection completed.");
-            println!("Chunks claimed:  {}", stats.chunks_claimed);
-            println!("Blobs removed:   {}", stats.blobs_removed);
+            println!("Chunks claimed:        {}", stats.chunks_claimed);
+            println!("Blobs removed:         {}", stats.blobs_removed);
+            println!("Packed blobs removed:  {}", stats.packed_blobs_removed);
             Ok(())
         }
         Commands::Pack { path, max_size } => {

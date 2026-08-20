@@ -234,9 +234,21 @@ pub async fn get_object(
     authorize(&state, &headers)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
-    let Some(head) = head_of(&state, &name).await? else {
+    let engine = state.engine();
+    let task_name = name.clone();
+
+    let (plan, blob_reader) = blocking(move || {
+        let guard = engine_lock(&engine)?;
+        let plan = guard.read_plan(&task_name)?;
+        let reader = guard.blob_reader();
+        Ok((plan, reader))
+    })
+    .await?;
+
+    let Some(plan) = plan else {
         return Err(ApiError::not_found(format!("no live object named {name}")));
     };
+    let head = plan.head.clone();
 
     let range_header = headers
         .get(header::RANGE)
@@ -244,23 +256,14 @@ pub async fn get_object(
         .map(|s| s.to_string());
 
     let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
-    let engine = state.engine();
-    let task_name = name.clone();
 
     if let Some(range_raw) = range_header {
         match parse_range(&range_raw, head.size) {
             Some(Ok((start, end))) => {
                 let range_len = end - start + 1;
                 tokio::task::spawn_blocking(move || {
-                    let guard = match engine_lock(&engine) {
-                        Ok(guard) => guard,
-                        Err(_) => {
-                            let _ = tx.blocking_send(Err(io::Error::other("engine unusable")));
-                            return;
-                        }
-                    };
                     let mut writer = ChannelWriter { tx };
-                    if let Err(e) = guard.get_range(&task_name, start, end, &mut writer) {
+                    if let Err(e) = blob_reader.stream_range(&plan, start, end, &mut writer) {
                         let _ = writer
                             .tx
                             .blocking_send(Err(io::Error::other(e.to_string())));
@@ -300,15 +303,8 @@ pub async fn get_object(
     }
 
     tokio::task::spawn_blocking(move || {
-        let guard = match engine_lock(&engine) {
-            Ok(guard) => guard,
-            Err(_) => {
-                let _ = tx.blocking_send(Err(io::Error::other("engine unusable")));
-                return;
-            }
-        };
         let mut writer = ChannelWriter { tx };
-        if let Err(e) = guard.get(&task_name, &mut writer) {
+        if let Err(e) = blob_reader.stream(&plan, &mut writer) {
             // Verification failed partway. The response is already committed to
             // a 200, so the body simply stops short of Content-Length and the
             // client rejects it.
@@ -1121,9 +1117,26 @@ fn default_drop_expires() -> u64 {
     86400 // 24 hours
 }
 
-#[derive(Debug, Deserialize)]
-pub struct DropUploadQuery {
-    pub name: String,
+fn decode_url_component(input: &str) -> String {
+    let mut bytes = Vec::with_capacity(input.len());
+    let mut chars = input.bytes();
+    while let Some(b) = chars.next() {
+        if b == b'%' {
+            if let (Some(h1), Some(h2)) = (chars.next(), chars.next()) {
+                if let Ok(hex) =
+                    u8::from_str_radix(std::str::from_utf8(&[h1, h2]).unwrap_or(""), 16)
+                {
+                    bytes.push(hex);
+                    continue;
+                }
+            }
+        } else if b == b'+' {
+            bytes.push(b' ');
+        } else {
+            bytes.push(b);
+        }
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| input.to_string())
 }
 
 /// GET /drop/{token_id} - Serves the web upload page for mobile and desktop.
@@ -1166,16 +1179,16 @@ pub async fn drop_page(State(state): State<AppState>, Path(token_id): Path<Strin
         }
         None => "Unlimited".to_string(),
     };
-
     let html = crate::drop_ui::render_drop_page(&token, &total_str, &remaining_str);
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
 }
 
-/// POST /drop/{token_id}/upload?name=... - Streams incoming file directly to engine.
+/// POST /drop/{token_id}/upload - Streams incoming file directly to engine.
 pub async fn drop_upload(
     State(state): State<AppState>,
     Path(token_id): Path<String>,
-    Query(query): Query<DropUploadQuery>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
     body: Body,
 ) -> ApiResult<Response> {
     check_writable(&state)?;
@@ -1201,13 +1214,46 @@ pub async fn drop_upload(
         t.clone()
     };
 
-    let clean_name = query.name.trim().trim_start_matches('/').replace('\\', "/");
+    let name_from_query = uri.query().and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let mut parts = pair.splitn(2, '=');
+            if parts.next()? == "name" {
+                let v = parts.next()?;
+                Some(decode_url_component(v))
+            } else {
+                None
+            }
+        })
+    });
+
+    let raw_name = headers
+        .get("x-lg-file-name")
+        .and_then(|v| v.to_str().ok())
+        .map(decode_url_component)
+        .or(name_from_query)
+        .unwrap_or_else(|| "drop.dat".to_string());
+
+    let clean_name = raw_name.trim().trim_start_matches('/').replace('\\', "/");
     let full_name = if token.prefix.is_empty() {
         clean_name
     } else {
         format!("{}/{}", token.prefix.trim_end_matches('/'), clean_name)
     };
     validate_name(&full_name)?;
+
+    let upfront_len = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if let Some(len) = upfront_len {
+        let reserve_res = {
+            let mut tokens = state.tokens().write();
+            tokens.try_reserve_quota(&token_id, len)
+        };
+        if let Err(reason) = reserve_res {
+            return Err(ApiError::payload_too_large(reason));
+        }
+    }
 
     let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
     let engine = state.engine();
@@ -1230,7 +1276,20 @@ pub async fn drop_upload(
                 if let Ok(data) = frame.into_data() {
                     let chunk_len = data.len() as u64;
                     streamed_bytes = streamed_bytes.saturating_add(chunk_len);
-                    if !token.has_quota(streamed_bytes) {
+
+                    if upfront_len.is_none() {
+                        let reserve_res = {
+                            let mut tokens = state.tokens().write();
+                            tokens.try_reserve_quota(&token_id, chunk_len)
+                        };
+                        if let Err(reason) = reserve_res {
+                            quota_exceeded = true;
+                            let _ = tx
+                                .send(Err(io::Error::new(io::ErrorKind::PermissionDenied, reason)))
+                                .await;
+                            break;
+                        }
+                    } else if !token.has_quota(streamed_bytes) {
                         quota_exceeded = true;
                         let _ = tx
                             .send(Err(io::Error::new(
@@ -1253,19 +1312,36 @@ pub async fn drop_upload(
     }
     drop(tx);
 
-    let commit_res = commit.await.map_err(|_| ApiError::engine_unusable())?;
+    let commit_res = commit.await.map_err(|_| ApiError::engine_unusable());
     if quota_exceeded {
+        {
+            let mut tokens = state.tokens().write();
+            if let Some(len) = upfront_len {
+                tokens.release_quota(&token_id, len);
+            } else {
+                tokens.release_quota(&token_id, streamed_bytes);
+            }
+        }
         return Err(ApiError::payload_too_large(
             "magic drop upload quota exceeded",
         ));
     }
-    let committed = commit_res?;
 
-    // Record uploaded bytes against token quota
-    state
-        .tokens()
-        .write()
-        .record_drop_upload(&token_id, committed.size);
+    let committed = match commit_res? {
+        Ok(c) => c,
+        Err(e) => {
+            {
+                let mut tokens = state.tokens().write();
+                if let Some(len) = upfront_len {
+                    tokens.release_quota(&token_id, len);
+                } else {
+                    tokens.release_quota(&token_id, streamed_bytes);
+                }
+            }
+            return Err(e);
+        }
+    };
+
     state.metrics().requests.fetch_add(1, RELAXED);
 
     Ok((

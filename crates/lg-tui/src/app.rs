@@ -273,69 +273,99 @@ impl App {
             }
         }
     }
+}
 
-    pub async fn refresh_data(&mut self) {
-        self.is_loading = true;
-        let http = HttpClient::builder()
-            .danger_accept_invalid_certs(true)
-            .build()
-            .unwrap_or_default();
+#[derive(Debug, Clone)]
+pub struct FreshData {
+    pub health: Option<NodeHealth>,
+    pub metrics_text: Option<String>,
+    pub objects: Option<Vec<ObjectItem>>,
+}
 
-        // 1. Fetch Health
-        let health_url = format!("{}/v1/health", self.endpoint.trim_end_matches('/'));
-        let mut req = http.get(&health_url);
-        if let Some(t) = &self.token {
-            req = req.header("Authorization", format!("Bearer {t}"));
+pub async fn fetch_remote_data(
+    endpoint: &str,
+    token: Option<&str>,
+    client: Option<&lg_sdk::Client>,
+) -> FreshData {
+    let http = HttpClient::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap_or_default();
+
+    // 1. Fetch Health
+    let health_url = format!("{}/v1/health", endpoint.trim_end_matches('/'));
+    let mut req = http.get(&health_url);
+    if let Some(t) = token {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    let health = if let Ok(resp) = req.send().await {
+        resp.json::<NodeHealth>().await.ok()
+    } else {
+        None
+    };
+
+    // 2. Fetch Metrics
+    let metrics_url = format!("{}/v1/metrics", endpoint.trim_end_matches('/'));
+    let mut req = http.get(&metrics_url);
+    if let Some(t) = token {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    let metrics_text = if let Ok(resp) = req.send().await {
+        resp.text().await.ok()
+    } else {
+        None
+    };
+
+    // 3. Fetch Objects with inline metadata
+    let mut objects = None;
+    if let Some(client) = client {
+        if let Ok(resp) = client.list("", None, None).await {
+            let new_objects: Vec<ObjectItem> = if !resp.objects.is_empty() {
+                resp.objects
+                    .into_iter()
+                    .map(|o| ObjectItem {
+                        name: o.name.clone(),
+                        meta: Some(lg_sdk::ObjectMeta {
+                            name: o.name,
+                            object_id: String::new(),
+                            version: o.version,
+                            size: o.size,
+                            content_hash: o.content_hash,
+                            lsn: 0,
+                            deduplicated: false,
+                        }),
+                    })
+                    .collect()
+            } else {
+                resp.names
+                    .into_iter()
+                    .map(|name| ObjectItem { name, meta: None })
+                    .collect()
+            };
+            objects = Some(new_objects);
         }
-        if let Ok(resp) = req.send().await {
-            if let Ok(health) = resp.json::<NodeHealth>().await {
-                self.health = Some(health);
-            }
-        }
+    }
 
-        // 2. Fetch Metrics
-        let metrics_url = format!("{}/v1/metrics", self.endpoint.trim_end_matches('/'));
-        let mut req = http.get(&metrics_url);
-        if let Some(t) = &self.token {
-            req = req.header("Authorization", format!("Bearer {t}"));
-        }
-        if let Ok(resp) = req.send().await {
-            if let Ok(text) = resp.text().await {
-                self.parse_metrics(&text);
-            }
-        }
+    FreshData {
+        health,
+        metrics_text,
+        objects,
+    }
+}
 
-        // 3. Fetch Objects with inline metadata (Zero HEAD requests)
-        if let Some(client) = &self.client {
-            if let Ok(resp) = client.list("", None, None).await {
-                let new_objects: Vec<ObjectItem> = if !resp.objects.is_empty() {
-                    resp.objects
-                        .into_iter()
-                        .map(|o| ObjectItem {
-                            name: o.name.clone(),
-                            meta: Some(lg_sdk::ObjectMeta {
-                                name: o.name,
-                                object_id: String::new(),
-                                version: o.version,
-                                size: o.size,
-                                content_hash: o.content_hash,
-                                lsn: 0,
-                                deduplicated: false,
-                            }),
-                        })
-                        .collect()
-                } else {
-                    resp.names
-                        .into_iter()
-                        .map(|name| ObjectItem { name, meta: None })
-                        .collect()
-                };
-
-                self.objects = new_objects;
-                let filtered_len = self.filtered_objects().len();
-                if self.selected_index >= filtered_len && filtered_len > 0 {
-                    self.selected_index = filtered_len - 1;
-                }
+impl App {
+    pub fn apply_fresh_data(&mut self, data: FreshData) {
+        if let Some(h) = data.health {
+            self.health = Some(h);
+        }
+        if let Some(m) = data.metrics_text {
+            self.parse_metrics(&m);
+        }
+        if let Some(objs) = data.objects {
+            self.objects = objs;
+            let filtered_len = self.filtered_objects().len();
+            if self.selected_index >= filtered_len && filtered_len > 0 {
+                self.selected_index = filtered_len - 1;
             }
         }
 
@@ -350,7 +380,6 @@ impl App {
             disk_total += disk.total_space();
             disk_free += disk.available_space();
         }
-
         let pid = sysinfo::get_current_pid().ok();
         let process_memory = pid
             .and_then(|p| self.sys.process(p))
@@ -369,6 +398,13 @@ impl App {
         };
 
         self.is_loading = false;
+    }
+
+    pub async fn refresh_data(&mut self) {
+        self.is_loading = true;
+        let data =
+            fetch_remote_data(&self.endpoint, self.token.as_deref(), self.client.as_ref()).await;
+        self.apply_fresh_data(data);
     }
 
     pub async fn fetch_preview(&mut self) {

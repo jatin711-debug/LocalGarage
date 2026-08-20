@@ -97,16 +97,29 @@ fn pack_gc_and_compaction_reclaims_dead_bytes() {
     e.put("doc2", &data2[..]).unwrap();
     e.pack_small_blobs(1024 * 1024).unwrap();
 
+    let packs_dir = root.join("blobs").join("packs");
+    let size_before: u64 = std::fs::read_dir(&packs_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .sum();
+    assert!(size_before >= 200_000, "Two 100KB blobs stored in packs");
+
     // Delete doc1
     e.delete("doc1").unwrap();
 
-    // Run GC past the grace cutoff
+    // Run GC past the grace cutoff - collect_garbage automatically compacts fragmented packs
     let stats = e.collect_garbage(u64::MAX).unwrap();
     assert_eq!(stats.packed_blobs_removed, 1, "GC unlinks pack index entry");
 
-    // Compact packs
-    let compacted = e.compact_packs().unwrap();
-    assert_eq!(compacted, 1, "compacts fragmented pack into fresh pack");
+    let size_after: u64 = std::fs::read_dir(&packs_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .sum();
+    assert!(
+        size_after < size_before,
+        "On-disk pack files must shrink after GC + compaction (was {size_before}, now {size_after})"
+    );
+    assert!((100_000..=101_000).contains(&size_after));
 
     // doc2 is still perfectly readable
     let mut out2 = Vec::new();

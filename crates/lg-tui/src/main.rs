@@ -67,14 +67,35 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+enum AppEvent {
+    Status { message: String, is_error: bool },
+    DataRefreshed(app::FreshData),
+}
+
 async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
 ) -> anyhow::Result<()> {
     let tick_rate = Duration::from_millis(100);
     let mut last_tick = Instant::now();
-    let mut last_refresh = Instant::now();
-    let (task_tx, mut task_rx) = tokio::sync::mpsc::channel::<(String, bool)>(32);
+    let (task_tx, mut task_rx) = tokio::sync::mpsc::channel::<AppEvent>(64);
+
+    // Initial background data fetch + periodic refresh every 3s
+    let bg_endpoint = app.endpoint.clone();
+    let bg_token = app.token.clone();
+    let bg_client = app.client.clone();
+    let bg_tx = task_tx.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let data =
+                app::fetch_remote_data(&bg_endpoint, bg_token.as_deref(), bg_client.as_ref()).await;
+            if bg_tx.send(AppEvent::DataRefreshed(data)).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    });
 
     loop {
         terminal.draw(|f| ui::render(f, app))?;
@@ -98,20 +119,31 @@ async fn run_app(
             }
         }
 
-        // Process any async background task messages (e.g. streaming upload completions)
-        while let Ok((msg, is_err)) = task_rx.try_recv() {
-            app.set_status(msg, is_err);
-            app.refresh_data().await;
+        // Process any async background task messages non-blockingly (zero I/O on render loop)
+        while let Ok(event) = task_rx.try_recv() {
+            match event {
+                AppEvent::Status { message, is_error } => {
+                    app.set_status(message, is_error);
+                    // trigger an immediate background refresh
+                    let endpoint = app.endpoint.clone();
+                    let token = app.token.clone();
+                    let client = app.client.clone();
+                    let tx = task_tx.clone();
+                    tokio::spawn(async move {
+                        let data =
+                            app::fetch_remote_data(&endpoint, token.as_deref(), client.as_ref())
+                                .await;
+                        let _ = tx.send(AppEvent::DataRefreshed(data)).await;
+                    });
+                }
+                AppEvent::DataRefreshed(data) => {
+                    app.apply_fresh_data(data);
+                }
+            }
         }
 
         if last_tick.elapsed() >= tick_rate {
             last_tick = Instant::now();
-        }
-
-        // Auto refresh health & metrics every 3 seconds
-        if last_refresh.elapsed() >= Duration::from_secs(3) {
-            app.refresh_data().await;
-            last_refresh = Instant::now();
         }
 
         if app.should_quit {
@@ -122,11 +154,7 @@ async fn run_app(
     Ok(())
 }
 
-async fn handle_key(
-    app: &mut App,
-    code: KeyCode,
-    task_tx: &tokio::sync::mpsc::Sender<(String, bool)>,
-) {
+async fn handle_key(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::Sender<AppEvent>) {
     let mut status_update: Option<(String, bool)> = None;
 
     // 1. Handle Active Modals
@@ -171,7 +199,10 @@ async fn handle_key(
                             Ok(f) => f,
                             Err(e) => {
                                 let _ = tx
-                                    .send((format!("Could not open local file '{p}': {e}"), true))
+                                    .send(AppEvent::Status {
+                                        message: format!("Could not open local file '{p}': {e}"),
+                                        is_error: true,
+                                    })
                                     .await;
                                 return;
                             }
@@ -180,17 +211,22 @@ async fn handle_key(
                         match client.put_stream(&n, stream, None).await {
                             Ok(meta) => {
                                 let _ = tx
-                                    .send((
-                                        format!(
+                                    .send(AppEvent::Status {
+                                        message: format!(
                                             "Uploaded {} (version {}, LSN #{})",
                                             meta.name, meta.version, meta.lsn
                                         ),
-                                        false,
-                                    ))
+                                        is_error: false,
+                                    })
                                     .await;
                             }
                             Err(e) => {
-                                let _ = tx.send((format!("Upload error: {e}"), true)).await;
+                                let _ = tx
+                                    .send(AppEvent::Status {
+                                        message: format!("Upload error: {e}"),
+                                        is_error: true,
+                                    })
+                                    .await;
                             }
                         }
                     });
@@ -202,15 +238,29 @@ async fn handle_key(
             KeyCode::Esc => app.modal = Modal::None,
             KeyCode::Enter => {
                 let name = object_name.clone();
-                if let Some(client) = &app.client {
-                    match client.delete(&name).await {
-                        Ok(_) => {
-                            status_update = Some((format!("Tombstoned object '{name}'"), false));
-                            app.modal = Modal::None;
-                            app.refresh_data().await;
+                app.modal = Modal::None;
+                if let Some(client) = app.client.clone() {
+                    let tx = task_tx.clone();
+                    tokio::spawn(async move {
+                        match client.delete(&name).await {
+                            Ok(_) => {
+                                let _ = tx
+                                    .send(AppEvent::Status {
+                                        message: format!("Tombstoned object '{name}'"),
+                                        is_error: false,
+                                    })
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(AppEvent::Status {
+                                        message: format!("Delete error: {e}"),
+                                        is_error: true,
+                                    })
+                                    .await;
+                            }
                         }
-                        Err(e) => status_update = Some((format!("Delete error: {e}"), true)),
-                    }
+                    });
                 }
             }
             _ => {}

@@ -547,6 +547,12 @@ heterogeneous links this project targets.
 - **Log Shipping**: Follower pulls journal records from primary LSN, writes to local journal, links raw chunks into `blobs/`, and applies records to local index in the identical deterministic order.
 - **Blind Replication**: Followers replicate, verify BLAKE3 hashes, and store encrypted blobs without ever needing the vault master key or passphrase.
 
+### 5. Ephemeral Drop Tokens & Upload Confinement
+- **Scoped Drop Tokens**: Mobile browser uploads authenticate via ephemeral capability tokens (`drp_<16 hex bytes>`).
+- **Path Confinement**: Uploads are strictly confined to the token's configured prefix; all names undergo path traversal validation (`..`, control characters, backslashes, absolute paths).
+- **Atomic Quota Reservation**: Upload sessions atomically reserve quota in `TokenStore` before accepting payloads. If the upload aborts or exceeds quota, reserved capacity is atomically released.
+- **Time Bounds**: Expired drop tokens are rejected at the edge before allocating any storage resources.
+
 ---
 
 ## Prior art worth studying

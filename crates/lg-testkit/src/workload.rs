@@ -130,6 +130,11 @@ pub fn run(root: &Path, ack_path: &Path, objects: u32) -> Result<()> {
             engine.put(&name, &data[..])?;
             log.end(id).map_err(io_err)?;
         }
+
+        // Every 13th, run pack_small_blobs to exercise packed blob storage under crash victim execution
+        if i >= 13 && i % 13 == 12 {
+            let _ = engine.pack_small_blobs(16 * 1024);
+        }
     }
 
     Ok(())

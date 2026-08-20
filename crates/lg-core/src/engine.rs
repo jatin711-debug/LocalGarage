@@ -85,6 +85,20 @@ impl Layout {
     pub fn node_file(&self) -> PathBuf {
         self.root.join("node_id")
     }
+
+    pub fn salt_file(&self) -> PathBuf {
+        self.root.join("SALT")
+    }
+
+    pub fn load_salt(&self) -> Result<Option<Vec<u8>>> {
+        let path = self.salt_file();
+        if path.exists() {
+            let bytes = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
+            Ok(Some(bytes))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -214,9 +228,14 @@ impl<D: Durability + Clone> Engine<D, FixedChunker> {
     ) -> Result<(Self, Recovery)> {
         Self::rebuild_index_with_chunker(root, durability, ChunkEngine::default(), config)
     }
+
+    /// Load unique vault salt if present in data directory.
+    pub fn load_salt(root: &Path) -> Result<Option<Vec<u8>>> {
+        Layout::new(root).load_salt()
+    }
 }
 
-/// Prepare a fresh data directory and mint its node identity.
+/// Prepare a fresh data directory and mint its node identity and unique cryptographic salt.
 pub fn init(root: &Path) -> Result<NodeId> {
     std::fs::create_dir_all(root).map_err(|e| Error::io(root, e))?;
     let layout = Layout::new(root);
@@ -230,6 +249,9 @@ pub fn init(root: &Path) -> Result<NodeId> {
     let node_id = NodeId::from_bytes(random_bytes::<16>()?);
     std::fs::write(layout.node_file(), node_id.to_string())
         .map_err(|e| Error::io(layout.node_file(), e))?;
+
+    let salt_bytes = random_bytes::<16>()?;
+    std::fs::write(layout.salt_file(), salt_bytes).map_err(|e| Error::io(layout.salt_file(), e))?;
 
     for dir in [layout.journal(), layout.blobs(), layout.staging()] {
         std::fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
@@ -580,54 +602,102 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         }
         Ok(lsns)
     }
+}
 
-    // ---- read path ----
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedChunk {
+    pub hash: Blake3,
+    pub len: u32,
+    pub pack_entry: Option<crate::index::PackEntry>,
+}
 
-    fn fetch_chunk(&self, hash: &Blake3) -> Result<Vec<u8>> {
-        if self.blobs.contains(hash) {
-            return self.blobs.get(hash);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadBody {
+    Inline(Vec<u8>),
+    Chunked(Vec<ResolvedChunk>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadPlan {
+    pub head: ObjectVersion,
+    pub body: ReadBody,
+}
+
+/// Standalone concurrent blob reader that streams verified chunks without
+/// holding the engine or database lock.
+#[derive(Clone, Debug)]
+pub struct BlobReader {
+    blobs_dir: PathBuf,
+    packs_dir: PathBuf,
+    crypto: Option<crate::crypto::CryptoSuite>,
+}
+
+impl BlobReader {
+    pub fn new(
+        blobs_dir: impl Into<PathBuf>,
+        packs_dir: impl Into<PathBuf>,
+        crypto: Option<crate::crypto::CryptoSuite>,
+    ) -> Self {
+        Self {
+            blobs_dir: blobs_dir.into(),
+            packs_dir: packs_dir.into(),
+            crypto,
         }
-        if let Some(entry) = self.index.pack_entry(hash)? {
+    }
+
+    pub fn fetch_chunk(&self, chunk: &ResolvedChunk) -> Result<Vec<u8>> {
+        if let Some(entry) = &chunk.pack_entry {
             return crate::pack::read_pack_blob(
-                &self.layout.packs(),
+                &self.packs_dir,
                 &entry.pack_id,
                 entry.offset,
                 entry.len,
-                hash,
+                &chunk.hash,
             );
         }
-        Err(Error::BlobMissing {
-            hash: hash.to_hex(),
-        })
+
+        let hex = chunk.hash.to_hex();
+        let path = self.blobs_dir.join(&hex[0..2]).join(&hex[2..4]).join(&hex);
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::BlobMissing { hash: hex });
+            }
+            Err(e) => return Err(Error::io(&path, e)),
+        };
+
+        let actual = Blake3::of(&bytes);
+        if actual != chunk.hash {
+            return Err(Error::BlobCorrupt {
+                path,
+                expected: hex,
+                actual: actual.to_hex(),
+            });
+        }
+        Ok(bytes)
     }
 
-    /// Stream the live version of a name. Returns the byte count, or `None` if
-    /// there is no live version.
-    ///
-    /// Never touches the journal or the commit engine, and never emits a byte
-    /// that has not been verified against its chunk hash.
-    pub fn get<W: Write>(&self, name: &str, out: &mut W) -> Result<Option<u64>> {
-        let Some(head) = self.index.head(name)? else {
-            return Ok(None);
-        };
-        let Some(body) = self.index.body(&head.object_id, head.version)? else {
-            return Ok(None);
-        };
-        match &body {
-            Body::Inline(bytes) => {
-                if let Some(c) = &self.crypto {
+    pub fn stream<W: Write>(&self, plan: &ReadPlan, out: &mut W) -> Result<u64> {
+        if plan.head.crypto_scheme == 1 && self.crypto.is_none() {
+            return Err(Error::KeyRequired);
+        }
+
+        match &plan.body {
+            ReadBody::Inline(bytes) => {
+                if plan.head.crypto_scheme == 1 {
+                    let c = self.crypto.as_ref().ok_or(Error::KeyRequired)?;
                     let plain = c.decrypt_inline(bytes)?;
                     out.write_all(&plain).map_err(Error::Stream)?;
-                    Ok(Some(plain.len() as u64))
+                    Ok(plain.len() as u64)
                 } else {
                     out.write_all(bytes).map_err(Error::Stream)?;
-                    Ok(Some(bytes.len() as u64))
+                    Ok(bytes.len() as u64)
                 }
             }
-            Body::Chunked(chunks) => {
+            ReadBody::Chunked(chunks) => {
                 let mut total = 0u64;
                 for chunk in chunks {
-                    let bytes = self.fetch_chunk(&chunk.hash)?;
+                    let bytes = self.fetch_chunk(chunk)?;
                     if bytes.len() as u64 != u64::from(chunk.len) {
                         return Err(Error::ChunkLenMismatch {
                             hash: chunk.hash.to_hex(),
@@ -635,7 +705,8 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                             actual: bytes.len() as u64,
                         });
                     }
-                    if let Some(c) = &self.crypto {
+                    if plan.head.crypto_scheme == 1 {
+                        let c = self.crypto.as_ref().ok_or(Error::KeyRequired)?;
                         let plain = c.decrypt_chunk(&bytes)?;
                         out.write_all(&plain).map_err(Error::Stream)?;
                         total += plain.len() as u64;
@@ -644,46 +715,43 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                         total += bytes.len() as u64;
                     }
                 }
-                Ok(Some(total))
+                Ok(total)
             }
         }
     }
 
-    /// Stream a byte subrange [start, end] (inclusive) of the live version of a name.
-    /// Returns the number of bytes written, or `None` if there is no live version.
-    pub fn get_range<W: Write>(
+    pub fn stream_range<W: Write>(
         &self,
-        name: &str,
+        plan: &ReadPlan,
         start: u64,
         end: u64,
         out: &mut W,
-    ) -> Result<Option<u64>> {
-        let Some(head) = self.index.head(name)? else {
-            return Ok(None);
-        };
-        let Some(body) = self.index.body(&head.object_id, head.version)? else {
-            return Ok(None);
-        };
-        match &body {
-            Body::Inline(bytes) => {
-                let plain = if let Some(c) = &self.crypto {
+    ) -> Result<u64> {
+        if plan.head.crypto_scheme == 1 && self.crypto.is_none() {
+            return Err(Error::KeyRequired);
+        }
+
+        match &plan.body {
+            ReadBody::Inline(bytes) => {
+                let plain = if plan.head.crypto_scheme == 1 {
+                    let c = self.crypto.as_ref().ok_or(Error::KeyRequired)?;
                     c.decrypt_inline(bytes)?
                 } else {
                     bytes.clone()
                 };
 
                 if start >= plain.len() as u64 {
-                    return Ok(Some(0));
+                    return Ok(0);
                 }
                 let end_bounded = std::cmp::min(end as usize, plain.len().saturating_sub(1));
                 let slice = &plain[start as usize..=end_bounded];
                 out.write_all(slice).map_err(Error::Stream)?;
-                Ok(Some(slice.len() as u64))
+                Ok(slice.len() as u64)
             }
-            Body::Chunked(chunks) => {
+            ReadBody::Chunked(chunks) => {
                 let mut offset = 0u64;
                 let mut total_written = 0u64;
-                let overhead = if self.crypto.is_some() {
+                let overhead = if plan.head.crypto_scheme == 1 {
                     crate::crypto::CRYPTO_OVERHEAD as u64
                 } else {
                     0u64
@@ -695,12 +763,11 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                     let chunk_end = offset + chunk_len.saturating_sub(1);
                     offset += chunk_len;
 
-                    // Short-circuit: skip fetching and decrypting chunks outside the requested range
                     if chunk_end < start || chunk_start > end {
                         continue;
                     }
 
-                    let bytes = self.fetch_chunk(&chunk.hash)?;
+                    let bytes = self.fetch_chunk(chunk)?;
                     if bytes.len() as u64 != u64::from(chunk.len) {
                         return Err(Error::ChunkLenMismatch {
                             hash: chunk.hash.to_hex(),
@@ -709,7 +776,8 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                         });
                     }
 
-                    let plain = if let Some(c) = &self.crypto {
+                    let plain = if plan.head.crypto_scheme == 1 {
+                        let c = self.crypto.as_ref().ok_or(Error::KeyRequired)?;
                         c.decrypt_chunk(&bytes)?
                     } else {
                         bytes
@@ -732,9 +800,73 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                         total_written += slice.len() as u64;
                     }
                 }
-                Ok(Some(total_written))
+                Ok(total_written)
             }
         }
+    }
+}
+
+impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
+    /// Return a thread-safe blob reader that streams verified blobs without holding the engine lock.
+    pub fn blob_reader(&self) -> BlobReader {
+        BlobReader::new(self.blobs.root(), self.layout.packs(), self.crypto.clone())
+    }
+
+    /// Resolve an object's manifest and pack entries into a detached ReadPlan.
+    pub fn read_plan(&self, name: &str) -> Result<Option<ReadPlan>> {
+        let Some(head) = self.index.head(name)? else {
+            return Ok(None);
+        };
+        let Some(body) = self.index.body(&head.object_id, head.version)? else {
+            return Ok(None);
+        };
+
+        let read_body = match body {
+            Body::Inline(bytes) => ReadBody::Inline(bytes),
+            Body::Chunked(chunks) => {
+                let mut resolved = Vec::with_capacity(chunks.len());
+                for chunk in chunks {
+                    let pack_entry = self.index.pack_entry(&chunk.hash)?;
+                    resolved.push(ResolvedChunk {
+                        hash: chunk.hash,
+                        len: chunk.len,
+                        pack_entry,
+                    });
+                }
+                ReadBody::Chunked(resolved)
+            }
+        };
+
+        Ok(Some(ReadPlan {
+            head,
+            body: read_body,
+        }))
+    }
+
+    /// Stream the live version of a name. Returns the byte count, or `None` if
+    /// there is no live version.
+    pub fn get<W: Write>(&self, name: &str, out: &mut W) -> Result<Option<u64>> {
+        let Some(plan) = self.read_plan(name)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.blob_reader().stream(&plan, out)?))
+    }
+
+    /// Stream a byte subrange [start, end] (inclusive) of the live version of a name.
+    /// Returns the number of bytes written, or `None` if there is no live version.
+    pub fn get_range<W: Write>(
+        &self,
+        name: &str,
+        start: u64,
+        end: u64,
+        out: &mut W,
+    ) -> Result<Option<u64>> {
+        let Some(plan) = self.read_plan(name)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.blob_reader().stream_range(&plan, start, end, out)?,
+        ))
     }
 
     /// Read an individual raw chunk from the blob store or packfiles by hash.
@@ -1100,6 +1232,11 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         }
 
         collection.commit()?;
+
+        if stats.packed_blobs_removed > 0 {
+            let _ = self.compact_packs();
+        }
+
         Ok(stats)
     }
 
@@ -1330,6 +1467,8 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             stats.bytes_reclaimed += file_size;
         }
 
+        let _ = self.compact_packs();
+
         Ok(stats)
     }
 
@@ -1525,16 +1664,16 @@ mod tests {
         assert_eq!(range_size, 12);
         assert_eq!(&range_out[..], b"Confidential");
 
-        // Open engine without crypto: reading should fail or return encrypted raw bytes
+        // Open engine without crypto: reading an encrypted object must return Error::KeyRequired
         drop(engine);
         let (raw_engine, _) =
             Engine::open(dir.path(), PlatformDurability, EngineConfig::default()).unwrap();
         let mut raw_out = Vec::new();
-        let _raw_size = raw_engine
-            .get("records/2026.txt", &mut raw_out)
-            .unwrap()
-            .unwrap();
-        assert_ne!(&raw_out[..], &data[..]); // Raw bytes on disk are encrypted!
+        let res = raw_engine.get("records/2026.txt", &mut raw_out);
+        assert!(
+            matches!(res, Err(Error::KeyRequired)),
+            "Unkeyed engine must return Error::KeyRequired for encrypted objects"
+        );
     }
 
     #[test]

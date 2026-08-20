@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS object_versions (
     created_at   INTEGER NOT NULL,
     lsn          INTEGER NOT NULL,
     deleted_at   INTEGER,
+    crypto_scheme INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (object_id, version)
 );
 CREATE INDEX IF NOT EXISTS idx_versions_name ON object_versions(name, lsn DESC);
@@ -127,6 +128,7 @@ pub struct ObjectVersion {
     pub created_at_unix_ms: u64,
     pub lsn: Lsn,
     pub deleted_at_unix_ms: Option<u64>,
+    pub crypto_scheme: u8,
 }
 
 /// An upload in flight on this node.
@@ -178,6 +180,10 @@ impl Index {
              PRAGMA cache_size = -64000;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        let _ = conn.execute(
+            "ALTER TABLE object_versions ADD COLUMN crypto_scheme INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
 
         Ok(Index {
@@ -286,7 +292,7 @@ impl Index {
         self.conn
             .query_row(
                 "SELECT v.object_id, v.version, v.name, v.size, v.content_hash,
-                        v.created_at, v.lsn, v.deleted_at
+                        v.created_at, v.lsn, v.deleted_at, v.crypto_scheme
                  FROM names n
                  JOIN object_versions v
                    ON v.object_id = n.object_id AND v.version = n.version
@@ -302,7 +308,7 @@ impl Index {
         self.conn
             .query_row(
                 "SELECT object_id, version, name, size, content_hash,
-                        created_at, lsn, deleted_at
+                        created_at, lsn, deleted_at, crypto_scheme
                  FROM object_versions WHERE object_id = ?1 AND version = ?2",
                 params![&object_id.0[..], i64_of(version)],
                 read_version,
@@ -315,7 +321,7 @@ impl Index {
     pub fn versions_of(&self, name: &str) -> Result<Vec<ObjectVersion>> {
         let mut stmt = self.conn.prepare(
             "SELECT object_id, version, name, size, content_hash,
-                    created_at, lsn, deleted_at
+                    created_at, lsn, deleted_at, crypto_scheme
              FROM object_versions WHERE name = ?1 ORDER BY lsn DESC",
         )?;
         let rows = stmt.query_map(params![name], read_version)?;
@@ -346,7 +352,7 @@ impl Index {
         limit: usize,
     ) -> Result<Vec<ObjectVersion>> {
         let mut stmt = self.conn.prepare(
-            "SELECT v.object_id, v.version, v.name, v.size, v.content_hash, v.created_at, v.lsn, v.deleted_at
+            "SELECT v.object_id, v.version, v.name, v.size, v.content_hash, v.created_at, v.lsn, v.deleted_at, v.crypto_scheme
              FROM names n
              JOIN object_versions v ON n.object_id = v.object_id AND n.version = v.version
              WHERE n.name >= ?1 AND n.name < ?1 || CHAR(0x10FFFF)
@@ -362,11 +368,22 @@ impl Index {
             let created_at: i64 = row.get(5)?;
             let lsn: i64 = row.get(6)?;
             let deleted_at: Option<i64> = row.get(7)?;
-            Ok((id, version, name, size, hash, created_at, lsn, deleted_at))
+            let crypto_scheme: i64 = row.get(8).unwrap_or(0);
+            Ok((
+                id,
+                version,
+                name,
+                size,
+                hash,
+                created_at,
+                lsn,
+                deleted_at,
+                crypto_scheme,
+            ))
         })?;
         let mut results = Vec::new();
         for r in rows {
-            let (id, version, name, size, hash, created_at, lsn, deleted_at) = r?;
+            let (id, version, name, size, hash, created_at, lsn, deleted_at, crypto_scheme) = r?;
             results.push(ObjectVersion {
                 object_id: ObjectId(bytes16(&id)?),
                 version: version as u64,
@@ -376,6 +393,7 @@ impl Index {
                 created_at_unix_ms: created_at as u64,
                 lsn: lsn as u64,
                 deleted_at_unix_ms: deleted_at.map(|v| v as u64),
+                crypto_scheme: crypto_scheme as u8,
             });
         }
         Ok(results)
@@ -810,13 +828,13 @@ fn apply_commit(tx: &Transaction, lsn: Lsn, commit: &ObjectCommit) -> Result<()>
     tx.execute(
         "INSERT INTO object_versions
             (object_id, version, name, size, content_hash, inline_body, user_meta,
-             created_at, lsn, deleted_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)
+             created_at, lsn, deleted_at, crypto_scheme)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)
          ON CONFLICT(object_id, version) DO UPDATE SET
             name = excluded.name, size = excluded.size,
             content_hash = excluded.content_hash, inline_body = excluded.inline_body,
             user_meta = excluded.user_meta, created_at = excluded.created_at,
-            lsn = excluded.lsn, deleted_at = NULL",
+            lsn = excluded.lsn, deleted_at = NULL, crypto_scheme = excluded.crypto_scheme",
         params![
             &commit.object_id.0[..],
             i64_of(commit.version),
@@ -827,6 +845,7 @@ fn apply_commit(tx: &Transaction, lsn: Lsn, commit: &ObjectCommit) -> Result<()>
             user_meta,
             i64_of(commit.created_at_unix_ms),
             i64_of(lsn),
+            commit.crypto_scheme as i64,
         ],
     )?;
 
@@ -993,13 +1012,14 @@ fn set_meta(tx: &Transaction, key: &str, value: &str) -> Result<()> {
 
 fn read_version(row: &rusqlite::Row) -> rusqlite::Result<Result<ObjectVersion>> {
     let object_id: Vec<u8> = row.get(0)?;
-    let content_hash: Vec<u8> = row.get(4)?;
     let version: i64 = row.get(1)?;
     let name: String = row.get(2)?;
     let size: i64 = row.get(3)?;
+    let content_hash: Vec<u8> = row.get(4)?;
     let created_at: i64 = row.get(5)?;
     let lsn: i64 = row.get(6)?;
     let deleted_at: Option<i64> = row.get(7)?;
+    let crypto_scheme: i64 = row.get(8).unwrap_or(0);
 
     Ok((|| {
         Ok(ObjectVersion {
@@ -1011,6 +1031,7 @@ fn read_version(row: &rusqlite::Row) -> rusqlite::Result<Result<ObjectVersion>> 
             created_at_unix_ms: created_at as u64,
             lsn: lsn as Lsn,
             deleted_at_unix_ms: deleted_at.map(|v| v as u64),
+            crypto_scheme: crypto_scheme as u8,
         })
     })())
 }

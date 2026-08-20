@@ -279,4 +279,16 @@ mod tests {
         let result = suite_b.decrypt_chunk(&payload);
         assert!(result.is_err());
     }
+
+    #[test]
+    fn test_unique_vault_salt_derives_distinct_keys() {
+        let salt1 = b"unique_salt_1234";
+        let salt2 = b"unique_salt_5678";
+        let key_default = MasterKey::from_passphrase("same_password", None).unwrap();
+        let key_1 = MasterKey::from_passphrase("same_password", Some(salt1)).unwrap();
+        let key_2 = MasterKey::from_passphrase("same_password", Some(salt2)).unwrap();
+
+        assert_ne!(key_default.as_bytes(), key_1.as_bytes());
+        assert_ne!(key_1.as_bytes(), key_2.as_bytes());
+    }
 }

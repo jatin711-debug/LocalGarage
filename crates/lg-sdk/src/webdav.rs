@@ -259,21 +259,25 @@ async fn handle_get(state: &WebDavState, clean_path: &str, headers: &HeaderMap) 
     }
 
     // Full GET
-    match state.vfs.read_all(clean_path).await {
-        Ok(bytes) => {
-            let mut resp_headers = HeaderMap::new();
-            resp_headers.insert(
-                "Content-Type",
-                HeaderValue::from_str(mime)
-                    .unwrap_or(HeaderValue::from_static("application/octet-stream")),
-            );
-            resp_headers.insert("Accept-Ranges", HeaderValue::from_static("bytes"));
-            resp_headers.insert(
-                "Content-Length",
-                HeaderValue::from_str(&bytes.len().to_string()).unwrap(),
-            );
-            (StatusCode::OK, resp_headers, Body::from(bytes)).into_response()
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        "Content-Type",
+        HeaderValue::from_str(mime).unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    resp_headers.insert("Accept-Ranges", HeaderValue::from_static("bytes"));
+    resp_headers.insert(
+        "Content-Length",
+        HeaderValue::from_str(&total_size.to_string()).unwrap(),
+    );
+
+    if total_size > 16 * 1024 * 1024 {
+        if let Ok((_len, stream)) = state.vfs.client().get_stream(clean_path).await {
+            return (StatusCode::OK, resp_headers, Body::from_stream(stream)).into_response();
         }
+    }
+
+    match state.vfs.read_all(clean_path).await {
+        Ok(bytes) => (StatusCode::OK, resp_headers, Body::from(bytes)).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file").into_response(),
     }
 }

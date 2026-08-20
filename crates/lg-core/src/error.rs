@@ -73,6 +73,9 @@ pub enum Error {
     #[error("decryption failed: incorrect passphrase or corrupted ciphertext")]
     WrongKey,
 
+    #[error("encryption key is required to decrypt this object")]
+    KeyRequired,
+
     #[error("manifest names chunk {hash} as {expected} bytes but the stored blob is {actual}")]
     ChunkLenMismatch {
         hash: String,
