@@ -407,23 +407,6 @@ impl App {
         self.apply_fresh_data(data);
     }
 
-    pub async fn fetch_preview(&mut self) {
-        if let Some(obj) = self.selected_object() {
-            let name = obj.name.clone();
-            if let Some(client) = &self.client {
-                // Fetch first 4KB for preview
-                if let Ok(bytes) = client.get_range(&name, 0, Some(4096)).await {
-                    if let Ok(text) = String::from_utf8(bytes.clone()) {
-                        self.preview_content = Some(text);
-                    } else {
-                        self.preview_content =
-                            Some(format!("<Binary data: {} bytes>", bytes.len()));
-                    }
-                }
-            }
-        }
-    }
-
     fn parse_metrics(&mut self, text: &str) {
         for line in text.lines() {
             let line = line.trim();

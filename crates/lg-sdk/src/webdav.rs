@@ -391,14 +391,22 @@ async fn handle_move(state: &WebDavState, clean_path: &str, headers: &HeaderMap)
         return (StatusCode::BAD_REQUEST, "Invalid destination path").into_response();
     }
 
-    // Read source
-    let data = match state.vfs.read_all(clean_path).await {
-        Ok(d) => d,
+    // Stream source directly to destination
+    let (_expected_len, stream) = match state.vfs.client().get_stream(clean_path).await {
+        Ok(s) => s,
         Err(_) => return (StatusCode::NOT_FOUND, "Source not found").into_response(),
     };
 
+    use futures_util::StreamExt;
+    let io_stream = stream.map(|res| res.map_err(|e| std::io::Error::other(e.to_string())));
+
     // Write destination
-    if let Err(e) = state.vfs.write(&dest_clean, &data).await {
+    if let Err(e) = state
+        .vfs
+        .client()
+        .put_stream(&dest_clean, io_stream, None)
+        .await
+    {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to write destination: {e}"),
@@ -429,12 +437,21 @@ async fn handle_copy(state: &WebDavState, clean_path: &str, headers: &HeaderMap)
         return (StatusCode::BAD_REQUEST, "Invalid destination path").into_response();
     }
 
-    let data = match state.vfs.read_all(clean_path).await {
-        Ok(d) => d,
+    // Stream source directly to destination
+    let (_expected_len, stream) = match state.vfs.client().get_stream(clean_path).await {
+        Ok(s) => s,
         Err(_) => return (StatusCode::NOT_FOUND, "Source not found").into_response(),
     };
 
-    if let Err(e) = state.vfs.write(&dest_clean, &data).await {
+    use futures_util::StreamExt;
+    let io_stream = stream.map(|res| res.map_err(|e| std::io::Error::other(e.to_string())));
+
+    if let Err(e) = state
+        .vfs
+        .client()
+        .put_stream(&dest_clean, io_stream, None)
+        .await
+    {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to copy: {e}"),

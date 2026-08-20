@@ -19,8 +19,10 @@ pub mod journal;
 pub mod pack;
 
 pub use crypto::{CryptoSuite, MasterKey};
+pub use engine::{BlobReader, EngineReader, ReadBody, ReadPlan, ResolvedChunk};
 pub use error::{Error, Result};
 pub use hash::{Blake3, Blake3Hasher};
+pub use index::IndexReader;
 
 use std::fmt;
 

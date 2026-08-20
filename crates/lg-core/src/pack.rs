@@ -164,6 +164,7 @@ pub fn scan_pack_file(pack_path: &Path, pack_id: &str) -> Result<Vec<(Blake3, St
         Err(e) => return Err(Error::io(pack_path, e)),
     };
 
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut entries = Vec::new();
     let mut offset = 0u64;
 
@@ -184,6 +185,13 @@ pub fn scan_pack_file(pack_path: &Path, pack_id: &str) -> Result<Vec<(Blake3, St
         hash_bytes.copy_from_slice(&header[4..36]);
         let hash = Blake3::from_bytes(hash_bytes);
         let len = u32::from_le_bytes([header[36], header[37], header[38], header[39]]);
+
+        let remaining = file_len.saturating_sub(offset);
+        let overhead = (PACK_HEADER_LEN + PACK_FOOTER_LEN) as u64;
+        if (len as u64) > remaining.saturating_sub(overhead) {
+            // Length exceeds remaining bytes in file; corrupted header, stop cleanly
+            break;
+        }
 
         let mut payload = vec![0u8; len as usize];
         if file.read_exact(&mut payload).is_err() {

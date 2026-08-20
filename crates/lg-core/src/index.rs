@@ -722,6 +722,11 @@ impl Index {
         tx.commit()?;
         Ok(())
     }
+
+    /// Open a read-only snapshot reader against the index.
+    pub fn reader(&self) -> Result<IndexReader> {
+        IndexReader::open(&self.path)
+    }
 }
 
 /// A set of chunks claimed for collection, holding the index write transaction.
@@ -1065,4 +1070,369 @@ fn bytes32(raw: &[u8]) -> Result<[u8; 32]> {
     raw.try_into().map_err(|_| Error::IndexCorrupt {
         detail: format!("expected a 32 byte hash, found {} bytes", raw.len()),
     })
+}
+
+/// Summary telemetry statistics from index metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct IndexStats {
+    pub live_objects: u64,
+    pub total_versions: u64,
+    pub active_chunks: u64,
+    pub tombstoned_chunks: u64,
+    pub logical_bytes: u64,
+    pub active_sessions: u64,
+}
+
+/// Read-only snapshot connection to index.db.
+///
+/// In SQLite WAL mode, any number of readers can query concurrently alongside
+/// the single writer without holding locks or blocking writers.
+pub struct IndexReader {
+    conn: Connection,
+    path: PathBuf,
+}
+
+impl IndexReader {
+    /// Open a read-only reader connection to `index.db`.
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA mmap_size = 268435456;
+             PRAGMA cache_size = -64000;",
+        )?;
+        Ok(IndexReader {
+            conn,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn last_applied_lsn(&self) -> Result<Option<Lsn>> {
+        let value: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'last_applied_lsn'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.map(|v| v as Lsn))
+    }
+
+    pub fn next_lsn(&self) -> Result<Lsn> {
+        Ok(self.last_applied_lsn()?.map_or(0, |lsn| lsn + 1))
+    }
+
+    pub fn checkpoint_lsn(&self) -> Result<Option<Lsn>> {
+        let value: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'checkpoint_lsn'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.map(|v| v as Lsn))
+    }
+
+    pub fn head(&self, name: &str) -> Result<Option<ObjectVersion>> {
+        self.conn
+            .query_row(
+                "SELECT v.object_id, v.version, v.name, v.size, v.content_hash,
+                        v.created_at, v.lsn, v.deleted_at, v.crypto_scheme
+                 FROM names n
+                 JOIN object_versions v
+                   ON v.object_id = n.object_id AND v.version = n.version
+                 WHERE n.name = ?1",
+                params![name],
+                read_version,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    pub fn version(&self, object_id: &ObjectId, version: u64) -> Result<Option<ObjectVersion>> {
+        self.conn
+            .query_row(
+                "SELECT object_id, version, name, size, content_hash,
+                        created_at, lsn, deleted_at, crypto_scheme
+                 FROM object_versions WHERE object_id = ?1 AND version = ?2",
+                params![&object_id.0[..], i64_of(version)],
+                read_version,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    pub fn versions_of(&self, name: &str) -> Result<Vec<ObjectVersion>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT object_id, version, name, size, content_hash,
+                    created_at, lsn, deleted_at, crypto_scheme
+             FROM object_versions WHERE name = ?1 ORDER BY lsn DESC",
+        )?;
+        let rows = stmt.query_map(params![name], read_version)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .collect()
+    }
+
+    pub fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name FROM names
+             WHERE name >= ?1 AND name < ?1 || CHAR(0x10FFFF)
+               AND (?2 IS NULL OR name > ?2)
+             ORDER BY name LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![prefix, after, i64_of(limit as u64)], |row| {
+            row.get(0)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+    }
+
+    pub fn list_details(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ObjectVersion>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT v.object_id, v.version, v.name, v.size, v.content_hash,
+                    v.created_at, v.lsn, v.deleted_at, v.crypto_scheme
+             FROM names n
+             JOIN object_versions v
+               ON v.object_id = n.object_id AND v.version = n.version
+             WHERE n.name >= ?1 AND n.name < ?1 || CHAR(0x10FFFF)
+               AND (?2 IS NULL OR n.name > ?2)
+             ORDER BY n.name LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![prefix, after, i64_of(limit as u64)], read_version)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .collect()
+    }
+
+    pub fn body(&self, object_id: &ObjectId, version: u64) -> Result<Option<Body>> {
+        let inline: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT inline_body FROM object_versions WHERE object_id = ?1 AND version = ?2",
+                params![&object_id.0[..], i64_of(version)],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let Some(inline) = inline else {
+            return Ok(None);
+        };
+
+        if let Some(bytes) = inline {
+            return Ok(Some(Body::Inline(bytes)));
+        }
+
+        let chunks = self.chunks_of(object_id, version)?;
+        Ok(Some(Body::Chunked(chunks)))
+    }
+
+    pub fn chunks_of(&self, object_id: &ObjectId, version: u64) -> Result<Vec<ChunkRef>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT hash, len FROM version_chunks
+             WHERE object_id = ?1 AND version = ?2
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![&object_id.0[..], i64_of(version)], |row| {
+            let hash_bytes: Vec<u8> = row.get(0)?;
+            let len: i64 = row.get(1)?;
+            Ok((hash_bytes, len))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (hash_bytes, len) = row?;
+            out.push(ChunkRef {
+                hash: Blake3::from_bytes(bytes32(&hash_bytes)?),
+                len: len as u32,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn chunk_state(&self, hash: &Blake3) -> Result<Option<ChunkState>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT refcount, tombstoned_at FROM chunk_refs WHERE hash = ?1",
+                params![&hash.as_bytes()[..]],
+                |row| {
+                    Ok(ChunkState {
+                        refcount: row.get(0)?,
+                        tombstoned_at_unix_ms: row.get::<_, Option<i64>>(1)?.map(|v| v as u64),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn idempotent_result(&self, token: &str) -> Result<Option<(ObjectId, u64)>> {
+        self.conn
+            .query_row(
+                "SELECT object_id, version FROM idempotency WHERE key = ?1",
+                params![token],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .map(|(id, version)| Ok((ObjectId(bytes16(&id)?), version as u64)))
+            .transpose()
+    }
+
+    pub fn config(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM config WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn config_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key, value FROM config
+             WHERE key >= ?1 AND key < ?1 || CHAR(0x10FFFF)
+             ORDER BY key",
+        )?;
+        let rows = stmt.query_map(params![prefix], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn session(&self, session_id: &str) -> Result<Option<Session>> {
+        self.conn
+            .query_row(
+                "SELECT session_id, name, created_at, updated_at, bytes
+                 FROM upload_sessions WHERE session_id = ?1",
+                params![session_id],
+                read_session,
+            )
+            .optional()
+            .map_err(Error::from)
+    }
+
+    pub fn session_chunks(&self, session_id: &str) -> Result<Vec<(u32, Blake3, u32)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, hash, len FROM session_chunks
+             WHERE session_id = ?1 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            let seq: u32 = row.get(0)?;
+            let hash_bytes: Vec<u8> = row.get(1)?;
+            let len: u32 = row.get(2)?;
+            Ok((seq, hash_bytes, len))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, hash_bytes, len) = row?;
+            out.push((seq, Blake3::from_bytes(bytes32(&hash_bytes)?), len));
+        }
+        Ok(out)
+    }
+
+    pub fn integrity_check(&self, quick: bool) -> Result<String> {
+        let pragma = if quick {
+            "PRAGMA quick_check"
+        } else {
+            "PRAGMA integrity_check"
+        };
+        Ok(self.conn.query_row(pragma, [], |row| row.get(0))?)
+    }
+
+    pub fn pack_entry(&self, hash: &Blake3) -> Result<Option<PackEntry>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT pack_id, offset, len FROM pack_entries WHERE hash = ?1")?;
+        let entry = stmt
+            .query_row(params![&hash.as_bytes()[..]], |row| {
+                Ok(PackEntry {
+                    pack_id: row.get(0)?,
+                    offset: row.get::<_, i64>(1)? as u64,
+                    len: row.get::<_, i64>(2)? as u32,
+                })
+            })
+            .optional()?;
+        Ok(entry)
+    }
+
+    pub fn list_pack_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT pack_id FROM pack_entries")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        let mut ids = Vec::new();
+        for r in rows {
+            ids.push(r?);
+        }
+        Ok(ids)
+    }
+
+    pub fn pack_entries_for_pack(&self, pack_id: &str) -> Result<Vec<(Blake3, u64, u32)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT hash, offset, len FROM pack_entries WHERE pack_id = ?1 ORDER BY offset ASC",
+        )?;
+        let rows = stmt.query_map(params![pack_id], |row| {
+            let hash_bytes: Vec<u8> = row.get(0)?;
+            let mut h = [0u8; 32];
+            h.copy_from_slice(&hash_bytes);
+            let offset: i64 = row.get(1)?;
+            let len: i64 = row.get(2)?;
+            Ok((Blake3::from_bytes(h), offset as u64, len as u32))
+        })?;
+        let mut entries = Vec::new();
+        for r in rows {
+            entries.push(r?);
+        }
+        Ok(entries)
+    }
+
+    pub fn stats(&self) -> Result<IndexStats> {
+        let live_objects: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM names", [], |row| row.get(0))?;
+        let total_versions: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM object_versions", [], |row| row.get(0))?;
+        let active_chunks: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM chunk_refs WHERE refcount > 0",
+            [],
+            |row| row.get(0),
+        )?;
+        let tombstoned_chunks: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM chunk_refs WHERE tombstoned_at IS NOT NULL AND refcount <= 0",
+            [],
+            |row| row.get(0),
+        )?;
+        let logical_bytes: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(v.size), 0) FROM names n
+             JOIN object_versions v ON v.object_id = n.object_id AND v.version = n.version",
+            [],
+            |row| row.get(0),
+        )?;
+        let active_sessions: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM upload_sessions", [], |row| row.get(0))?;
+
+        Ok(IndexStats {
+            live_objects: live_objects as u64,
+            total_versions: total_versions as u64,
+            active_chunks: active_chunks as u64,
+            tombstoned_chunks: tombstoned_chunks as u64,
+            logical_bytes: logical_bytes as u64,
+            active_sessions: active_sessions as u64,
+        })
+    }
 }

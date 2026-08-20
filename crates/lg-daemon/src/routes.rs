@@ -80,10 +80,11 @@ pub async fn dashboard() -> Response {
 pub async fn health(State(state): State<AppState>) -> ApiResult<Response> {
     state.metrics().requests.fetch_add(1, RELAXED);
 
-    let engine = state.engine();
+    let reader = state.reader();
     let (next_lsn, sessions) = blocking(move || {
-        let guard = engine_lock(&engine)?;
-        Ok((guard.next_lsn(), guard.sessions()?.len()))
+        let lsn = reader.next_lsn()?;
+        let stats = reader.stats()?;
+        Ok((lsn, stats.active_sessions))
     })
     .await?;
 
@@ -125,12 +126,10 @@ pub async fn list_objects(
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let limit = query.limit.unwrap_or(1000).clamp(1, 10_000);
-    let engine = state.engine();
-    let details = blocking(move || {
-        let guard = engine_lock(&engine)?;
-        Ok(guard.list_details(&query.prefix, query.after.as_deref(), limit)?)
-    })
-    .await?;
+    let reader = state.reader();
+    let details =
+        blocking(move || Ok(reader.list_details(&query.prefix, query.after.as_deref(), limit)?))
+            .await?;
 
     let names: Vec<String> = details.iter().map(|d| d.name.clone()).collect();
     let objects: Vec<serde_json::Value> = details
@@ -234,14 +233,13 @@ pub async fn get_object(
     authorize(&state, &headers)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
-    let engine = state.engine();
+    let reader = state.reader();
     let task_name = name.clone();
 
     let (plan, blob_reader) = blocking(move || {
-        let guard = engine_lock(&engine)?;
-        let plan = guard.read_plan(&task_name)?;
-        let reader = guard.blob_reader();
-        Ok((plan, reader))
+        let plan = reader.read_plan(&task_name)?;
+        let blob_reader = reader.blob_reader();
+        Ok((plan, blob_reader))
     })
     .await?;
 
@@ -611,13 +609,9 @@ fn validate_name(name: &str) -> ApiResult<()> {
 }
 
 async fn head_of(state: &AppState, name: &str) -> ApiResult<Option<lg_core::index::ObjectVersion>> {
-    let engine = state.engine();
+    let reader = state.reader();
     let name = name.to_string();
-    blocking(move || {
-        let guard = engine_lock(&engine)?;
-        Ok(guard.head(&name)?)
-    })
-    .await
+    blocking(move || Ok(reader.head(&name)?)).await
 }
 
 fn set_header(headers: &mut HeaderMap, key: &'static str, value: String) {

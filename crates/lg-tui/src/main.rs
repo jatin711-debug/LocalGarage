@@ -70,6 +70,8 @@ async fn main() -> anyhow::Result<()> {
 enum AppEvent {
     Status { message: String, is_error: bool },
     DataRefreshed(app::FreshData),
+    PreviewFetched(Option<String>),
+    OpenModal(Modal),
 }
 
 async fn run_app(
@@ -114,7 +116,7 @@ async fn run_app(
                         app.should_quit = true;
                     }
 
-                    handle_key(app, key.code, &task_tx).await;
+                    handle_key(app, key.code, &task_tx);
                 }
             }
         }
@@ -139,6 +141,12 @@ async fn run_app(
                 AppEvent::DataRefreshed(data) => {
                     app.apply_fresh_data(data);
                 }
+                AppEvent::PreviewFetched(preview) => {
+                    app.preview_content = preview;
+                }
+                AppEvent::OpenModal(modal) => {
+                    app.modal = modal;
+                }
             }
         }
 
@@ -154,7 +162,7 @@ async fn run_app(
     Ok(())
 }
 
-async fn handle_key(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::Sender<AppEvent>) {
+fn handle_key(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::Sender<AppEvent>) {
     let mut status_update: Option<(String, bool)> = None;
 
     // 1. Handle Active Modals
@@ -368,10 +376,24 @@ async fn handle_key(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::S
                     };
                 }
                 KeyCode::Char('r') => {
-                    app.refresh_data().await;
-                    status_update = Some(("Refreshed telemetry & storage state.".into(), false));
+                    let endpoint = app.endpoint.clone();
+                    let token = app.token.clone();
+                    let client = app.client.clone();
+                    let tx = task_tx.clone();
+                    tokio::spawn(async move {
+                        let data =
+                            app::fetch_remote_data(&endpoint, token.as_deref(), client.as_ref())
+                                .await;
+                        let _ = tx.send(AppEvent::DataRefreshed(data)).await;
+                        let _ = tx
+                            .send(AppEvent::Status {
+                                message: "Refreshed telemetry & storage state.".into(),
+                                is_error: false,
+                            })
+                            .await;
+                    });
                 }
-                _ => handle_tab_keys(app, code).await,
+                _ => handle_tab_keys(app, code, task_tx),
             }
         }
     }
@@ -381,12 +403,27 @@ async fn handle_key(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::S
     }
 }
 
-async fn handle_tab_keys(app: &mut App, code: KeyCode) {
+fn handle_tab_keys(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::Sender<AppEvent>) {
     match app.active_tab {
         ActiveTab::Explorer => match code {
             KeyCode::Down | KeyCode::Char('j') => app.select_next(),
             KeyCode::Up | KeyCode::Char('k') => app.select_prev(),
-            KeyCode::Char('p') | KeyCode::Enter => app.fetch_preview().await,
+            KeyCode::Char('p') | KeyCode::Enter => {
+                if let Some(obj) = app.selected_object() {
+                    let name = obj.name.clone();
+                    let client = app.client.clone();
+                    let tx = task_tx.clone();
+                    tokio::spawn(async move {
+                        if let Some(client) = client {
+                            let preview = match client.get_range(&name, 0, Some(4096)).await {
+                                Ok(bytes) => Some(String::from_utf8_lossy(&bytes).to_string()),
+                                Err(_) => None,
+                            };
+                            let _ = tx.send(AppEvent::PreviewFetched(preview)).await;
+                        }
+                    });
+                }
+            }
             KeyCode::Char('u') => {
                 app.modal = Modal::Upload {
                     file_path: "test.txt".to_string(),
@@ -397,20 +434,90 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
             KeyCode::Char('d') => {
                 if let Some(obj) = app.selected_object() {
                     let name = obj.name.clone();
-                    if let Some(client) = &app.client {
-                        match client.get(&name).await {
-                            Ok(bytes) => {
-                                let local_filename = Path::new(&name)
-                                    .file_name()
-                                    .map(|s| s.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| "downloaded.dat".into());
-                                if std::fs::write(&local_filename, bytes).is_ok() {
-                                    app.set_status(format!("Saved to ./{local_filename}"), false);
+                    let client = app.client.clone();
+                    let tx = task_tx.clone();
+                    tokio::spawn(async move {
+                        let Some(client) = client else {
+                            return;
+                        };
+                        let local_filename = Path::new(&name)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "downloaded.dat".into());
+
+                        let _ = tx
+                            .send(AppEvent::Status {
+                                message: format!("Downloading {name} -> ./{local_filename}..."),
+                                is_error: false,
+                            })
+                            .await;
+
+                        match client.get_stream(&name).await {
+                            Ok((_len, mut stream)) => {
+                                use futures_util::StreamExt;
+                                use tokio::io::AsyncWriteExt;
+                                let path = PathBuf::from(&local_filename);
+                                let mut file = match tokio::fs::File::create(&path).await {
+                                    Ok(f) => f,
+                                    Err(e) => {
+                                        let _ = tx
+                                            .send(AppEvent::Status {
+                                                message: format!(
+                                                    "Cannot create file '{local_filename}': {e}"
+                                                ),
+                                                is_error: true,
+                                            })
+                                            .await;
+                                        return;
+                                    }
+                                };
+                                let mut failed = false;
+                                while let Some(chunk) = stream.next().await {
+                                    match chunk {
+                                        Ok(bytes) => {
+                                            if let Err(e) = file.write_all(&bytes).await {
+                                                let _ = tx
+                                                    .send(AppEvent::Status {
+                                                        message: format!("Disk write error: {e}"),
+                                                        is_error: true,
+                                                    })
+                                                    .await;
+                                                failed = true;
+                                                break;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let _ = tx
+                                                .send(AppEvent::Status {
+                                                    message: format!("Download error: {e}"),
+                                                    is_error: true,
+                                                })
+                                                .await;
+                                            failed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !failed {
+                                    let _ = file.flush().await;
+                                    let _ = tx
+                                        .send(AppEvent::Status {
+                                            message: format!("Saved to ./{local_filename}"),
+                                            is_error: false,
+                                        })
+                                        .await;
                                 }
                             }
-                            Err(e) => app.set_status(format!("Download error: {e}"), true),
+                            Err(e) => {
+                                let _ = tx
+                                    .send(AppEvent::Status {
+                                        message: format!("Download error: {e}"),
+                                        is_error: true,
+                                    })
+                                    .await;
+                            }
                         }
-                    }
+                    });
                 }
             }
             KeyCode::Char('c') | KeyCode::Char('C') => {
@@ -451,13 +558,13 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
                     app.selected_tool_index += 3;
                 }
             }
-            KeyCode::Enter => trigger_tool(app, app.selected_tool_index).await,
-            KeyCode::Char('p') | KeyCode::Char('P') => trigger_tool(app, 0).await,
-            KeyCode::Char('s') | KeyCode::Char('S') => trigger_tool(app, 1).await,
-            KeyCode::Char('g') | KeyCode::Char('G') => trigger_tool(app, 2).await,
-            KeyCode::Char('c') | KeyCode::Char('C') => trigger_tool(app, 3).await,
-            KeyCode::Char('t') | KeyCode::Char('T') => trigger_tool(app, 4).await,
-            KeyCode::Char('d') | KeyCode::Char('D') => trigger_tool(app, 5).await,
+            KeyCode::Enter => trigger_tool(app, app.selected_tool_index, task_tx),
+            KeyCode::Char('p') | KeyCode::Char('P') => trigger_tool(app, 0, task_tx),
+            KeyCode::Char('s') | KeyCode::Char('S') => trigger_tool(app, 1, task_tx),
+            KeyCode::Char('g') | KeyCode::Char('G') => trigger_tool(app, 2, task_tx),
+            KeyCode::Char('c') | KeyCode::Char('C') => trigger_tool(app, 3, task_tx),
+            KeyCode::Char('t') | KeyCode::Char('T') => trigger_tool(app, 4, task_tx),
+            KeyCode::Char('d') | KeyCode::Char('D') => trigger_tool(app, 5, task_tx),
             KeyCode::Char('m') | KeyCode::Char('M') => {
                 let ep = &app.endpoint;
                 let cmd = format!("lg mount {ep} Z:");
@@ -483,7 +590,15 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
         },
         ActiveTab::Metrics => {
             if let KeyCode::Char('r') = code {
-                app.refresh_data().await;
+                let endpoint = app.endpoint.clone();
+                let token = app.token.clone();
+                let client = app.client.clone();
+                let tx = task_tx.clone();
+                tokio::spawn(async move {
+                    let data =
+                        app::fetch_remote_data(&endpoint, token.as_deref(), client.as_ref()).await;
+                    let _ = tx.send(AppEvent::DataRefreshed(data)).await;
+                });
             }
         }
         ActiveTab::Launcher => match code {
@@ -543,52 +658,82 @@ async fn handle_tab_keys(app: &mut App, code: KeyCode) {
     }
 }
 
-async fn trigger_tool(app: &mut App, idx: usize) {
+fn trigger_tool(app: &mut App, idx: usize, task_tx: &tokio::sync::mpsc::Sender<AppEvent>) {
     match idx {
         0 => {
-            let http = HttpClient::new();
-            let url = format!("{}/v1/system/pack", app.endpoint.trim_end_matches('/'));
-            let mut req = http.post(&url).header("Content-Type", "application/json");
-            if let Some(token) = &app.token {
-                req = req.header("Authorization", format!("Bearer {token}"));
-            }
-            match req.json(&serde_json::json!({})).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(val) = resp.json::<serde_json::Value>().await {
-                        let packed = val
-                            .get("blobs_packed")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let bytes = val
-                            .get("bytes_packed")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let packs = val
-                            .get("packs_created")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        if packed == 0 {
-                            app.set_status(
-                                "Packfile pass complete: 0 small blobs needed consolidation.",
-                                false,
-                            );
-                        } else {
-                            app.set_status(
-                                format!(
-                                    "Packed {packed} blobs ({}) into {packs} packfile(s)!",
-                                    ui::format_bytes(bytes)
-                                ),
-                                false,
-                            );
-                        }
-                    } else {
-                        app.set_status("Packfile consolidation completed successfully!", false);
-                    }
-                    app.refresh_data().await;
+            let endpoint = app.endpoint.clone();
+            let token = app.token.clone();
+            let tx = task_tx.clone();
+            tokio::spawn(async move {
+                let http = HttpClient::new();
+                let url = format!("{}/v1/system/pack", endpoint.trim_end_matches('/'));
+                let mut req = http.post(&url).header("Content-Type", "application/json");
+                if let Some(token) = &token {
+                    req = req.header("Authorization", format!("Bearer {token}"));
                 }
-                Ok(resp) => app.set_status(format!("Pack error: HTTP {}", resp.status()), true),
-                Err(e) => app.set_status(format!("Pack request failed: {e}"), true),
-            }
+                match req.json(&serde_json::json!({})).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(val) = resp.json::<serde_json::Value>().await {
+                            let packed = val
+                                .get("blobs_packed")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let bytes = val
+                                .get("bytes_packed")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let packs = val
+                                .get("packs_created")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            if packed == 0 {
+                                let _ = tx
+                                    .send(AppEvent::Status {
+                                        message:
+                                            "Packfile pass complete: 0 small blobs needed consolidation."
+                                                .into(),
+                                        is_error: false,
+                                    })
+                                    .await;
+                            } else {
+                                let _ = tx
+                                    .send(AppEvent::Status {
+                                        message: format!(
+                                            "Packed {packed} blobs ({}) into {packs} packfile(s)!",
+                                            ui::format_bytes(bytes)
+                                        ),
+                                        is_error: false,
+                                    })
+                                    .await;
+                            }
+                        } else {
+                            let _ = tx
+                                .send(AppEvent::Status {
+                                    message: "Packfile consolidation completed successfully!"
+                                        .into(),
+                                    is_error: false,
+                                })
+                                .await;
+                        }
+                    }
+                    Ok(resp) => {
+                        let _ = tx
+                            .send(AppEvent::Status {
+                                message: format!("Pack error: HTTP {}", resp.status()),
+                                is_error: true,
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(AppEvent::Status {
+                                message: format!("Pack request failed: {e}"),
+                                is_error: true,
+                            })
+                            .await;
+                    }
+                }
+            });
         }
         1 => {
             app.set_status("Cryptographic BLAKE3 integrity scrub initiated.", false);
@@ -609,25 +754,36 @@ async fn trigger_tool(app: &mut App, idx: usize) {
             };
         }
         5 => {
-            if let Some(client) = &app.client {
-                match client
-                    .create_drop_token("Mobile Drop", "drops/mobile", 86400, None)
-                    .await
-                {
-                    Ok(drop) => {
-                        let ep = app.endpoint.trim_end_matches('/');
-                        let drop_url = format!("{ep}/drop/{}", drop.id);
-                        copy_to_clipboard(&drop_url);
-                        app.modal = Modal::MagicDrop {
-                            label: drop.label,
-                            prefix: drop.prefix,
-                            drop_url,
-                        };
+            if let Some(client) = app.client.clone() {
+                let endpoint = app.endpoint.clone();
+                let tx = task_tx.clone();
+                tokio::spawn(async move {
+                    match client
+                        .create_drop_token("Mobile Drop", "drops/mobile", 86400, None)
+                        .await
+                    {
+                        Ok(drop) => {
+                            let ep = endpoint.trim_end_matches('/');
+                            let drop_url = format!("{ep}/drop/{}", drop.id);
+                            copy_to_clipboard(&drop_url);
+                            let _ = tx
+                                .send(AppEvent::OpenModal(Modal::MagicDrop {
+                                    label: drop.label,
+                                    prefix: drop.prefix,
+                                    drop_url,
+                                }))
+                                .await;
+                        }
+                        Err(e) => {
+                            let _ = tx
+                                .send(AppEvent::Status {
+                                    message: format!("Failed to create Magic Drop link: {e}"),
+                                    is_error: true,
+                                })
+                                .await;
+                        }
                     }
-                    Err(e) => {
-                        app.set_status(format!("Failed to create Magic Drop link: {e}"), true);
-                    }
-                }
+                });
             } else {
                 app.set_status("Cannot create Magic Drop: Not connected to daemon", true);
             }

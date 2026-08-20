@@ -41,6 +41,10 @@ pub const ALL: &[&str] = &[
     "replication.after_index_apply",
     "blob.before_repair_link",
     "blob.after_repair_link",
+    // Pack compaction & aggregation boundaries.
+    "pack.after_write",
+    "pack.after_index_insert",
+    "pack.before_loose_unlink",
 ];
 
 /// Evaluate a failpoint by name.

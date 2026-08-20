@@ -29,9 +29,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::blob::{BlobStore, Verification};
 use crate::chunk::{ChunkEngine, Chunker, FixedChunker};
+use crate::crypto::CryptoSuite;
 use crate::durability::Durability;
 use crate::hash::Blake3;
-use crate::index::{Index, ObjectVersion, Session};
+use crate::index::{Index, IndexStats, ObjectVersion, Session};
 use crate::journal::{
     Body, ConfigSet, JournalConfig, JournalWriter, ObjectCommit, ObjectDelete, ObjectId, Record,
     ReplayOutcome, IDEMPOTENCY_META_KEY,
@@ -806,7 +807,133 @@ impl BlobReader {
     }
 }
 
+/// Detached reader for metadata queries and blob reads.
+///
+/// In SQLite WAL mode, any number of readers can query concurrently alongside
+/// the single writer without holding locks or blocking writers.
+#[derive(Clone)]
+pub struct EngineReader {
+    index_path: PathBuf,
+    blobs_dir: PathBuf,
+    packs_dir: PathBuf,
+    crypto: Option<CryptoSuite>,
+    node_id: NodeId,
+}
+
+impl EngineReader {
+    pub fn new(
+        index_path: PathBuf,
+        blobs_dir: PathBuf,
+        packs_dir: PathBuf,
+        crypto: Option<CryptoSuite>,
+        node_id: NodeId,
+    ) -> Self {
+        EngineReader {
+            index_path,
+            blobs_dir,
+            packs_dir,
+            crypto,
+            node_id,
+        }
+    }
+
+    pub fn index_reader(&self) -> Result<crate::index::IndexReader> {
+        crate::index::IndexReader::open(&self.index_path)
+    }
+
+    pub fn blob_reader(&self) -> BlobReader {
+        BlobReader::new(&self.blobs_dir, &self.packs_dir, self.crypto.clone())
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    pub fn read_plan(&self, name: &str) -> Result<Option<ReadPlan>> {
+        let index = self.index_reader()?;
+        let Some(head) = index.head(name)? else {
+            return Ok(None);
+        };
+        let Some(body) = index.body(&head.object_id, head.version)? else {
+            return Ok(None);
+        };
+
+        let read_body = match body {
+            Body::Inline(bytes) => ReadBody::Inline(bytes),
+            Body::Chunked(chunks) => {
+                let mut resolved = Vec::with_capacity(chunks.len());
+                for chunk in chunks {
+                    let pack_entry = index.pack_entry(&chunk.hash)?;
+                    resolved.push(ResolvedChunk {
+                        hash: chunk.hash,
+                        len: chunk.len,
+                        pack_entry,
+                    });
+                }
+                ReadBody::Chunked(resolved)
+            }
+        };
+
+        Ok(Some(ReadPlan {
+            head,
+            body: read_body,
+        }))
+    }
+
+    pub fn head(&self, name: &str) -> Result<Option<ObjectVersion>> {
+        self.index_reader()?.head(name)
+    }
+
+    pub fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>> {
+        self.index_reader()?.list(prefix, after, limit)
+    }
+
+    pub fn list_details(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ObjectVersion>> {
+        self.index_reader()?.list_details(prefix, after, limit)
+    }
+
+    pub fn last_applied_lsn(&self) -> Result<Option<Lsn>> {
+        self.index_reader()?.last_applied_lsn()
+    }
+
+    pub fn next_lsn(&self) -> Result<Lsn> {
+        self.index_reader()?.next_lsn()
+    }
+
+    pub fn integrity_check(&self, quick: bool) -> Result<String> {
+        self.index_reader()?.integrity_check(quick)
+    }
+
+    pub fn stats(&self) -> Result<IndexStats> {
+        self.index_reader()?.stats()
+    }
+
+    pub fn config(&self, key: &str) -> Result<Option<String>> {
+        self.index_reader()?.config(key)
+    }
+
+    pub fn config_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        self.index_reader()?.config_prefix(prefix)
+    }
+}
+
 impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
+    /// Return a detached reader for concurrent non-blocking metadata lookups.
+    pub fn reader(&self) -> EngineReader {
+        EngineReader::new(
+            self.layout.index(),
+            self.blobs.root().to_path_buf(),
+            self.layout.packs(),
+            self.crypto.clone(),
+            self.node_id,
+        )
+    }
+
     /// Return a thread-safe blob reader that streams verified blobs without holding the engine lock.
     pub fn blob_reader(&self) -> BlobReader {
         BlobReader::new(self.blobs.root(), self.layout.packs(), self.crypto.clone())
@@ -920,9 +1047,12 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         }
 
         let entries = writer.finish()?;
+        crate::failpoint!("pack.after_write");
         self.index.insert_pack_entries(&entries)?;
+        crate::failpoint!("pack.after_index_insert");
         stats.packs_created += 1;
 
+        crate::failpoint!("pack.before_loose_unlink");
         // Safely remove loose blobs now that the pack is durable and indexed
         for hash in loose_to_remove {
             let _ = self.blobs.remove(&hash);

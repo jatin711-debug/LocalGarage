@@ -97,6 +97,7 @@ impl Default for DaemonConfig {
 #[derive(Clone)]
 pub struct AppState {
     engine: Arc<Mutex<DaemonEngine>>,
+    reader: lg_core::EngineReader,
     tokens: Arc<RwLock<TokenStore>>,
     config: Arc<DaemonConfig>,
     metrics: Arc<Metrics>,
@@ -110,8 +111,10 @@ impl AppState {
             engine.set_crypto(Some(lg_core::crypto::CryptoSuite::new(key.clone())));
         }
         let node_id = engine.node_id();
+        let reader = engine.reader();
         AppState {
             engine: Arc::new(Mutex::new(engine)),
+            reader,
             tokens: Arc::new(RwLock::new(tokens)),
             config: Arc::new(config),
             metrics: Arc::new(Metrics::default()),
@@ -122,6 +125,10 @@ impl AppState {
 
     pub fn engine(&self) -> Arc<Mutex<DaemonEngine>> {
         self.engine.clone()
+    }
+
+    pub fn reader(&self) -> lg_core::EngineReader {
+        self.reader.clone()
     }
 
     pub fn tokens(&self) -> &Arc<RwLock<TokenStore>> {

@@ -553,6 +553,19 @@ heterogeneous links this project targets.
 - **Atomic Quota Reservation**: Upload sessions atomically reserve quota in `TokenStore` before accepting payloads. If the upload aborts or exceeds quota, reserved capacity is atomically released.
 - **Time Bounds**: Expired drop tokens are rejected at the edge before allocating any storage resources.
 
+### 6. P2P Replication & Capability Ticket Security
+- **Topology & Capability Model**: P2P pairing between daemons is established via base64-encoded `P2pTicket` tokens (`lgtick_<b64>`) minted by a primary node.
+- **TLS Fingerprint Pinning**: Tickets contain the SHA-256 fingerprint of the remote node's self-signed TLS certificate. Connecting followers pin this fingerprint during the TLS handshake, making man-in-the-middle attacks impossible even across public networks or dynamic DNS relays.
+- **Capabilities & Scope**:
+  - A ticket grants read access to journal records from a specified LSN and immutable chunks referenced by those records.
+  - A follower can never perform mutating writes on the primary; follower nodes strictly run in read-only replica mode (`403 read_only_replica`).
+- **Revocation & Expiration**: Tickets can be revoked at any time by dropping the bearer token from the primary node's journaled config (`lg token revoke <token_id>`). Once revoked, ongoing and new replication sessions are rejected with `401 unauthorized`.
+
+### 7. Native OS Mount Architecture & Video Streaming
+- **Windows WebClient Cache Behavior**: The built-in Windows WebDAV redirector (`net use Z: \\127.0.0.1@7700\dav`) materializes files into the local OS cache for media players that perform open-ended handle queries.
+- **Direct HTTP Streaming Recommendation**: For high-bitrate 4K video playback with instant seeking, media players (VLC, mpv, browser) should access direct HTTP/HTTPS URLs (`http://127.0.0.1:7700/v1/objects/<name>`), which support byte-range `206 Partial Content` streaming without OS cache latency.
+- **WinFsp / FUSE Path**: For fully native virtual file access where applications require low-level kernel-level seek passes without WebDAV redirector caching, a user-mode file system driver (WinFsp on Windows, FUSE on Linux/macOS) is the architectural roadmap path.
+
 ---
 
 ## Prior art worth studying

@@ -297,14 +297,37 @@ fn an_unreachable_failpoint_leaves_a_clean_store() {
 #[test]
 fn the_harness_declares_a_failpoint_for_every_durability_boundary() {
     // Guards against a boundary being added to the engine without the harness
-    // learning to kill there.
-    for expected in [
+    // learning to kill there, or declaring failpoints without test coverage.
+    let expected_all = [
+        "journal.before_append",
+        "journal.after_append",
         "journal.after_sync",
+        "journal.after_roll",
+        "blob.after_stage_write",
         "blob.after_seal",
         "blob.after_link",
         "engine.after_commit_point",
+        "engine.before_session_cleanup",
+        "index.before_apply",
         "index.after_apply",
-    ] {
+        "replication.before_chunk_link",
+        "replication.after_chunk_link",
+        "replication.after_journal_sync",
+        "replication.after_index_apply",
+        "blob.before_repair_link",
+        "blob.after_repair_link",
+        "pack.after_write",
+        "pack.after_index_insert",
+        "pack.before_loose_unlink",
+    ];
+
+    assert_eq!(
+        lg_core::failpoint::ALL.len(),
+        expected_all.len(),
+        "failpoint::ALL count mismatch - new boundaries must be declared and covered in crash harness"
+    );
+
+    for expected in expected_all {
         assert!(
             lg_core::failpoint::ALL.contains(&expected),
             "{expected} is not declared in failpoint::ALL"
