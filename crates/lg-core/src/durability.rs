@@ -31,6 +31,13 @@ pub trait Durability: Send + Sync + 'static {
     /// Replace `to` with `from` atomically.
     fn atomic_replace(&self, from: &Path, to: &Path) -> io::Result<()>;
 
+    /// Try to acquire an advisory exclusive lock on the file.
+    /// Returns Ok(true) if acquired, Ok(false) if held by another process.
+    fn try_lock_file(&self, file: &File) -> io::Result<bool>;
+
+    /// Release an advisory lock on the file.
+    fn unlock_file(&self, file: &File) -> io::Result<()>;
+
     /// Short label for logs and health output.
     fn describe(&self) -> &str;
 }
@@ -53,8 +60,38 @@ impl Durability for PlatformDurability {
         std::fs::rename(from, to)
     }
 
+    fn try_lock_file(&self, file: &File) -> io::Result<bool> {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        let res = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if res == 0 {
+            Ok(true)
+        } else {
+            let err = io::Error::last_os_error();
+            let raw = err.raw_os_error();
+            if raw == Some(libc::EWOULDBLOCK) || raw == Some(libc::EAGAIN) {
+                Ok(false)
+            } else if raw == Some(libc::ENOSYS)
+                || raw == Some(libc::EOPNOTSUPP)
+                || raw == Some(libc::EINVAL)
+            {
+                // Filesystem lacks advisory flock support; allow best-effort
+                Ok(true)
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    fn unlock_file(&self, file: &File) -> io::Result<()> {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        let _ = unsafe { libc::flock(fd, libc::LOCK_UN) };
+        Ok(())
+    }
+
     fn describe(&self) -> &str {
-        "unix: fsync file, fsync parent dir, rename"
+        "unix: fsync file, fsync parent dir, rename, flock"
     }
 }
 
@@ -108,6 +145,19 @@ impl Durability for PlatformDurability {
         unreachable!("loop returns on the final attempt")
     }
 
+    fn try_lock_file(&self, file: &File) -> io::Result<bool> {
+        match file.try_lock() {
+            Ok(()) => Ok(true),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    fn unlock_file(&self, file: &File) -> io::Result<()> {
+        let _ = file.unlock();
+        Ok(())
+    }
+
     fn describe(&self) -> &str {
         "windows: FlushFileBuffers, no dir fsync, MoveFileEx with retry"
     }
@@ -140,6 +190,14 @@ impl Durability for NoSyncDurability {
 
     fn atomic_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
         std::fs::rename(from, to)
+    }
+
+    fn try_lock_file(&self, _file: &File) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    fn unlock_file(&self, _file: &File) -> io::Result<()> {
+        Ok(())
     }
 
     fn describe(&self) -> &str {

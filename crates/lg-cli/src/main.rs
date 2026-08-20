@@ -77,6 +77,9 @@ enum Commands {
         /// Path to 32-byte binary or 64-char hex key file for at-rest encryption.
         #[arg(long)]
         key_file: Option<PathBuf>,
+        /// Skip directory mutual exclusion locking (for exotic filesystems or sandbox debugging).
+        #[arg(long)]
+        skip_lock: bool,
     },
     /// Discover LocalGarage storage nodes on the local area network.
     Discover {
@@ -289,11 +292,17 @@ enum TokenCommands {
         path: PathBuf,
         /// Human-readable label for this token.
         label: String,
+        /// Skip directory mutual exclusion locking.
+        #[arg(long)]
+        skip_lock: bool,
     },
     /// List active token labels.
     List {
         /// Path to the data directory.
         path: PathBuf,
+        /// Skip directory mutual exclusion locking.
+        #[arg(long)]
+        skip_lock: bool,
     },
 }
 
@@ -432,7 +441,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             sync_ca_cert,
             passphrase,
             key_file,
+            skip_lock,
         } => {
+            if skip_lock {
+                std::env::set_var("LG_SKIP_LOCK", "1");
+            }
             let master_key =
                 if let Some(p) = passphrase.or_else(|| std::env::var("LG_PASSPHRASE").ok()) {
                     Some(lg_core::crypto::MasterKey::from_passphrase(&p, None)?)
@@ -714,7 +727,14 @@ Start-Service -Name "LocalGarage""#,
             }
         },
         Commands::Token { cmd } => match cmd {
-            TokenCommands::Mint { path, label } => {
+            TokenCommands::Mint {
+                path,
+                label,
+                skip_lock,
+            } => {
+                if skip_lock {
+                    std::env::set_var("LG_SKIP_LOCK", "1");
+                }
                 let (mut engine, _) =
                     Engine::open(&path, PlatformDurability, EngineConfig::default())?;
                 let minted = mint(&mut engine, &label)?;
@@ -726,7 +746,10 @@ Start-Service -Name "LocalGarage""#,
                 );
                 Ok(())
             }
-            TokenCommands::List { path } => {
+            TokenCommands::List { path, skip_lock } => {
+                if skip_lock {
+                    std::env::set_var("LG_SKIP_LOCK", "1");
+                }
                 let (engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
                 let tokens = TokenStore::load(&engine)?;
                 println!("Active tokens ({}):", tokens.len());

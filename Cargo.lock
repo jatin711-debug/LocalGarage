@@ -114,7 +114,7 @@ dependencies = [
  "objc2-foundation",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
  "x11rb",
 ]
 
@@ -1575,6 +1575,7 @@ dependencies = [
  "crc32c",
  "fs4",
  "getrandom 0.4.3",
+ "libc",
  "postcard",
  "rusqlite",
  "serde",
@@ -2683,7 +2684,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

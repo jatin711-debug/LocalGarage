@@ -195,7 +195,7 @@ pub struct Engine<D: Durability + Clone, C: Chunker> {
     index: Index,
     crypto: Option<crate::crypto::CryptoSuite>,
     // Dropped last, releasing the data directory.
-    _lock: DataDirLock,
+    _lock: DataDirLock<D>,
 }
 
 impl<D: Durability + Clone> Engine<D, FixedChunker> {
@@ -276,7 +276,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         }
 
         // Before anything else: no two daemons may share a data directory.
-        let lock = DataDirLock::acquire(&layout.lock())?;
+        let lock = DataDirLock::acquire(&layout.lock(), durability.clone())?;
 
         let node_id = read_node_id(&layout.node_file())?;
 
@@ -1303,12 +1303,23 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
 }
 
 /// Exclusive claim on the data directory, held for the life of the engine.
-struct DataDirLock {
-    file: File,
+struct DataDirLock<D: Durability> {
+    file: Option<File>,
+    durability: D,
 }
 
-impl DataDirLock {
-    fn acquire(path: &Path) -> Result<Self> {
+impl<D: Durability> DataDirLock<D> {
+    fn acquire(path: &Path, durability: D) -> Result<Self> {
+        if std::env::var("LG_SKIP_LOCK")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            return Ok(DataDirLock {
+                file: None,
+                durability,
+            });
+        }
+
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -1317,19 +1328,14 @@ impl DataDirLock {
             .open(path)
             .map_err(|e| Error::io(path, e))?;
 
-        // std::fs advisory locking. Released when the engine drops,
-        // and by the OS if the process dies holding it.
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(Error::DataDirLocked {
-                    path: path.to_path_buf(),
-                });
-            }
-            Err(std::fs::TryLockError::Error(_)) => {
-                // Advisory OFD locking is not supported or restricted on this OS/kernel
-                // (e.g. Android bionic sandbox / FUSE / network shares). Proceed best-effort.
-            }
+        let acquired = durability
+            .try_lock_file(&file)
+            .map_err(|e| Error::io(path, e))?;
+
+        if !acquired {
+            return Err(Error::DataDirLocked {
+                path: path.to_path_buf(),
+            });
         }
 
         use std::io::{Seek, SeekFrom, Write};
@@ -1338,14 +1344,19 @@ impl DataDirLock {
         let _ = writeln!(file, "{}", std::process::id());
         let _ = file.flush();
 
-        Ok(DataDirLock { file })
+        Ok(DataDirLock {
+            file: Some(file),
+            durability,
+        })
     }
 }
 
-impl Drop for DataDirLock {
+impl<D: Durability> Drop for DataDirLock<D> {
     fn drop(&mut self) {
-        let _ = self.file.set_len(0);
-        let _ = self.file.unlock();
+        if let Some(file) = self.file.take() {
+            let _ = file.set_len(0);
+            let _ = self.durability.unlock_file(&file);
+        }
     }
 }
 
