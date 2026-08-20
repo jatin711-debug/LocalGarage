@@ -1085,6 +1085,29 @@ Start-Service -Name "LocalGarage""#,
                         println!("Access Mode:       {mode_str}");
                         println!("Windows Explorer:  Available in 'This PC' -> {drive_letter}\\");
                         println!("========================================================================\n");
+
+                        #[cfg(windows)]
+                        {
+                            let reg_check = std::process::Command::new("powershell")
+                                .args([
+                                    "-NoProfile",
+                                    "-Command",
+                                    "(Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters' -Name 'FileSizeLimitInBytes' -ErrorAction SilentlyContinue).FileSizeLimitInBytes",
+                                ])
+                                .output();
+                            if let Ok(out) = reg_check {
+                                let val_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                if let Ok(val) = val_str.parse::<u64>() {
+                                    if val <= 50_000_000 {
+                                        println!("⚠️  NOTICE: Windows WebClient default 50MB file size limit is active.");
+                                        println!("   To play/stream 4K videos larger than 50MB without error 0x800700df,");
+                                        println!("   run once in Administrator PowerShell:");
+                                        println!("   Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters' -Name 'FileSizeLimitInBytes' -Value 4294967295 -Type DWord; Restart-Service WebClient\n");
+                                    }
+                                }
+                            }
+                        }
+
                         println!("Ready! Press Ctrl+C to unmount and detach drive.");
 
                         tokio::signal::ctrl_c().await?;
