@@ -11,7 +11,7 @@ credentials-file: C:\Users\REPLACE_WITH_USER\.cloudflared\REPLACE_WITH_TUNNEL_UU
 ingress:
   # PC dashboard. Use `bun run desktop:serve`, never the Vite dev server, for
   # this production route. The server proxies /v1/* to the daemon locally.
-  - hostname: storage.web.example.com
+  - hostname: dashboard.example.com
     service: http://127.0.0.1:3001
     originRequest:
       connectTimeout: 10s

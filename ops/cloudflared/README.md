@@ -4,7 +4,7 @@ LocalGarage can publish two separate loopback services through one Cloudflare
 Tunnel:
 
 ```text
-storage.web.example.com  -> http://127.0.0.1:3001  (PC React dashboard)
+dashboard.example.com    -> http://127.0.0.1:3001  (PC React dashboard)
 storage.example.com      -> http://127.0.0.1:7700  (daemon API / SDK / WebDAV)
 ```
 
@@ -100,7 +100,7 @@ Get-NetTCPConnection -State Listen -LocalPort 7700,3001 |
   Select-Object LocalAddress, LocalPort, State
 
 # Dashboard security headers and HTML.
-curl.exe -I https://storage.web.example.com/
+curl.exe -I https://dashboard.example.com/
 
 # API must not be anonymously readable.
 curl.exe -i https://storage.example.com/v1/objects

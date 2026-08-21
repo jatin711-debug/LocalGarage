@@ -206,7 +206,7 @@ lg serve ./my-storage --bind 127.0.0.1:7700 --tls
 Publish the two loopback services separately when exposing a PC deployment:
 
 ```text
-storage.web.example.com  -> http://127.0.0.1:3001
+dashboard.example.com    -> http://127.0.0.1:3001
 storage.example.com      -> http://127.0.0.1:7700
 ```
 
