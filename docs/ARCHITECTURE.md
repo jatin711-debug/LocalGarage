@@ -187,7 +187,7 @@ sequenceDiagram
     B-->>S: Chunk durable and verified
     S->>J: Append ObjectCommit and QuotaUsage records
     S->>J: fsync journal segment
-    Note over J: COMMIT POINT\nOnly now may success be returned
+    Note over J: COMMIT POINT<br/>Only now may success be returned
     J->>I: Apply records and advance last_applied_lsn in one transaction
     I-->>H: Derived index ready or replayable
     H-->>C: Acknowledged object
@@ -258,7 +258,7 @@ sequenceDiagram
         V->>V: Verify CRC and BLAKE3
     end
     V-->>C: 200 or 206 with verified bytes
-    Note over V,C: Any verification failure becomes an explicit error;\ncorrupt or partial bytes never look successful.
+    Note over V,C: Any verification failure becomes an explicit error;<br/>corrupt or partial bytes never look successful.
 ```
 
 The same verified reader serves downloads, image originals, native browser
@@ -367,7 +367,7 @@ sequenceDiagram
     I-->>O: Cursor reflects only durable copied history
     O->>D: Remove old segments through durability abstraction
     O->>J: Sync directory/removal where supported
-    Note over D: A crash before removal leaves redundant history,\nnot a missing acknowledged object.
+    Note over D: A crash before removal leaves redundant history,<br/>not a missing acknowledged object.
 ```
 
 The failpoint order is observable and testable:
