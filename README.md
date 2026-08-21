@@ -130,6 +130,46 @@ fingerprint pinning.
 
 ## Quick Start Guide
 
+### One-command local deployment
+
+For a fresh PC, Linux, or Termux deployment, the checked-in launchers build
+LocalGarage, create the data directory, initialize the first administrator,
+mint a user-scoped administrator token, and start the authenticated daemon:
+
+```bash
+# Linux, macOS, or Termux
+./start-localgarage.sh
+
+# Or, from GNU Make
+make up DATA_DIR=./my-storage
+```
+
+On Windows, double-click `start-localgarage.cmd`, or run `make up` from
+Git Bash/MSYS2. The generated administrator password and token are printed
+once by the launcher; save them securely because they are not written to the
+vault. If the vault already exists, startup leaves its administrator password
+unchanged and mints a fresh token.
+
+On a PC/Linux host, Bun is used automatically when installed to build and
+serve the richer React/Vite dashboard at `http://127.0.0.1:3001`. Termux and
+machines without Bun use the embedded low-memory dashboard at the daemon's
+`/app` route. The daemon itself remains on `http://127.0.0.1:7700` by default.
+
+Useful deployment overrides:
+
+```bash
+LG_ADMIN_PASSWORD_FILE=./admin-password.txt ./start-localgarage.sh
+LG_DESKTOP=0 ./start-localgarage.sh       # embedded dashboard only
+make up DATA_DIR=./vault BIND_ADDR=127.0.0.1:8800 WEB_PORT=3001
+make serve DATA_DIR=./vault              # existing vault, no new token/UI
+```
+
+The password-file option reads only the first line and does not copy it into
+the vault. Keep the daemon on loopback when publishing the dashboard through
+Cloudflare Tunnel or another reverse proxy. Use `make purge-data
+DATA_DIR=./vault CONFIRM=DELETE` only when intentionally removing a vault;
+`make clean` removes build artifacts and preserves vault data.
+
 ### 1. Initialize Storage Directory
 ```bash
 printf '%s\n' 'use-a-long-local-password' | lg init ./my-storage --admin-username admin --admin-password-stdin
@@ -137,8 +177,16 @@ printf '%s\n' 'use-a-long-local-password' | lg init ./my-storage --admin-usernam
 
 ### 2. Mint an Authentication Token
 ```bash
-lg token mint ./my-storage "my-laptop"
-# Output: Token: 63a7f831331618a05c70704efd7a18cd...
+lg user token ./my-storage admin "my-laptop"
+# Output: Token: <user-scoped bearer token>
+```
+
+For CLI commands that accept a bearer token, `LG_TOKEN` may be exported instead
+of putting the token in shell history. For example:
+
+```bash
+export LG_TOKEN='<user-scoped-token>'
+make drop DATA_DIR=./my-storage ENDPOINT=http://127.0.0.1:7700
 ```
 
 ### 3. Start the Storage Daemon

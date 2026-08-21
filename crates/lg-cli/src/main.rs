@@ -474,6 +474,7 @@ fn create_client(
     insecure: bool,
     ca_cert: Option<&PathBuf>,
 ) -> Result<Client, Box<dyn std::error::Error>> {
+    let token = token.or_else(|| std::env::var("LG_TOKEN").ok());
     if let Some(ca) = ca_cert {
         let pem = std::fs::read(ca)?;
         let (base_url, uri_token, _) = lg_sdk::parse_lg_uri(endpoint)?;

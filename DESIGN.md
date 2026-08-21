@@ -295,6 +295,24 @@ may opt into a private bounded lifetime. Cloudflare cache bypass rules remain
 required for `/v1/*`; the tunnel is a transport boundary, not an authorization
 boundary.
 
+### Deployment contract
+
+The checked-in `scripts/bootstrap.sh` and `scripts/bootstrap.ps1` are the
+supported one-command deployment path. They default to an authenticated
+loopback daemon, create the vault when `journal/` is absent, read or generate
+the initial administrator password through stdin, mint a user-scoped token,
+and keep the daemon in the foreground. `start-localgarage.sh`,
+`start-localgarage.cmd`, and the Makefile delegate to these scripts so the
+security and startup behavior stays identical on Linux, macOS, Termux, and
+Windows. Secrets are displayed once and are never persisted by the launcher.
+
+The optional Bun desktop process is enabled automatically on non-Android
+machines when Bun is installed. Termux and hosts without Bun use `/app` from
+the daemon. `make serve` is deliberately a supervisor-friendly existing-vault
+path: it does not initialize storage, mint credentials, or start a second
+frontend process. Vault deletion is never part of `make clean`; it requires
+the explicit `make purge-data CONFIRM=DELETE` guard.
+
 ```
 WRITE                                            touches
   POST /v1/objects

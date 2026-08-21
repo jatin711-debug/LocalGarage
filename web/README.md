@@ -12,6 +12,12 @@ bun run typecheck
 bun run dev
 ```
 
+For a complete local deployment, use the repository launcher instead of
+starting the frontend separately: `./start-localgarage.sh` on Linux/macOS/
+Termux, `start-localgarage.cmd` on Windows, or `make up`. The launcher uses
+the React/Vite+Bun server when Bun is available on a PC and otherwise leaves
+the daemon's embedded Preact app as the low-memory fallback.
+
 The development server proxies `/v1/*` to `LG_DAEMON_URL` (default
 `http://127.0.0.1:7700`) and serves the embedded-style `/app` routes locally.
 For a production bundle, run `bun run build`; the generated `app.js` and

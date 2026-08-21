@@ -1,108 +1,223 @@
-# LocalGarage Automation Makefile
-# Supports Linux, macOS, Android (Termux), and Windows
+# LocalGarage v0.7 deployment automation.
+#
+# Safe defaults:
+#   - authentication is always enabled;
+#   - the daemon binds to loopback;
+#   - setup never writes passwords or tokens to disk;
+#   - `clean` never deletes a vault.
+#
+# GNU Make works on Linux, macOS, and Termux. On Windows, use Git Bash, MSYS2,
+# or the checked-in start-localgarage.cmd launcher.
 
-.PHONY: all help build init token serve drop tunnel setup status clean
+.DEFAULT_GOAL := help
+.SILENT:
 
-# Default configuration variables
-DATA_DIR     ?= data
-PORT         ?= 7700
-BIND_ADDR    ?= 0.0.0.0:$(PORT)
-ENDPOINT     ?= http://127.0.0.1:$(PORT)
-PASSPHRASE   ?= secret
-TOKEN_LABEL  ?= admin
-DROP_PREFIX  ?= inbox/
-DROP_HOURS   ?= 87600
+DATA_DIR          ?= data
+PORT              ?= 7700
+BIND_ADDR         ?= 127.0.0.1:$(PORT)
+WEB_PORT          ?= 3001
+ENDPOINT          ?= http://127.0.0.1:$(PORT)
+ADMIN_USERNAME    ?= admin
+TOKEN_LABEL       ?= admin-local
+DESKTOP           ?= auto
+TLS               ?= 0
+TUNNEL_NAME       ?= localgarage
+TUNNEL_CONFIG     ?= ops/cloudflared/config.yml
 
-# OS and Binary Detection
+# Keep bearer tokens in the child environment rather than interpolating them
+# into a shell command line. Set/export LG_TOKEN before invoking `make drop`.
+export LG_TOKEN
+
 ifeq ($(OS),Windows_NT)
-    DETECTED_OS := Windows
-    BIN_PATH    := target/release/lg.exe
-    RM_CMD      := if exist $(DATA_DIR) rmdir /s /q $(DATA_DIR)
+  PLATFORM        := Windows
+  BIN_PATH         ?= target/release/lg.exe
+  POWERSHELL       ?= powershell.exe
+  BOOTSTRAP        := $(POWERSHELL) -NoProfile -ExecutionPolicy Bypass -File scripts/bootstrap.ps1
 else
-    UNAME_O := $(shell uname -o 2>/dev/null)
-    ifeq ($(UNAME_O),Android)
-        DETECTED_OS := Android
-    else
-        DETECTED_OS := Linux
-    endif
-    BIN_PATH    := target/release/lg
-    RM_CMD      := rm -rf $(DATA_DIR)
+  UNAME_S         := $(shell uname -s 2>/dev/null)
+  ifneq (,$(findstring Android,$(UNAME_S)))
+    PLATFORM       := Android/Termux
+  else
+    PLATFORM       := $(UNAME_S)
+  endif
+  BIN_PATH         ?= target/release/lg
+  BOOTSTRAP        := ./scripts/bootstrap.sh
 endif
 
-# Default target
+ifeq ($(PLATFORM),Windows)
+  SERVICE_TARGET   := windows
+else ifeq ($(PLATFORM),Darwin)
+  SERVICE_TARGET   := launchd
+else
+  SERVICE_TARGET   := systemd
+endif
+
+ifeq ($(OS),Windows_NT)
+  BOOTSTRAP_ARGS := -DataDir "$(DATA_DIR)" \
+                    -Bind "$(BIND_ADDR)" \
+                    -WebPort "$(WEB_PORT)" \
+                    -AdminUsername "$(ADMIN_USERNAME)" \
+                    -TokenLabel "$(TOKEN_LABEL)" \
+                    -Desktop "$(DESKTOP)"
+  ifeq ($(TLS),1)
+    BOOTSTRAP_ARGS += -Tls
+  endif
+else
+  BOOTSTRAP_ARGS := --data-dir "$(DATA_DIR)" \
+                    --bind "$(BIND_ADDR)" \
+                    --web-port "$(WEB_PORT)" \
+                    --admin-username "$(ADMIN_USERNAME)" \
+                    --token-label "$(TOKEN_LABEL)" \
+                    --desktop "$(DESKTOP)"
+  ifeq ($(TLS),1)
+    BOOTSTRAP_ARGS += --tls
+  endif
+endif
+
+ifeq ($(OS),Windows_NT)
+  SETUP_MODE       := -SetupOnly
+  TOKEN_MODE       := -TokenOnly
+  START_MODE       := -StartOnly
+  START_ALL_MODE   := -Start
+  DESKTOP_MODE     := -DesktopOnly
+  NO_DESKTOP_MODE  := -NoDesktop
+  BIN_OPTION       := -Bin
+else
+  SETUP_MODE       := --setup-only
+  TOKEN_MODE       := --token-only
+  START_MODE       := --start-only
+  START_ALL_MODE   := --start
+  DESKTOP_MODE     := --desktop-only
+  NO_DESKTOP_MODE  := --no-desktop
+  BIN_OPTION       := --bin
+endif
+
+.PHONY: all help build web-build init setup token serve up run start desktop tunnel drop status \
+        service clean purge-data test check fmt clippy
+
 all: help
 
 help:
-	@echo "========================================================================"
-	@echo "LocalGarage v0.7.0 - Automation Makefile (Platform: $(DETECTED_OS))"
-	@echo "========================================================================"
-	@echo "Available commands:"
-	@echo "  make build       - Build release binaries with cargo"
-	@echo "  make init        - Initialize data directory ($(DATA_DIR))"
-	@echo "  make token       - Mint an admin bearer token"
-	@echo "  make serve       - Start LocalGarage daemon (port $(PORT), anonymous=true, passphrase='$(PASSPHRASE)')"
-	@echo "  make drop        - Generate a Magic Drop upload link"
-	@echo "  make tunnel      - Start Cloudflare Tunnel to $(ENDPOINT)"
-	@echo "  make setup       - One-step automated build + init + token mint"
-	@echo "  make status      - Inspect data directory status and LSN"
-	@echo "  make clean       - Remove $(DATA_DIR) data directory"
-	@echo "========================================================================"
+	@echo "LocalGarage v0.7 deployment ($(PLATFORM))"
+	@echo ""
+	@echo "  make build       Build the Rust release binaries"
+	@echo "  make web-build   Build the PC React desktop bundle (requires Bun)"
+	@echo "  make init        Initialize the vault and mint an admin token"
+	@echo "  make setup       Alias for make init"
+	@echo "  make up          Build, initialize if needed, and start the node"
+	@echo "  make run         Alias for make up"
+	@echo "  make start       Alias for make up"
+	@echo "  make serve       Start an existing vault without reinitializing it"
+	@echo "  make token       Mint another user-scoped admin token"
+	@echo "  make desktop     Build and serve the PC dashboard only"
+	@echo "  make tunnel      Run a named Cloudflare Tunnel from $(TUNNEL_CONFIG)"
+	@echo "  make drop        Create a Magic Drop link"
+	@echo "  make status      Inspect the local vault"
+	@echo "  make service     Generate an OS service definition"
+	@echo "  make test        Run the workspace test suite"
+	@echo "  make check       Run fmt check, Clippy, and web type checks"
+	@echo "  make clean       Remove build artifacts only; vault data is preserved"
+	@echo "  make purge-data  Explicitly delete the vault with CONFIRM=DELETE"
+	@echo ""
+	@echo "Examples:"
+	@echo "  make up DATA_DIR=./vault ADMIN_USERNAME=admin"
+	@echo "  make up DATA_DIR=./vault DESKTOP=0"
+	@echo "  make up DATA_DIR=./vault TLS=1"
+	@echo "  make purge-data DATA_DIR=./vault CONFIRM=DELETE"
 
-# 1. Build release binaries
 build:
-	@echo "[*] Building LocalGarage release binaries on $(DETECTED_OS)..."
+	@echo "Building LocalGarage release binaries..."
 	cargo build --workspace --release
 
-# 2. Initialize data directory
-init:
-	@echo "[*] Initializing storage in $(DATA_DIR)..."
-	@$(BIN_PATH) init $(DATA_DIR)
+web-build:
+	@echo "Building the PC desktop bundle..."
+	cd web && bun install --frozen-lockfile && bun run typecheck && bun run desktop:build
 
-# 3. Mint Admin Bearer Token
-token:
-	@echo "[*] Minting '$(TOKEN_LABEL)' bearer token for $(DATA_DIR)..."
-	@$(BIN_PATH) token mint $(DATA_DIR) $(TOKEN_LABEL)
+# Fresh setup is intentionally delegated to a platform-native script. Both
+# scripts generate a password in memory, pass it through stdin, mint an
+# account-scoped token, and never persist either secret.
+init: build
+	@$(BOOTSTRAP) $(BOOTSTRAP_ARGS) $(SETUP_MODE) $(BIN_OPTION) "$(BIN_PATH)"
 
-# 4. Start LocalGarage Storage Server
-# - Bind: 0.0.0.0:7700
-# - Allow Anonymous: true
-# - TLS: disabled (handled by Cloudflare tunnel)
-# - Passphrase: "secret"
-serve:
-	@echo "========================================================================"
-	@echo "[*] Starting LocalGarage Daemon on $(BIND_ADDR)"
-	@echo "    - Platform:        $(DETECTED_OS)"
-	@echo "    - Data Directory:  $(DATA_DIR)"
-	@echo "    - TLS:             Disabled (Plain HTTP for Cloudflare/LAN)"
-	@echo "    - Allow Anonymous: Enabled"
-	@echo "    - Passphrase:      $(PASSPHRASE)"
-	@echo "========================================================================"
-	@$(BIN_PATH) serve $(DATA_DIR) --bind $(BIND_ADDR) --allow-anonymous --passphrase "$(PASSPHRASE)"
+setup: init
 
-# 5. Generate a Magic Drop upload link
-drop:
-	@echo "[*] Generating Magic Drop link on $(ENDPOINT)..."
-	@$(BIN_PATH) drop create $(ENDPOINT) --label "Mobile Drop" --prefix "$(DROP_PREFIX)" --expires-hours $(DROP_HOURS)
+token: build
+	@$(BOOTSTRAP) $(BOOTSTRAP_ARGS) $(TOKEN_MODE) $(BIN_OPTION) "$(BIN_PATH)"
 
-# 6. Start Cloudflare Tunnel (Run in second terminal)
+# Start an already initialized vault. `serve` does not mint credentials or
+# start Bun, making it suitable for service supervisors.
+serve: build
+	@$(BOOTSTRAP) $(BOOTSTRAP_ARGS) $(START_MODE) $(NO_DESKTOP_MODE) $(BIN_OPTION) "$(BIN_PATH)"
+
+# The one-command local deployment: build, initialize if needed, mint an
+# admin token, optionally build/start the desktop UI, then keep the daemon in
+# the foreground. Termux automatically falls back to the embedded /app UI.
+up: build
+	@$(BOOTSTRAP) $(BOOTSTRAP_ARGS) $(START_ALL_MODE) $(BIN_OPTION) "$(BIN_PATH)"
+
+run: up
+
+start: up
+
+desktop: web-build
+	@$(BOOTSTRAP) $(BOOTSTRAP_ARGS) $(DESKTOP_MODE) $(BIN_OPTION) "$(BIN_PATH)"
+
 tunnel:
-	@echo "[*] Launching Cloudflare Tunnel forwarding to $(ENDPOINT)..."
-	cloudflared tunnel --url $(ENDPOINT)
+	@echo "Starting named Cloudflare Tunnel $(TUNNEL_NAME)..."
+	@cloudflared tunnel --config "$(TUNNEL_CONFIG)" run "$(TUNNEL_NAME)"
 
-# 7. One-step full setup
-setup: build init token
-	@echo ""
-	@echo "========================================================================"
-	@echo "[✓] LocalGarage setup complete on $(DETECTED_OS)!"
-	@echo "    Run 'make serve' to start storage daemon."
-	@echo "    Run 'make tunnel' in a second terminal to share over public internet."
-	@echo "========================================================================"
+ifeq ($(OS),Windows_NT)
+drop: build
+	@if not defined LG_TOKEN (echo Set LG_TOKEN in the environment; it is never stored by Makefile. & exit /b 1)
+	@"$(BIN_PATH)" drop create "$(ENDPOINT)" --label "Mobile Drop" --prefix "inbox/" --expires-hours 24
+else
+drop: build
+	@if [ -z "$${LG_TOKEN:-}" ]; then echo "Set LG_TOKEN in the environment; it is never stored by Makefile."; exit 1; fi
+	@$(BIN_PATH) drop create "$(ENDPOINT)" --label "Mobile Drop" --prefix "inbox/" --expires-hours 24
+endif
 
-# 8. Check status
-status:
-	@$(BIN_PATH) status $(DATA_DIR)
+status: build
+	@$(BIN_PATH) status "$(DATA_DIR)"
 
-# 9. Clean data
+ifeq ($(PLATFORM),Android/Termux)
+service:
+	@echo "Termux does not provide a durable service manager through LocalGarage."; echo "Use ./start-localgarage.sh with Termux:Boot or a supervisor such as termux-services."; exit 1
+else
+service: build
+	@$(BIN_PATH) service generate "$(DATA_DIR)" --bind "$(BIND_ADDR)" --target $(SERVICE_TARGET)
+endif
+
+test:
+	cargo test --workspace --no-fail-fast
+
+fmt:
+	cargo fmt --all
+
+clippy:
+	cargo clippy --workspace --all-targets -- -D warnings
+
+check:
+	cargo fmt --all -- --check
+	$(MAKE) clippy
+	cd web && bun run typecheck
+
 clean:
-	@echo "[!] Cleaning $(DATA_DIR)..."
-	$(RM_CMD)
+	cargo clean
+ifeq ($(OS),Windows_NT)
+	@if exist web/desktop-dist rmdir /s /q web/desktop-dist
+else
+	rm -rf -- web/desktop-dist
+endif
+
+purge-data:
+ifeq ($(CONFIRM),DELETE)
+	@echo "Deleting vault data at $(DATA_DIR)..."
+ifeq ($(OS),Windows_NT)
+	@if exist "$(DATA_DIR)" rmdir /s /q "$(DATA_DIR)"
+else
+	rm -rf -- "$(DATA_DIR)"
+endif
+else
+	@echo "Refusing to delete data. Re-run with CONFIRM=DELETE."
+	@exit 1
+endif
