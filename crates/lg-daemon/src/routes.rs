@@ -123,6 +123,8 @@ pub struct LoginResponse {
     pub csrf_token: String,
     pub expires_at_unix_ms: u64,
     pub must_change_password: bool,
+    pub quota_bytes: Option<u64>,
+    pub usage_bytes: u64,
 }
 
 /// Establish a node-local browser session. The session secret is returned only
@@ -143,6 +145,8 @@ pub async fn login(
         .write()
         .create_session(&principal)
         .map_err(ApiError::from)?;
+    let account_id = principal.account_id.clone();
+    let (quota_bytes, usage_bytes) = account_storage(&state, account_id.as_deref()).await?;
 
     let secure = if state.config().tls.is_some() {
         "; Secure"
@@ -156,12 +160,14 @@ pub async fn login(
     let mut response = (
         StatusCode::OK,
         Json(LoginResponse {
-            account_id: principal.account_id.unwrap_or_default(),
+            account_id: account_id.unwrap_or_default(),
             username: principal.username,
             role: principal.role,
             csrf_token: csrf,
             expires_at_unix_ms,
             must_change_password: principal.must_change_password,
+            quota_bytes,
+            usage_bytes,
         }),
     )
         .into_response();
@@ -188,6 +194,8 @@ pub async fn current_user(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let principal = authenticate_any(&state, &headers)?;
+    let (quota_bytes, usage_bytes) =
+        account_storage(&state, principal.account_id.as_deref()).await?;
     let csrf_token = state
         .session(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()))
         .map(|(_, csrf)| csrf);
@@ -198,6 +206,8 @@ pub async fn current_user(
         "scopes": principal.scopes,
         "csrf_token": csrf_token,
         "must_change_password": principal.must_change_password,
+        "quota_bytes": quota_bytes,
+        "usage_bytes": usage_bytes,
     }))
     .into_response())
 }
@@ -1120,6 +1130,30 @@ pub async fn abort_session(
 // ---- helpers ----
 
 const RELAXED: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxed;
+
+/// Read the derived logical usage for an authenticated owner. The journaled
+/// account quota is read from the token store, while usage is rebuilt from the
+/// owner-scoped index so the dashboard and upload admission use the same
+/// durable accounting.
+async fn account_storage(
+    state: &AppState,
+    account_id: Option<&str>,
+) -> ApiResult<(Option<u64>, u64)> {
+    let Some(account_id) = account_id else {
+        return Ok((None, 0));
+    };
+    let quota_bytes = state
+        .tokens()
+        .read()
+        .accounts()
+        .iter()
+        .find(|account| account.id == account_id)
+        .and_then(|account| account.quota_bytes);
+    let prefix = format!("users/{account_id}/");
+    let reader = state.reader();
+    let usage_bytes = blocking(move || Ok(reader.logical_usage(&prefix)?)).await?;
+    Ok((quota_bytes, usage_bytes))
+}
 
 /// A blocking writer feeding the response stream.
 struct ChannelWriter {

@@ -353,6 +353,7 @@ try {
     $null = Invoke-WebRequest -Method Post -Uri "$PrimaryBase/v1/auth/password" -Body $newOnboardingPassword -ContentType "application/json" -Headers $resetHeaders -WebSession $onboardingSession
     $onboardingMeAfterReset = Invoke-RestMethod -Method Get -Uri "$PrimaryBase/v1/auth/me" -WebSession $onboardingSession
     Assert-True (-not $onboardingMeAfterReset.must_change_password) "user can enter the library after setting a permanent password"
+    Assert-True ([int64]$onboardingMeAfterReset.quota_bytes -eq 12000 -and [int64]$onboardingMeAfterReset.usage_bytes -eq 0) "user session reports allocated and used storage"
     $null = Invoke-Api -Method Post -Uri "$PrimaryBase/v1/admin/users/alice/password" -Token $primaryToken -Body @{ password = "alice-password-reset" }
     $resetLogin = @{ username = "alice"; password = "alice-password-reset" } | ConvertTo-Json -Compress
     $resetAuth = Invoke-WebRequest -Method Post -Uri "$PrimaryBase/v1/auth/login" -Body $resetLogin -ContentType "application/json"
