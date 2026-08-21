@@ -363,6 +363,9 @@ try {
     $null = Wait-HttpNode -BaseUrl $DesktopBase -Process $desktopProcess
     $desktopPage = Invoke-WebRequest -Method Get -Uri "$DesktopBase/"
     Assert-True ([int]$desktopPage.StatusCode -eq 200 -and $desktopPage.Content -match "LocalGarage Desktop") "Bun desktop server serves the React application"
+    Assert-True ($desktopPage.Headers["Content-Security-Policy"] -match "frame-ancestors 'none'" -and $desktopPage.Headers["X-Content-Type-Options"] -eq "nosniff") "Bun desktop server emits browser security headers"
+    $desktopMethod = Invoke-WebRequest -Method Post -Uri "$DesktopBase/" -SkipHttpErrorCheck
+    Assert-True ([int]$desktopMethod.StatusCode -eq 405 -and $desktopMethod.Headers["Allow"] -match "GET") "Bun desktop server rejects static mutations"
     $desktopHealth = Invoke-RestMethod -Method Get -Uri "$DesktopBase/v1/health"
     Assert-True ($desktopHealth.status -eq "ok") "Bun desktop proxy reaches the daemon API"
 

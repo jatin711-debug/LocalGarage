@@ -25,6 +25,11 @@ must not duplicate authorization, storage, or upload logic. Administrator
 account creation returns a one-time temporary password;
 `must_change_password` is a security boundary enforced by the daemon, not
 merely a frontend state.
+When published through Cloudflare Tunnel, the daemon and Bun server remain
+loopback-only origins. Production uses `desktop:serve` with a built bundle;
+the Vite development server is not a tunnel origin. API responses are private
+by default, and Cloudflare cache bypass rules for `/v1/*` are part of the
+deployment contract.
 
 ## Prime directive
 

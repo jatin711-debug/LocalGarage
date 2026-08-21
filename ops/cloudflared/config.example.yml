@@ -1,0 +1,31 @@
+# LocalGarage Cloudflare Tunnel configuration.
+#
+# Copy this file to the cloudflared configuration directory, replace the
+# tunnel and credentials values, and keep the credentials file private.
+# The public side of the tunnel is HTTPS; the loopback origin can remain HTTP
+# because cloudflared carries the connection over its encrypted tunnel.
+
+tunnel: REPLACE_WITH_TUNNEL_UUID
+credentials-file: C:\Users\REPLACE_WITH_USER\.cloudflared\REPLACE_WITH_TUNNEL_UUID.json
+
+ingress:
+  # PC dashboard. Use `bun run desktop:serve`, never the Vite dev server, for
+  # this production route. The server proxies /v1/* to the daemon locally.
+  - hostname: storage.web.example.com
+    service: http://127.0.0.1:3001
+    originRequest:
+      connectTimeout: 10s
+      keepAliveConnections: 8
+      keepAliveTimeout: 30s
+
+  # Direct API/WebDAV/SDK endpoint. Remove this route if only the browser UI
+  # needs to be reachable from the Internet.
+  - hostname: storage.example.com
+    service: http://127.0.0.1:7700
+    originRequest:
+      connectTimeout: 10s
+      keepAliveConnections: 8
+      keepAliveTimeout: 30s
+
+  # Required catch-all: never let an unmatched hostname fall through.
+  - service: http_status:404

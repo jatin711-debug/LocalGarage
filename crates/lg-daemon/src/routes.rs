@@ -87,7 +87,10 @@ const WEB_APP_CSS: &[u8] = include_bytes!("web-dist/app.css");
 
 pub async fn web_index() -> Response {
     (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "private, no-cache, must-revalidate"),
+        ],
         WEB_INDEX_HTML,
     )
         .into_response()
@@ -95,7 +98,10 @@ pub async fn web_index() -> Response {
 
 pub async fn web_app() -> Response {
     (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "private, no-cache, must-revalidate"),
+        ],
         WEB_APP_JS,
     )
         .into_response()
@@ -103,7 +109,10 @@ pub async fn web_app() -> Response {
 
 pub async fn web_css() -> Response {
     (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "private, no-cache, must-revalidate"),
+        ],
         WEB_APP_CSS,
     )
         .into_response()
@@ -522,7 +531,10 @@ pub async fn reset_password(
 
 pub async fn dashboard() -> Response {
     (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "private, no-cache, must-revalidate"),
+        ],
         DASHBOARD_HTML,
     )
         .into_response()

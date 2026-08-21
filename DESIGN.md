@@ -285,6 +285,16 @@ uploads, and verified reads all remain daemon responsibilities. This keeps the
 Termux deployment free of Node, Bun, Vite, Tailwind, CDN, or external-font
 runtime dependencies while allowing a richer PC UI.
 
+For a public PC deployment, Cloudflare Tunnel may publish the desktop server
+and daemon as separate hostnames, but both origins remain loopback services.
+The production Bun server serves only the built bundle, strips hop-by-hop
+headers before proxying, and applies a private no-cache default to API
+responses. The daemon applies security headers and private no-store defaults to
+API responses, while route-specific derived caches such as photo thumbnails
+may opt into a private bounded lifetime. Cloudflare cache bypass rules remain
+required for `/v1/*`; the tunnel is a transport boundary, not an authorization
+boundary.
+
 ```
 WRITE                                            touches
   POST /v1/objects

@@ -51,3 +51,11 @@ This serves `http://127.0.0.1:3001` and keeps the embedded Preact app available
 as the explicit lightweight fallback at the daemon's `/app` route. Both UIs
 use the same authentication, filtering, resumable upload, quota, and
 owner-isolation API contracts.
+
+For an Internet-facing PC deployment, use the production server behind a
+Cloudflare Tunnel and keep both the daemon and Bun server on loopback. The
+desktop server rejects missing production bundles, applies browser security
+headers, strips hop-by-hop proxy headers, and defaults proxied API responses to
+private non-caching behavior. See
+[`../ops/cloudflared/README.md`](../ops/cloudflared/README.md) for tunnel
+configuration, cache rules, rate limits, and range/upload verification.

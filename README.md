@@ -153,6 +153,20 @@ lg serve ./my-storage --bind 127.0.0.1:7700
 lg serve ./my-storage --bind 127.0.0.1:7700 --tls
 ```
 
+### Cloudflare Tunnel for PC deployments
+
+Publish the two loopback services separately when exposing a PC deployment:
+
+```text
+storage.web.example.com  -> http://127.0.0.1:3001
+storage.example.com      -> http://127.0.0.1:7700
+```
+
+Use the built Bun server (`bun run desktop:serve`), keep the daemon bound to
+`127.0.0.1`, and keep LocalGarage authentication enabled. The production
+profile, cache/rate-limit guidance, and verification checklist are in
+[`ops/cloudflared/README.md`](ops/cloudflared/README.md).
+
 ---
 
 ## CLI Command & Argument Reference

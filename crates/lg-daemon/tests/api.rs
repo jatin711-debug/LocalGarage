@@ -166,6 +166,8 @@ async fn an_object_round_trips_over_http() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(got, data);
     assert_eq!(headers["content-length"], "20000");
+    assert_eq!(headers["cache-control"], "private, no-store");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
     assert_eq!(
         headers["etag"],
         format!("\"{}\"", body["content_hash"].as_str().unwrap())
@@ -481,9 +483,11 @@ async fn a_token_survives_being_reloaded_from_journaled_config() {
 async fn health_reports_the_node_and_the_single_node_caveat() {
     let h = open_daemon();
     let request = h.request("GET", "/v1/health").build();
-    let (status, body, _) = h.send(request).await;
+    let (status, body, headers) = h.send(request).await;
 
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "private, no-store");
+    assert_eq!(headers["referrer-policy"], "no-referrer");
     let health = json(&body);
     assert_eq!(health["status"], "ok");
     assert_eq!(health["node_id"].as_str().unwrap().len(), 32);
@@ -501,6 +505,26 @@ async fn health_needs_no_credentials() {
     let request = h.request("GET", "/v1/health").build_without_auth();
     let (status, _, _) = h.send(request).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn anonymous_mode_cannot_bind_a_non_loopback_listener() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    init(&root).unwrap();
+    let (engine, _) = Engine::open(&root, PlatformDurability, engine_config()).unwrap();
+    let tokens = TokenStore::load(&engine).unwrap();
+    let config = DaemonConfig {
+        bind: "0.0.0.0:0".parse().unwrap(),
+        allow_anonymous: true,
+        ..DaemonConfig::default()
+    };
+    let error = lg_daemon::serve(AppState::new(engine, tokens, config))
+        .await
+        .expect_err("anonymous public bind must be rejected");
+
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("loopback"));
 }
 
 #[tokio::test]
@@ -730,6 +754,11 @@ async fn dashboard_returns_html() {
         .to_str()
         .unwrap()
         .starts_with("text/html"));
+    assert_eq!(
+        headers["cache-control"],
+        "private, no-cache, must-revalidate"
+    );
+    assert_eq!(headers["x-frame-options"], "DENY");
     let html = String::from_utf8(body).unwrap();
     assert!(html.contains("LocalGarage Node Status"));
     assert!(html.contains("Next Journal LSN"));

@@ -34,6 +34,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderValue};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use parking_lot::{Mutex, RwLock};
 
 use lg_core::chunk::FixedChunker;
@@ -344,13 +348,52 @@ pub fn router(state: AppState) -> axum::Router {
             "/v1/drop-tokens",
             get(routes::list_drop_tokens).post(routes::create_drop_token),
         )
+        .layer(middleware::from_fn(security_headers))
         .layer(RequestBodyLimitLayer::new(max))
         .with_state(state)
+}
+
+/// Apply response protections at the daemon boundary.
+///
+/// API responses are private by default because they can contain owner-scoped
+/// metadata or bytes. A route may opt into a narrower cache policy, such as
+/// the private thumbnail cache, by setting `Cache-Control` itself.
+async fn security_headers(request: Request, next: Next) -> Response {
+    let is_api = request.uri().path() == "/v1" || request.uri().path().starts_with("/v1/");
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+
+    insert_header_if_absent(headers, "x-content-type-options", "nosniff");
+    insert_header_if_absent(headers, "referrer-policy", "no-referrer");
+    insert_header_if_absent(
+        headers,
+        "permissions-policy",
+        "camera=(), geolocation=(), microphone=()",
+    );
+    insert_header_if_absent(headers, "x-frame-options", "DENY");
+    insert_header_if_absent(headers, "x-robots-tag", "noindex, nofollow, noarchive");
+    if is_api {
+        insert_header_if_absent(headers, "cache-control", "private, no-store");
+    }
+
+    response
+}
+
+fn insert_header_if_absent(headers: &mut HeaderMap, name: &'static str, value: &'static str) {
+    if !headers.contains_key(name) {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
 }
 
 /// Bind and serve until the process is asked to stop.
 pub async fn serve(state: AppState) -> std::io::Result<()> {
     let bind = state.config.bind;
+    if state.config.allow_anonymous && !bind.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "anonymous mode is restricted to a loopback bind; use authentication for public or LAN listeners",
+        ));
+    }
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let local = listener.local_addr()?;
     tracing::info!(endpoint = %format!("http://{local}"), node = %state.node_id(), "serving");
