@@ -7,6 +7,10 @@
 > **A durable, content-addressed storage engine in a single binary.**  
 > Turn any ordinary machine — Windows PC, Linux box, macOS, NAS, or Raspberry Pi — into a verifiable network storage endpoint for your LAN.
 
+> 📚 **New here?** Start with the [architecture guide](docs/ARCHITECTURE.md),
+> the [documentation index](docs/README.md), and the locked
+> [system design](DESIGN.md).
+
 ---
 
 ## Why LocalGarage?
