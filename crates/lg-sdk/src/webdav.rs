@@ -45,36 +45,33 @@ pub async fn serve_webdav(
 }
 
 /// Catch-all dispatcher for WebDAV HTTP methods.
-async fn handle_webdav_request(
-    State(state): State<WebDavState>,
-    req: Request,
-) -> Result<Response, Response> {
+async fn handle_webdav_request(State(state): State<WebDavState>, req: Request) -> Response {
     let method = req.method().clone();
     let uri_path = req.uri().path().to_string();
     let clean_path = uri_path.trim_matches('/').to_string();
 
     match method.as_str() {
-        "OPTIONS" => Ok(handle_options().into_response()),
-        "PROPFIND" => Ok(handle_propfind(&state, &clean_path, req.headers())
+        "OPTIONS" => handle_options().into_response(),
+        "PROPFIND" => handle_propfind(&state, &clean_path, req.headers())
             .await
-            .into_response()),
-        "PROPPATCH" => Ok(handle_proppatch(&clean_path).into_response()),
-        "GET" => Ok(handle_get(&state, &clean_path, req.headers())
+            .into_response(),
+        "PROPPATCH" => handle_proppatch(&clean_path).into_response(),
+        "GET" => handle_get(&state, &clean_path, req.headers())
             .await
-            .into_response()),
-        "HEAD" => Ok(handle_head(&state, &clean_path).await.into_response()),
-        "PUT" => Ok(handle_put(&state, &clean_path, req).await.into_response()),
-        "DELETE" => Ok(handle_delete(&state, &clean_path).await.into_response()),
-        "MKCOL" => Ok(handle_mkcol(&state, &clean_path).await.into_response()),
-        "MOVE" => Ok(handle_move(&state, &clean_path, req.headers())
+            .into_response(),
+        "HEAD" => handle_head(&state, &clean_path).await.into_response(),
+        "PUT" => handle_put(&state, &clean_path, req).await.into_response(),
+        "DELETE" => handle_delete(&state, &clean_path).await.into_response(),
+        "MKCOL" => handle_mkcol(&state, &clean_path).await.into_response(),
+        "MOVE" => handle_move(&state, &clean_path, req.headers())
             .await
-            .into_response()),
-        "COPY" => Ok(handle_copy(&state, &clean_path, req.headers())
+            .into_response(),
+        "COPY" => handle_copy(&state, &clean_path, req.headers())
             .await
-            .into_response()),
-        "LOCK" => Ok(handle_lock(&clean_path).into_response()),
-        "UNLOCK" => Ok(handle_unlock().into_response()),
-        _ => Ok((StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed").into_response()),
+            .into_response(),
+        "LOCK" => handle_lock(&clean_path).into_response(),
+        "UNLOCK" => handle_unlock().into_response(),
+        _ => (StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed").into_response(),
     }
 }
 
