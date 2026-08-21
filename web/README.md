@@ -1,8 +1,10 @@
 # LocalGarage web library
 
-This directory contains the Preact/TypeScript application used by the v0.7
-daemon. It is deliberately self-contained: no CDN assets, remote fonts, or
-external identity provider are required.
+This directory contains two clients for the same v0.7 API. The embedded
+Preact/TypeScript application is the low-memory universal fallback used by the
+daemon and Termux. The desktop target is a richer React/TypeScript application
+with local shadcn-style primitives, Vite builds, and a Bun production server.
+Neither target uses CDN assets, remote fonts, or an external identity provider.
 
 ```powershell
 bun install
@@ -26,7 +28,26 @@ password that must be handed to the user securely. The first login renders a
 mandatory password-change screen, and the user cannot access library routes
 until it succeeds. Quotas can be edited or cleared from the same panel.
 
-The UI uses small local Preact primitives in `src/components/ui.tsx` with
-shadcn-inspired variants. Bun remains both the development proxy and bundler:
-the result is embedded into the Rust daemon, so PC development is convenient
-without adding Vite or a runtime dependency to Termux/production.
+The embedded UI uses small local Preact primitives in `src/components/ui.tsx`
+with shadcn-inspired variants. Its output is embedded into the Rust daemon.
+
+For the enhanced PC experience, run the separate React/Vite target:
+
+```powershell
+$env:LG_DAEMON_URL = "http://127.0.0.1:7700"
+bun run desktop:dev
+```
+
+The Vite development server proxies `/v1/*` to the daemon. For a production
+PC deployment, build and serve the static bundle with Bun:
+
+```powershell
+bun run desktop:typecheck
+bun run desktop:build
+bun run desktop:serve
+```
+
+This serves `http://127.0.0.1:3001` and keeps the embedded Preact app available
+as the explicit lightweight fallback at the daemon's `/app` route. Both UIs
+use the same authentication, filtering, resumable upload, quota, and
+owner-isolation API contracts.

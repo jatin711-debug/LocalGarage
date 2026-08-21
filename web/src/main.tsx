@@ -1,33 +1,12 @@
 import { render } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { Badge, Button, Card, Input } from "./components/ui";
+import type { AdminUser, LibraryObject, SessionUser } from "./shared/types";
 import "./styles.css";
 
-type Kind = "all" | "photo" | "video" | "document" | "audio" | "archive" | "code" | "other";
-type Row = { name: string; size: number; version: number; created_at_unix_ms: number; kind: string };
-type User = {
-  account_id: string;
-  username: string;
-  role: string;
-  scopes: string[];
-  csrf_token?: string;
-  must_change_password?: boolean;
-  quota_bytes?: number | null;
-  usage_bytes?: number;
-  node_capacity_bytes?: number;
-  node_used_bytes?: number;
-  node_available_bytes?: number;
-  node_logical_usage_bytes?: number;
-};
-type AdminUser = {
-  id: string;
-  username: string;
-  role: string;
-  enabled: boolean;
-  quota_bytes: number | null;
-  usage_bytes: number;
-  must_change_password: boolean;
-};
+type Kind = import("./shared/types").LibraryKind;
+type Row = LibraryObject;
+type User = SessionUser;
 
 let csrfToken = "";
 

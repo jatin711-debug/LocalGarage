@@ -1,0 +1,54 @@
+export type SessionUser = {
+  account_id: string;
+  username: string;
+  role: string;
+  scopes: string[];
+  csrf_token?: string;
+  must_change_password?: boolean;
+  quota_bytes?: number | null;
+  usage_bytes?: number;
+  node_capacity_bytes?: number;
+  node_used_bytes?: number;
+  node_available_bytes?: number;
+  node_logical_usage_bytes?: number;
+};
+
+export type LibraryObject = {
+  name: string;
+  size: number;
+  version: number;
+  created_at_unix_ms: number;
+  kind: string;
+  mime_type?: string;
+  capture_time_unix_ms?: number;
+  width?: number;
+  height?: number;
+  duration_ms?: number;
+};
+
+export type AdminUser = {
+  id: string;
+  username: string;
+  role: string;
+  enabled: boolean;
+  quota_bytes: number | null;
+  usage_bytes: number;
+  must_change_password: boolean;
+};
+
+export type LibraryKind =
+  | "all"
+  | "photo"
+  | "video"
+  | "document"
+  | "audio"
+  | "archive"
+  | "code"
+  | "other";
+
+export type LibraryResponse = {
+  objects?: LibraryObject[];
+  names?: string[];
+  next_after?: string | null;
+  facets?: Record<string, number>;
+};

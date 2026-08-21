@@ -15,12 +15,16 @@ journal as the source of truth, and a derived SQLite index.
 
 **Status: v0.7.0 multi-user/media implementation completed and verified.** The layout below is the active codebase architecture.
 
-The embedded PC dashboard is built with Bun and local Preact components. Keep
-the UI dependency-light: shadcn-style primitives and CSS tokens are preferred
-over introducing a React/Tailwind runtime that would increase the single-binary
-and Termux footprint. Administrator account creation returns a one-time
-temporary password; `must_change_password` is a security boundary enforced by
-the daemon, not merely a frontend state.
+The embedded dashboard is built with Bun and local Preact components. It is the
+dependency-light UI for Termux, mobile browsers, and the single-binary
+fallback: shadcn-style primitives and CSS tokens are preferred so React,
+Vite, and desktop-only dependencies never enter the daemon bundle. PC
+deployments may explicitly run the enhanced React desktop client under
+`web/desktop`, built with Vite and served by Bun; it must use the same API and
+must not duplicate authorization, storage, or upload logic. Administrator
+account creation returns a one-time temporary password;
+`must_change_password` is a security boundary enforced by the daemon, not
+merely a frontend state.
 
 ## Prime directive
 

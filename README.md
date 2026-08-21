@@ -368,10 +368,22 @@ bun run typecheck
 bun run build
 ```
 
-The frontend is built and proxied by Bun using lightweight Preact components
-with shadcn-style design tokens. Vite, Tailwind, CDN assets, and a JavaScript
-runtime are not required in the production daemon: the compiled bundle is
-embedded in `lgd`.
+The daemon embeds a lightweight Preact client with shadcn-style design tokens
+at `/app`; this is the universal low-memory UI for Termux, mobile browsers,
+and offline single-binary deployments. PC deployments can explicitly select
+the enhanced React desktop client, built with Vite and served by Bun, while
+keeping the same API and security model:
+
+```powershell
+cd web
+$env:LG_DAEMON_URL = "http://127.0.0.1:7700"
+bun run desktop:dev
+```
+
+For production PC serving, use `bun run desktop:build` followed by
+`bun run desktop:serve`. Vite is a build/development tool; Bun serves the
+compiled desktop files. Tailwind, CDN assets, and a JavaScript runtime are not
+required by the Rust daemon or its embedded fallback.
 
 `bun run dev` starts the local Bun development proxy. Set
 `LG_DAEMON_URL=http://127.0.0.1:7700` (or `PORT=3000`) to target another node.

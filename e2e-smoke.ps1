@@ -10,6 +10,8 @@ Set-StrictMode -Version Latest
 
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Cargo = (Get-Command cargo -ErrorAction Stop).Path
+$Bun = (Get-Command bun -ErrorAction Stop).Path
+$WebRoot = Join-Path $RepoRoot "web"
 $RunId = [guid]::NewGuid().ToString("N").Substring(0, 10)
 $TestRoot = Join-Path $RepoRoot ".localgarage-e2e-$RunId"
 $PrimaryData = Join-Path $TestRoot "primary"
@@ -22,6 +24,7 @@ $FollowerBase = "http://127.0.0.1:17701"
 $EncryptedBase = "http://127.0.0.1:17702"
 $TlsBase = "https://127.0.0.1:17703"
 $P2pTargetBase = "http://127.0.0.1:17704"
+$DesktopBase = "http://127.0.0.1:17705"
 $Passphrase = "localgarage-e2e-passphrase"
 $StartedProcesses = [System.Collections.Generic.List[object]]::new()
 $Failure = $null
@@ -88,6 +91,18 @@ function Invoke-CliStdinText([string]$StdinText, [string[]]$CliArgs) {
         throw "lg command failed with exit code ${exitCode}:`n$text"
     }
     return $text
+}
+
+function Invoke-Bun([string[]]$BunArgs) {
+    Push-Location $script:WebRoot
+    try {
+        & $script:Bun @BunArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "bun command failed with exit code ${LASTEXITCODE}: bun $($BunArgs -join ' ')"
+        }
+    } finally {
+        Pop-Location
+    }
 }
 
 function Mint-Token([string]$DataPath, [string]$Label, [switch]$Replication) {
@@ -212,6 +227,35 @@ function Start-LgDaemon {
     return $process
 }
 
+function Start-DesktopServer {
+    param(
+        [Parameter(Mandatory)][string]$DaemonUrl,
+        [Parameter(Mandatory)][int]$Port
+    )
+
+    $stdoutPath = Join-Path $TestRoot "desktop.stdout.log"
+    $stderrPath = Join-Path $TestRoot "desktop.stderr.log"
+    $previousDaemonUrl = $env:LG_DAEMON_URL
+    $previousDesktopPort = $env:DESKTOP_PORT
+    $env:LG_DAEMON_URL = $DaemonUrl
+    $env:DESKTOP_PORT = [string]$Port
+    try {
+        $process = Start-Process `
+            -FilePath $Bun `
+            -ArgumentList @("run", "desktop:serve") `
+            -WorkingDirectory $WebRoot `
+            -RedirectStandardOutput $stdoutPath `
+            -RedirectStandardError $stderrPath `
+            -WindowStyle Hidden `
+            -PassThru
+    } finally {
+        if ($null -eq $previousDaemonUrl) { Remove-Item Env:LG_DAEMON_URL -ErrorAction SilentlyContinue } else { $env:LG_DAEMON_URL = $previousDaemonUrl }
+        if ($null -eq $previousDesktopPort) { Remove-Item Env:DESKTOP_PORT -ErrorAction SilentlyContinue } else { $env:DESKTOP_PORT = $previousDesktopPort }
+    }
+    [void]$StartedProcesses.Add($process)
+    return $process
+}
+
 function Wait-HttpNode {
     param(
         [Parameter(Mandatory)][string]$BaseUrl,
@@ -283,6 +327,8 @@ try {
     Write-Step "Build and TUI unit checks"
     if (-not $SkipBuild) {
         Invoke-Cargo @("build", "--workspace")
+        Invoke-Bun @("run", "typecheck")
+        Invoke-Bun @("run", "desktop:build")
     }
     Invoke-Cargo @("test", "-p", "lg-tui")
     $tuiHelp = (& $Cargo run --quiet -p lg-tui -- --help 2>&1 | ForEach-Object { $_.ToString() }) -join "`n"
@@ -313,6 +359,12 @@ try {
     $primaryProcess = Start-LgDaemon -Name "primary" -DataPath $PrimaryData -Port 17700
     $primaryHealth = Wait-HttpNode -BaseUrl $PrimaryBase -Process $primaryProcess
     Assert-True ($primaryHealth.status -eq "ok") "primary reports healthy status"
+    $desktopProcess = Start-DesktopServer -DaemonUrl $PrimaryBase -Port 17705
+    $null = Wait-HttpNode -BaseUrl $DesktopBase -Process $desktopProcess
+    $desktopPage = Invoke-WebRequest -Method Get -Uri "$DesktopBase/"
+    Assert-True ([int]$desktopPage.StatusCode -eq 200 -and $desktopPage.Content -match "LocalGarage Desktop") "Bun desktop server serves the React application"
+    $desktopHealth = Invoke-RestMethod -Method Get -Uri "$DesktopBase/v1/health"
+    Assert-True ($desktopHealth.status -eq "ok") "Bun desktop proxy reaches the daemon API"
 
     Write-Step "Exercise multi-user isolation, login sessions, media filters, and embedded frontend"
     $null = Invoke-Api -Method Put -Uri "$PrimaryBase/v1/objects/shared.txt" -Token $aliceToken -InFile $payloadPath

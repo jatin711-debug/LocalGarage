@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "jsxImportSource": "react",
+    "types": ["vite/client", "node", "bun-types"]
+  },
+  "include": [
+    "desktop/**/*.ts",
+    "desktop/**/*.tsx",
+    "desktop-server.ts",
+    "vite.config.ts"
+  ]
+}

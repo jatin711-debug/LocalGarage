@@ -273,10 +273,17 @@ libraries. This keeps “unlimited” precise: it removes the user's logical cap
 but never promises more physical space than the device has. Member responses
 remain owner-scoped and do not expose node-wide capacity or usage telemetry.
 
-The PC frontend is intentionally Bun-built and Bun-proxied, with local Preact
-and shadcn-inspired CSS primitives. The production bundle is embedded in the
-daemon, keeping the Termux deployment free of Node, Bun, Vite, Tailwind, CDN,
-or external font runtime dependencies.
+The web layer has two explicitly selectable clients over the same API. The
+embedded `/app` client is local Preact with shadcn-inspired CSS primitives; it
+is the low-memory, offline-safe fallback embedded in the daemon for Termux,
+mobile browsers, and single-binary deployments. PC operators may instead run
+the React desktop client from `web/desktop`, built by Vite and served by Bun.
+Its Bun server proxies `/v1/*` to the daemon and returns a structured 502 when
+the daemon is unavailable. The desktop bundle is not a second authorization or
+storage layer: authentication, owner scoping, quotas, filtering, resumable
+uploads, and verified reads all remain daemon responsibilities. This keeps the
+Termux deployment free of Node, Bun, Vite, Tailwind, CDN, or external-font
+runtime dependencies while allowing a richer PC UI.
 
 ```
 WRITE                                            touches

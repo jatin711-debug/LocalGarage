@@ -63,3 +63,4 @@ __pycache__/
 *$py.class
 node_modules/
 dist/
+web/desktop-dist/

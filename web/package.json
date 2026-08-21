@@ -4,13 +4,24 @@
   "type": "module",
   "scripts": {
     "dev": "bun --watch dev.ts",
-    "typecheck": "tsc --noEmit",
-    "build": "bun run build.ts"
+    "typecheck": "tsc --noEmit && bun run desktop:typecheck",
+    "build": "bun run build.ts",
+    "desktop:typecheck": "tsc -p tsconfig.desktop.json --noEmit",
+    "desktop:dev": "vite --config vite.config.ts",
+    "desktop:build": "vite build --config vite.config.ts",
+    "desktop:serve": "bun desktop-server.ts"
   },
   "dependencies": {
-    "preact": "^10.27.2"
+    "preact": "^10.27.2",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8"
   },
   "devDependencies": {
-    "typescript": "^7.0.2"
+    "@types/node": "^26.2.0",
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.4",
+    "bun-types": "^1.4.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.2.2"
   }
 }
