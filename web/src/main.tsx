@@ -14,6 +14,10 @@ type User = {
   must_change_password?: boolean;
   quota_bytes?: number | null;
   usage_bytes?: number;
+  node_capacity_bytes?: number;
+  node_used_bytes?: number;
+  node_available_bytes?: number;
+  node_logical_usage_bytes?: number;
 };
 type AdminUser = {
   id: string;
@@ -68,15 +72,33 @@ function usagePercent(usage: number, quota: number | null | undefined): number {
   return quota && quota > 0 ? Math.min((usage / quota) * 100, 100) : 0;
 }
 
-function StorageSummary(props: { usage: number; quota: number | null | undefined; compact?: boolean; class?: string }) {
-  const remaining = remainingBytes(props.usage, props.quota);
+function StorageSummary(props: {
+  usage: number;
+  quota: number | null | undefined;
+  nodeCapacity?: number;
+  nodeUsed?: number;
+  nodeAvailable?: number;
+  nodeLogicalUsage?: number;
+  showNodeOverall?: boolean;
+  compact?: boolean;
+  class?: string;
+}) {
+  const hasQuota = props.quota !== null && props.quota !== undefined;
+  const hasNodeStats = props.nodeCapacity !== undefined;
+  if (!hasQuota && !hasNodeStats) {
+    return <Card class={`storage-summary ${props.compact ? "storage-summary-compact" : ""} ${props.class || ""}`.trim()}>
+      <div class="storage-summary-heading"><span>Storage</span><strong>Unlimited</strong></div>
+      <div class="storage-summary-meta"><span>{bytes(props.usage)} used</span><span>No quota limit</span></div>
+    </Card>;
+  }
+  const total = hasQuota ? props.quota! : props.nodeCapacity!;
+  const used = hasQuota ? props.usage : props.nodeUsed ?? props.usage;
+  const remaining = hasQuota ? remainingBytes(props.usage, props.quota) : props.nodeAvailable ?? 0;
   return <Card class={`storage-summary ${props.compact ? "storage-summary-compact" : ""} ${props.class || ""}`.trim()}>
-    <div class="storage-summary-heading"><span>Storage</span><strong>{props.quota === null || props.quota === undefined ? "Unlimited" : `${bytes(props.usage)} used`}</strong></div>
-    {props.quota !== null && props.quota !== undefined && <>
-      <div class="storage-progress"><span style={{ width: `${usagePercent(props.usage, props.quota)}%` }} /></div>
-      <div class="storage-summary-meta"><span>{bytes(props.usage)} used</span><span>{bytes(remaining ?? 0)} remaining of {bytes(props.quota)}</span></div>
-    </>}
-    {(props.quota === null || props.quota === undefined) && <div class="storage-summary-meta"><span>{bytes(props.usage)} used</span><span>No quota limit</span></div>}
+    <div class="storage-summary-heading"><span>{hasQuota ? "Your quota" : "Device storage"}</span><strong>{hasQuota ? `${bytes(total)} allocated` : `${bytes(total)} total`}</strong></div>
+    <div class="storage-progress"><span style={{ width: `${usagePercent(used, total)}%` }} /></div>
+    <div class="storage-summary-meta"><span>{bytes(used)} {hasQuota ? "used by you" : "used on device"}</span><span>{bytes(remaining ?? 0)} {hasQuota ? "remaining" : "free"}</span></div>
+    {props.showNodeOverall && <div class="storage-summary-overall"><span>All-user logical usage</span><strong>{bytes(props.nodeLogicalUsage ?? 0)}</strong></div>}
   </Card>;
 }
 
@@ -104,6 +126,10 @@ function Login(props: { onLogin: (user: User) => void }) {
         must_change_password: !!result.must_change_password,
         quota_bytes: result.quota_bytes,
         usage_bytes: result.usage_bytes,
+        node_capacity_bytes: result.node_capacity_bytes,
+        node_used_bytes: result.node_used_bytes,
+        node_available_bytes: result.node_available_bytes,
+        node_logical_usage_bytes: result.node_logical_usage_bytes,
       });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Login failed");
@@ -187,7 +213,7 @@ function Preview(props: { row: Row; close: () => void }) {
   );
 }
 
-function Admin(props: { close: () => void }) {
+function Admin(props: { close: () => void; currentUser: User }) {
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [quotaInputs, setQuotaInputs] = useState<Record<string, string>>({});
   const [username, setUsername] = useState("");
@@ -195,13 +221,25 @@ function Admin(props: { close: () => void }) {
   const [temporaryPassword, setTemporaryPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [nodeStorage, setNodeStorage] = useState({
+    capacity: props.currentUser.node_capacity_bytes ?? 0,
+    used: props.currentUser.node_used_bytes ?? 0,
+    available: props.currentUser.node_available_bytes ?? 0,
+    logicalUsage: props.currentUser.node_logical_usage_bytes ?? 0,
+  });
 
   async function load() {
     try {
-      const result = await request("/v1/admin/users");
+      const [result, me] = await Promise.all([request("/v1/admin/users"), request("/v1/auth/me")]);
       const next = result as AdminUser[];
       setUsers(next);
       setQuotaInputs(Object.fromEntries(next.map((user) => [user.username, quotaGb(user.quota_bytes)])));
+      setNodeStorage({
+        capacity: me.node_capacity_bytes ?? 0,
+        used: me.node_used_bytes ?? 0,
+        available: me.node_available_bytes ?? 0,
+        logicalUsage: me.node_logical_usage_bytes ?? 0,
+      });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not load accounts");
     }
@@ -275,8 +313,9 @@ function Admin(props: { close: () => void }) {
         <p class="muted">Provision private accounts and edit logical plaintext quotas. Physical deduplication stays shared across the node.</p>
         <div class="storage-summary-grid">
           <Card class="admin-stat"><span>Total users</span><strong>{users.length}</strong><small>{unlimitedUsers} unlimited</small></Card>
-          <Card class="admin-stat"><span>Allocated quota</span><strong>{bytes(totalAllocated)}</strong><small>{bytes(allocatedRemaining)} allocated remaining</small></Card>
-          <Card class="admin-stat"><span>Logical usage</span><strong>{bytes(totalUsage)}</strong><small>Across all user libraries</small></Card>
+          <Card class="admin-stat"><span>Device capacity</span><strong>{bytes(nodeStorage.capacity)}</strong><small>{bytes(nodeStorage.available)} free · {bytes(nodeStorage.used)} used</small></Card>
+          <Card class="admin-stat"><span>Allocated quotas</span><strong>{bytes(totalAllocated)}</strong><small>{bytes(allocatedRemaining)} allocated remaining</small></Card>
+          <Card class="admin-stat"><span>All-user logical usage</span><strong>{bytes(nodeStorage.logicalUsage)}</strong><small>Across every library</small></Card>
         </div>
         <Card class="provision-card">
           <div class="section-heading"><div><h3>Create member</h3><p class="muted">A random one-time password is shown once after creation.</p></div><Badge>OWNER SCOPED</Badge></div>
@@ -291,10 +330,10 @@ function Admin(props: { close: () => void }) {
         <div class="user-table">
           <div class="user-row user-heading"><span>User</span><span>Usage / remaining</span><span>Quota</span><span>State</span><span /></div>
           {users.map((user) => <div class="user-row" key={user.id}>
-            <div><strong>{user.username}</strong><small>{user.role}{user.must_change_password ? " · password reset pending" : ""}</small></div>
+            <div><strong>{user.username}</strong><small>{user.role}{user.must_change_password ? " · password reset pending" : ""}{user.username === props.currentUser.username ? " · current account" : ""}</small></div>
             <div class="usage-cell"><strong>{bytes(user.usage_bytes)}</strong><small>{user.quota_bytes === null ? "Unlimited" : `${bytes(remainingBytes(user.usage_bytes, user.quota_bytes) ?? 0)} remaining`}</small><div class="storage-progress"><span style={{ width: `${usagePercent(user.usage_bytes, user.quota_bytes)}%` }} /></div></div>
             <Input class="quota-input" type="number" min="0" step="0.01" value={quotaInputs[user.username] ?? ""} placeholder="Unlimited" onInput={(e) => setQuotaInputs({ ...quotaInputs, [user.username]: (e.target as HTMLInputElement).value })} />
-            <Button size="sm" variant={user.enabled ? "outline" : "default"} onClick={() => void toggle(user)}>{user.enabled ? "Disable" : "Enable"}</Button>
+            <Button size="sm" disabled={user.username === props.currentUser.username} title={user.username === props.currentUser.username ? "You cannot disable the account you are using" : undefined} variant={user.enabled ? "outline" : "default"} onClick={() => void toggle(user)}>{user.username === props.currentUser.username ? "Current" : user.enabled ? "Disable" : "Enable"}</Button>
             <Button size="sm" variant="ghost" onClick={() => void save(user)}>Save</Button>
           </div>)}
         </div>
@@ -312,7 +351,14 @@ function Library(props: { user: User; logout: () => void }) {
   const [selected, setSelected] = useState<Row | null>(null);
   const [admin, setAdmin] = useState(false);
   const [uploading, setUploading] = useState(0);
-  const [storage, setStorage] = useState({ usage: props.user.usage_bytes ?? 0, quota: props.user.quota_bytes });
+  const [storage, setStorage] = useState({
+    usage: props.user.usage_bytes ?? 0,
+    quota: props.user.quota_bytes,
+    nodeCapacity: props.user.node_capacity_bytes,
+    nodeUsed: props.user.node_used_bytes,
+    nodeAvailable: props.user.node_available_bytes,
+    nodeLogicalUsage: props.user.node_logical_usage_bytes,
+  });
   const sections: Array<[Kind, string, string]> = [
     ["all", "Library", "⌂"], ["photo", "Photos", "◉"], ["video", "Videos", "▶"],
     ["document", "Documents", "▤"], ["audio", "Audio", "◌"], ["archive", "Archives", "▧"],
@@ -362,7 +408,14 @@ function Library(props: { user: User; logout: () => void }) {
     await load();
     try {
       const me = await request("/v1/auth/me");
-      setStorage({ usage: me.usage_bytes ?? 0, quota: me.quota_bytes });
+      setStorage({
+        usage: me.usage_bytes ?? 0,
+        quota: me.quota_bytes,
+        nodeCapacity: me.node_capacity_bytes,
+        nodeUsed: me.node_used_bytes,
+        nodeAvailable: me.node_available_bytes,
+        nodeLogicalUsage: me.node_logical_usage_bytes,
+      });
     } catch (_) {}
   }
   const title = sections.find((section) => section[0] === kind)?.[1] || "Library";
@@ -374,7 +427,7 @@ function Library(props: { user: User; logout: () => void }) {
       <div class="sidebar-footer"><span class="avatar">{props.user.username.slice(0, 1).toUpperCase()}</span><span class="user-name">{props.user.username}</span><Button class="icon-button" variant="ghost" onClick={() => void request("/v1/auth/logout", { method: "POST" }).finally(props.logout)}>↪</Button></div>
     </aside>
     <main class="content">
-      <header class="topbar"><div><p class="eyebrow">PRIVATE LIBRARY</p><h1>{title}</h1></div><div class="topbar-actions"><StorageSummary usage={storage.usage} quota={storage.quota} compact /><label class="upload-button">＋ Upload<input type="file" multiple onChange={upload} /></label></div></header>
+      <header class="topbar"><div><p class="eyebrow">PRIVATE LIBRARY</p><h1>{title}</h1></div><div class="topbar-actions"><StorageSummary usage={storage.usage} quota={storage.quota} nodeCapacity={storage.nodeCapacity} nodeUsed={storage.nodeUsed} nodeAvailable={storage.nodeAvailable} nodeLogicalUsage={storage.nodeLogicalUsage} showNodeOverall={props.user.role === "admin"} compact /><label class="upload-button">＋ Upload<input type="file" multiple onChange={upload} /></label></div></header>
       <section class="toolbar"><div class="search-box">⌕<Input value={search} onInput={(e) => setSearch((e.target as HTMLInputElement).value)} placeholder="Search your library" /></div><span class="toolbar-meta">{rows.length} loaded</span></section>
       {uploading > 0 && <div class="upload-strip">Uploading {uploading} file{uploading === 1 ? "" : "s"}…</div>}
       {error && <div class="error-banner">{error}</div>}
@@ -387,7 +440,7 @@ function Library(props: { user: User; logout: () => void }) {
         })}</div>}
     </main>
     {selected && <Preview row={selected} close={() => setSelected(null)} />}
-    {admin && <Admin close={() => setAdmin(false)} />}
+    {admin && <Admin close={() => setAdmin(false)} currentUser={props.user} />}
   </div>;
 }
 

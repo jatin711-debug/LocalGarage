@@ -266,7 +266,12 @@ The Admin dashboard reads derived logical usage and edits the account's
 plaintext-byte quota. Upload admission checks the authenticated owner prefix
 against that quota, while global content-addressed blobs continue to share
 physical storage between accounts. Clearing a quota means unlimited logical
-usage; it does not alter or duplicate any blob.
+usage; it does not alter or duplicate any blob. The authenticated admin view
+also exposes filesystem telemetry for the vault volume (capacity, physical
+used, and available bytes) plus aggregate live logical usage across all owner
+libraries. This keeps “unlimited” precise: it removes the user's logical cap,
+but never promises more physical space than the device has. Member responses
+remain owner-scoped and do not expose node-wide capacity or usage telemetry.
 
 The PC frontend is intentionally Bun-built and Bun-proxied, with local Preact
 and shadcn-inspired CSS primitives. The production bundle is embedded in the

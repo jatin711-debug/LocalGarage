@@ -339,7 +339,12 @@ creation response. The first browser login is limited to `POST
 /v1/auth/password`; protected library routes remain unavailable until the user
 chooses a permanent password. The Admin panel displays logical plaintext usage
 and lets administrators edit or clear each user quota without changing the
-shared physical deduplicated store.
+shared physical deduplicated store. An unlimited administrator quota means
+unlimited logical allocation, not infinite disk: the dashboard also reports
+the hosting device's physical capacity, used space, free space, and aggregate
+logical usage across every user library. Members only receive their own quota
+and usage values; node-wide capacity and aggregate usage are admin-only fields
+in the authenticated account response.
 
 The API supports server-side filtering without downloading the full library:
 

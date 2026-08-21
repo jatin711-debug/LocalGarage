@@ -204,6 +204,18 @@ pub struct PackStats {
     pub packs_created: usize,
 }
 
+/// Current filesystem capacity for the volume containing the vault.
+///
+/// This is physical device telemetry, not logical user quota accounting. It
+/// includes the space consumed by the operating system and any other files on
+/// the volume, while logical usage is derived from the SQLite index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeStats {
+    pub capacity_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+}
+
 pub struct Engine<D: Durability + Clone, C: Chunker> {
     layout: Layout,
     node_id: NodeId,
@@ -996,6 +1008,20 @@ impl EngineReader {
 
     pub fn stats(&self) -> Result<IndexStats> {
         self.index_reader()?.stats()
+    }
+
+    /// Return physical capacity telemetry for the filesystem containing the
+    /// vault. The call is read-only and does not participate in the journal
+    /// commit protocol.
+    pub fn volume_stats(&self) -> Result<VolumeStats> {
+        let stats = fs4::statvfs(&self.index_path).map_err(|e| Error::io(&self.index_path, e))?;
+        let capacity_bytes = stats.total_space();
+        let available_bytes = stats.available_space();
+        Ok(VolumeStats {
+            capacity_bytes,
+            available_bytes,
+            used_bytes: capacity_bytes.saturating_sub(available_bytes),
+        })
     }
 
     pub fn config(&self, key: &str) -> Result<Option<String>> {

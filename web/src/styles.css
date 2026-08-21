@@ -94,6 +94,8 @@ label { display: grid; gap: 8px; color: #d4d4d8; font-size: 12px; font-weight: 7
 .storage-summary-heading { color: var(--muted); font-size: 11px; }
 .storage-summary-heading strong { color: #fafafa; font-size: 12px; }
 .storage-summary-meta { margin-top: 7px; color: var(--muted); font-size: 10px; }
+.storage-summary-overall { display: flex; justify-content: space-between; gap: 12px; margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10px; }
+.storage-summary-overall strong { color: #fafafa; }
 .storage-progress { height: 5px; overflow: hidden; margin-top: 9px; border-radius: 99px; background: #27272a; }
 .storage-progress span { display: block; height: 100%; min-width: 0; border-radius: inherit; background: #fafafa; transition: width .2s ease; }
 .empty-state { min-height: 48vh; display: grid; place-items: center; align-content: center; gap: 10px; color: var(--muted); text-align: center; }
@@ -113,7 +115,7 @@ label { display: grid; gap: 8px; color: #d4d4d8; font-size: 12px; font-weight: 7
 .admin-modal .eyebrow { margin-top: 0; }
 .admin-modal h2 { margin-bottom: 8px; letter-spacing: -.04em; }
 .provision-card { margin: 24px 0; padding: 18px; background: #050505; }
-.storage-summary-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 22px; }
+.storage-summary-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 22px; }
 .admin-stat { display: grid; gap: 5px; padding: 14px; background: #050505; }
 .admin-stat span, .admin-stat small { color: var(--muted); font-size: 11px; }
 .admin-stat strong { color: #fff; font-size: 20px; letter-spacing: -.04em; }

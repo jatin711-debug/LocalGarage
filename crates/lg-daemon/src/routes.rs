@@ -125,6 +125,10 @@ pub struct LoginResponse {
     pub must_change_password: bool,
     pub quota_bytes: Option<u64>,
     pub usage_bytes: u64,
+    pub node_capacity_bytes: Option<u64>,
+    pub node_used_bytes: Option<u64>,
+    pub node_available_bytes: Option<u64>,
+    pub node_logical_usage_bytes: Option<u64>,
 }
 
 /// Establish a node-local browser session. The session secret is returned only
@@ -146,7 +150,8 @@ pub async fn login(
         .create_session(&principal)
         .map_err(ApiError::from)?;
     let account_id = principal.account_id.clone();
-    let (quota_bytes, usage_bytes) = account_storage(&state, account_id.as_deref()).await?;
+    let storage = account_storage(&state, account_id.as_deref()).await?;
+    let is_admin = principal.is_admin();
 
     let secure = if state.config().tls.is_some() {
         "; Secure"
@@ -166,8 +171,12 @@ pub async fn login(
             csrf_token: csrf,
             expires_at_unix_ms,
             must_change_password: principal.must_change_password,
-            quota_bytes,
-            usage_bytes,
+            quota_bytes: storage.quota_bytes,
+            usage_bytes: storage.usage_bytes,
+            node_capacity_bytes: is_admin.then_some(storage.node_capacity_bytes),
+            node_used_bytes: is_admin.then_some(storage.node_used_bytes),
+            node_available_bytes: is_admin.then_some(storage.node_available_bytes),
+            node_logical_usage_bytes: is_admin.then_some(storage.node_logical_usage_bytes),
         }),
     )
         .into_response();
@@ -194,11 +203,16 @@ pub async fn current_user(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let principal = authenticate_any(&state, &headers)?;
-    let (quota_bytes, usage_bytes) =
-        account_storage(&state, principal.account_id.as_deref()).await?;
+    let storage = account_storage(&state, principal.account_id.as_deref()).await?;
     let csrf_token = state
         .session(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()))
         .map(|(_, csrf)| csrf);
+    let node_capacity_bytes = principal.is_admin().then_some(storage.node_capacity_bytes);
+    let node_used_bytes = principal.is_admin().then_some(storage.node_used_bytes);
+    let node_available_bytes = principal.is_admin().then_some(storage.node_available_bytes);
+    let node_logical_usage_bytes = principal
+        .is_admin()
+        .then_some(storage.node_logical_usage_bytes);
     Ok(Json(json!({
         "account_id": principal.account_id,
         "username": principal.username,
@@ -206,8 +220,12 @@ pub async fn current_user(
         "scopes": principal.scopes,
         "csrf_token": csrf_token,
         "must_change_password": principal.must_change_password,
-        "quota_bytes": quota_bytes,
-        "usage_bytes": usage_bytes,
+        "quota_bytes": storage.quota_bytes,
+        "usage_bytes": storage.usage_bytes,
+        "node_capacity_bytes": node_capacity_bytes,
+        "node_used_bytes": node_used_bytes,
+        "node_available_bytes": node_available_bytes,
+        "node_logical_usage_bytes": node_logical_usage_bytes,
     }))
     .into_response())
 }
@@ -251,6 +269,40 @@ fn require_admin(principal: Principal) -> ApiResult<Principal> {
             "administrator scope is required",
         ))
     }
+}
+
+fn ensure_account_deactivation_allowed(
+    state: &AppState,
+    principal: &Principal,
+    username: &str,
+) -> ApiResult<()> {
+    let normalized = crate::auth::normalize_username(username).map_err(ApiError::from)?;
+    let tokens = state.tokens().read();
+    let Some(target) = tokens.account_by_username(&normalized) else {
+        return Ok(());
+    };
+    if principal.account_id.as_deref() == Some(target.id.as_str()) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "self_account_disable_forbidden",
+            "an administrator cannot disable its own account",
+        ));
+    }
+    if target.enabled && target.role == "admin" {
+        let enabled_admins = tokens
+            .accounts()
+            .iter()
+            .filter(|account| account.enabled && account.role == "admin")
+            .count();
+        if enabled_admins <= 1 {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "last_admin_disable_forbidden",
+                "the last enabled administrator cannot be disabled",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub async fn list_users(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
@@ -325,7 +377,10 @@ pub async fn set_user_state(
     headers: HeaderMap,
     Json(req): Json<AccountStateRequest>,
 ) -> ApiResult<Response> {
-    let _principal = require_admin(authenticate_mutating(&state, &headers)?)?;
+    let principal = require_admin(authenticate_mutating(&state, &headers)?)?;
+    if req.enabled == Some(false) {
+        ensure_account_deactivation_allowed(&state, &principal, &username)?;
+    }
     check_writable(&state)?;
     let engine = state.engine();
     let account = blocking(move || {
@@ -347,6 +402,9 @@ pub async fn set_user_state(
     let prefix = format!("users/{}/", account.id);
     let usage_bytes = blocking(move || Ok(reader.logical_usage(&prefix)?)).await?;
     state.tokens().write().add_account(account.clone());
+    if !account.enabled {
+        state.tokens().write().revoke_account_sessions(&account.id);
+    }
     Ok(Json(json!({
         "id": account.id,
         "username": account.username,
@@ -367,7 +425,8 @@ pub async fn delete_user(
     Path(username): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let _principal = require_admin(authenticate_mutating(&state, &headers)?)?;
+    let principal = require_admin(authenticate_mutating(&state, &headers)?)?;
+    ensure_account_deactivation_allowed(&state, &principal, &username)?;
     check_writable(&state)?;
     let engine = state.engine();
     let account = blocking(move || {
@@ -440,6 +499,8 @@ pub async fn reset_password(
     })
     .await?;
     state.tokens().write().add_account(account.clone());
+    let storage = account_storage(&state, Some(account.id.as_str())).await?;
+    let is_admin = account.role.as_str() == "admin";
     let csrf_token = state
         .session(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()))
         .map(|(_, csrf)| csrf);
@@ -449,6 +510,12 @@ pub async fn reset_password(
         "role": account.role,
         "csrf_token": csrf_token,
         "must_change_password": account.must_change_password,
+        "quota_bytes": storage.quota_bytes,
+        "usage_bytes": storage.usage_bytes,
+        "node_capacity_bytes": is_admin.then_some(storage.node_capacity_bytes),
+        "node_used_bytes": is_admin.then_some(storage.node_used_bytes),
+        "node_available_bytes": is_admin.then_some(storage.node_available_bytes),
+        "node_logical_usage_bytes": is_admin.then_some(storage.node_logical_usage_bytes),
     }))
     .into_response())
 }
@@ -1131,28 +1198,47 @@ pub async fn abort_session(
 
 const RELAXED: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxed;
 
+#[derive(Debug, Clone, Copy)]
+struct AccountStorage {
+    quota_bytes: Option<u64>,
+    usage_bytes: u64,
+    node_capacity_bytes: u64,
+    node_used_bytes: u64,
+    node_available_bytes: u64,
+    node_logical_usage_bytes: u64,
+}
+
 /// Read the derived logical usage for an authenticated owner. The journaled
 /// account quota is read from the token store, while usage is rebuilt from the
 /// owner-scoped index so the dashboard and upload admission use the same
 /// durable accounting.
-async fn account_storage(
-    state: &AppState,
-    account_id: Option<&str>,
-) -> ApiResult<(Option<u64>, u64)> {
-    let Some(account_id) = account_id else {
-        return Ok((None, 0));
-    };
+async fn account_storage(state: &AppState, account_id: Option<&str>) -> ApiResult<AccountStorage> {
     let quota_bytes = state
         .tokens()
         .read()
         .accounts()
         .iter()
-        .find(|account| account.id == account_id)
+        .find(|account| Some(account.id.as_str()) == account_id)
         .and_then(|account| account.quota_bytes);
-    let prefix = format!("users/{account_id}/");
+    let prefix = account_id.map(|id| format!("users/{id}/"));
     let reader = state.reader();
-    let usage_bytes = blocking(move || Ok(reader.logical_usage(&prefix)?)).await?;
-    Ok((quota_bytes, usage_bytes))
+    blocking(move || {
+        let index_stats = reader.stats()?;
+        let volume = reader.volume_stats()?;
+        let usage_bytes = match prefix {
+            Some(prefix) => reader.logical_usage(&prefix)?,
+            None => 0,
+        };
+        Ok(AccountStorage {
+            quota_bytes,
+            usage_bytes,
+            node_capacity_bytes: volume.capacity_bytes,
+            node_used_bytes: volume.used_bytes,
+            node_available_bytes: volume.available_bytes,
+            node_logical_usage_bytes: index_stats.logical_bytes,
+        })
+    })
+    .await
 }
 
 /// A blocking writer feeding the response stream.

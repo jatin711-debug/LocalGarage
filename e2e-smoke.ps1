@@ -148,6 +148,7 @@ function Get-HttpStatus {
         [Parameter(Mandatory)][string]$Uri,
         [string]$Token,
         [string]$InFile,
+        [object]$Body,
         [string]$ContentType
     )
 
@@ -166,6 +167,9 @@ function Get-HttpStatus {
     }
     if ($InFile) {
         $params["InFile"] = $InFile
+    } elseif ($null -ne $Body) {
+        $params["Body"] = $Body | ConvertTo-Json -Compress
+        $params["ContentType"] = if ($ContentType) { $ContentType } else { "application/json" }
     }
     try {
         $response = Invoke-WebRequest @params
@@ -327,8 +331,13 @@ try {
     $null = Invoke-WebRequest -Method Post -Uri "$PrimaryBase/v1/auth/login" -Body $loginBody -ContentType "application/json" -SessionVariable aliceSession
     $me = Invoke-RestMethod -Method Get -Uri "$PrimaryBase/v1/auth/me" -WebSession $aliceSession
     Assert-True ($me.username -eq "alice" -and -not [string]::IsNullOrWhiteSpace($me.csrf_token)) "browser login returns a scoped session and CSRF token"
+    Assert-True ($null -eq $me.node_capacity_bytes -and $null -eq $me.node_logical_usage_bytes) "member session does not expose node-wide storage telemetry"
+    $adminMe = Invoke-Api -Method Get -Uri "$PrimaryBase/v1/auth/me" -Token $primaryToken
+    Assert-True ([int64]$adminMe.node_capacity_bytes -gt 0 -and [int64]$adminMe.node_available_bytes -gt 0) "admin session reports physical device capacity"
     $adminUsers = Invoke-Api -Method Get -Uri "$PrimaryBase/v1/admin/users" -Token $primaryToken
     Assert-True (($adminUsers.username -contains "alice") -and ($adminUsers.username -contains "bob")) "admin account listing includes created users"
+    $selfDisableStatus = Get-HttpStatus -Method Post -Uri "$PrimaryBase/v1/admin/users/admin" -Token $primaryToken -Body @{ enabled = $false }
+    Assert-True ($selfDisableStatus -eq 409) "administrator cannot disable the current account"
     $onboarding = Invoke-Api -Method Post -Uri "$PrimaryBase/v1/admin/users" -Token $primaryToken -Body @{ username = "onboarding"; quota_bytes = 6000 }
     Assert-True ($onboarding.must_change_password -eq $true -and -not [string]::IsNullOrWhiteSpace($onboarding.temporary_password)) "admin receives a one-time onboarding password"
     $null = Invoke-Api -Method Post -Uri "$PrimaryBase/v1/admin/users/onboarding" -Token $primaryToken -Body @{ enabled = $true; quota_bytes = 12000 }
