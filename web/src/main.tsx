@@ -1,0 +1,370 @@
+import { render } from "preact";
+import { useEffect, useState } from "preact/hooks";
+import { Badge, Button, Card, Input } from "./components/ui";
+import "./styles.css";
+
+type Kind = "all" | "photo" | "video" | "document" | "audio" | "archive" | "code" | "other";
+type Row = { name: string; size: number; version: number; created_at_unix_ms: number; kind: string };
+type User = {
+  account_id: string;
+  username: string;
+  role: string;
+  scopes: string[];
+  csrf_token?: string;
+  must_change_password?: boolean;
+};
+type AdminUser = {
+  id: string;
+  username: string;
+  role: string;
+  enabled: boolean;
+  quota_bytes: number | null;
+  usage_bytes: number;
+  must_change_password: boolean;
+};
+
+let csrfToken = "";
+
+async function request(path: string, init?: RequestInit): Promise<any> {
+  const method = (init?.method || "GET").toUpperCase();
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (init?.headers) Object.assign(headers, init.headers);
+  if (method !== "GET" && method !== "HEAD" && csrfToken) headers["X-CSRF-Token"] = csrfToken;
+  const response = await fetch(path, { credentials: "same-origin", ...init, headers });
+  if (!response.ok) {
+    let message = response.status + " " + response.statusText;
+    try {
+      const body = await response.json();
+      message = body.error || body.message || body.code || message;
+    } catch (_) {}
+    throw new Error(message);
+  }
+  return response.status === 204 ? null : response.json();
+}
+
+function bytes(value: number): string {
+  if (value < 1024) return value + " B";
+  const units = ["KB", "MB", "GB", "TB"];
+  let current = value;
+  let index = -1;
+  while (current >= 1024 && index < units.length - 1) {
+    current /= 1024;
+    index++;
+  }
+  return current.toFixed(current >= 10 ? 0 : 1) + " " + units[index];
+}
+
+function quotaGb(value: number | null): string {
+  return value === null ? "" : (value / (1024 ** 3)).toFixed(2).replace(/\.00$/, "");
+}
+
+function Login(props: { onLogin: (user: User) => void }) {
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function submit(event: SubmitEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      const result = await request("/v1/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ username, password }),
+      });
+      csrfToken = result.csrf_token || "";
+      props.onLogin({
+        account_id: result.account_id,
+        username: result.username,
+        role: result.role,
+        scopes: [],
+        csrf_token: csrfToken,
+        must_change_password: !!result.must_change_password,
+      });
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Login failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <main class="login-shell">
+      <Card class="login-card">
+        <div class="brand-mark">LG</div>
+        <p class="eyebrow">PRIVATE STORAGE</p>
+        <h1>Your library, your machine.</h1>
+        <p class="muted">Sign in to browse your files, photos, and videos.</p>
+        <form onSubmit={submit}>
+          <label>Username<Input value={username} onInput={(e) => setUsername((e.target as HTMLInputElement).value)} required /></label>
+          <label>Password<Input type="password" value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} required /></label>
+          {error && <p class="error">{error}</p>}
+          <Button disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
+        </form>
+      </Card>
+    </main>
+  );
+}
+
+function PasswordReset(props: { user: User; onComplete: (user: User) => void; logout: () => void }) {
+  const [password, setPassword] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function submit(event: SubmitEvent) {
+    event.preventDefault();
+    if (password.length < 12) return setError("Use at least 12 characters.");
+    if (password !== confirmation) return setError("Passwords do not match.");
+    setBusy(true);
+    setError("");
+    try {
+      const result = await request("/v1/auth/password", {
+        method: "POST",
+        body: JSON.stringify({ password }),
+      });
+      csrfToken = result.csrf_token || csrfToken;
+      props.onComplete({ ...props.user, ...result, csrf_token: csrfToken, must_change_password: false });
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not update password");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <main class="login-shell">
+      <Card class="login-card reset-card">
+        <Badge>FIRST LOGIN</Badge>
+        <p class="eyebrow">SECURE YOUR ACCOUNT</p>
+        <h1>Choose a new password.</h1>
+        <p class="muted">The administrator’s temporary password can only be used once. Set a permanent password for {props.user.username}.</p>
+        <form onSubmit={submit}>
+          <label>New password<Input type="password" minLength={12} value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} required autoFocus /></label>
+          <label>Confirm password<Input type="password" minLength={12} value={confirmation} onInput={(e) => setConfirmation((e.target as HTMLInputElement).value)} required /></label>
+          {error && <p class="error">{error}</p>}
+          <Button disabled={busy}>{busy ? "Saving…" : "Set password"}</Button>
+          <Button type="button" variant="ghost" onClick={() => void request("/v1/auth/logout", { method: "POST" }).finally(props.logout)}>Sign out</Button>
+        </form>
+      </Card>
+    </main>
+  );
+}
+
+function Preview(props: { row: Row; close: () => void }) {
+  const url = "/v1/objects/" + encodeURIComponent(props.row.name);
+  return (
+    <div class="modal-backdrop" onClick={props.close}>
+      <section class="preview-modal" onClick={(e) => e.stopPropagation()}>
+        <Button class="close-button" variant="ghost" onClick={props.close} aria-label="Close preview">×</Button>
+        {props.row.kind === "photo" && <img class="preview-image" src={`/v1/thumbnails/${encodeURIComponent(props.row.name)}`} alt={props.row.name} />}
+        {props.row.kind === "video" && <video class="preview-video" src={url} controls autoPlay />}
+        {props.row.kind !== "photo" && props.row.kind !== "video" && <div class="file-preview"><div class="empty-icon">▤</div><h2>{props.row.name}</h2><p>{bytes(props.row.size)} · {props.row.kind}</p></div>}
+        <footer class="preview-footer"><strong>{props.row.name}</strong><a class="ui-button ui-button-default ui-button-sm" href={url} download>Download</a></footer>
+      </section>
+    </div>
+  );
+}
+
+function Admin(props: { close: () => void }) {
+  const [users, setUsers] = useState<AdminUser[]>([]);
+  const [quotaInputs, setQuotaInputs] = useState<Record<string, string>>({});
+  const [username, setUsername] = useState("");
+  const [quota, setQuota] = useState("");
+  const [temporaryPassword, setTemporaryPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function load() {
+    try {
+      const result = await request("/v1/admin/users");
+      const next = result as AdminUser[];
+      setUsers(next);
+      setQuotaInputs(Object.fromEntries(next.map((user) => [user.username, quotaGb(user.quota_bytes)])));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load accounts");
+    }
+  }
+  useEffect(() => { void load(); }, []);
+
+  async function create(event: SubmitEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    setTemporaryPassword("");
+    try {
+      const result = await request("/v1/admin/users", {
+        method: "POST",
+        body: JSON.stringify({
+          username,
+          role: "member",
+          quota_bytes: quota.trim() ? Math.floor(Number(quota) * 1024 ** 3) : null,
+        }),
+      });
+      setTemporaryPassword(result.temporary_password);
+      setUsername("");
+      setQuota("");
+      await load();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not create account");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function save(user: AdminUser) {
+    setError("");
+    try {
+      const input = quotaInputs[user.username] ?? "";
+      const numeric = input.trim() ? Number(input) : 0;
+      if (!Number.isFinite(numeric) || numeric < 0) throw new Error("Quota must be a non-negative number");
+      await request(`/v1/admin/users/${encodeURIComponent(user.username)}`, {
+        method: "POST",
+        body: JSON.stringify({ enabled: user.enabled, quota_bytes: input.trim() ? Math.floor(numeric * 1024 ** 3) : null, clear_quota: !input.trim() }),
+      });
+      await load();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not update account");
+    }
+  }
+
+  async function toggle(user: AdminUser) {
+    try {
+      await request(`/v1/admin/users/${encodeURIComponent(user.username)}`, {
+        method: "POST",
+        body: JSON.stringify({ enabled: !user.enabled }),
+      });
+      await load();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not update account");
+    }
+  }
+
+  return (
+    <div class="modal-backdrop" onClick={props.close}>
+      <section class="admin-modal" onClick={(e) => e.stopPropagation()}>
+        <Button class="close-button" variant="ghost" onClick={props.close} aria-label="Close administration">×</Button>
+        <p class="eyebrow">ADMINISTRATION</p>
+        <h2>Accounts & storage</h2>
+        <p class="muted">Provision private accounts and edit logical plaintext quotas. Physical deduplication stays shared across the node.</p>
+        <Card class="provision-card">
+          <div class="section-heading"><div><h3>Create member</h3><p class="muted">A random one-time password is shown once after creation.</p></div><Badge>OWNER SCOPED</Badge></div>
+          <form class="admin-form" onSubmit={create}>
+            <label>Username<Input value={username} onInput={(e) => setUsername((e.target as HTMLInputElement).value)} placeholder="alice" required /></label>
+            <label>Quota (GB)<Input type="number" min="0" step="0.01" value={quota} onInput={(e) => setQuota((e.target as HTMLInputElement).value)} placeholder="Optional" /></label>
+            <Button disabled={busy}>{busy ? "Creating…" : "Create user"}</Button>
+          </form>
+          {temporaryPassword && <div class="secret-callout"><div><strong>Temporary password</strong><p>Copy this now. It will not be displayed again.</p><code>{temporaryPassword}</code></div><Button size="sm" variant="outline" onClick={() => void navigator.clipboard?.writeText(temporaryPassword)}>Copy</Button></div>}
+        </Card>
+        {error && <div class="error-banner">{error}</div>}
+        <div class="user-table">
+          <div class="user-row user-heading"><span>User</span><span>Usage</span><span>Quota</span><span>State</span><span /></div>
+          {users.map((user) => <div class="user-row" key={user.id}>
+            <div><strong>{user.username}</strong><small>{user.role}{user.must_change_password ? " · password reset pending" : ""}</small></div>
+            <span>{bytes(user.usage_bytes)}</span>
+            <Input class="quota-input" type="number" min="0" step="0.01" value={quotaInputs[user.username] ?? ""} placeholder="Unlimited" onInput={(e) => setQuotaInputs({ ...quotaInputs, [user.username]: (e.target as HTMLInputElement).value })} />
+            <Button size="sm" variant={user.enabled ? "outline" : "default"} onClick={() => void toggle(user)}>{user.enabled ? "Disable" : "Enable"}</Button>
+            <Button size="sm" variant="ghost" onClick={() => void save(user)}>Save</Button>
+          </div>)}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function Library(props: { user: User; logout: () => void }) {
+  const [kind, setKind] = useState<Kind>("all");
+  const [search, setSearch] = useState("");
+  const [rows, setRows] = useState<Row[]>([]);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [selected, setSelected] = useState<Row | null>(null);
+  const [admin, setAdmin] = useState(false);
+  const [uploading, setUploading] = useState(0);
+  const sections: Array<[Kind, string, string]> = [
+    ["all", "Library", "⌂"], ["photo", "Photos", "◉"], ["video", "Videos", "▶"],
+    ["document", "Documents", "▤"], ["audio", "Audio", "◌"], ["archive", "Archives", "▧"],
+  ];
+  async function load() {
+    setLoading(true);
+    try {
+      const params = new URLSearchParams({ limit: "120" });
+      if (kind !== "all") params.set("kind", kind);
+      if (search.trim()) params.set("q", search.trim());
+      const result = await request("/v1/objects?" + params.toString());
+      setRows(result.objects || []);
+      setError("");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load library");
+    } finally {
+      setLoading(false);
+    }
+  }
+  useEffect(() => {
+    const timer = window.setTimeout(() => void load(), 180);
+    return () => window.clearTimeout(timer);
+  }, [kind, search]);
+  async function upload(event: Event) {
+    const input = event.target as HTMLInputElement;
+    const files = Array.from(input.files || []);
+    setUploading(files.length);
+    for (const file of files) {
+      try {
+        const session = await request("/v1/uploads/sessions", { method: "POST", body: JSON.stringify({ name: file.name }) });
+        const chunkSize = 4 * 1024 * 1024;
+        let sequence = 0;
+        for (let offset = 0; offset < file.size; offset += chunkSize) {
+          const chunk = file.slice(offset, Math.min(offset + chunkSize, file.size));
+          await request(`/v1/uploads/sessions/${encodeURIComponent(session.session_id)}/chunks/${sequence}`, {
+            method: "PUT", headers: { "Content-Type": file.type || "application/octet-stream" }, body: chunk,
+          });
+          sequence++;
+        }
+        await request(`/v1/uploads/sessions/${encodeURIComponent(session.session_id)}/commit`, { method: "POST" });
+      } catch (cause) {
+        setError(file.name + ": " + (cause instanceof Error ? cause.message : "upload failed"));
+      }
+    }
+    setUploading(0);
+    input.value = "";
+    await load();
+  }
+  const title = sections.find((section) => section[0] === kind)?.[1] || "Library";
+  return <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-mark small">LG</span><span>LocalGarage</span></div>
+      <nav>{sections.map((section) => <button class={kind === section[0] ? "nav-item active" : "nav-item"} onClick={() => setKind(section[0])}><span>{section[2]}</span>{section[1]}</button>)}</nav>
+      {props.user.role === "admin" && <button class="nav-item admin-link" onClick={() => setAdmin(true)}><span>⚙</span>Admin</button>}
+      <div class="sidebar-footer"><span class="avatar">{props.user.username.slice(0, 1).toUpperCase()}</span><span class="user-name">{props.user.username}</span><Button class="icon-button" variant="ghost" onClick={() => void request("/v1/auth/logout", { method: "POST" }).finally(props.logout)}>↪</Button></div>
+    </aside>
+    <main class="content">
+      <header class="topbar"><div><p class="eyebrow">PRIVATE LIBRARY</p><h1>{title}</h1></div><label class="upload-button">＋ Upload<input type="file" multiple onChange={upload} /></label></header>
+      <section class="toolbar"><div class="search-box">⌕<Input value={search} onInput={(e) => setSearch((e.target as HTMLInputElement).value)} placeholder="Search your library" /></div><span class="toolbar-meta">{rows.length} loaded</span></section>
+      {uploading > 0 && <div class="upload-strip">Uploading {uploading} file{uploading === 1 ? "" : "s"}…</div>}
+      {error && <div class="error-banner">{error}</div>}
+      {loading ? <div class="empty-state"><div class="spinner" />Loading library…</div> : rows.length === 0 ? <div class="empty-state"><div class="empty-icon">⌁</div><h2>Nothing here yet</h2><p>Upload something to start building your private library.</p></div> :
+        <div class={kind === "photo" || kind === "video" ? "media-grid" : "file-list"}>{rows.map((row) => {
+          const objectUrl = "/v1/objects/" + encodeURIComponent(row.name);
+          return kind === "photo" ? <button class="media-card" onClick={() => setSelected(row)}><img src={`/v1/thumbnails/${encodeURIComponent(row.name)}`} loading="lazy" alt={row.name} /><span>{row.name}</span></button> :
+            kind === "video" ? <button class="media-card" onClick={() => setSelected(row)}><video src={objectUrl} preload="metadata" muted /><span>{row.name}</span></button> :
+            <button class="file-row" onClick={() => setSelected(row)}><span class="file-icon">▤</span><span class="file-name">{row.name}</span><span class="file-size">{bytes(row.size)}</span></button>;
+        })}</div>}
+    </main>
+    {selected && <Preview row={selected} close={() => setSelected(null)} />}
+    {admin && <Admin close={() => setAdmin(false)} />}
+  </div>;
+}
+
+function Root() {
+  const [user, setUser] = useState<User | null>(null);
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    void request("/v1/auth/me").then((result) => {
+      csrfToken = result.csrf_token || "";
+      setUser(result);
+    }).catch(() => setUser(null)).finally(() => setLoading(false));
+  }, []);
+  if (loading) return <div class="empty-state"><div class="spinner" />Connecting…</div>;
+  if (!user) return <Login onLogin={setUser} />;
+  if (user.must_change_password) return <PasswordReset user={user} onComplete={setUser} logout={() => { csrfToken = ""; setUser(null); }} />;
+  return <Library user={user} logout={() => { csrfToken = ""; setUser(null); }} />;
+}
+
+render(<Root />, document.getElementById("app")!);

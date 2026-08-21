@@ -27,7 +27,7 @@ use crate::journal::{
 };
 use crate::{Error, Lsn, NodeId, Result};
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -90,6 +90,11 @@ CREATE TABLE IF NOT EXISTS config (
     lsn   INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS quota_usage (
+    scope_id TEXT PRIMARY KEY,
+    bytes    INTEGER NOT NULL
+);
+
 -- Node-local and never journaled. Rebuilding the index drops these on purpose:
 -- an in-flight upload was never acknowledged, so losing it loses nothing.
 CREATE TABLE IF NOT EXISTS upload_sessions (
@@ -97,7 +102,8 @@ CREATE TABLE IF NOT EXISTS upload_sessions (
     name       TEXT    NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
-    bytes      INTEGER NOT NULL DEFAULT 0
+    bytes          INTEGER NOT NULL DEFAULT 0,
+    crypto_scheme  INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS session_chunks (
@@ -184,6 +190,10 @@ impl Index {
             "ALTER TABLE object_versions ADD COLUMN crypto_scheme INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE upload_sessions ADD COLUMN crypto_scheme INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
 
         Ok(Index {
@@ -261,6 +271,7 @@ impl Index {
     /// has already been materialized. Callers may replay freely.
     pub fn apply(&mut self, lsn: Lsn, record: &Record) -> Result<bool> {
         crate::failpoint!("index.before_apply");
+        record.validate_at(lsn)?;
 
         let tx = self.conn.transaction()?;
         let applied = apply_in(&tx, lsn, record)?;
@@ -279,6 +290,7 @@ impl Index {
         let tx = self.conn.transaction()?;
         let mut applied = 0;
         for (lsn, record) in records {
+            record.validate_at(*lsn)?;
             if apply_in(&tx, *lsn, record)? {
                 applied += 1;
             }
@@ -399,6 +411,26 @@ impl Index {
         Ok(results)
     }
 
+    /// Logical plaintext bytes currently owned below a private namespace.
+    /// This is derived from live names, so deleting and rebuilding the index
+    /// reconstructs quota state without a second authority.
+    pub fn logical_usage(&self, prefix: &str) -> Result<u64> {
+        let value: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(v.size), 0)
+             FROM names n
+             JOIN object_versions v ON n.object_id = v.object_id AND n.version = v.version
+             WHERE n.name >= ?1 AND n.name < ?1 || CHAR(0x10FFFF)",
+            params![prefix],
+            |row| row.get(0),
+        )?;
+        if value < 0 {
+            return Err(Error::IndexCorrupt {
+                detail: "negative logical usage".to_string(),
+            });
+        }
+        Ok(value as u64)
+    }
+
     /// Reassemble the manifest for a version.
     pub fn body(&self, object_id: &ObjectId, version: u64) -> Result<Option<Body>> {
         let inline: Option<Option<Vec<u8>>> = self
@@ -490,6 +522,19 @@ impl Index {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Return the durable byte total for a journaled quota scope.
+    pub fn quota_usage(&self, scope_id: &str) -> Result<u64> {
+        let bytes: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT bytes FROM quota_usage WHERE scope_id = ?1",
+                params![scope_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(bytes.unwrap_or(0).max(0) as u64)
+    }
+
     /// Claim every chunk whose grace period has expired.
     ///
     /// The returned handle holds the index write transaction open. Unlink the
@@ -546,6 +591,26 @@ impl Index {
             params![session_id, i64_of(bytes), i64_of(now_ms)],
         )?;
         Ok(())
+    }
+
+    pub fn set_session_crypto_scheme(&mut self, session_id: &str, scheme: u8) -> Result<()> {
+        self.conn.execute(
+            "UPDATE upload_sessions SET crypto_scheme = ?2 WHERE session_id = ?1",
+            params![session_id, scheme as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn session_crypto_scheme(&self, session_id: &str) -> Result<Option<u8>> {
+        let scheme: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT crypto_scheme FROM upload_sessions WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(scheme.map(|value| value as u8))
     }
 
     pub fn session(&self, session_id: &str) -> Result<Option<Session>> {
@@ -806,6 +871,14 @@ fn apply_in(tx: &Transaction, lsn: Lsn, record: &Record) -> Result<bool> {
         }
         Record::Checkpoint(checkpoint) => {
             set_meta(tx, "checkpoint_lsn", &checkpoint.up_to_lsn.to_string())?;
+        }
+        Record::QuotaUsage(usage) => {
+            tx.execute(
+                "INSERT INTO quota_usage (scope_id, bytes) VALUES (?1, ?2)
+                 ON CONFLICT(scope_id) DO UPDATE SET
+                    bytes = excluded.bytes",
+                params![usage.scope_id, i64_of(usage.bytes)],
+            )?;
         }
         Record::Annotation(_) => {}
     }
@@ -1216,6 +1289,23 @@ impl IndexReader {
         rows.collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
             .collect()
+    }
+
+    pub fn logical_usage(&self, prefix: &str) -> Result<u64> {
+        let value: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(v.size), 0)
+             FROM names n
+             JOIN object_versions v ON n.object_id = v.object_id AND n.version = v.version
+             WHERE n.name >= ?1 AND n.name < ?1 || CHAR(0x10FFFF)",
+            params![prefix],
+            |row| row.get(0),
+        )?;
+        if value < 0 {
+            return Err(Error::IndexCorrupt {
+                detail: "negative logical usage".to_string(),
+            });
+        }
+        Ok(value as u64)
     }
 
     pub fn body(&self, object_id: &ObjectId, version: u64) -> Result<Option<Body>> {

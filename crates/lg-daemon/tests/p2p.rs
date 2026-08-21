@@ -7,6 +7,7 @@ use lg_core::durability::PlatformDurability;
 use lg_core::engine::{init, Engine, EngineConfig};
 use lg_daemon::auth::TokenStore;
 use lg_daemon::p2p::{run_p2p_sync, P2pTicket};
+use lg_daemon::tls::{cert_fingerprint, ensure_node_certificate, load_server_config};
 use lg_daemon::{router, AppState, DaemonConfig};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -27,6 +28,12 @@ async fn spawn_node(
     )
     .unwrap();
 
+    let cert_path = data_dir.join("tls").join("cert.pem");
+    let key_path = data_dir.join("tls").join("key.pem");
+    ensure_node_certificate(&engine.node_id().to_string(), &cert_path, &key_path).unwrap();
+    let tls_acceptor =
+        tokio_rustls::TlsAcceptor::from(load_server_config(&cert_path, &key_path).unwrap());
+
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel::<()>(1);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -37,7 +44,7 @@ async fn spawn_node(
         scrub_interval: None,
         gc_interval: None,
         session_sweep_interval: None,
-        tls: None,
+        tls: Some(lg_daemon::tls::TlsConfig::new(&cert_path, &key_path)),
         follow: None,
         sync_follower: None,
         ..DaemonConfig::default()
@@ -52,7 +59,11 @@ async fn spawn_node(
             tokio::select! {
                 Ok((stream, _)) = listener.accept() => {
                     let app = app.clone();
+                    let tls_acceptor = tls_acceptor.clone();
                     tokio::spawn(async move {
+                        let Ok(stream) = tls_acceptor.accept(stream).await else {
+                            return;
+                        };
                         let io = TokioIo::new(stream);
                         let _ = Builder::new(TokioExecutor::new())
                             .serve_connection(io, hyper_util::service::TowerToHyperService::new(app))
@@ -95,9 +106,12 @@ async fn test_p2p_sync_across_nodes() {
 
     // 1. Spawn Node 1 (Primary with data)
     let (addr1, _shutdown1, state1) = spawn_node(tmp_node1.path()).await;
-    let url1 = format!("http://{addr1}");
+    let url1 = format!("https://{addr1}");
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
 
     // Put several objects into Node 1
     client
@@ -120,7 +134,10 @@ async fn test_p2p_sync_across_nodes() {
         state1.engine().lock().node_id().to_string(),
         vec![url1.clone()],
         None,
-        None,
+        Some(format!(
+            "SHA256:{}",
+            cert_fingerprint(&tmp_node1.path().join("tls").join("cert.pem")).unwrap()
+        )),
     );
     let ticket_str = ticket.encode().unwrap();
 

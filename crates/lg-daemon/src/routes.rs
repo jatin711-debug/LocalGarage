@@ -10,8 +10,9 @@
 //! object. HTTP gives no way to retract a 200 once it is sent, and serving
 //! unverified bytes to avoid that is the one thing this design refuses to do.
 
-use std::io;
+use std::io::{self, Write};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
@@ -19,6 +20,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use http_body_util::BodyExt;
+use lg_core::durability::Durability;
 use lg_core::engine::Committed;
 use lg_core::journal::{Body as JournalBody, Record};
 use parking_lot::Mutex;
@@ -27,6 +29,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::api_error::{ApiError, ApiResult};
+use crate::auth::Principal;
 use crate::body::{ChannelReader, CHANNEL_DEPTH};
 use crate::metrics::Metrics;
 use crate::{AppState, DaemonEngine};
@@ -41,18 +44,21 @@ pub struct ObjectResponse {
     pub version: u64,
     pub size: u64,
     pub content_hash: String,
+    pub mime_type: String,
     pub lsn: u64,
     pub deduplicated: bool,
 }
 
 impl From<Committed> for ObjectResponse {
     fn from(c: Committed) -> Self {
+        let mime_type = content_type_for_name(&c.name).to_string();
         ObjectResponse {
             object_id: hex16(&c.object_id.0),
             name: c.name,
             version: c.version,
             size: c.size,
             content_hash: c.content_hash.to_hex(),
+            mime_type,
             lsn: c.lsn,
             deduplicated: c.deduplicated,
         }
@@ -65,9 +71,377 @@ pub struct ListQuery {
     pub prefix: String,
     pub after: Option<String>,
     pub limit: Option<usize>,
+    pub kind: Option<String>,
+    pub mime: Option<String>,
+    pub q: Option<String>,
+    pub from_unix_ms: Option<u64>,
+    pub to_unix_ms: Option<u64>,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
 }
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+const WEB_INDEX_HTML: &str = include_str!("web-dist/index.html");
+const WEB_APP_JS: &[u8] = include_bytes!("web-dist/app.js");
+const WEB_APP_CSS: &[u8] = include_bytes!("web-dist/app.css");
+
+pub async fn web_index() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        WEB_INDEX_HTML,
+    )
+        .into_response()
+}
+
+pub async fn web_app() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        WEB_APP_JS,
+    )
+        .into_response()
+}
+
+pub async fn web_css() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        WEB_APP_CSS,
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LoginResponse {
+    pub account_id: String,
+    pub username: String,
+    pub role: String,
+    pub csrf_token: String,
+    pub expires_at_unix_ms: u64,
+    pub must_change_password: bool,
+}
+
+/// Establish a node-local browser session. The session secret is returned only
+/// as an HttpOnly cookie; the CSRF token is returned in the JSON body so the
+/// frontend can echo it on mutating requests.
+pub async fn login(
+    State(state): State<AppState>,
+    Json(req): Json<LoginRequest>,
+) -> ApiResult<Response> {
+    let principal = {
+        let tokens = state.tokens().read();
+        tokens
+            .verify_password(&req.username, &req.password)
+            .ok_or_else(|| ApiError::unauthorized("invalid username or password"))?
+    };
+    let (session, csrf, expires_at_unix_ms) = state
+        .tokens()
+        .write()
+        .create_session(&principal)
+        .map_err(ApiError::from)?;
+
+    let secure = if state.config().tls.is_some() {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "lg_session={session}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}",
+        12 * 60 * 60
+    );
+    let mut response = (
+        StatusCode::OK,
+        Json(LoginResponse {
+            account_id: principal.account_id.unwrap_or_default(),
+            username: principal.username,
+            role: principal.role,
+            csrf_token: csrf,
+            expires_at_unix_ms,
+            must_change_password: principal.must_change_password,
+        }),
+    )
+        .into_response();
+    let cookie_value = header::HeaderValue::from_str(&cookie)
+        .map_err(|e| ApiError::bad_request(format!("could not set session cookie: {e}")))?;
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, cookie_value);
+    Ok(response)
+}
+
+pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+    state.revoke_session(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        header::HeaderValue::from_static("lg_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"),
+    );
+    Ok(response)
+}
+
+pub async fn current_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let principal = authenticate_any(&state, &headers)?;
+    let csrf_token = state
+        .session(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()))
+        .map(|(_, csrf)| csrf);
+    Ok(Json(json!({
+        "account_id": principal.account_id,
+        "username": principal.username,
+        "role": principal.role,
+        "scopes": principal.scopes,
+        "csrf_token": csrf_token,
+        "must_change_password": principal.must_change_password,
+    }))
+    .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateUserRequest {
+    pub username: String,
+    /// Optional trusted bootstrap secret. When omitted, the daemon generates
+    /// a random one-time password and returns it exactly once.
+    pub password: Option<String>,
+    #[serde(default = "default_member_role")]
+    pub role: String,
+    pub quota_bytes: Option<u64>,
+}
+
+fn default_member_role() -> String {
+    "member".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AccountStateRequest {
+    pub enabled: Option<bool>,
+    /// `null` clears a quota; an omitted field leaves the existing quota.
+    pub quota_bytes: Option<Option<u64>>,
+    #[serde(default)]
+    pub clear_quota: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResetPasswordRequest {
+    pub password: String,
+}
+
+fn require_admin(principal: Principal) -> ApiResult<Principal> {
+    if principal.is_admin() {
+        Ok(principal)
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "admin_required",
+            "administrator scope is required",
+        ))
+    }
+}
+
+pub async fn list_users(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+    let principal = require_admin(authenticate(&state, &headers)?)?;
+    let _ = principal;
+    let accounts = state.tokens().read().accounts().to_vec();
+    let reader = state.reader();
+    let response = blocking(move || {
+        let mut response = Vec::with_capacity(accounts.len());
+        for account in accounts {
+            let prefix = format!("users/{}/", account.id);
+            let usage_bytes = reader.logical_usage(&prefix)?;
+            response.push(json!({
+                "id": account.id,
+                "username": account.username,
+                "role": account.role,
+                "enabled": account.enabled,
+                "quota_bytes": account.quota_bytes,
+                "usage_bytes": usage_bytes,
+                "must_change_password": account.must_change_password,
+            }));
+        }
+        Ok(response)
+    })
+    .await?;
+    Ok(Json(response).into_response())
+}
+
+pub async fn create_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateUserRequest>,
+) -> ApiResult<Response> {
+    let _principal = require_admin(authenticate_mutating(&state, &headers)?)?;
+    check_writable(&state)?;
+    let engine = state.engine();
+    let username = req.username;
+    let password = req.password;
+    let role = req.role;
+    let quota_bytes = req.quota_bytes;
+    let account = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        Ok(crate::auth::create_account_with_temporary_password(
+            &mut guard,
+            &username,
+            &role,
+            quota_bytes,
+            password.as_deref(),
+        )?)
+    })
+    .await?;
+    let (account, temporary_password) = account;
+    state.tokens().write().add_account(account.clone());
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": account.id,
+            "username": account.username,
+            "role": account.role,
+            "enabled": account.enabled,
+            "quota_bytes": account.quota_bytes,
+            "must_change_password": account.must_change_password,
+            "temporary_password": temporary_password,
+        })),
+    )
+        .into_response())
+}
+
+pub async fn set_user_state(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<AccountStateRequest>,
+) -> ApiResult<Response> {
+    let _principal = require_admin(authenticate_mutating(&state, &headers)?)?;
+    check_writable(&state)?;
+    let engine = state.engine();
+    let account = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        let quota_bytes = if req.clear_quota {
+            Some(None)
+        } else {
+            req.quota_bytes
+        };
+        Ok(crate::auth::update_account(
+            &mut guard,
+            &username,
+            req.enabled,
+            quota_bytes,
+        )?)
+    })
+    .await?;
+    let reader = state.reader();
+    let prefix = format!("users/{}/", account.id);
+    let usage_bytes = blocking(move || Ok(reader.logical_usage(&prefix)?)).await?;
+    state.tokens().write().add_account(account.clone());
+    Ok(Json(json!({
+        "id": account.id,
+        "username": account.username,
+        "role": account.role,
+        "enabled": account.enabled,
+        "quota_bytes": account.quota_bytes,
+        "usage_bytes": usage_bytes,
+        "must_change_password": account.must_change_password,
+    }))
+    .into_response())
+}
+
+/// Disable an account while retaining its journal history. Account deletion
+/// is intentionally a tombstone operation so ownership remains reconstructable
+/// on every index rebuild and replicated metadata cannot become orphaned.
+pub async fn delete_user(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let _principal = require_admin(authenticate_mutating(&state, &headers)?)?;
+    check_writable(&state)?;
+    let engine = state.engine();
+    let account = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        Ok(crate::auth::set_account_enabled(
+            &mut guard, &username, false,
+        )?)
+    })
+    .await?;
+    state.tokens().write().revoke_account_sessions(&account.id);
+    state.tokens().write().add_account(account.clone());
+    Ok(Json(json!({
+        "id": account.id,
+        "username": account.username,
+        "enabled": account.enabled,
+    }))
+    .into_response())
+}
+
+pub async fn reset_user_password(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<ResetPasswordRequest>,
+) -> ApiResult<Response> {
+    let _principal = require_admin(authenticate_mutating(&state, &headers)?)?;
+    check_writable(&state)?;
+    let engine = state.engine();
+    let password = req.password;
+    let account = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        Ok(crate::auth::reset_account_password(
+            &mut guard, &username, &password,
+        )?)
+    })
+    .await?;
+    state.tokens().write().revoke_account_sessions(&account.id);
+    state.tokens().write().add_account(account.clone());
+    Ok(Json(json!({
+        "id": account.id,
+        "username": account.username,
+        "enabled": account.enabled,
+    }))
+    .into_response())
+}
+
+/// Complete the mandatory password change for a newly provisioned account.
+/// This endpoint deliberately accepts only the authenticated browser session:
+/// a bearer token cannot be used to turn a one-time onboarding secret into a
+/// permanent credential without CSRF protection.
+pub async fn reset_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ResetPasswordRequest>,
+) -> ApiResult<Response> {
+    let principal = authenticate_password_reset(&state, &headers)?;
+    check_writable(&state)?;
+    let account_id = principal
+        .account_id
+        .ok_or_else(|| ApiError::unauthorized("an account session is required"))?;
+    let engine = state.engine();
+    let password = req.password;
+    let account = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        Ok(crate::auth::complete_password_reset(
+            &mut guard,
+            &account_id,
+            &password,
+        )?)
+    })
+    .await?;
+    state.tokens().write().add_account(account.clone());
+    let csrf_token = state
+        .session(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()))
+        .map(|(_, csrf)| csrf);
+    Ok(Json(json!({
+        "account_id": account.id,
+        "username": account.username,
+        "role": account.role,
+        "csrf_token": csrf_token,
+        "must_change_password": account.must_change_password,
+    }))
+    .into_response())
+}
 
 pub async fn dashboard() -> Response {
     (
@@ -122,34 +496,99 @@ pub async fn list_objects(
     headers: HeaderMap,
     Query(query): Query<ListQuery>,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    let principal = authenticate(&state, &headers)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let limit = query.limit.unwrap_or(1000).clamp(1, 10_000);
+    let internal_prefix = scoped_prefix(&principal, &query.prefix)?;
+    let mut internal_after = query
+        .after
+        .as_deref()
+        .map(|value| scoped_name(&principal, value))
+        .transpose()?;
+    let kind_filter = query.kind.clone();
+    let mime_filter = query.mime.as_ref().map(|value| value.to_ascii_lowercase());
+    let search_filter = query.q.as_ref().map(|value| value.to_ascii_lowercase());
+    let from_unix_ms = query.from_unix_ms;
+    let to_unix_ms = query.to_unix_ms;
+    let min_size = query.min_size;
+    let max_size = query.max_size;
     let reader = state.reader();
-    let details =
-        blocking(move || Ok(reader.list_details(&query.prefix, query.after.as_deref(), limit)?))
-            .await?;
+    let (details, next_internal) = blocking(move || {
+        let mut details = Vec::with_capacity(limit);
+        let mut next_internal = None;
+        let fetch_limit = limit.saturating_mul(4).clamp(limit, 10_000);
+        loop {
+            let batch =
+                reader.list_details(&internal_prefix, internal_after.as_deref(), fetch_limit)?;
+            if batch.is_empty() {
+                break;
+            }
+            let batch_len = batch.len();
+            internal_after = batch.last().map(|value| value.name.clone());
+            let mut last_returned = None;
+            for detail in batch {
+                let visible = detail.name.to_ascii_lowercase();
+                let kind_matches = kind_filter
+                    .as_deref()
+                    .map(|expected| media_kind(&detail.name) == expected)
+                    .unwrap_or(true);
+                let search_matches = search_filter
+                    .as_deref()
+                    .map(|expected| visible.contains(expected))
+                    .unwrap_or(true);
+                let mime_matches = mime_filter
+                    .as_deref()
+                    .map(|expected| content_type_for_name(&detail.name) == expected)
+                    .unwrap_or(true);
+                let date_matches = from_unix_ms
+                    .map(|value| detail.created_at_unix_ms >= value)
+                    .unwrap_or(true)
+                    && to_unix_ms
+                        .map(|value| detail.created_at_unix_ms <= value)
+                        .unwrap_or(true);
+                let size_matches = min_size.map(|value| detail.size >= value).unwrap_or(true)
+                    && max_size.map(|value| detail.size <= value).unwrap_or(true);
+                if kind_matches && mime_matches && search_matches && date_matches && size_matches {
+                    last_returned = Some(detail.name.clone());
+                    details.push(detail);
+                    if details.len() == limit {
+                        break;
+                    }
+                }
+            }
+            if details.len() == limit {
+                next_internal = last_returned;
+                break;
+            }
+            if batch_len < fetch_limit {
+                break;
+            }
+        }
+        Ok((details, next_internal))
+    })
+    .await?;
 
-    let names: Vec<String> = details.iter().map(|d| d.name.clone()).collect();
+    let names: Vec<String> = details
+        .iter()
+        .map(|d| visible_name(&principal, &d.name))
+        .collect();
     let objects: Vec<serde_json::Value> = details
         .iter()
         .map(|d| {
             json!({
-                "name": d.name,
+                "name": visible_name(&principal, &d.name),
                 "size": d.size,
                 "version": d.version,
                 "content_hash": d.content_hash.to_hex(),
+                "mime_type": content_type_for_name(&d.name),
                 "created_at_unix_ms": d.created_at_unix_ms,
+                "kind": media_kind(&d.name),
             })
         })
         .collect();
 
-    let next = if names.len() == limit {
-        names.last().cloned()
-    } else {
-        None
-    };
+    let next = next_internal.map(|value| visible_name(&principal, &value));
 
     Ok(Json(json!({ "names": names, "objects": objects, "next_after": next })).into_response())
 }
@@ -161,13 +600,21 @@ fn check_writable(state: &AppState) -> ApiResult<()> {
     Ok(())
 }
 
+fn authorize_replication(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
+    state.authorize_replication(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+    )
+}
+
 pub async fn put_object(
     State(state): State<AppState>,
     Path(name): Path<String>,
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    let principal = authenticate_mutating(&state, &headers)?;
     check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
     validate_name(&name)?;
@@ -177,9 +624,15 @@ pub async fn put_object(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
+    let internal_name = scoped_name(&principal, &name)?;
+    let declared_len = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    enforce_quota(&state, &principal, declared_len).await?;
     let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
     let engine = state.engine();
-    let task_name = name.clone();
+    let task_name = internal_name;
 
     // Start the consumer first: the channel is bounded, so the producer below
     // needs somebody draining it.
@@ -222,7 +675,9 @@ pub async fn put_object(
     Metrics::incr(&state.metrics().puts, 1);
     Metrics::incr(&state.metrics().bytes_in, bytes_in);
 
-    Ok((StatusCode::CREATED, Json(ObjectResponse::from(committed))).into_response())
+    let mut response = ObjectResponse::from(committed);
+    response.name = name;
+    Ok((StatusCode::CREATED, Json(response)).into_response())
 }
 
 pub async fn get_object(
@@ -230,11 +685,11 @@ pub async fn get_object(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    let principal = authenticate(&state, &headers)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let reader = state.reader();
-    let task_name = name.clone();
+    let task_name = scoped_name(&principal, &name)?;
 
     let (plan, blob_reader) = blocking(move || {
         let plan = reader.read_plan(&task_name)?;
@@ -327,10 +782,11 @@ pub async fn head_object(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    let principal = authenticate(&state, &headers)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
-    let Some(head) = head_of(&state, &name).await? else {
+    let internal_name = scoped_name(&principal, &name)?;
+    let Some(head) = head_of(&state, &internal_name).await? else {
         return Err(ApiError::not_found(format!("no live object named {name}")));
     };
 
@@ -339,19 +795,103 @@ pub async fn head_object(
     Ok(response)
 }
 
+/// Generate a bounded photo thumbnail on demand. Thumbnail files are derived
+/// cache state and are never needed for replay. Encrypted vaults deliberately
+/// keep the result in memory so a plaintext cache cannot bypass at-rest
+/// encryption.
+pub async fn thumbnail(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let principal = authenticate(&state, &headers)?;
+    let internal_name = scoped_name(&principal, &name)?;
+    let reader = state.reader();
+    let durability = state.durability();
+    let cache_root = state.data_root().join("cache").join("thumbnails");
+    let persist_cache = state.config().encryption_key.is_none();
+    let bytes = blocking(move || {
+        let plan = reader
+            .read_plan(&internal_name)?
+            .ok_or_else(|| ApiError::not_found("object not found"))?;
+        if media_kind(&internal_name) != "photo" {
+            return Err(ApiError::bad_request(
+                "thumbnails are currently available for photos only",
+            ));
+        }
+        if plan.head.size > 16 * 1024 * 1024 {
+            return Err(ApiError::payload_too_large(
+                "thumbnail source exceeds the bounded 16 MiB decoder limit",
+            ));
+        }
+        let cache_path = cache_root.join(format!("{}.webp", plan.head.content_hash.to_hex()));
+        if persist_cache {
+            if let Ok(cached) = std::fs::read(&cache_path) {
+                if !cached.is_empty() {
+                    return Ok(cached);
+                }
+            }
+        }
+
+        let mut source = Vec::with_capacity(plan.head.size.min(16 * 1024 * 1024) as usize);
+        reader.blob_reader().stream(&plan, &mut source)?;
+        let decoded = image::load_from_memory(&source)
+            .map_err(|e| lg_core::Error::Encode(format!("image decode failed: {e}")))?;
+        let thumbnail = decoded.thumbnail(320, 320);
+        let mut output = std::io::Cursor::new(Vec::new());
+        thumbnail
+            .write_to(&mut output, image::ImageFormat::WebP)
+            .map_err(|e| lg_core::Error::Encode(format!("thumbnail encode failed: {e}")))?;
+        let bytes = output.into_inner();
+
+        if persist_cache {
+            std::fs::create_dir_all(&cache_root).map_err(|e| lg_core::Error::io(&cache_root, e))?;
+            let temp = cache_root.join(format!(".{}.tmp", plan.head.content_hash.to_hex()));
+            let mut file =
+                std::fs::File::create(&temp).map_err(|e| lg_core::Error::io(&temp, e))?;
+            file.write_all(&bytes)
+                .map_err(|e| lg_core::Error::io(&temp, e))?;
+            durability
+                .sync_file(&file)
+                .map_err(|e| lg_core::Error::io(&temp, e))?;
+            drop(file);
+            durability
+                .atomic_replace(&temp, &cache_path)
+                .map_err(|e| lg_core::Error::io(&cache_path, e))?;
+            durability
+                .sync_dir(&cache_root)
+                .map_err(|e| lg_core::Error::io(&cache_root, e))?;
+        }
+        Ok(bytes)
+    })
+    .await?;
+
+    let mut response = (StatusCode::OK, bytes).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("image/webp"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, max-age=3600"),
+    );
+    Ok(response)
+}
+
 pub async fn delete_object(
     State(state): State<AppState>,
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    let principal = authenticate_mutating(&state, &headers)?;
     check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
+    let internal_name = scoped_name(&principal, &name)?;
     let engine = state.engine();
     let maybe_lsn = blocking(move || {
         let mut guard = engine_lock(&engine)?;
-        Ok(guard.delete_with_lsn(&name)?)
+        Ok(guard.delete_with_lsn(&internal_name)?)
     })
     .await?;
 
@@ -400,13 +940,13 @@ pub async fn create_session(
     headers: HeaderMap,
     Json(req): Json<CreateSessionRequest>,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    let principal = authenticate_mutating(&state, &headers)?;
     check_writable(&state)?;
-    validate_name(&req.name)?;
+    let internal_name = scoped_name(&principal, &req.name)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let engine = state.engine();
-    let name = req.name.clone();
+    let name = internal_name;
     let session_id = blocking(move || {
         let mut guard = engine_lock(&engine)?;
         Ok(guard.create_upload_session(&name)?)
@@ -429,9 +969,11 @@ pub async fn stage_chunk(
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    let principal = authenticate_mutating(&state, &headers)?;
     check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
+
+    ensure_session_owner(&state, &session_id, &principal).await?;
 
     let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
     let engine = state.engine();
@@ -477,8 +1019,10 @@ pub async fn get_session(
     Path(session_id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    let principal = authenticate(&state, &headers)?;
     state.metrics().requests.fetch_add(1, RELAXED);
+
+    ensure_session_owner(&state, &session_id, &principal).await?;
 
     let engine = state.engine();
     let id = session_id.clone();
@@ -496,7 +1040,7 @@ pub async fn get_session(
 
     Ok(Json(SessionStatusResponse {
         session_id: sess.session_id,
-        name: sess.name,
+        name: visible_name(&principal, &sess.name),
         bytes: sess.bytes,
         chunk_count: chunks.len(),
         created_at_unix_ms: sess.created_at_unix_ms,
@@ -510,12 +1054,27 @@ pub async fn commit_session(
     Path(session_id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    let principal = authenticate_mutating(&state, &headers)?;
     check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
+    ensure_session_owner(&state, &session_id, &principal).await?;
+
     let engine = state.engine();
     let id = session_id.clone();
+    let session_bytes = blocking({
+        let engine = state.engine();
+        let id = session_id.clone();
+        move || {
+            let guard = engine_lock(&engine)?;
+            Ok(guard
+                .session(&id)?
+                .map(|session| session.bytes)
+                .unwrap_or(0))
+        }
+    })
+    .await?;
+    enforce_quota(&state, &principal, Some(session_bytes)).await?;
     let committed = blocking(move || {
         let mut guard = engine_lock(&engine)?;
         Ok(guard.commit_upload_session(&id, Vec::new())?)
@@ -527,7 +1086,9 @@ pub async fn commit_session(
     Metrics::incr(&state.metrics().puts, 1);
     Metrics::incr(&state.metrics().bytes_in, committed.size);
 
-    Ok((StatusCode::CREATED, Json(ObjectResponse::from(committed))).into_response())
+    let mut response = ObjectResponse::from(committed);
+    response.name = visible_name(&principal, &response.name);
+    Ok((StatusCode::CREATED, Json(response)).into_response())
 }
 
 pub async fn abort_session(
@@ -535,9 +1096,11 @@ pub async fn abort_session(
     Path(session_id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    let principal = authenticate_mutating(&state, &headers)?;
     check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
+
+    ensure_session_owner(&state, &session_id, &principal).await?;
 
     let engine = state.engine();
     let id = session_id.clone();
@@ -576,13 +1139,190 @@ impl io::Write for ChannelWriter {
     }
 }
 
-fn authorize(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
+fn authenticate(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal> {
+    let principal = authenticate_any(state, headers)?;
+    if principal.must_change_password {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "password_reset_required",
+            "change your temporary password before using this endpoint",
+        ));
+    }
+    Ok(principal)
+}
+
+fn authenticate_any(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal> {
     let value = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    state.authorize(value).inspect_err(|_| {
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    state.principal(value, cookie).inspect_err(|_| {
         Metrics::incr(&state.metrics().errors, 1);
     })
+}
+
+fn authenticate_password_reset(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal> {
+    let principal = authenticate_any(state, headers)?;
+    if !principal.must_change_password {
+        return Err(ApiError::bad_request("password reset is not required"));
+    }
+    if state.config().allow_anonymous {
+        return Err(ApiError::unauthorized(
+            "an authenticated browser session is required",
+        ));
+    }
+    if headers.get(header::AUTHORIZATION).is_some() {
+        return Err(ApiError::unauthorized(
+            "use the browser session for password reset",
+        ));
+    }
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let csrf = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
+    let Some((_, expected)) = state.session(cookie) else {
+        return Err(ApiError::unauthorized("browser session expired"));
+    };
+    if csrf != Some(expected.as_str()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "csrf_required",
+            "a valid X-CSRF-Token header is required for browser mutations",
+        ));
+    }
+    Ok(principal)
+}
+
+fn authorize(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
+    authenticate_mutating(state, headers).map(|_| ())
+}
+
+fn authenticate_mutating(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal> {
+    let principal = authenticate(state, headers)?;
+    // The explicit anonymous mode is used only for local development and the
+    // in-process test harness. It has no browser session to carry a CSRF token.
+    if state.config().allow_anonymous {
+        return Ok(principal);
+    }
+    let has_bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some();
+    if has_bearer {
+        return Ok(principal);
+    }
+
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let csrf = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
+    let Some((_, expected)) = state.session(cookie) else {
+        return Err(ApiError::unauthorized("browser session expired"));
+    };
+    if csrf != Some(expected.as_str()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "csrf_required",
+            "a valid X-CSRF-Token header is required for browser mutations",
+        ));
+    }
+    Ok(principal)
+}
+
+fn scoped_name(principal: &Principal, name: &str) -> ApiResult<String> {
+    validate_name(name)?;
+    Ok(match principal.owner_prefix() {
+        Some(prefix) => format!("{prefix}/{name}"),
+        None => name.to_string(),
+    })
+}
+
+fn scoped_prefix(principal: &Principal, prefix: &str) -> ApiResult<String> {
+    if prefix.is_empty() {
+        return Ok(principal
+            .owner_prefix()
+            .map(|value| format!("{value}/"))
+            .unwrap_or_default());
+    }
+    scoped_name(principal, prefix)
+}
+
+fn visible_name(principal: &Principal, name: &str) -> String {
+    let Some(prefix) = principal.owner_prefix() else {
+        return name.to_string();
+    };
+    name.strip_prefix(&format!("{prefix}/"))
+        .unwrap_or(name)
+        .to_string()
+}
+
+fn media_kind(name: &str) -> &'static str {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "avif" | "heic") => "photo",
+        Some("mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v") => "video",
+        Some("mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac") => "audio",
+        Some("zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar") => "archive",
+        Some("rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cpp") => "code",
+        Some("pdf" | "doc" | "docx" | "txt" | "md" | "rtf" | "xls" | "xlsx") => "document",
+        _ => "other",
+    }
+}
+
+async fn ensure_session_owner(
+    state: &AppState,
+    session_id: &str,
+    principal: &Principal,
+) -> ApiResult<()> {
+    let engine = state.engine();
+    let id = session_id.to_string();
+    let expected = principal.owner_prefix().map(|prefix| format!("{prefix}/"));
+    blocking(move || {
+        let guard = engine_lock(&engine)?;
+        let Some(session) = guard.session(&id)? else {
+            return Err(ApiError::not_found("upload session not found"));
+        };
+        if let Some(prefix) = expected {
+            if !session.name.starts_with(&prefix) {
+                return Err(ApiError::not_found("upload session not found"));
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn enforce_quota(
+    state: &AppState,
+    principal: &Principal,
+    incoming: Option<u64>,
+) -> ApiResult<()> {
+    let Some(account_id) = &principal.account_id else {
+        return Ok(());
+    };
+    let quota = state
+        .tokens()
+        .read()
+        .accounts()
+        .iter()
+        .find(|account| &account.id == account_id)
+        .and_then(|account| account.quota_bytes);
+    let Some(quota) = quota else {
+        return Ok(());
+    };
+    let Some(incoming) = incoming else {
+        return Err(ApiError::bad_request(
+            "Content-Length is required for uploads to a bounded account",
+        ));
+    };
+    let prefix = format!("users/{account_id}/");
+    let reader = state.reader();
+    let current = blocking(move || Ok(reader.logical_usage(&prefix)?)).await?;
+    if current.saturating_add(incoming) > quota {
+        return Err(ApiError::payload_too_large(format!(
+            "account quota exceeded: {} of {} bytes used",
+            current, quota
+        )));
+    }
+    Ok(())
 }
 
 /// Names are the caller's, but a few shapes cannot be stored coherently.
@@ -625,7 +1365,12 @@ fn apply_object_headers(headers: &mut HeaderMap, head: &lg_core::index::ObjectVe
     set_header(
         headers,
         "content-type",
-        "application/octet-stream".to_string(),
+        content_type_for_name(&head.name).to_string(),
+    );
+    set_header(
+        headers,
+        "x-lg-media-kind",
+        media_kind(&head.name).to_string(),
     );
     set_header(
         headers,
@@ -636,6 +1381,28 @@ fn apply_object_headers(headers: &mut HeaderMap, head: &lg_core::index::ObjectVe
     set_header(headers, "x-lg-object-id", hex16(&head.object_id.0));
     set_header(headers, "x-lg-lsn", head.lsn.to_string());
     set_header(headers, "accept-ranges", "bytes".to_string());
+}
+
+fn content_type_for_name(name: &str) -> &'static str {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("flac") => "audio/flac",
+        Some("pdf") => "application/pdf",
+        Some("json") => "application/json",
+        Some("txt" | "md" | "csv") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
 }
 
 fn parse_range(range_header: &str, total_size: u64) -> Option<Result<(u64, u64), ()>> {
@@ -712,20 +1479,55 @@ pub async fn replication_records(
     headers: HeaderMap,
     Query(query): Query<ReplicationQuery>,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    authorize_replication(&state, &headers)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let engine = state.engine();
-    let limit = query.limit.unwrap_or(100).min(500);
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let from_lsn = query.from_lsn;
 
-    let (records, highest_lsn) = blocking(move || {
+    let (records, history_floor_lsn, source_next_lsn) = blocking(move || {
         let guard = engine_lock(&engine)?;
+        let history_floor_lsn = guard.journal_history_floor()?;
+        if from_lsn < history_floor_lsn {
+            return Ok((Vec::new(), history_floor_lsn, guard.next_lsn()));
+        }
         let records = guard.read_records_from(from_lsn, limit)?;
-        let highest = guard.next_lsn().saturating_sub(1);
-        Ok((records, highest))
+        if let Some((first, _)) = records.first() {
+            if *first != from_lsn {
+                return Err(lg_core::Error::LsnGap {
+                    expected: from_lsn,
+                    got: *first,
+                }
+                .into());
+            }
+        } else if from_lsn < guard.next_lsn() {
+            return Err(lg_core::Error::LsnGap {
+                expected: from_lsn,
+                got: guard.next_lsn(),
+            }
+            .into());
+        }
+        for pair in records.windows(2) {
+            if pair[1].0 != pair[0].0 + 1 {
+                return Err(lg_core::Error::LsnGap {
+                    expected: pair[0].0 + 1,
+                    got: pair[1].0,
+                }
+                .into());
+            }
+        }
+        Ok((records, history_floor_lsn, guard.next_lsn()))
     })
     .await?;
+
+    if from_lsn < history_floor_lsn {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "replication_resync_required",
+            format!("requested lsn {from_lsn} is below retained history floor {history_floor_lsn}"),
+        ));
+    }
 
     use base64::engine::general_purpose::STANDARD as BASE64;
     use base64::Engine as _;
@@ -747,10 +1549,17 @@ pub async fn replication_records(
         });
     }
 
-    let has_more = dtos.len() >= limit;
+    let ending_lsn = dtos.last().map(|item| item.lsn);
+    let continuation_lsn = ending_lsn.map_or(from_lsn, |lsn| lsn + 1);
+    let has_more = continuation_lsn < source_next_lsn;
     Ok(Json(crate::replication::ReplicationResponse {
+        requested_lsn: from_lsn,
+        first_lsn: dtos.first().map(|item| item.lsn),
+        ending_lsn,
+        continuation_lsn,
+        history_floor_lsn,
+        resync_required: false,
         records: dtos,
-        highest_lsn,
         has_more,
     })
     .into_response())
@@ -768,7 +1577,7 @@ pub async fn receive_sync_commit(
     headers: HeaderMap,
     Json(payload): Json<SyncCommitPayload>,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    authorize_replication(&state, &headers)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let engine = state.engine();
@@ -836,17 +1645,39 @@ pub async fn push_sync_replication(state: &AppState, target_lsn: u64) -> ApiResu
     let records_to_replicate = blocking(move || {
         let guard = engine_lock(&engine)?;
         let records = guard.read_records_from(follower_next_lsn, records_count)?;
+        if records.len() != records_count {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sync_replication_history_gap",
+                format!(
+                    "primary returned {} of {} records starting at lsn {follower_next_lsn}",
+                    records.len(),
+                    records_count
+                ),
+            ));
+        }
 
         let mut items = Vec::new();
-        for (lsn, record) in records {
+        for (index, (lsn, record)) in records.into_iter().enumerate() {
+            let expected = follower_next_lsn + index as u64;
+            if lsn != expected {
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "sync_replication_lsn_gap",
+                    format!("expected lsn {expected}, got {lsn}"),
+                ));
+            }
             let mut chunks = Vec::new();
             if let Record::ObjectCommit(commit) = &record {
                 if let JournalBody::Chunked(ch) = &commit.body {
                     for c in ch {
                         let mut data = Vec::new();
-                        if let Ok(Some(_)) = guard.read_blob(&c.hash, &mut data) {
-                            chunks.push((c.hash, data));
-                        }
+                        let Some(_) = guard.read_blob(&c.hash, &mut data)? else {
+                            return Err(ApiError::from(lg_core::Error::BlobMissing {
+                                hash: c.hash.to_hex(),
+                            }));
+                        };
+                        chunks.push((c.hash, data));
                     }
                 }
             }
@@ -920,6 +1751,53 @@ pub async fn push_sync_replication(state: &AppState, target_lsn: u64) -> ApiResu
         }
     }
 
+    // A successful HTTP response from each individual commit is not enough:
+    // the follower may have acknowledged an idempotent retry below the target.
+    let mut verify_req = client.get(&health_url);
+    if let Some(token) = &follow_cfg.token {
+        verify_req = verify_req.header("Authorization", format!("Bearer {token}"));
+    }
+    let verified_next = verify_req
+        .send()
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sync_replication_timeout",
+                e.to_string(),
+            )
+        })?
+        .error_for_status()
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sync_replication_error",
+                e.to_string(),
+            )
+        })?
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sync_replication_error",
+                e.to_string(),
+            )
+        })?
+        .get("next_lsn")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if verified_next <= target_lsn {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sync_replication_target_not_reached",
+            format!(
+                "follower next_lsn is {verified_next}, target requires {}",
+                target_lsn + 1
+            ),
+        ));
+    }
+
     Ok(())
 }
 
@@ -928,12 +1806,31 @@ pub async fn get_blob(
     headers: HeaderMap,
     Path(hash_str): Path<String>,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    // Raw content-addressed chunks are a replication repair transport, not a
+    // user API. Requiring the dedicated scope prevents a user who learns a
+    // global hash from bypassing owner-scoped object authorization.
+    state.authorize_replication(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+    )?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let hash = lg_core::hash::Blake3::from_hex(&hash_str)
         .ok_or_else(|| ApiError::bad_request("invalid blob hex hash"))?;
     let engine = state.engine();
+
+    let exists = {
+        let engine = engine.clone();
+        blocking(move || {
+            let guard = engine_lock(&engine)?;
+            Ok(guard.verify_blob(&hash)?)
+        })
+        .await?
+    };
+    if !exists {
+        return Err(ApiError::not_found("blob not found"));
+    }
 
     let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
@@ -963,7 +1860,7 @@ pub async fn put_blob(
     Path(hash_str): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    authorize_replication(&state, &headers)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let hash = lg_core::hash::Blake3::from_hex(&hash_str)
@@ -1035,6 +1932,7 @@ pub struct PromoteResponse {
 
 pub async fn promote(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     authorize(&state, &headers)?;
+    check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let engine = state.engine();
@@ -1093,6 +1991,98 @@ pub async fn pack_blobs(
         blobs_packed: stats.blobs_packed,
         bytes_packed: stats.bytes_packed,
         packs_created: stats.packs_created,
+    })
+    .into_response())
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScrubResponse {
+    pub blobs_checked: u64,
+    pub bytes_checked: u64,
+    pub corrupt: Vec<String>,
+    pub packed_blobs_checked: u64,
+    pub packed_bytes_checked: u64,
+    pub packed_corrupt: Vec<String>,
+    pub strays: Vec<String>,
+}
+
+/// Run a read-only integrity scrub, including loose and packed payloads.
+pub async fn scrub(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let engine = state.engine();
+    let report = blocking(move || {
+        let guard = engine_lock(&engine)?;
+        Ok(guard.scrub()?)
+    })
+    .await?;
+
+    Ok(Json(ScrubResponse {
+        blobs_checked: report.blobs_checked,
+        bytes_checked: report.bytes_checked,
+        corrupt: report.corrupt.iter().map(|hash| hash.to_hex()).collect(),
+        packed_blobs_checked: report.packed_blobs_checked,
+        packed_bytes_checked: report.packed_bytes_checked,
+        packed_corrupt: report
+            .packed_corrupt
+            .iter()
+            .map(|hash| hash.to_hex())
+            .collect(),
+        strays: report
+            .strays
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
+    })
+    .into_response())
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct GcRequest {
+    pub now_unix_ms: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GcResponse {
+    pub chunks_claimed: u64,
+    pub blobs_removed: u64,
+    pub packed_blobs_removed: u64,
+    pub blobs_absent: u64,
+}
+
+/// Collect expired tombstones using the durable engine path.
+pub async fn gc(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    req: Option<Json<GcRequest>>,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    check_writable(&state)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+
+    let now_ms = req
+        .as_ref()
+        .and_then(|Json(body)| body.now_unix_ms)
+        .or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        })
+        .unwrap_or(0);
+    let engine = state.engine();
+    let stats = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        Ok(guard.collect_garbage(now_ms)?)
+    })
+    .await?;
+
+    Ok(Json(GcResponse {
+        chunks_claimed: stats.chunks_claimed,
+        blobs_removed: stats.blobs_removed,
+        packed_blobs_removed: stats.packed_blobs_removed,
+        blobs_absent: stats.blobs_absent,
     })
     .into_response())
 }
@@ -1253,11 +2243,13 @@ pub async fn drop_upload(
     let engine = state.engine();
     let task_name = full_name.clone();
 
-    let commit = tokio::task::spawn_blocking(move || -> Result<Committed, ApiError> {
+    let quota_scope = token_id.clone();
+    let commit = tokio::task::spawn_blocking(move || -> Result<(Committed, u64), ApiError> {
         let mut guard = engine_lock(&engine)?;
         let reader = ChannelReader::new(rx);
-        let committed = guard.put(&task_name, reader)?;
-        Ok(committed)
+        let committed = guard.put_with_quota(&task_name, reader, &quota_scope)?;
+        let durable_bytes = guard.quota_usage(&quota_scope)?;
+        Ok((committed, durable_bytes))
     });
 
     let mut body = body;
@@ -1321,10 +2313,10 @@ pub async fn drop_upload(
         ));
     }
 
-    let committed = match commit_res? {
+    let (committed, durable_bytes) = match commit_res? {
         Ok(c) => c,
         Err(e) => {
-            {
+            if e.kind != "index_behind" {
                 let mut tokens = state.tokens().write();
                 if let Some(len) = upfront_len {
                     tokens.release_quota(&token_id, len);
@@ -1335,6 +2327,15 @@ pub async fn drop_upload(
             return Err(e);
         }
     };
+
+    {
+        let mut tokens = state.tokens().write();
+        tokens.reconcile_quota(&token_id, durable_bytes);
+    }
+    // The quota record is the second record in the shared commit boundary.
+    // Wait for that record too, otherwise the Drop response could claim a
+    // durable quota that the follower has not reached.
+    push_sync_replication(&state, committed.lsn.saturating_add(1)).await?;
 
     state.metrics().requests.fetch_add(1, RELAXED);
 

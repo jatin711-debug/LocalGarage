@@ -237,15 +237,14 @@ async fn handle_get(state: &WebDavState, clean_path: &str, headers: &HeaderMap) 
                             .unwrap_or(HeaderValue::from_static("application/octet-stream")),
                     );
                     resp_headers.insert("Accept-Ranges", HeaderValue::from_static("bytes"));
-                    resp_headers.insert(
-                        "Content-Range",
+                    if let Ok(value) =
                         HeaderValue::from_str(&format!("bytes {start}-{end}/{total_size}"))
-                            .unwrap(),
-                    );
-                    resp_headers.insert(
-                        "Content-Length",
-                        HeaderValue::from_str(&data.len().to_string()).unwrap(),
-                    );
+                    {
+                        resp_headers.insert("Content-Range", value);
+                    }
+                    if let Ok(value) = HeaderValue::from_str(&data.len().to_string()) {
+                        resp_headers.insert("Content-Length", value);
+                    }
 
                     return (StatusCode::PARTIAL_CONTENT, resp_headers, Body::from(data))
                         .into_response();
@@ -265,10 +264,9 @@ async fn handle_get(state: &WebDavState, clean_path: &str, headers: &HeaderMap) 
         HeaderValue::from_str(mime).unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
     resp_headers.insert("Accept-Ranges", HeaderValue::from_static("bytes"));
-    resp_headers.insert(
-        "Content-Length",
-        HeaderValue::from_str(&total_size.to_string()).unwrap(),
-    );
+    if let Ok(value) = HeaderValue::from_str(&total_size.to_string()) {
+        resp_headers.insert("Content-Length", value);
+    }
 
     if total_size > 16 * 1024 * 1024 {
         if let Ok((_len, stream)) = state.vfs.client().get_stream(clean_path).await {
@@ -297,10 +295,9 @@ async fn handle_head(state: &WebDavState, clean_path: &str) -> Response {
                     .unwrap_or(HeaderValue::from_static("application/octet-stream")),
             );
             resp_headers.insert("Accept-Ranges", HeaderValue::from_static("bytes"));
-            resp_headers.insert(
-                "Content-Length",
-                HeaderValue::from_str(&node.size().to_string()).unwrap(),
-            );
+            if let Ok(value) = HeaderValue::from_str(&node.size().to_string()) {
+                resp_headers.insert("Content-Length", value);
+            }
             (StatusCode::OK, resp_headers, ()).into_response()
         }
         _ => (StatusCode::NOT_FOUND, ()).into_response(),
@@ -478,10 +475,9 @@ fn handle_lock(clean_path: &str) -> Response {
         "Content-Type",
         HeaderValue::from_static("application/xml; charset=utf-8"),
     );
-    headers.insert(
-        "Lock-Token",
-        HeaderValue::from_str(&format!("<urn:uuid:{token}>")).unwrap(),
-    );
+    if let Ok(value) = HeaderValue::from_str(&format!("<urn:uuid:{token}>")) {
+        headers.insert("Lock-Token", value);
+    }
     (StatusCode::OK, headers, xml).into_response()
 }
 

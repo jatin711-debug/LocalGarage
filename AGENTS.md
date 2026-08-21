@@ -13,7 +13,14 @@ LocalGarage is a single-binary Rust daemon that turns an ordinary machine into a
 durable network storage endpoint. Content-addressed chunks, an append-only
 journal as the source of truth, and a derived SQLite index.
 
-**Status: v0.5.0 implemented and verified.** The layout below is the active codebase architecture.
+**Status: v0.7.0 multi-user/media implementation completed and verified.** The layout below is the active codebase architecture.
+
+The embedded PC dashboard is built with Bun and local Preact components. Keep
+the UI dependency-light: shadcn-style primitives and CSS tokens are preferred
+over introducing a React/Tailwind runtime that would increase the single-binary
+and Termux footprint. Administrator account creation returns a one-time
+temporary password; `must_change_password` is a security boundary enforced by
+the daemon, not merely a frontend state.
 
 ## Prime directive
 
@@ -81,6 +88,20 @@ crates/
 ├── lg-tui/         interactive terminal dashboard & visual launcher
 └── lg-testkit/     crash harness, failpoints, invariant checker
 ```
+
+### TUI production rules
+
+`lg-tui` is an operator console, not a second storage engine. It must use one
+bounded HTTP client for its lifetime, validate TLS by default, and only permit
+`--insecure` as an explicit development choice. Refreshes and host telemetry run
+outside the render loop and are coalesced so a slow node cannot create an
+unbounded task backlog. Object filtering is cached and redraws are state-driven.
+
+The TUI must never invent credentials, tickets, or node telemetry. Token and
+P2P actions provide commands or guidance for minting real values on the daemon
+host; P2P tickets require HTTPS and certificate pinning. Admin buttons invoke
+authenticated daemon endpoints, and every terminal mode change must have a
+cleanup path that restores the user's terminal after errors or interrupts.
 
 `lg-core` must not depend on `axum`, `tower`, or anything HTTP. The storage
 engine is testable without a server, and keeping that true is what makes the

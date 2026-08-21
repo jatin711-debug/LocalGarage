@@ -38,6 +38,16 @@ pub trait Durability: Send + Sync + 'static {
     /// Release an advisory lock on the file.
     fn unlock_file(&self, file: &File) -> io::Result<()>;
 
+    /// Remove a durable filesystem entry and flush the containing directory
+    /// where the platform supports directory synchronization.
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        std::fs::remove_file(path)?;
+        if let Some(parent) = path.parent() {
+            self.sync_dir(parent)?;
+        }
+        Ok(())
+    }
+
     /// Short label for logs and health output.
     fn describe(&self) -> &str;
 }
@@ -75,8 +85,10 @@ impl Durability for PlatformDurability {
                 || raw == Some(libc::EOPNOTSUPP)
                 || raw == Some(libc::EINVAL)
             {
-                // Filesystem lacks advisory flock support; allow best-effort
-                Ok(true)
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "filesystem does not provide advisory locking required for durability",
+                ))
             } else {
                 Err(err)
             }
@@ -126,14 +138,9 @@ impl Durability for PlatformDurability {
     }
 
     fn atomic_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
-        // std::fs::rename uses MoveFileExW with MOVEFILE_REPLACE_EXISTING.
-        //
-        // DESIGN.md also asks for MOVEFILE_WRITE_THROUGH, which std does not
-        // expose. Tracked as a known deviation: reaching it needs a windows-sys
-        // dependency and a direct MoveFileExW call.
         let mut backoff = Duration::from_millis(2);
         for attempt in 1..=REPLACE_ATTEMPTS {
-            match std::fs::rename(from, to) {
+            match move_file_replace(from, to) {
                 Ok(()) => return Ok(()),
                 Err(e) if attempt < REPLACE_ATTEMPTS && is_transient(&e) => {
                     std::thread::sleep(backoff);
@@ -159,7 +166,7 @@ impl Durability for PlatformDurability {
     }
 
     fn describe(&self) -> &str {
-        "windows: FlushFileBuffers, no dir fsync, MoveFileEx with retry"
+        "windows: FlushFileBuffers, no dir fsync, MoveFileEx WRITE_THROUGH with retry"
     }
 }
 
@@ -169,6 +176,29 @@ fn is_transient(e: &io::Error) -> bool {
         e.raw_os_error(),
         Some(win::ERROR_SHARING_VIOLATION) | Some(win::ERROR_ACCESS_DENIED)
     )
+}
+
+#[cfg(windows)]
+fn move_file_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let from_wide: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to_wide: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    let moved = unsafe {
+        MoveFileExW(
+            from_wide.as_ptr(),
+            to_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 /// Durability that does not actually sync.

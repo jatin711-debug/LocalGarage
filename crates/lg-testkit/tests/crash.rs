@@ -316,9 +316,16 @@ fn the_harness_declares_a_failpoint_for_every_durability_boundary() {
         "replication.after_index_apply",
         "blob.before_repair_link",
         "blob.after_repair_link",
+        "compact.after_journal_sync",
+        "compact.after_index_apply",
+        "compact.before_segment_remove",
         "pack.after_write",
         "pack.after_index_insert",
         "pack.before_loose_unlink",
+        "pack.compact.after_write",
+        "pack.compact.after_index_insert",
+        "pack.compact.before_old_remove",
+        "pack.compact.before_pack_remove",
     ];
 
     assert_eq!(

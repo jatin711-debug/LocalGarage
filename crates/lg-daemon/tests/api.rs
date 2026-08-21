@@ -10,7 +10,7 @@ use axum::http::{header, Request, StatusCode};
 use http_body_util::BodyExt;
 use lg_core::durability::PlatformDurability;
 use lg_core::engine::{init, Engine, EngineConfig};
-use lg_daemon::auth::{mint, TokenStore};
+use lg_daemon::auth::{mint, mint_replication, TokenStore};
 use lg_daemon::{router, AppState, DaemonConfig};
 use tower::ServiceExt;
 
@@ -18,6 +18,7 @@ struct Harness {
     _tmp: tempfile::TempDir,
     app: axum::Router,
     token: Option<String>,
+    replication_token: Option<String>,
 }
 
 fn engine_config() -> EngineConfig {
@@ -50,6 +51,15 @@ fn build(secured: bool) -> Harness {
     } else {
         None
     };
+    let replication_token = if secured {
+        Some(
+            mint_replication(&mut engine, "test-replication")
+                .unwrap()
+                .secret,
+        )
+    } else {
+        None
+    };
     let tokens = TokenStore::load(&engine).unwrap();
 
     let config = DaemonConfig {
@@ -61,6 +71,7 @@ fn build(secured: bool) -> Harness {
         _tmp: tmp,
         app: router(AppState::new(engine, tokens, config)),
         token,
+        replication_token,
     }
 }
 
@@ -350,6 +361,97 @@ async fn a_secured_daemon_accepts_the_minted_token() {
     let (status, got, _) = h.get("secret").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(got, payload(500));
+}
+
+#[tokio::test]
+async fn maintenance_routes_return_structured_reports() {
+    let h = open_daemon();
+    h.put("small", &payload(5_000)).await;
+
+    let scrub = h.request("POST", "/v1/system/scrub").build();
+    let (status, body, _) = h.send(scrub).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body)["blobs_checked"], 1);
+    assert!(json(&body)["corrupt"].as_array().is_some());
+
+    let pack = h
+        .request("POST", "/v1/system/pack")
+        .header("content-type", "application/json")
+        .body(b"{}".to_vec())
+        .build();
+    let (status, body, _) = h.send(pack).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json(&body).get("blobs_packed").is_some());
+
+    let gc = h
+        .request("POST", "/v1/system/gc")
+        .header("content-type", "application/json")
+        .body(b"{}".to_vec())
+        .build();
+    let (status, body, _) = h.send(gc).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json(&body).get("chunks_claimed").is_some());
+
+    let compact = h
+        .request("POST", "/v1/system/compact")
+        .header("content-type", "application/json")
+        .body(b"{}".to_vec())
+        .build();
+    let (status, body, _) = h.send(compact).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json(&body).get("segments_examined").is_some());
+}
+
+#[tokio::test]
+async fn maintenance_routes_still_require_authentication() {
+    let h = secured_daemon();
+    for route in ["/v1/system/pack", "/v1/system/scrub", "/v1/system/gc"] {
+        let request = h.request("POST", route).build_without_auth();
+        let (status, _, _) = h.send(request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "route {route}");
+    }
+}
+
+#[tokio::test]
+async fn replication_scope_is_required_for_control_plane_and_can_read_blobs() {
+    let h = secured_daemon();
+    let data = payload(5_000);
+    let (status, _) = h.put("replication-source", &data).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let ordinary_request = h
+        .request("GET", "/v1/replication/records?from_lsn=0")
+        .build();
+    let (status, _, _) = h.send(ordinary_request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let replication_token = h.replication_token.as_deref().unwrap();
+    let replication_request = Request::builder()
+        .method("GET")
+        .uri("/v1/replication/records?from_lsn=0")
+        .header(header::AUTHORIZATION, format!("Bearer {replication_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = h.send(replication_request).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let hash = lg_core::Blake3::of(&data).to_hex();
+    let raw_get = Request::builder()
+        .method("GET")
+        .uri(format!("/v1/blobs/{hash}"))
+        .header(header::AUTHORIZATION, format!("Bearer {replication_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, bytes, _) = h.send(raw_get).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, data);
+
+    let ordinary_push = h
+        .request("PUT", &format!("/v1/blobs/{hash}"))
+        .body(data.clone())
+        .build();
+    let (status, _, _) = h.send(ordinary_push).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

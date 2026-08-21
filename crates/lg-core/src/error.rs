@@ -64,6 +64,12 @@ pub enum Error {
     #[error("lsn sequence gap during replication: expected {expected}, got {got}")]
     LsnGap { expected: u64, got: u64 },
 
+    #[error("replication history before lsn {floor} is unavailable (requested {requested})")]
+    HistoryUnavailable { requested: u64, floor: u64 },
+
+    #[error("upload session {session_id} chunk exceeds {max} bytes")]
+    SessionChunkTooLarge { session_id: String, max: usize },
+
     #[error("error on the object stream: {0}")]
     Stream(#[source] std::io::Error),
 

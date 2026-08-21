@@ -7,6 +7,8 @@ pub struct ObjectMeta {
     pub version: u64,
     pub size: u64,
     pub content_hash: String,
+    #[serde(default)]
+    pub mime_type: String,
     pub lsn: u64,
     #[serde(default)]
     pub deduplicated: bool,
@@ -20,6 +22,24 @@ pub struct ListedObject {
     pub content_hash: String,
     #[serde(default)]
     pub created_at_unix_ms: u64,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryQuery {
+    pub prefix: Option<String>,
+    pub after: Option<String>,
+    pub limit: Option<usize>,
+    pub kind: Option<String>,
+    pub mime: Option<String>,
+    pub search: Option<String>,
+    pub from_unix_ms: Option<u64>,
+    pub to_unix_ms: Option<u64>,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -130,3 +130,38 @@ fn pack_gc_and_compaction_reclaims_dead_bytes() {
     let mut out1 = Vec::new();
     assert_eq!(e.get("doc1", &mut out1).unwrap(), None);
 }
+
+#[test]
+fn packed_corruption_is_reported_and_repaired() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    init(&root).unwrap();
+
+    let data = vec![9u8; 200_000];
+    let (mut engine, _) = Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
+    engine.put("damaged", &data[..]).unwrap();
+    let hash = lg_core::Blake3::of(&data);
+    engine.pack_small_blobs(1024 * 1024).unwrap();
+
+    let pack_path = std::fs::read_dir(root.join("blobs").join("packs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut pack_bytes = std::fs::read(&pack_path).unwrap();
+    pack_bytes[lg_core::pack::PACK_HEADER_LEN] ^= 0xff;
+    std::fs::write(&pack_path, pack_bytes).unwrap();
+
+    let report = engine.scrub().unwrap();
+    assert!(report.packed_corrupt.contains(&hash));
+
+    let mut out = Vec::new();
+    assert!(engine.get("damaged", &mut out).is_err());
+
+    engine.repair_blob(&hash, &data).unwrap();
+    let mut repaired = Vec::new();
+    engine.get("damaged", &mut repaired).unwrap();
+    assert_eq!(repaired, data);
+    assert!(engine.scrub().unwrap().packed_corrupt.is_empty());
+}

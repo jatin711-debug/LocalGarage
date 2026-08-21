@@ -172,6 +172,22 @@ fn a_resident_blob_of_the_wrong_length_is_replaced() {
 }
 
 #[test]
+fn a_same_length_corrupt_resident_is_replaced() {
+    let f = fixture();
+    let original = b"same length payload";
+    let hash = f.store.put(original).unwrap();
+
+    overwrite(&f.store.path_for(&hash), b"different content!!");
+    assert_eq!(original.len(), b"different content!!".len());
+    assert!(matches!(f.store.get(&hash), Err(Error::BlobCorrupt { .. })));
+
+    let (again, is_new) = put_tracked(&f.store, "repair-same-length", 0, original);
+    assert_eq!(again, hash);
+    assert!(is_new, "same-length corruption must not deduplicate");
+    assert_eq!(f.store.get(&hash).unwrap(), original);
+}
+
+#[test]
 fn every_blob_is_enumerable_for_scrub_and_gc() {
     let f = fixture();
     let mut expected = vec![

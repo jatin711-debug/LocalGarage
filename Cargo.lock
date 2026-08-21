@@ -1419,10 +1419,23 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -1552,7 +1565,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "lg-cli"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "indicatif",
@@ -1567,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "lg-core"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "argon2",
  "blake3",
@@ -1581,13 +1594,15 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 2.0.20",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
 [[package]]
 name = "lg-daemon"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
+ "argon2",
  "axum",
  "base64",
  "bytes",
@@ -1595,6 +1610,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "image",
  "lg-core",
  "parking_lot",
  "rcgen",
@@ -1616,7 +1632,7 @@ dependencies = [
 
 [[package]]
 name = "lg-sdk"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1634,7 +1650,7 @@ dependencies = [
 
 [[package]]
 name = "lg-testkit"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "lg-core",
  "tempfile",
@@ -1642,14 +1658,13 @@ dependencies = [
 
 [[package]]
 name = "lg-tui"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "arboard",
  "base64",
  "clap",
  "crossterm 0.28.1",
- "fastrand",
  "futures-util",
  "lg-core",
  "lg-sdk",

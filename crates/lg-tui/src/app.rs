@@ -1,7 +1,8 @@
 use lg_sdk::{Client, ObjectMeta};
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 use sysinfo::{Disks, System};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,40 @@ pub struct SystemStats {
     pub cpu_usage: f32,
 }
 
+impl SystemStats {
+    /// Collect host telemetry off the async event loop. These values describe
+    /// the machine running `lg-tui`, not necessarily the remote storage node.
+    pub fn collect() -> Self {
+        let mut system = System::new_all();
+        system.refresh_all();
+        let disks = Disks::new_with_refreshed_list();
+        let (disk_total, disk_free) =
+            disks
+                .list()
+                .iter()
+                .fold((0u64, 0u64), |(total, free), disk| {
+                    (
+                        total.saturating_add(disk.total_space()),
+                        free.saturating_add(disk.available_space()),
+                    )
+                });
+        let process_memory = sysinfo::get_current_pid()
+            .ok()
+            .and_then(|pid| system.process(pid))
+            .map(|process| process.memory())
+            .unwrap_or(0);
+
+        Self {
+            total_memory: system.total_memory(),
+            used_memory: system.used_memory(),
+            process_memory,
+            disk_total,
+            disk_free,
+            cpu_usage: system.global_cpu_usage(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ObjectItem {
     pub name: String,
@@ -89,8 +124,10 @@ pub enum Modal {
         label: String,
         minted_token: Option<String>,
     },
-    P2pTicket {
-        ticket_str: String,
+    Guide {
+        title: String,
+        body: String,
+        copy_text: Option<String>,
     },
     NativeMount {
         endpoint: String,
@@ -128,8 +165,8 @@ impl Default for LauncherForm {
             port: "7700".to_string(),
             encryption: false,
             passphrase: "vault-secret-passphrase".to_string(),
-            tls: false,
-            allow_anonymous: true,
+            tls: true,
+            allow_anonymous: false,
             auto_remote: false,
             sync_follower: "".to_string(),
             active_field: 0,
@@ -151,6 +188,7 @@ pub struct App {
     pub endpoint: String,
     pub token: Option<String>,
     pub client: Option<Client>,
+    pub http: HttpClient,
     pub active_tab: ActiveTab,
     pub health: Option<NodeHealth>,
     pub metrics: NodeMetrics,
@@ -160,26 +198,37 @@ pub struct App {
     pub selected_tool_index: usize,
     pub selected_doc_index: usize,
     pub search_filter: String,
+    pub search_filter_lower: String,
+    pub visible_indices: Vec<usize>,
     pub preview_content: Option<String>,
     pub modal: Modal,
     pub launcher: LauncherForm,
     pub status_message: Option<(String, bool, Instant)>,
     pub should_quit: bool,
     pub is_loading: bool,
-    pub sys: System,
+    pub refresh_in_flight: bool,
+    pub operation_in_flight: bool,
+    pub last_success: Option<Instant>,
+    pub last_error: Option<String>,
+    pub consecutive_failures: u32,
+    pub last_refresh_latency: Option<Duration>,
+    pub latency_history: VecDeque<u64>,
+    pub request_history: VecDeque<u64>,
 }
 
 impl App {
-    pub fn new(endpoint: String, token: Option<String>) -> Self {
-        let client = Client::danger_insecure_tls(&endpoint, token.clone()).ok();
-        let mut sys = System::new();
-        sys.refresh_memory();
-        sys.refresh_cpu_usage();
+    pub fn new(endpoint: String, token: Option<String>, http: HttpClient) -> anyhow::Result<Self> {
+        let client = Some(Client::with_http_client(
+            endpoint.clone(),
+            token.clone(),
+            http.clone(),
+        )?);
 
-        Self {
+        Ok(Self {
             endpoint,
             token,
             client,
+            http,
             active_tab: ActiveTab::Explorer,
             health: None,
             metrics: NodeMetrics::default(),
@@ -189,6 +238,8 @@ impl App {
             selected_tool_index: 0,
             selected_doc_index: 0,
             search_filter: String::new(),
+            search_filter_lower: String::new(),
+            visible_indices: Vec::new(),
             preview_content: None,
             modal: Modal::None,
             launcher: LauncherForm::default(),
@@ -199,8 +250,15 @@ impl App {
             )),
             should_quit: false,
             is_loading: false,
-            sys,
-        }
+            refresh_in_flight: false,
+            operation_in_flight: false,
+            last_success: None,
+            last_error: None,
+            consecutive_failures: 0,
+            last_refresh_latency: None,
+            latency_history: VecDeque::with_capacity(60),
+            request_history: VecDeque::with_capacity(60),
+        })
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -231,29 +289,42 @@ impl App {
             .sum()
     }
 
-    pub fn filtered_objects(&self) -> Vec<(usize, &ObjectItem)> {
-        self.objects
+    pub fn rebuild_visible_indices(&mut self) {
+        self.search_filter_lower = self.search_filter.to_lowercase();
+        self.visible_indices = self
+            .objects
             .iter()
             .enumerate()
-            .filter(|(_, obj)| {
-                if self.search_filter.is_empty() {
-                    true
-                } else {
-                    obj.name
+            .filter_map(|(index, object)| {
+                if self.search_filter_lower.is_empty()
+                    || object
+                        .name
                         .to_lowercase()
-                        .contains(&self.search_filter.to_lowercase())
+                        .contains(&self.search_filter_lower)
+                {
+                    Some(index)
+                } else {
+                    None
                 }
             })
-            .collect()
+            .collect();
+        self.selected_index = self
+            .selected_index
+            .min(self.visible_indices.len().saturating_sub(1));
+    }
+
+    pub fn visible_object_indices(&self) -> &[usize] {
+        &self.visible_indices
     }
 
     pub fn selected_object(&self) -> Option<&ObjectItem> {
-        let filtered = self.filtered_objects();
-        filtered.get(self.selected_index).map(|(_, obj)| *obj)
+        self.visible_indices
+            .get(self.selected_index)
+            .and_then(|index| self.objects.get(*index))
     }
 
     pub fn select_next(&mut self) {
-        let count = self.filtered_objects().len();
+        let count = self.visible_indices.len();
         if count > 0 {
             if self.selected_index + 1 < count {
                 self.selected_index += 1;
@@ -264,7 +335,7 @@ impl App {
     }
 
     pub fn select_prev(&mut self) {
-        let count = self.filtered_objects().len();
+        let count = self.visible_indices.len();
         if count > 0 {
             if self.selected_index > 0 {
                 self.selected_index -= 1;
@@ -280,81 +351,106 @@ pub struct FreshData {
     pub health: Option<NodeHealth>,
     pub metrics_text: Option<String>,
     pub objects: Option<Vec<ObjectItem>>,
+    pub error: Option<String>,
+    pub latency: Duration,
 }
 
 pub async fn fetch_remote_data(
     endpoint: &str,
     token: Option<&str>,
     client: Option<&lg_sdk::Client>,
+    http: &HttpClient,
 ) -> FreshData {
-    let http = HttpClient::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-        .unwrap_or_default();
-
-    // 1. Fetch Health
+    let started = Instant::now();
     let health_url = format!("{}/v1/health", endpoint.trim_end_matches('/'));
-    let mut req = http.get(&health_url);
-    if let Some(t) = token {
-        req = req.header("Authorization", format!("Bearer {t}"));
-    }
-    let health = if let Ok(resp) = req.send().await {
-        resp.json::<NodeHealth>().await.ok()
-    } else {
-        None
-    };
-
-    // 2. Fetch Metrics
     let metrics_url = format!("{}/v1/metrics", endpoint.trim_end_matches('/'));
-    let mut req = http.get(&metrics_url);
-    if let Some(t) = token {
-        req = req.header("Authorization", format!("Bearer {t}"));
-    }
-    let metrics_text = if let Ok(resp) = req.send().await {
-        resp.text().await.ok()
-    } else {
-        None
+    let auth = token.map(|value| format!("Bearer {value}"));
+    let health_request = async {
+        let mut request = http.get(&health_url);
+        if let Some(value) = &auth {
+            request = request.header("Authorization", value);
+        }
+        request
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<NodeHealth>()
+            .await
+    };
+    let metrics_request = async {
+        let mut request = http.get(&metrics_url);
+        if let Some(value) = &auth {
+            request = request.header("Authorization", value);
+        }
+        request.send().await?.error_for_status()?.text().await
+    };
+    let objects_request = async {
+        let client = client.ok_or_else(|| anyhow::anyhow!("client is not configured"))?;
+        let resp = client.list("", None, None).await?;
+        let objects = if !resp.objects.is_empty() {
+            resp.objects
+                .into_iter()
+                .map(|object| ObjectItem {
+                    name: object.name.clone(),
+                    meta: Some(ObjectMeta {
+                        name: object.name,
+                        object_id: String::new(),
+                        version: object.version,
+                        size: object.size,
+                        content_hash: object.content_hash,
+                        mime_type: object.mime_type,
+                        lsn: 0,
+                        deduplicated: false,
+                    }),
+                })
+                .collect()
+        } else {
+            resp.names
+                .into_iter()
+                .map(|name| ObjectItem { name, meta: None })
+                .collect()
+        };
+        Ok::<_, anyhow::Error>(objects)
     };
 
-    // 3. Fetch Objects with inline metadata
-    let mut objects = None;
-    if let Some(client) = client {
-        if let Ok(resp) = client.list("", None, None).await {
-            let new_objects: Vec<ObjectItem> = if !resp.objects.is_empty() {
-                resp.objects
-                    .into_iter()
-                    .map(|o| ObjectItem {
-                        name: o.name.clone(),
-                        meta: Some(lg_sdk::ObjectMeta {
-                            name: o.name,
-                            object_id: String::new(),
-                            version: o.version,
-                            size: o.size,
-                            content_hash: o.content_hash,
-                            lsn: 0,
-                            deduplicated: false,
-                        }),
-                    })
-                    .collect()
-            } else {
-                resp.names
-                    .into_iter()
-                    .map(|name| ObjectItem { name, meta: None })
-                    .collect()
-            };
-            objects = Some(new_objects);
+    let (health_result, metrics_result, objects_result) =
+        tokio::join!(health_request, metrics_request, objects_request);
+    let mut failures = Vec::new();
+    let health = match health_result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            failures.push(format!("health: {error}"));
+            None
         }
-    }
+    };
+    let metrics_text = match metrics_result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            failures.push(format!("metrics: {error}"));
+            None
+        }
+    };
+    let objects = match objects_result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            failures.push(format!("objects: {error}"));
+            None
+        }
+    };
 
     FreshData {
         health,
         metrics_text,
         objects,
+        error: (!failures.is_empty()).then(|| failures.join("; ")),
+        latency: started.elapsed(),
     }
 }
 
 impl App {
     pub fn apply_fresh_data(&mut self, data: FreshData) {
+        self.last_refresh_latency = Some(data.latency);
+        push_history(&mut self.latency_history, data.latency.as_millis() as u64);
         if let Some(h) = data.health {
             self.health = Some(h);
         }
@@ -363,51 +459,23 @@ impl App {
         }
         if let Some(objs) = data.objects {
             self.objects = objs;
-            let filtered_len = self.filtered_objects().len();
-            if self.selected_index >= filtered_len && filtered_len > 0 {
-                self.selected_index = filtered_len - 1;
-            }
+            self.rebuild_visible_indices();
         }
-
-        // 4. Fetch Hardware System Stats (RAM, Disk, CPU)
-        self.sys.refresh_memory();
-        self.sys.refresh_cpu_usage();
-        let disks = Disks::new_with_refreshed_list();
-
-        let mut disk_total = 0;
-        let mut disk_free = 0;
-        for disk in disks.list() {
-            disk_total += disk.total_space();
-            disk_free += disk.available_space();
-        }
-        let pid = sysinfo::get_current_pid().ok();
-        let process_memory = pid
-            .and_then(|p| self.sys.process(p))
-            .map(|p| p.memory())
-            .unwrap_or(0);
-
-        let cpu_pct = self.sys.global_cpu_usage();
-
-        self.sys_stats = SystemStats {
-            total_memory: self.sys.total_memory(),
-            used_memory: self.sys.used_memory(),
-            process_memory,
-            disk_total,
-            disk_free,
-            cpu_usage: cpu_pct,
-        };
-
         self.is_loading = false;
+        self.refresh_in_flight = false;
+        if let Some(error) = data.error {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            self.last_error = Some(error);
+        } else {
+            self.consecutive_failures = 0;
+            self.last_error = None;
+            self.last_success = Some(Instant::now());
+            self.request_history.push_back(self.metrics.requests_total);
+            trim_history(&mut self.request_history);
+        }
     }
 
-    pub async fn refresh_data(&mut self) {
-        self.is_loading = true;
-        let data =
-            fetch_remote_data(&self.endpoint, self.token.as_deref(), self.client.as_ref()).await;
-        self.apply_fresh_data(data);
-    }
-
-    fn parse_metrics(&mut self, text: &str) {
+    pub fn parse_metrics(&mut self, text: &str) {
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('#') || line.is_empty() {
@@ -428,6 +496,18 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    pub fn connection_label(&self) -> (&'static str, ratatui::style::Color) {
+        if self.refresh_in_flight && self.health.is_none() {
+            ("CONNECTING", ratatui::style::Color::Yellow)
+        } else if self.last_error.is_some() && self.health.is_none() {
+            ("OFFLINE", ratatui::style::Color::Red)
+        } else if self.last_error.is_some() {
+            ("DEGRADED", ratatui::style::Color::Yellow)
+        } else {
+            ("ONLINE", ratatui::style::Color::Green)
         }
     }
 
@@ -456,6 +536,152 @@ impl App {
         }
         cmd
     }
+}
+
+fn push_history(history: &mut VecDeque<u64>, value: u64) {
+    history.push_back(value);
+    trim_history(history);
+}
+
+fn trim_history(history: &mut VecDeque<u64>) {
+    while history.len() > 60 {
+        history.pop_front();
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum AdminOperation {
+    Pack,
+    Scrub,
+    Gc,
+    Compact,
+}
+
+impl AdminOperation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pack => "pack",
+            Self::Scrub => "scrub",
+            Self::Gc => "gc",
+            Self::Compact => "compact",
+        }
+    }
+}
+
+/// Execute one authenticated maintenance operation through the shared TUI
+/// transport. Errors include the daemon response body so operators can act on
+/// authorization, follower, or durability failures without guessing.
+pub async fn run_admin_operation(
+    http: &HttpClient,
+    endpoint: &str,
+    token: Option<&str>,
+    operation: AdminOperation,
+) -> anyhow::Result<String> {
+    let path = format!(
+        "{}/v1/system/{}",
+        endpoint.trim_end_matches('/'),
+        operation.label()
+    );
+    let mut request = http.post(path);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    if !matches!(operation, AdminOperation::Scrub) {
+        request = request.json(&serde_json::json!({}));
+    }
+    let response = request.send().await?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!(
+            "{} failed with HTTP {status}: {}",
+            operation.label(),
+            truncate(&body, 240)
+        );
+    }
+    Ok(summarize_admin_result(operation, &body))
+}
+
+fn summarize_admin_result(operation: AdminOperation, body: &str) -> String {
+    let value = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+    match operation {
+        AdminOperation::Pack => format!(
+            "Packed {} blobs ({} bytes) into {} pack(s)",
+            value
+                .get("blobs_packed")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            value
+                .get("bytes_packed")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            value
+                .get("packs_created")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        ),
+        AdminOperation::Scrub => format!(
+            "Scrub checked {} loose + {} packed blobs; corrupt loose={} packed={} strays={}",
+            value
+                .get("blobs_checked")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            value
+                .get("packed_blobs_checked")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            value
+                .get("corrupt")
+                .and_then(|v| v.as_array())
+                .map_or(0, Vec::len),
+            value
+                .get("packed_corrupt")
+                .and_then(|v| v.as_array())
+                .map_or(0, Vec::len),
+            value
+                .get("strays")
+                .and_then(|v| v.as_array())
+                .map_or(0, Vec::len)
+        ),
+        AdminOperation::Gc => format!(
+            "GC claimed {} chunks; removed {} loose + {} packed blobs",
+            value
+                .get("chunks_claimed")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            value
+                .get("blobs_removed")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            value
+                .get("packed_blobs_removed")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        ),
+        AdminOperation::Compact => format!(
+            "Compacted {} segment(s), copied {} record(s), reclaimed {} bytes",
+            value
+                .get("segments_compacted")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            value
+                .get("records_copied")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            value
+                .get("bytes_reclaimed")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        ),
+    }
+}
+
+fn truncate(value: &str, max_chars: usize) -> String {
+    let mut result = value.chars().take(max_chars).collect::<String>();
+    if value.chars().count() > max_chars {
+        result.push('…');
+    }
+    result
 }
 
 pub const CLI_DOCS: &[CliDocItem] = &[
@@ -658,3 +884,57 @@ pub const CLI_DOCS: &[CliDocItem] = &[
         ],
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> App {
+        App::new("http://127.0.0.1:7700".to_string(), None, HttpClient::new()).unwrap()
+    }
+
+    #[test]
+    fn cached_object_filter_rebuilds_and_clamps_selection() {
+        let mut app = app();
+        app.objects = vec![
+            ObjectItem {
+                name: "docs/Readme.md".into(),
+                meta: None,
+            },
+            ObjectItem {
+                name: "photos/cat.jpg".into(),
+                meta: None,
+            },
+        ];
+        app.selected_index = 9;
+        app.search_filter = "README".into();
+        app.rebuild_visible_indices();
+        assert_eq!(app.visible_object_indices(), &[0]);
+        assert_eq!(app.selected_index, 0);
+
+        app.search_filter.clear();
+        app.rebuild_visible_indices();
+        assert_eq!(app.visible_object_indices(), &[0, 1]);
+    }
+
+    #[test]
+    fn metrics_parser_ignores_comments_labels_and_float_samples() {
+        let mut app = app();
+        app.parse_metrics(
+            "# HELP lg_requests_total requests\n# TYPE lg_requests_total counter\nlg_requests_total 42\nlg_active_sessions{state=\"open\"} 7\nlg_bytes_in_total 1.5\n",
+        );
+        assert_eq!(app.metrics.requests_total, 42);
+        assert_eq!(app.metrics.active_sessions, 0);
+        assert_eq!(app.metrics.bytes_in_total, 0);
+    }
+
+    #[test]
+    fn admin_result_is_operator_friendly() {
+        let message = summarize_admin_result(
+            AdminOperation::Scrub,
+            r#"{"blobs_checked":4,"packed_blobs_checked":2,"corrupt":["a"],"packed_corrupt":[],"strays":[]}"#,
+        );
+        assert!(message.contains("4 loose + 2 packed"));
+        assert!(message.contains("corrupt loose=1"));
+    }
+}

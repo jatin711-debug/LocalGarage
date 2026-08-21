@@ -13,6 +13,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::durability::{Durability, PlatformDurability};
 use crate::hash::Blake3;
 use crate::{Error, Result};
 
@@ -84,7 +85,21 @@ impl PackWriter {
     /// Finish writing, flush to storage, and return the index entries.
     pub fn finish(mut self) -> Result<Vec<(Blake3, String, u64, u32)>> {
         self.file.flush().map_err(|e| Error::io(&self.path, e))?;
-        self.file.sync_all().map_err(|e| Error::io(&self.path, e))?;
+        PlatformDurability
+            .sync_file(&self.file)
+            .map_err(|e| Error::io(&self.path, e))?;
+        Ok(self.entries)
+    }
+
+    /// Finish using the engine's platform durability policy.
+    pub fn finish_with<D: Durability>(
+        mut self,
+        durability: &D,
+    ) -> Result<Vec<(Blake3, String, u64, u32)>> {
+        self.file.flush().map_err(|e| Error::io(&self.path, e))?;
+        durability
+            .sync_file(&self.file)
+            .map_err(|e| Error::io(&self.path, e))?;
         Ok(self.entries)
     }
 }
@@ -211,6 +226,14 @@ pub fn scan_pack_file(pack_path: &Path, pack_id: &str) -> Result<Vec<(Blake3, St
 
         if actual_crc != expected_crc {
             // Corrupt entry, stop cleanly
+            break;
+        }
+
+        let actual_hash = Blake3::of(&payload);
+        if actual_hash != hash {
+            // The CRC protects the frame against accidental damage; the
+            // content hash protects the address/content contract. Do not
+            // recreate an index entry for a payload under the wrong hash.
             break;
         }
 

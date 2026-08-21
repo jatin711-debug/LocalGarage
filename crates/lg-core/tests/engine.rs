@@ -539,6 +539,79 @@ fn resumable_upload_session_stages_and_commits() {
 }
 
 #[test]
+fn encrypted_resumable_chunks_store_ciphertext_but_commit_plaintext_metadata() {
+    let (tmp, mut engine) = fresh();
+    let crypto = lg_core::CryptoSuite::new(
+        lg_core::MasterKey::from_passphrase("session-passphrase", None).unwrap(),
+    );
+    engine.set_crypto(Some(crypto.clone()));
+
+    let first = vec![7u8; 32_000];
+    let second = vec![8u8; 18_000];
+    let session_id = engine
+        .create_upload_session("encrypted-session.bin")
+        .unwrap();
+    let (_, first_len) = engine
+        .stage_upload_chunk(&session_id, 0, &first[..])
+        .unwrap();
+    assert_eq!(
+        first_len,
+        first.len() as u32 + lg_core::crypto::CRYPTO_OVERHEAD as u32
+    );
+    engine
+        .stage_upload_chunk(&session_id, 1, &second[..])
+        .unwrap();
+
+    let committed = engine
+        .commit_upload_session(&session_id, Vec::new())
+        .unwrap();
+    assert_eq!(committed.size, (first.len() + second.len()) as u64);
+    let mut expected = first.clone();
+    expected.extend_from_slice(&second);
+    assert_eq!(committed.content_hash, lg_core::Blake3::of(&expected));
+
+    drop(engine);
+    let mut reopened = open(tmp.path());
+    reopened.set_crypto(Some(crypto));
+    let mut actual = Vec::new();
+    reopened.get("encrypted-session.bin", &mut actual).unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn durable_quota_usage_survives_restart_and_index_rebuild() {
+    let (tmp, mut engine) = fresh();
+    let first = big(31);
+    let second = b"short upload".to_vec();
+    let first_len = first.len() as u64;
+    let second_len = second.len() as u64;
+    engine
+        .put_with_quota("drop/one", &first[..], "drop-token")
+        .unwrap();
+    engine
+        .put_with_quota("drop/two", &second[..], "drop-token")
+        .unwrap();
+    assert_eq!(
+        engine.quota_usage("drop-token").unwrap(),
+        first_len + second_len
+    );
+    drop(engine);
+
+    let reopened = open(tmp.path());
+    assert_eq!(
+        reopened.quota_usage("drop-token").unwrap(),
+        first_len + second_len
+    );
+    drop(reopened);
+    wipe_index(tmp.path());
+    let rebuilt = open(tmp.path());
+    assert_eq!(
+        rebuilt.quota_usage("drop-token").unwrap(),
+        first_len + second_len
+    );
+}
+
+#[test]
 fn get_range_reads_exact_subranges_for_inline_and_chunked() {
     let (_tmp, mut engine) = fresh();
 

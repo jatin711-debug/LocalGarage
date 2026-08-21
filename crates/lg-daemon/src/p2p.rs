@@ -13,7 +13,7 @@ use lg_core::engine::Engine;
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
 
-use crate::replication::{create_replication_client, FollowConfig};
+use crate::replication::FollowConfig;
 
 /// A self-contained ticket allowing another node anywhere on the internet
 /// to replicate directly from this node.
@@ -81,25 +81,45 @@ pub async fn run_p2p_sync<D: Durability + Clone, C: Chunker>(
     let mut client: Option<HttpClient> = None;
 
     for ep in &ticket.endpoints {
+        if !ep.starts_with("https://") {
+            continue;
+        }
+        let Some(fingerprint) = &ticket.tls_fingerprint else {
+            continue;
+        };
         let follow_cfg = FollowConfig {
             primary_url: ep.clone(),
             token: ticket.token.clone(),
-            insecure: true,
+            insecure: false,
             ca_cert: None,
         };
 
-        if let Ok(c) = create_replication_client(&follow_cfg) {
+        let c = match crate::replication::create_pinned_replication_client(&follow_cfg, fingerprint)
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!(endpoint = %ep, error = %e, "P2P pinned client construction failed");
+                continue;
+            }
+        };
+        {
             let health_url = format!("{}/v1/health", ep.trim_end_matches('/'));
-            if let Ok(resp) = c
+            match c
                 .get(&health_url)
                 .timeout(Duration::from_secs(3))
                 .send()
                 .await
             {
-                if resp.status().is_success() {
+                Ok(resp) if resp.status().is_success() => {
                     working_endpoint = Some(ep.clone());
                     client = Some(c);
                     break;
+                }
+                Ok(resp) => {
+                    tracing::debug!(endpoint = %ep, status = %resp.status(), "P2P peer health returned an error");
+                }
+                Err(e) => {
+                    tracing::debug!(endpoint = %ep, error = %e, "P2P peer health failed");
                 }
             }
         }
@@ -134,12 +154,21 @@ pub async fn run_p2p_sync<D: Durability + Clone, C: Chunker>(
         }
 
         let rep_resp: crate::replication::ReplicationResponse = resp.json().await?;
+        if rep_resp.resync_required || rep_resp.requested_lsn != next_lsn {
+            return Err("peer requires a full resync or returned a mismatched batch".into());
+        }
         if rep_resp.records.is_empty() {
+            if rep_resp.continuation_lsn != next_lsn || rep_resp.has_more {
+                return Err("peer returned an empty non-contiguous replication batch".into());
+            }
             break;
         }
 
         use base64::engine::general_purpose::STANDARD as BASE64;
-        for record_dto in &rep_resp.records {
+        for (index, record_dto) in rep_resp.records.iter().enumerate() {
+            if record_dto.lsn != next_lsn + index as u64 {
+                return Err("peer returned a replication LSN gap".into());
+            }
             let payload = BASE64.decode(&record_dto.payload_base64)?;
             let record =
                 lg_core::journal::Record::decode(record_dto.kind, &payload, record_dto.lsn)?
@@ -149,8 +178,7 @@ pub async fn run_p2p_sync<D: Durability + Clone, C: Chunker>(
             if let lg_core::journal::Record::ObjectCommit(commit) = &record {
                 if let lg_core::journal::Body::Chunked(chunks) = &commit.body {
                     for chunk in chunks {
-                        let mut check_buf = Vec::new();
-                        if engine.read_blob(&chunk.hash, &mut check_buf)?.is_none() {
+                        if !engine.verify_blob(&chunk.hash)? {
                             // Missing blob: pull from peer
                             let blob_url = format!(
                                 "{}/v1/blobs/{}",
@@ -162,12 +190,20 @@ pub async fn run_p2p_sync<D: Durability + Clone, C: Chunker>(
                                 b_req = b_req.header("Authorization", format!("Bearer {tok}"));
                             }
                             let b_resp = b_req.send().await?;
-                            if b_resp.status().is_success() {
-                                let blob_bytes = b_resp.bytes().await?;
-                                engine.repair_blob(&chunk.hash, &blob_bytes)?;
-                                stats.blobs_repaired += 1;
-                                stats.bytes_replicated += blob_bytes.len() as u64;
+                            if !b_resp.status().is_success() {
+                                return Err(format!(
+                                    "peer rejected blob pull: {}",
+                                    b_resp.status()
+                                )
+                                .into());
                             }
+                            let blob_bytes = b_resp.bytes().await?;
+                            engine.repair_blob(&chunk.hash, &blob_bytes)?;
+                            if !engine.verify_blob(&chunk.hash)? {
+                                return Err("repaired peer blob failed verification".into());
+                            }
+                            stats.blobs_repaired += 1;
+                            stats.bytes_replicated += blob_bytes.len() as u64;
                         }
                     }
                 }

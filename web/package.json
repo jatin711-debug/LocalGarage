@@ -1,0 +1,16 @@
+{
+  "name": "localgarage-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --watch dev.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "bun run build.ts"
+  },
+  "dependencies": {
+    "preact": "^10.27.2"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2"
+  }
+}

@@ -6,6 +6,43 @@ export interface ObjectMeta {
   content_hash: string;
   lsn: number;
   deduplicated: boolean;
+  kind?: string;
+  mime_type?: string;
+}
+
+export type MediaKind = "photo" | "video" | "audio" | "document" | "archive" | "code" | "other";
+
+export interface ListedObject extends ObjectMeta {
+  created_at_unix_ms: number;
+  kind: MediaKind | string;
+  mime_type: string;
+}
+
+export interface LibraryQuery {
+  prefix?: string;
+  after?: string;
+  limit?: number;
+  kind?: MediaKind;
+  mime?: string;
+  q?: string;
+  from_unix_ms?: number;
+  to_unix_ms?: number;
+  min_size?: number;
+  max_size?: number;
+}
+
+export interface ListResponse {
+  names: string[];
+  objects: ListedObject[];
+  next_after?: string;
+}
+
+export interface LoginResponse {
+  account_id: string;
+  username: string;
+  role: "admin" | "member";
+  csrf_token: string;
+  expires_at_unix_ms: number;
 }
 
 export interface NodeHealth {
@@ -73,6 +110,10 @@ export class LocalGarageClient {
     return h;
   }
 
+  private objectPath(name: string): string {
+    return name.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
+  }
+
   /**
    * Check node health and uptime.
    */
@@ -107,7 +148,7 @@ export class LocalGarageClient {
     data: Uint8Array | ArrayBuffer | Blob | string,
     idempotencyKey?: string
   ): Promise<ObjectMeta> {
-    const cleanName = name.replace(/^\/+/, "");
+    const cleanName = this.objectPath(name);
     const customHeaders: Record<string, string> = {};
     if (idempotencyKey) {
       customHeaders["x-lg-idempotency-key"] = idempotencyKey;
@@ -116,7 +157,7 @@ export class LocalGarageClient {
     const res = await fetch(`${this.endpoint}/v1/objects/${cleanName}`, {
       method: "PUT",
       headers: this.headers(customHeaders),
-      body: data,
+      body: data as unknown as BodyInit,
     });
 
     if (!res.ok) {
@@ -131,7 +172,7 @@ export class LocalGarageClient {
    * Download full object payload as Uint8Array.
    */
   async get(name: string): Promise<Uint8Array> {
-    const cleanName = name.replace(/^\/+/, "");
+    const cleanName = this.objectPath(name);
     const res = await fetch(`${this.endpoint}/v1/objects/${cleanName}`, {
       method: "GET",
       headers: this.headers(),
@@ -161,7 +202,7 @@ export class LocalGarageClient {
     start: number,
     end?: number
   ): Promise<Uint8Array> {
-    const cleanName = name.replace(/^\/+/, "");
+    const cleanName = this.objectPath(name);
     const rangeHeader = end !== undefined ? `bytes=${start}-${end}` : `bytes=${start}-`;
 
     const res = await fetch(`${this.endpoint}/v1/objects/${cleanName}`, {
@@ -181,7 +222,7 @@ export class LocalGarageClient {
    * Delete / tombstone an object.
    */
   async delete(name: string): Promise<boolean> {
-    const cleanName = name.replace(/^\/+/, "");
+    const cleanName = this.objectPath(name);
     const res = await fetch(`${this.endpoint}/v1/objects/${cleanName}`, {
       method: "DELETE",
       headers: this.headers(),
@@ -214,6 +255,36 @@ export class LocalGarageClient {
     return Array.isArray(data) ? data : [];
   }
 
+  /** Query the owner-scoped media library without loading the full catalog. */
+  async listObjects(query: LibraryQuery = {}): Promise<ListResponse> {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(query)) {
+      if (value !== undefined && value !== "") params.set(key, String(value));
+    }
+    const suffix = params.toString() ? `?${params}` : "";
+    const res = await fetch(`${this.endpoint}/v1/objects${suffix}`, {
+      headers: this.headers(),
+    });
+    if (!res.ok) throw new Error(`Library query failed with status ${res.status}`);
+    return res.json();
+  }
+
+  /** Return the authenticated user's browser-compatible login session data. */
+  async login(username: string, password: string): Promise<LoginResponse> {
+    const res = await fetch(`${this.endpoint}/v1/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+      credentials: "include",
+    });
+    if (!res.ok) throw new Error(`Login failed with status ${res.status}`);
+    return res.json();
+  }
+
+  thumbnailUrl(name: string): string {
+    return `${this.endpoint}/v1/thumbnails/${this.objectPath(name)}`;
+  }
+
   // Resumable Multipart Upload Sessions
 
   /**
@@ -241,13 +312,13 @@ export class LocalGarageClient {
     sessionId: string,
     seq: number,
     data: Uint8Array | ArrayBuffer | Blob
-  ): Promise<{ session_id: string; seq: number; chunk_hash: string; size: number }> {
+  ): Promise<{ session_id: string; seq: number; hash: string; len: number }> {
     const res = await fetch(
       `${this.endpoint}/v1/uploads/sessions/${sessionId}/chunks/${seq}`,
       {
         method: "PUT",
-        headers: this.headers(),
-        body: data,
+        headers: this.headers({ "Content-Type": "application/octet-stream" }),
+        body: data as unknown as BodyInit,
       }
     );
 

@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use lg_core::durability::PlatformDurability;
 use lg_core::engine::{init, Engine, EngineConfig};
-use lg_daemon::auth::{mint, TokenStore};
+use lg_daemon::auth::{mint, mint_replication, TokenStore};
 use lg_daemon::{serve, AppState, DaemonConfig};
 
 fn main() -> ExitCode {
@@ -47,8 +47,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         "token" => {
             let label = args.next().ok_or("a token label is required")?;
+            let replication = args.next().as_deref() == Some("--replication");
             let (mut engine, _) = Engine::open(&root, PlatformDurability, EngineConfig::default())?;
-            let minted = mint(&mut engine, &label)?;
+            let minted = if replication {
+                mint_replication(&mut engine, &label)?
+            } else {
+                mint(&mut engine, &label)?
+            };
             println!("label:  {}", minted.label);
             println!("token:  {}", minted.secret);
             println!("\nThis is the only time the token is shown. Only its hash is stored.");

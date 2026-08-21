@@ -13,6 +13,7 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use reqwest::Client as HttpClient;
+use std::fs;
 
 mod app;
 mod ui;
@@ -33,43 +34,95 @@ struct Args {
     /// Optional bearer authentication token
     #[arg(long)]
     token: Option<String>,
+
+    /// Accept invalid HTTPS certificates. Use only for explicitly trusted development endpoints.
+    #[arg(long)]
+    insecure: bool,
+
+    /// PEM CA certificate to trust in addition to the platform roots.
+    #[arg(long, value_name = "PATH")]
+    ca_cert: Option<PathBuf>,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    let http = build_http_client(&args)?;
+    let mut app = App::new(args.endpoint, args.token, http)?;
 
-    // Setup terminal
-    enable_raw_mode()?;
-    let mut stdout = stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
+    let mut terminal_guard = TerminalGuard::enter()?;
+    let backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(backend)?;
-
-    let mut app = App::new(args.endpoint, args.token);
-    app.refresh_data().await;
 
     let res = run_app(&mut terminal, &mut app).await;
 
-    // Restore terminal
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
+    terminal_guard.restore(&mut terminal)?;
 
-    if let Err(err) = res {
-        eprintln!("TUI Error: {err:?}");
+    res
+}
+
+fn build_http_client(args: &Args) -> anyhow::Result<HttpClient> {
+    let mut builder = HttpClient::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(10))
+        .user_agent(concat!("localgarage-tui/", env!("CARGO_PKG_VERSION")));
+    if args.insecure {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    if let Some(path) = &args.ca_cert {
+        let pem = fs::read(path)?;
+        builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
+    }
+    Ok(builder.build()?)
+}
+
+struct TerminalGuard {
+    active: bool,
+}
+
+impl TerminalGuard {
+    fn enter() -> anyhow::Result<Self> {
+        enable_raw_mode()?;
+        let mut output = stdout();
+        if let Err(error) = execute!(output, EnterAlternateScreen, EnableMouseCapture) {
+            let _ = disable_raw_mode();
+            return Err(error.into());
+        }
+        Ok(Self { active: true })
     }
 
-    Ok(())
+    fn restore(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    ) -> anyhow::Result<()> {
+        if self.active {
+            disable_raw_mode()?;
+            execute!(
+                terminal.backend_mut(),
+                LeaveAlternateScreen,
+                DisableMouseCapture
+            )?;
+            terminal.show_cursor()?;
+            self.active = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = disable_raw_mode();
+            let _ = execute!(stdout(), LeaveAlternateScreen, DisableMouseCapture);
+        }
+    }
 }
 
 enum AppEvent {
     Status { message: String, is_error: bool },
+    RefreshRequested,
     DataRefreshed(app::FreshData),
+    SystemStats(app::SystemStats),
     PreviewFetched(Option<String>),
     OpenModal(Modal),
 }
@@ -78,29 +131,46 @@ async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
 ) -> anyhow::Result<()> {
-    let tick_rate = Duration::from_millis(100);
+    let tick_rate = Duration::from_millis(250);
     let mut last_tick = Instant::now();
     let (task_tx, mut task_rx) = tokio::sync::mpsc::channel::<AppEvent>(64);
+    let mut dirty = true;
 
-    // Initial background data fetch + periodic refresh every 3s
-    let bg_endpoint = app.endpoint.clone();
-    let bg_token = app.token.clone();
-    let bg_client = app.client.clone();
-    let bg_tx = task_tx.clone();
-
+    // Scheduling is separate from the fetch itself. This guarantees that a
+    // slow node cannot create overlapping refreshes or unbounded tasks.
+    let refresh_tx = task_tx.clone();
     tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3));
         loop {
-            let data =
-                app::fetch_remote_data(&bg_endpoint, bg_token.as_deref(), bg_client.as_ref()).await;
-            if bg_tx.send(AppEvent::DataRefreshed(data)).await.is_err() {
+            interval.tick().await;
+            if refresh_tx.send(AppEvent::RefreshRequested).await.is_err() {
                 break;
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
         }
     });
 
+    let stats_tx = task_tx.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            interval.tick().await;
+            let stats = match tokio::task::spawn_blocking(app::SystemStats::collect).await {
+                Ok(stats) => stats,
+                Err(_) => continue,
+            };
+            if stats_tx.send(AppEvent::SystemStats(stats)).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    request_refresh(app, &task_tx);
+
     loop {
-        terminal.draw(|f| ui::render(f, app))?;
+        if dirty {
+            terminal.draw(|f| ui::render(f, app))?;
+            dirty = false;
+        }
 
         let timeout = tick_rate
             .checked_sub(last_tick.elapsed())
@@ -114,9 +184,11 @@ async fn run_app(
                         && key.code == KeyCode::Char('c')
                     {
                         app.should_quit = true;
+                        continue;
                     }
 
                     handle_key(app, key.code, &task_tx);
+                    dirty = true;
                 }
             }
         }
@@ -125,33 +197,37 @@ async fn run_app(
         while let Ok(event) = task_rx.try_recv() {
             match event {
                 AppEvent::Status { message, is_error } => {
+                    app.operation_in_flight = false;
                     app.set_status(message, is_error);
-                    // trigger an immediate background refresh
-                    let endpoint = app.endpoint.clone();
-                    let token = app.token.clone();
-                    let client = app.client.clone();
-                    let tx = task_tx.clone();
-                    tokio::spawn(async move {
-                        let data =
-                            app::fetch_remote_data(&endpoint, token.as_deref(), client.as_ref())
-                                .await;
-                        let _ = tx.send(AppEvent::DataRefreshed(data)).await;
-                    });
+                    request_refresh(app, &task_tx);
+                    dirty = true;
+                }
+                AppEvent::RefreshRequested => {
+                    request_refresh(app, &task_tx);
+                    dirty = true;
                 }
                 AppEvent::DataRefreshed(data) => {
                     app.apply_fresh_data(data);
+                    dirty = true;
+                }
+                AppEvent::SystemStats(stats) => {
+                    app.sys_stats = stats;
+                    dirty = true;
                 }
                 AppEvent::PreviewFetched(preview) => {
                     app.preview_content = preview;
+                    dirty = true;
                 }
                 AppEvent::OpenModal(modal) => {
                     app.modal = modal;
+                    dirty = true;
                 }
             }
         }
 
         if last_tick.elapsed() >= tick_rate {
             last_tick = Instant::now();
+            dirty = true;
         }
 
         if app.should_quit {
@@ -162,8 +238,27 @@ async fn run_app(
     Ok(())
 }
 
+fn request_refresh(app: &mut App, task_tx: &tokio::sync::mpsc::Sender<AppEvent>) {
+    if app.refresh_in_flight {
+        return;
+    }
+    app.refresh_in_flight = true;
+    app.is_loading = true;
+    let endpoint = app.endpoint.clone();
+    let token = app.token.clone();
+    let client = app.client.clone();
+    let http = app.http.clone();
+    let tx = task_tx.clone();
+    tokio::spawn(async move {
+        let data =
+            app::fetch_remote_data(&endpoint, token.as_deref(), client.as_ref(), &http).await;
+        let _ = tx.send(AppEvent::DataRefreshed(data)).await;
+    });
+}
+
 fn handle_key(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::Sender<AppEvent>) {
     let mut status_update: Option<(String, bool)> = None;
+    let mut rebuild_search = false;
 
     // 1. Handle Active Modals
     match &mut app.modal {
@@ -295,24 +390,33 @@ fn handle_key(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::Sender<
             }
             KeyCode::Enter => {
                 if minted_token.is_none() {
-                    let token_secret = format!("{:032x}", fastrand::u128(..));
-                    copy_to_clipboard(&token_secret);
+                    let command = format!(
+                        "lg token mint <DATA_DIR> \"{}\"",
+                        label.trim().replace('"', "'")
+                    );
+                    copy_to_clipboard(&command);
                     status_update = Some((
-                        "Token copied to clipboard! Press Esc when done.".into(),
+                        "Real token command copied; run it on the daemon host.".into(),
                         false,
                     ));
-                    *minted_token = Some(token_secret);
+                    *minted_token = Some(command);
                 } else {
                     app.modal = Modal::None;
                 }
             }
             _ => {}
         },
-        Modal::P2pTicket { ticket_str } => match code {
+        Modal::Guide {
+            body, copy_text, ..
+        } => match code {
             KeyCode::Esc | KeyCode::Char('q') => app.modal = Modal::None,
             KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Enter => {
-                copy_to_clipboard(ticket_str);
-                status_update = Some(("P2P Ticket copied to clipboard!".into(), false));
+                if let Some(text) = copy_text {
+                    copy_to_clipboard(text);
+                    status_update = Some(("Command copied to clipboard.".into(), false));
+                } else {
+                    status_update = Some((body.clone(), false));
+                }
                 app.modal = Modal::None;
             }
             _ => {}
@@ -338,18 +442,22 @@ fn handle_key(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::Sender<
         Modal::Search { query } => match code {
             KeyCode::Esc => {
                 app.search_filter.clear();
+                rebuild_search = true;
                 app.modal = Modal::None;
             }
             KeyCode::Backspace => {
                 query.pop();
                 app.search_filter = query.clone();
+                rebuild_search = true;
             }
             KeyCode::Char(c) => {
                 query.push(c);
                 app.search_filter = query.clone();
+                rebuild_search = true;
             }
             KeyCode::Enter => {
                 app.search_filter = query.clone();
+                rebuild_search = true;
                 app.modal = Modal::None;
             }
             _ => {}
@@ -376,28 +484,17 @@ fn handle_key(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::Sender<
                     };
                 }
                 KeyCode::Char('r') => {
-                    let endpoint = app.endpoint.clone();
-                    let token = app.token.clone();
-                    let client = app.client.clone();
-                    let tx = task_tx.clone();
-                    tokio::spawn(async move {
-                        let data =
-                            app::fetch_remote_data(&endpoint, token.as_deref(), client.as_ref())
-                                .await;
-                        let _ = tx.send(AppEvent::DataRefreshed(data)).await;
-                        let _ = tx
-                            .send(AppEvent::Status {
-                                message: "Refreshed telemetry & storage state.".into(),
-                                is_error: false,
-                            })
-                            .await;
-                    });
+                    request_refresh(app, task_tx);
+                    app.set_status("Refresh requested; existing requests are coalesced.", false);
                 }
                 _ => handle_tab_keys(app, code, task_tx),
             }
         }
     }
 
+    if rebuild_search {
+        app.rebuild_visible_indices();
+    }
     if let Some((msg, is_err)) = status_update {
         app.set_status(msg, is_err);
     }
@@ -575,30 +672,30 @@ fn handle_tab_keys(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::Se
                 };
             }
             KeyCode::Char('k') | KeyCode::Char('K') => {
-                let node_id = app
-                    .health
-                    .as_ref()
-                    .map(|h| h.node_id.as_str())
-                    .unwrap_or("node_local");
-                let ep = &app.endpoint;
-                let sample_ticket = format!("lg-ticket://{node_id}@{ep}");
-                app.modal = Modal::P2pTicket {
-                    ticket_str: sample_ticket,
+                let endpoint = app.endpoint.clone();
+                let (title, body) = if endpoint.starts_with("https://") {
+                    (
+                        "P2P ticket guide".to_string(),
+                        "Tickets must be minted on the daemon host so the advertised TLS certificate fingerprint is pinned. Run `lg p2p ticket <DATA_DIR> --endpoint <HTTPS_ENDPOINT>` there; do not share an invented ticket.".to_string(),
+                    )
+                } else {
+                    (
+                        "P2P requires HTTPS".to_string(),
+                        "This endpoint is HTTP. Configure TLS first, then mint a ticket on the daemon host with `lg p2p ticket <DATA_DIR> --endpoint <HTTPS_ENDPOINT>`.".to_string(),
+                    )
+                };
+                let command = format!("lg p2p ticket <DATA_DIR> --endpoint {}", endpoint);
+                app.modal = Modal::Guide {
+                    title,
+                    body,
+                    copy_text: Some(command),
                 };
             }
             _ => {}
         },
         ActiveTab::Metrics => {
             if let KeyCode::Char('r') = code {
-                let endpoint = app.endpoint.clone();
-                let token = app.token.clone();
-                let client = app.client.clone();
-                let tx = task_tx.clone();
-                tokio::spawn(async move {
-                    let data =
-                        app::fetch_remote_data(&endpoint, token.as_deref(), client.as_ref()).await;
-                    let _ = tx.send(AppEvent::DataRefreshed(data)).await;
-                });
+                request_refresh(app, task_tx);
             }
         }
         ActiveTab::Launcher => match code {
@@ -659,94 +756,36 @@ fn handle_tab_keys(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::Se
 }
 
 fn trigger_tool(app: &mut App, idx: usize, task_tx: &tokio::sync::mpsc::Sender<AppEvent>) {
+    if let Some(operation) = match idx {
+        0 => Some(app::AdminOperation::Pack),
+        1 => Some(app::AdminOperation::Scrub),
+        2 => Some(app::AdminOperation::Gc),
+        3 => Some(app::AdminOperation::Compact),
+        _ => None,
+    } {
+        if app.operation_in_flight {
+            app.set_status("An admin operation is already running.", true);
+            return;
+        }
+        app.operation_in_flight = true;
+        app.set_status(format!("Running {}…", operation.label()), false);
+        let endpoint = app.endpoint.clone();
+        let token = app.token.clone();
+        let http = app.http.clone();
+        let tx = task_tx.clone();
+        tokio::spawn(async move {
+            let result =
+                app::run_admin_operation(&http, &endpoint, token.as_deref(), operation).await;
+            let (message, is_error) = match result {
+                Ok(message) => (message, false),
+                Err(error) => (error.to_string(), true),
+            };
+            let _ = tx.send(AppEvent::Status { message, is_error }).await;
+        });
+        return;
+    }
+
     match idx {
-        0 => {
-            let endpoint = app.endpoint.clone();
-            let token = app.token.clone();
-            let tx = task_tx.clone();
-            tokio::spawn(async move {
-                let http = HttpClient::new();
-                let url = format!("{}/v1/system/pack", endpoint.trim_end_matches('/'));
-                let mut req = http.post(&url).header("Content-Type", "application/json");
-                if let Some(token) = &token {
-                    req = req.header("Authorization", format!("Bearer {token}"));
-                }
-                match req.json(&serde_json::json!({})).send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        if let Ok(val) = resp.json::<serde_json::Value>().await {
-                            let packed = val
-                                .get("blobs_packed")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            let bytes = val
-                                .get("bytes_packed")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            let packs = val
-                                .get("packs_created")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            if packed == 0 {
-                                let _ = tx
-                                    .send(AppEvent::Status {
-                                        message:
-                                            "Packfile pass complete: 0 small blobs needed consolidation."
-                                                .into(),
-                                        is_error: false,
-                                    })
-                                    .await;
-                            } else {
-                                let _ = tx
-                                    .send(AppEvent::Status {
-                                        message: format!(
-                                            "Packed {packed} blobs ({}) into {packs} packfile(s)!",
-                                            ui::format_bytes(bytes)
-                                        ),
-                                        is_error: false,
-                                    })
-                                    .await;
-                            }
-                        } else {
-                            let _ = tx
-                                .send(AppEvent::Status {
-                                    message: "Packfile consolidation completed successfully!"
-                                        .into(),
-                                    is_error: false,
-                                })
-                                .await;
-                        }
-                    }
-                    Ok(resp) => {
-                        let _ = tx
-                            .send(AppEvent::Status {
-                                message: format!("Pack error: HTTP {}", resp.status()),
-                                is_error: true,
-                            })
-                            .await;
-                    }
-                    Err(e) => {
-                        let _ = tx
-                            .send(AppEvent::Status {
-                                message: format!("Pack request failed: {e}"),
-                                is_error: true,
-                            })
-                            .await;
-                    }
-                }
-            });
-        }
-        1 => {
-            app.set_status("Cryptographic BLAKE3 integrity scrub initiated.", false);
-        }
-        2 => {
-            app.set_status(
-                "Garbage collection pass initiated on tombstoned chunks.",
-                false,
-            );
-        }
-        3 => {
-            app.set_status("Journal segment copy-forward compaction scheduled.", false);
-        }
         4 => {
             app.modal = Modal::MintToken {
                 label: "admin-access-token".to_string(),

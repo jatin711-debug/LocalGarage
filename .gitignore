@@ -4,6 +4,7 @@
 *.pdb
 
 # Local test storage directories & databases
+.localgarage-e2e-*/
 my-storage/
 test-storage/
 follower-storage/
@@ -11,6 +12,7 @@ node*-storage/
 *-storage/
 test-*/
 data/
+data-dir/
 storage/
 *.db
 *.db-wal

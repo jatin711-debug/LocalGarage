@@ -26,7 +26,13 @@ class TestLocalGaragePythonSDK(unittest.TestCase):
             lg_bin = os.path.join(repo_root, "target", "debug", "lg.exe")
 
         # 1. Initialize data directory
-        subprocess.run([lg_bin, "init", cls.storage_path], check=True, capture_output=True)
+        subprocess.run(
+            [lg_bin, "init", cls.storage_path, "--admin-username", "admin", "--admin-password-stdin"],
+            check=True,
+            capture_output=True,
+            input="admin-password-123\n",
+            text=True,
+        )
 
         # 2. Start daemon in background
         cls.daemon_proc = subprocess.Popen(

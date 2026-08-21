@@ -1,5 +1,6 @@
 //! LocalGarage command-line interface.
 
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -8,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 use lg_core::durability::PlatformDurability;
 use lg_core::engine::{Engine, EngineConfig};
-use lg_daemon::auth::{mint, TokenStore};
+use lg_daemon::auth::{mint, mint_replication, TokenStore};
 use lg_daemon::tls::{ensure_node_certificate, TlsConfig};
 use lg_daemon::{serve, AppState, DaemonConfig};
 use lg_sdk::Client;
@@ -30,6 +31,12 @@ enum Commands {
     Init {
         /// Path to the data directory to create.
         path: PathBuf,
+        /// Username for the initial administrator account.
+        #[arg(long)]
+        admin_username: Option<String>,
+        /// Read the initial administrator password from stdin.
+        #[arg(long)]
+        admin_password_stdin: bool,
     },
     /// Start the LocalGarage storage daemon.
     Serve {
@@ -101,6 +108,11 @@ enum Commands {
     Token {
         #[command(subcommand)]
         cmd: TokenCommands,
+    },
+    /// Manage local user accounts.
+    User {
+        #[command(subcommand)]
+        cmd: UserCommands,
     },
     /// Manage TLS certificates and fingerprints.
     Tls {
@@ -242,6 +254,22 @@ enum Commands {
         #[arg(long)]
         ca_cert: Option<PathBuf>,
     },
+    /// Query a user's media library with server-side filters.
+    Library {
+        endpoint: String,
+        #[arg(long, default_value = "all")]
+        kind: String,
+        #[arg(long)]
+        search: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        insecure: bool,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+    },
     /// Query node health.
     Health {
         /// Endpoint URL (e.g. http://127.0.0.1:7700 or https://127.0.0.1:7700).
@@ -295,6 +323,9 @@ enum TokenCommands {
         /// Skip directory mutual exclusion locking.
         #[arg(long)]
         skip_lock: bool,
+        /// Mint a credential accepted only by replication control-plane routes.
+        #[arg(long)]
+        replication: bool,
     },
     /// List active token labels.
     List {
@@ -303,6 +334,42 @@ enum TokenCommands {
         /// Skip directory mutual exclusion locking.
         #[arg(long)]
         skip_lock: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum UserCommands {
+    /// Create an enabled local account.
+    Create {
+        path: PathBuf,
+        username: String,
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long, default_value = "member")]
+        role: String,
+        #[arg(long)]
+        quota: Option<u64>,
+    },
+    /// List local accounts.
+    List { path: PathBuf },
+    /// Disable an account without deleting its journal history.
+    Disable { path: PathBuf, username: String },
+    /// Re-enable a disabled account.
+    Enable { path: PathBuf, username: String },
+    /// Tombstone an account while preserving its journal ownership history.
+    Delete { path: PathBuf, username: String },
+    /// Replace an account password, reading the new value from stdin.
+    ResetPassword {
+        path: PathBuf,
+        username: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Mint an API token scoped to one account.
+    Token {
+        path: PathBuf,
+        username: String,
+        label: String,
     },
 }
 
@@ -419,8 +486,24 @@ fn create_client(
 
 async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
-        Commands::Init { path } => {
+        Commands::Init {
+            path,
+            admin_username,
+            admin_password_stdin,
+        } => {
+            let username =
+                admin_username.ok_or("--admin-username is required for a fresh v0.7 vault")?;
+            if !admin_password_stdin {
+                return Err(
+                    "--admin-password-stdin is required for the initial administrator".into(),
+                );
+            }
+            let password = read_stdin_password()?;
             let node_id = init(&path)?;
+            let (mut engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+            let account =
+                lg_daemon::auth::create_account(&mut engine, &username, &password, "admin", None)?;
+            println!("Administrator account created: {}", account.username);
             println!("Initialized data directory at: {}", path.display());
             println!("Node Identity: {node_id}");
             Ok(())
@@ -755,13 +838,18 @@ Start-Service -Name "LocalGarage""#,
                 path,
                 label,
                 skip_lock,
+                replication,
             } => {
                 if skip_lock {
                     std::env::set_var("LG_SKIP_LOCK", "1");
                 }
                 let (mut engine, _) =
                     Engine::open(&path, PlatformDurability, EngineConfig::default())?;
-                let minted = mint(&mut engine, &label)?;
+                let minted = if replication {
+                    mint_replication(&mut engine, &label)?
+                } else {
+                    mint(&mut engine, &label)?
+                };
                 println!("Token minted successfully!");
                 println!("Label:  {}", minted.label);
                 println!("Token:  {}", minted.secret);
@@ -780,6 +868,108 @@ Start-Service -Name "LocalGarage""#,
                 for label in tokens.labels() {
                     println!("  - {label}");
                 }
+                Ok(())
+            }
+        },
+        Commands::User { cmd } => match cmd {
+            UserCommands::Create {
+                path,
+                username,
+                password_stdin,
+                role,
+                quota,
+            } => {
+                if !password_stdin {
+                    return Err("--password-stdin is required so passwords do not appear in process arguments".into());
+                }
+                let password = read_stdin_password()?;
+                let (mut engine, _) =
+                    Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+                let tokens = TokenStore::load(&engine)?;
+                if tokens.account_by_username(&username).is_some() {
+                    return Err(format!("account already exists: {username}").into());
+                }
+                let account = lg_daemon::auth::create_account(
+                    &mut engine,
+                    &username,
+                    &password,
+                    &role,
+                    quota,
+                )?;
+                println!("Account created: {} ({})", account.username, account.role);
+                Ok(())
+            }
+            UserCommands::List { path } => {
+                let (engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+                let tokens = TokenStore::load(&engine)?;
+                for account in tokens.accounts() {
+                    let quota = account
+                        .quota_bytes
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "unlimited".to_string());
+                    println!(
+                        "{}\t{}\t{}\tquota={}",
+                        account.username,
+                        account.id,
+                        if account.enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        },
+                        quota
+                    );
+                }
+                Ok(())
+            }
+            UserCommands::Disable { path, username } => {
+                set_account_enabled(&path, &username, false)?;
+                println!("Disabled account: {username}");
+                Ok(())
+            }
+            UserCommands::Enable { path, username } => {
+                set_account_enabled(&path, &username, true)?;
+                println!("Enabled account: {username}");
+                Ok(())
+            }
+            UserCommands::Delete { path, username } => {
+                set_account_enabled(&path, &username, false)?;
+                println!("Deleted account (journal tombstone): {username}");
+                Ok(())
+            }
+            UserCommands::ResetPassword {
+                path,
+                username,
+                password_stdin,
+            } => {
+                if !password_stdin {
+                    return Err("--password-stdin is required so passwords do not appear in process arguments".into());
+                }
+                let password = read_stdin_password()?;
+                let (mut engine, _) =
+                    Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+                lg_daemon::auth::reset_account_password(&mut engine, &username, &password)?;
+                println!("Reset password for account: {username}");
+                Ok(())
+            }
+            UserCommands::Token {
+                path,
+                username,
+                label,
+            } => {
+                let (mut engine, _) =
+                    Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+                let tokens = TokenStore::load(&engine)?;
+                let account = tokens
+                    .account_by_username(&username)
+                    .cloned()
+                    .ok_or_else(|| format!("account not found: {username}"))?;
+                let minted = lg_daemon::auth::mint_user_token(
+                    &mut engine,
+                    &account,
+                    &label,
+                    vec!["objects:read".to_string(), "objects:write".to_string()],
+                )?;
+                println!("Token: {}", minted.secret);
                 Ok(())
             }
         },
@@ -809,16 +999,24 @@ Start-Service -Name "LocalGarage""#,
                 } else if let Some((pub_ip, _)) =
                     lg_daemon::nat::resolve_public_ip(lg_daemon::nat::DEFAULT_STUN_SERVERS).await
                 {
-                    endpoints.push(format!("http://{pub_ip}:7700"));
+                    endpoints.push(format!("https://{pub_ip}:7700"));
                 } else {
-                    endpoints.push("http://127.0.0.1:7700".to_string());
+                    endpoints.push("https://127.0.0.1:7700".to_string());
+                }
+
+                if endpoints
+                    .iter()
+                    .any(|endpoint| !endpoint.starts_with("https://"))
+                {
+                    return Err("P2P tickets require HTTPS endpoints".into());
                 }
 
                 let cert_path = path.join("tls").join("cert.pem");
-                let tls_fp = lg_daemon::tls::cert_fingerprint(&cert_path)
-                    .ok()
-                    .map(|fp| format!("SHA256:{fp}"));
-                let ticket = lg_daemon::p2p::P2pTicket::new(node_id, endpoints, token, tls_fp);
+                let key_path = path.join("tls").join("key.pem");
+                let tls_fp = ensure_node_certificate(&node_id, &cert_path, &key_path)
+                    .map(|fp| format!("SHA256:{fp}"))?;
+                let ticket =
+                    lg_daemon::p2p::P2pTicket::new(node_id, endpoints, token, Some(tls_fp));
                 let encoded = ticket.encode()?;
                 println!("LocalGarage P2P Replication Ticket:");
                 println!("{encoded}");
@@ -1282,6 +1480,31 @@ Start-Service -Name "LocalGarage""#,
             println!("Durability Policy:   {}", health.durability);
             Ok(())
         }
+        Commands::Library {
+            endpoint,
+            kind,
+            search,
+            limit,
+            token,
+            insecure,
+            ca_cert,
+        } => {
+            let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
+            let query = lg_sdk::LibraryQuery {
+                kind: (kind != "all").then_some(kind),
+                search,
+                limit: Some(limit.clamp(1, 10_000)),
+                ..Default::default()
+            };
+            let response = client.list_filtered(&query).await?;
+            for object in response.objects {
+                println!("{:<10} {:>12} {}", object.kind, object.size, object.name);
+            }
+            if let Some(next) = response.next_after {
+                println!("\nnext_after={next}");
+            }
+            Ok(())
+        }
         Commands::Metrics {
             endpoint,
             insecure,
@@ -1298,6 +1521,26 @@ Start-Service -Name "LocalGarage""#,
 fn init(path: &std::path::Path) -> Result<lg_core::NodeId, Box<dyn std::error::Error>> {
     let node_id = lg_core::engine::init(path)?;
     Ok(node_id)
+}
+
+fn read_stdin_password() -> Result<String, Box<dyn std::error::Error>> {
+    let mut password = String::new();
+    std::io::stdin().read_to_string(&mut password)?;
+    let password = password.trim_end_matches(['\r', '\n']).to_string();
+    if password.is_empty() {
+        return Err("password read from stdin was empty".into());
+    }
+    Ok(password)
+}
+
+fn set_account_enabled(
+    path: &std::path::Path,
+    username: &str,
+    enabled: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (mut engine, _) = Engine::open(path, PlatformDurability, EngineConfig::default())?;
+    lg_daemon::auth::set_account_enabled(&mut engine, username, enabled)?;
+    Ok(())
 }
 
 /// RAII Guard ensuring Windows drive letter is cleanly unmounted on normal exit, signal, or panic.

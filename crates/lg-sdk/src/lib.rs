@@ -8,9 +8,16 @@ pub mod vfs;
 pub mod webdav;
 
 pub use error::{Error, Result};
-pub use types::{HealthResponse, ListResponse, ObjectMeta, SessionStatus, StageChunkMeta};
+pub use types::{
+    HealthResponse, LibraryQuery, ListResponse, ObjectMeta, SessionStatus, StageChunkMeta,
+};
 pub use vfs::{VfsNode, VirtualFileSystem};
 pub use webdav::{serve_webdav, WebDavState};
+
+/// Maximum plaintext payload accepted for one resumable session chunk. The
+/// daemon encrypts each session chunk independently, so splitting must happen
+/// before the request rather than after ciphertext is produced.
+pub const SESSION_CHUNK_MAX: usize = 4 * 1024 * 1024;
 
 use bytes::Bytes;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RANGE};
@@ -43,6 +50,24 @@ impl Client {
             endpoint,
             token: Some(token.into()),
             http: HttpClient::builder().build()?,
+        })
+    }
+
+    /// Create a client with a caller-owned HTTP transport.
+    ///
+    /// This is useful for long-lived applications such as the TUI, which need
+    /// one configured connection pool with explicit timeouts and TLS policy
+    /// instead of constructing a fresh transport for every refresh.
+    pub fn with_http_client(
+        endpoint: impl Into<String>,
+        token: Option<String>,
+        http: HttpClient,
+    ) -> Result<Self> {
+        let endpoint = endpoint.into().trim_end_matches('/').to_string();
+        Ok(Client {
+            endpoint,
+            token,
+            http,
         })
     }
 
@@ -419,6 +444,11 @@ impl Client {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
+        let mime_type = headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
 
         Ok(Some(ObjectMeta {
             name: name.to_string(),
@@ -426,6 +456,7 @@ impl Client {
             version,
             size,
             content_hash,
+            mime_type,
             lsn,
             deduplicated: false,
         }))
@@ -486,6 +517,56 @@ impl Client {
             });
         }
 
+        Ok(res.json().await?)
+    }
+
+    /// Query the authenticated user's library using server-side media and
+    /// metadata filters. Pagination remains cursor-based so large libraries do
+    /// not require the client to download every object name.
+    pub async fn list_filtered(&self, query: &LibraryQuery) -> Result<ListResponse> {
+        let mut req = self
+            .http
+            .get(self.url("/v1/objects"))
+            .headers(self.auth_headers());
+        if let Some(value) = &query.prefix {
+            req = req.query(&[("prefix", value)]);
+        }
+        if let Some(value) = &query.after {
+            req = req.query(&[("after", value)]);
+        }
+        if let Some(value) = query.limit {
+            req = req.query(&[("limit", value.to_string())]);
+        }
+        if let Some(value) = &query.kind {
+            req = req.query(&[("kind", value)]);
+        }
+        if let Some(value) = &query.mime {
+            req = req.query(&[("mime", value)]);
+        }
+        if let Some(value) = &query.search {
+            req = req.query(&[("q", value)]);
+        }
+        if let Some(value) = query.from_unix_ms {
+            req = req.query(&[("from_unix_ms", value.to_string())]);
+        }
+        if let Some(value) = query.to_unix_ms {
+            req = req.query(&[("to_unix_ms", value.to_string())]);
+        }
+        if let Some(value) = query.min_size {
+            req = req.query(&[("min_size", value.to_string())]);
+        }
+        if let Some(value) = query.max_size {
+            req = req.query(&[("max_size", value.to_string())]);
+        }
+        let res = req.send().await?;
+        if !res.status().is_success() {
+            let status = res.status();
+            return Err(Error::Api {
+                status,
+                kind: "error".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            });
+        }
         Ok(res.json().await?)
     }
 
@@ -554,12 +635,20 @@ impl Client {
         seq: u32,
         data: impl Into<Bytes>,
     ) -> Result<StageChunkMeta> {
+        let data = data.into();
+        if data.len() > SESSION_CHUNK_MAX {
+            return Err(Error::Api {
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+                kind: "session_chunk_too_large".to_string(),
+                message: format!("session chunks are limited to {SESSION_CHUNK_MAX} bytes"),
+            });
+        }
         let res = self
             .http
             .put(self.url(&format!("/v1/uploads/sessions/{session_id}/chunks/{seq}")))
             .headers(self.auth_headers())
             .header(CONTENT_TYPE, "application/octet-stream")
-            .body(data.into())
+            .body(data)
             .send()
             .await?;
 
@@ -572,6 +661,33 @@ impl Client {
         }
 
         Ok(res.json().await?)
+    }
+
+    /// Split a large plaintext buffer into bounded session chunks and stage
+    /// them with contiguous sequence numbers. This keeps encrypted and
+    /// unencrypted resumable uploads on the same fixed-chunk contract.
+    pub async fn stage_chunks(
+        &self,
+        session_id: &str,
+        first_seq: u32,
+        data: impl Into<Bytes>,
+    ) -> Result<Vec<StageChunkMeta>> {
+        let data = data.into();
+        if data.is_empty() {
+            return Ok(vec![self.stage_chunk(session_id, first_seq, data).await?]);
+        }
+        let mut results = Vec::new();
+        for (index, part) in data.chunks(SESSION_CHUNK_MAX).enumerate() {
+            results.push(
+                self.stage_chunk(
+                    session_id,
+                    first_seq + index as u32,
+                    Bytes::copy_from_slice(part),
+                )
+                .await?,
+            );
+        }
+        Ok(results)
     }
 
     /// Get current status of a multipart upload session.

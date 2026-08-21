@@ -94,6 +94,9 @@ impl From<Error> for ApiError {
             Error::Journal(_) => (S::INTERNAL_SERVER_ERROR, "journal_damaged"),
 
             Error::OutOfSpace { .. } => (S::INSUFFICIENT_STORAGE, "out_of_space"),
+            Error::HistoryUnavailable { .. } => (S::CONFLICT, "replication_resync_required"),
+            Error::LsnGap { .. } => (S::CONFLICT, "replication_lsn_gap"),
+            Error::SessionChunkTooLarge { .. } => (S::PAYLOAD_TOO_LARGE, "too_large"),
 
             Error::ReservedMetaKey { .. } => (S::BAD_REQUEST, "reserved_meta_key"),
             Error::InlineTooLarge { .. } | Error::RecordTooLarge { .. } => {

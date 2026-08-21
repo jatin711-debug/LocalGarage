@@ -180,19 +180,24 @@ impl<D: Durability> BlobStore<D> {
 
     /// Move a sealed blob into the store.
     ///
-    /// Returns whether the blob was new. An existing blob of the same length is
-    /// left alone, which is what makes uploads of duplicate content cheap. An
-    /// existing blob of a *different* length cannot be correct under its own
-    /// name, so it is replaced by the copy we just verified.
+    /// Returns whether the blob was new. An existing blob is reused only after
+    /// verifying its contents against its address. Length alone is not an
+    /// integrity check: a same-length corrupt resident must be replaced.
     pub fn link(&self, sealed: SealedBlob) -> Result<bool> {
         let target = self.path_for(&sealed.hash);
 
-        if let Ok(meta) = std::fs::metadata(&target) {
-            if meta.len() == sealed.len {
-                std::fs::remove_file(&sealed.path).map_err(|e| Error::io(&sealed.path, e))?;
-                return Ok(false);
+        if target.exists() {
+            match self.verify(&sealed.hash)? {
+                Verification::Ok { len } if len == sealed.len => {
+                    std::fs::remove_file(&sealed.path).map_err(|e| Error::io(&sealed.path, e))?;
+                    return Ok(false);
+                }
+                Verification::Ok { .. } | Verification::Corrupt { .. } | Verification::Missing => {
+                    // The resident copy is either corrupt, the wrong length,
+                    // or disappeared during verification. Replace it with the
+                    // sealed copy whose hash was checked during sealing.
+                }
             }
-            // Same name, different length: the resident copy is provably wrong.
         }
 
         if let Some(parent) = target.parent() {
@@ -278,7 +283,7 @@ impl<D: Durability> BlobStore<D> {
     /// nothing here can know.
     pub fn remove(&self, hash: &Blake3) -> Result<bool> {
         let path = self.path_for(hash);
-        match std::fs::remove_file(&path) {
+        match self.durability.remove_file(&path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(Error::io(&path, e)),

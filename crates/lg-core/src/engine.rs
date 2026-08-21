@@ -177,12 +177,15 @@ pub struct ScrubReport {
     pub blobs_checked: u64,
     pub bytes_checked: u64,
     pub corrupt: Vec<Blake3>,
+    pub packed_blobs_checked: u64,
+    pub packed_bytes_checked: u64,
+    pub packed_corrupt: Vec<Blake3>,
     pub strays: Vec<PathBuf>,
 }
 
 impl ScrubReport {
     pub fn is_clean(&self) -> bool {
-        self.corrupt.is_empty() && self.strays.is_empty()
+        self.corrupt.is_empty() && self.packed_corrupt.is_empty() && self.strays.is_empty()
     }
 }
 
@@ -205,6 +208,7 @@ pub struct Engine<D: Durability + Clone, C: Chunker> {
     layout: Layout,
     node_id: NodeId,
     config: EngineConfig,
+    durability: D,
     journal: JournalWriter<D>,
     blobs: BlobStore<D>,
     chunks: ChunkEngine<C>,
@@ -261,6 +265,12 @@ pub fn init(root: &Path) -> Result<NodeId> {
 }
 
 impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
+    /// Clone the platform durability policy for derived-cache maintenance.
+    /// Callers must still treat the journal, not cache files, as authoritative.
+    pub fn durability(&self) -> D {
+        self.durability.clone()
+    }
+
     /// Attach a cryptographic suite for transparent zero-knowledge at-rest encryption.
     pub fn with_crypto(mut self, crypto: crate::crypto::CryptoSuite) -> Self {
         self.crypto = Some(crypto);
@@ -314,6 +324,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         }
 
         let blobs = BlobStore::open(&layout.blobs(), &layout.staging(), durability.clone())?;
+        let engine_durability = durability.clone();
 
         // One pass: recover the journal and materialize whatever the index has
         // not seen. The writer position and the index cursor come from the same
@@ -353,6 +364,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             layout,
             node_id,
             config,
+            durability: engine_durability,
             journal,
             blobs,
             chunks,
@@ -447,8 +459,36 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         &mut self,
         name: &str,
         reader: R,
+        user_meta: Vec<(String, String)>,
+        idempotency_token: Option<&str>,
+    ) -> Result<Committed> {
+        self.put_with_quota_internal(name, reader, user_meta, idempotency_token, None)
+    }
+
+    /// Stream and commit an object together with a durable quota delta.
+    ///
+    /// The object record and quota record share one journal sync. The returned
+    /// `Committed::lsn` is the object LSN; the quota record is immediately next
+    /// and is included in the same durability boundary.
+    pub fn put_with_quota<R: Read>(
+        &mut self,
+        name: &str,
+        reader: R,
+        scope_id: &str,
+    ) -> Result<Committed> {
+        if scope_id.is_empty() {
+            return Err(Error::Encode("quota scope id may not be empty".to_string()));
+        }
+        self.put_with_quota_internal(name, reader, Vec::new(), None, Some(scope_id))
+    }
+
+    fn put_with_quota_internal<R: Read>(
+        &mut self,
+        name: &str,
+        reader: R,
         mut user_meta: Vec<(String, String)>,
         idempotency_token: Option<&str>,
+        quota_scope: Option<&str>,
     ) -> Result<Committed> {
         if user_meta.iter().any(|(key, _)| key == IDEMPOTENCY_META_KEY) {
             return Err(Error::ReservedMetaKey {
@@ -460,6 +500,8 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         let now = now_unix_ms();
         let session_id = new_session_id()?;
         self.index.create_session(&session_id, name, now)?;
+        self.index
+            .set_session_crypto_scheme(&session_id, u8::from(self.crypto.is_some()))?;
 
         let outcome = match self.chunks.write_stream_with_crypto(
             &self.blobs,
@@ -494,18 +536,47 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         });
 
         // ------------------------- COMMIT POINT -------------------------
-        let lsn = self.journal.commit(&record)?;
+        // When quota accounting is requested, append both control-plane
+        // records before one journal sync. No caller can observe either one
+        // without the other after a crash.
+        let lsn = if let Some(scope_id) = quota_scope {
+            let quota = Record::QuotaUsage(crate::journal::QuotaUsage {
+                scope_id: scope_id.to_string(),
+                bytes: self
+                    .index
+                    .quota_usage(scope_id)?
+                    .saturating_add(outcome.size),
+                committed_at_unix_ms: now,
+            });
+            let object_lsn = self.journal.append_record(&record)?;
+            let quota_lsn = self.journal.append_record(&quota)?;
+            self.journal.sync()?;
+            crate::failpoint!("engine.after_commit_point");
+            if let Err(source) = self
+                .index
+                .apply_all(&[(object_lsn, record.clone()), (quota_lsn, quota)])
+            {
+                self.discard_session(&session_id);
+                return Err(Error::IndexBehind {
+                    lsn: quota_lsn,
+                    source: Box::new(source),
+                });
+            }
+            object_lsn
+        } else {
+            let object_lsn = self.journal.commit(&record)?;
+            crate::failpoint!("engine.after_commit_point");
+            if let Err(source) = self.index.apply(object_lsn, &record) {
+                self.discard_session(&session_id);
+                return Err(Error::IndexBehind {
+                    lsn: object_lsn,
+                    source: Box::new(source),
+                });
+            }
+            object_lsn
+        };
         // Past this line the object exists. Nothing below may report a failure
         // that suggests otherwise.
-        crate::failpoint!("engine.after_commit_point");
-
-        if let Err(source) = self.index.apply(lsn, &record) {
-            self.discard_session(&session_id);
-            return Err(Error::IndexBehind {
-                lsn,
-                source: Box::new(source),
-            });
-        }
 
         crate::failpoint!("engine.before_session_cleanup");
         self.discard_session(&session_id);
@@ -547,6 +618,11 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
 
     pub fn config_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
         self.index.config_prefix(prefix)
+    }
+
+    /// Read the materialized total for a durable quota scope.
+    pub fn quota_usage(&self, scope_id: &str) -> Result<u64> {
+        self.index.quota_usage(scope_id)
     }
 
     /// Tombstone every live version of a name.
@@ -647,6 +723,29 @@ impl BlobReader {
     }
 
     pub fn fetch_chunk(&self, chunk: &ResolvedChunk) -> Result<Vec<u8>> {
+        let hex = chunk.hash.to_hex();
+        let path = self.blobs_dir.join(&hex[0..2]).join(&hex[2..4]).join(&hex);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let actual = Blake3::of(&bytes);
+                if actual == chunk.hash {
+                    return Ok(bytes);
+                }
+                // A freshly repaired loose blob can coexist briefly with a
+                // stale packed index entry. Fall back to the pack only when
+                // the loose override is not valid.
+                if chunk.pack_entry.is_none() {
+                    return Err(Error::BlobCorrupt {
+                        path,
+                        expected: hex,
+                        actual: actual.to_hex(),
+                    });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io(&path, e)),
+        }
+
         if let Some(entry) = &chunk.pack_entry {
             return crate::pack::read_pack_blob(
                 &self.packs_dir,
@@ -657,25 +756,7 @@ impl BlobReader {
             );
         }
 
-        let hex = chunk.hash.to_hex();
-        let path = self.blobs_dir.join(&hex[0..2]).join(&hex[2..4]).join(&hex);
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::BlobMissing { hash: hex });
-            }
-            Err(e) => return Err(Error::io(&path, e)),
-        };
-
-        let actual = Blake3::of(&bytes);
-        if actual != chunk.hash {
-            return Err(Error::BlobCorrupt {
-                path,
-                expected: hex,
-                actual: actual.to_hex(),
-            });
-        }
-        Ok(bytes)
+        Err(Error::BlobMissing { hash: hex })
     }
 
     pub fn stream<W: Write>(&self, plan: &ReadPlan, out: &mut W) -> Result<u64> {
@@ -897,6 +978,10 @@ impl EngineReader {
         self.index_reader()?.list_details(prefix, after, limit)
     }
 
+    pub fn logical_usage(&self, prefix: &str) -> Result<u64> {
+        self.index_reader()?.logical_usage(prefix)
+    }
+
     pub fn last_applied_lsn(&self) -> Result<Option<Lsn>> {
         self.index_reader()?.last_applied_lsn()
     }
@@ -999,7 +1084,15 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// Read an individual raw chunk from the blob store or packfiles by hash.
     pub fn read_blob<W: Write>(&self, hash: &Blake3, out: &mut W) -> Result<Option<u64>> {
         if self.blobs.contains(hash) {
-            return self.blobs.read_blob(hash, out);
+            match self.blobs.read_blob(hash, out) {
+                Ok(result) => return Ok(result),
+                Err(Error::BlobCorrupt { .. }) if self.index.pack_entry(hash)?.is_some() => {
+                    // A repaired loose copy and an old packed copy can overlap
+                    // during recovery. Only fall back after the loose reader
+                    // verified that it emitted no bytes.
+                }
+                Err(e) => return Err(e),
+            }
         }
         if let Some(entry) = self.index.pack_entry(hash)? {
             let bytes = crate::pack::read_pack_blob(
@@ -1015,20 +1108,62 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         Ok(None)
     }
 
+    /// Verify that a raw chunk is present and authentic without exposing any
+    /// bytes to a caller. This is the gate used by replication before metadata
+    /// is appended to the follower journal.
+    pub fn verify_blob(&self, hash: &Blake3) -> Result<bool> {
+        let mut sink = std::io::sink();
+        self.read_blob(hash, &mut sink)
+            .map(|present| present.is_some())
+    }
+
+    /// The first retained journal LSN. A follower below this floor must do a
+    /// full resync; returning an empty batch would silently create a gap.
+    pub fn journal_history_floor(&self) -> Result<Lsn> {
+        Ok(
+            crate::journal::replay::list_segments(&self.layout.journal())?
+                .first()
+                .map_or(self.next_lsn(), |segment| segment.first_lsn),
+        )
+    }
+
     /// Pack loose small blobs into an append-only `.pack` container file.
     ///
     /// Consolidates blobs <= `max_blob_size` (e.g. 256 KiB) into `blobs/packs/<pack_id>.pack`,
     /// indexes them in SQLite `pack_entries`, and safely reclaims directory inodes.
     pub fn pack_small_blobs(&mut self, max_blob_size: u64) -> Result<PackStats> {
         let mut stats = PackStats::default();
-        let mut to_pack = Vec::new();
+        let mut candidates = Vec::new();
 
         self.blobs.for_each_blob(|hash, len| {
             if len <= max_blob_size && len > 0 {
-                to_pack.push(hash);
+                candidates.push((hash, len));
             }
             Ok(())
         })?;
+
+        let mut to_pack = Vec::new();
+        for (hash, _len) in candidates {
+            match self.index.pack_entry(&hash)? {
+                Some(entry) => {
+                    let valid = crate::pack::read_pack_blob(
+                        &self.layout.packs(),
+                        &entry.pack_id,
+                        entry.offset,
+                        entry.len,
+                        &hash,
+                    )
+                    .is_ok();
+                    if !valid {
+                        // pack_entries is derived state. A stale row must not
+                        // hide a valid loose resident from the packer.
+                        self.index.remove_pack_entry(&hash)?;
+                        to_pack.push(hash);
+                    }
+                }
+                None => to_pack.push(hash),
+            }
+        }
 
         if to_pack.is_empty() {
             return Ok(stats);
@@ -1046,7 +1181,10 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             loose_to_remove.push(*hash);
         }
 
-        let entries = writer.finish()?;
+        let entries = writer.finish_with(&self.durability)?;
+        self.durability
+            .sync_dir(&self.layout.packs())
+            .map_err(|e| Error::io(self.layout.packs(), e))?;
         crate::failpoint!("pack.after_write");
         self.index.insert_pack_entries(&entries)?;
         crate::failpoint!("pack.after_index_insert");
@@ -1063,7 +1201,14 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
 
     /// Atomically repair a damaged blob chunk from verified peer bytes.
     pub fn repair_blob(&mut self, hash: &Blake3, bytes: &[u8]) -> Result<()> {
-        self.blobs.repair_blob(hash, bytes)
+        self.blobs.repair_blob(hash, bytes)?;
+        // A repaired loose copy must win over a stale pack entry. The loose
+        // copy is durable before this derived-index cleanup occurs, so a crash
+        // in between remains readable through BlobReader's loose-first path.
+        if self.index.pack_entry(hash)?.is_some() {
+            self.index.remove_pack_entry(hash)?;
+        }
+        Ok(())
     }
 
     /// Read historical journal records starting from `from_lsn` up to `limit` records.
@@ -1077,38 +1222,54 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             }
 
             let mut header_buf = [0u8; crate::journal::SEGMENT_HEADER_LEN];
-            let mut file = match File::open(&segment_info.path) {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
-            if file.read_exact(&mut header_buf).is_err() {
-                continue;
-            }
-            let header =
-                match crate::journal::SegmentHeader::decode(&header_buf, &segment_info.path) {
-                    Ok(h) => h,
-                    Err(_) => continue,
-                };
+            let mut file =
+                File::open(&segment_info.path).map_err(|e| Error::io(&segment_info.path, e))?;
+            file.read_exact(&mut header_buf)
+                .map_err(|e| Error::io(&segment_info.path, e))?;
+            let header = crate::journal::SegmentHeader::decode(&header_buf, &segment_info.path)?;
 
             let mut reader = std::io::BufReader::new(file);
             let mut current_lsn = header.first_lsn;
             let mut scratch = Vec::new();
 
-            while let Ok(outcome) = crate::journal::frame::read_frame(&mut reader, &mut scratch) {
+            loop {
+                use std::io::Seek;
+                let before = reader.stream_position().map_err(Error::Stream)?;
+                let outcome = crate::journal::frame::read_frame(&mut reader, &mut scratch)
+                    .map_err(Error::Stream)?;
                 match outcome {
                     crate::journal::FrameOutcome::Record { kind, .. } => {
                         if current_lsn >= from_lsn {
-                            if let Ok(Some(record)) = Record::decode(kind, &scratch, current_lsn) {
-                                results.push((current_lsn, record));
-                                if results.len() >= limit {
-                                    break;
-                                }
+                            let record =
+                                Record::decode(kind, &scratch, current_lsn)?.ok_or_else(|| {
+                                    Error::UnknownCriticalKind {
+                                        kind,
+                                        lsn: current_lsn,
+                                    }
+                                })?;
+                            results.push((current_lsn, record));
+                            if results.len() >= limit {
+                                break;
                             }
                         }
                         current_lsn += 1;
                     }
-                    crate::journal::FrameOutcome::Incomplete
-                    | crate::journal::FrameOutcome::Corrupt(_) => break,
+                    crate::journal::FrameOutcome::Incomplete => {
+                        let after = reader.stream_position().map_err(Error::Stream)?;
+                        if after != before {
+                            return Err(Error::Decode {
+                                lsn: current_lsn,
+                                reason: "incomplete frame in journal history".to_string(),
+                            });
+                        }
+                        break;
+                    }
+                    crate::journal::FrameOutcome::Corrupt(reason) => {
+                        return Err(Error::Decode {
+                            lsn: current_lsn,
+                            reason: reason.to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -1127,13 +1288,21 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         if lsn < next_local {
             return Ok(());
         }
+        if lsn > next_local {
+            return Err(Error::LsnGap {
+                expected: next_local,
+                got: lsn,
+            });
+        }
+
+        record.validate_at(lsn)?;
 
         crate::failpoint!("replication.before_chunk_link");
 
         if let Record::ObjectCommit(commit) = record {
             if let Body::Chunked(chunks) = &commit.body {
                 for chunk_ref in chunks {
-                    if !self.blobs.path_for(&chunk_ref.hash).exists() {
+                    if !self.verify_blob(&chunk_ref.hash)? {
                         return Err(Error::BlobMissing {
                             hash: chunk_ref.hash.to_hex(),
                         });
@@ -1200,6 +1369,8 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         let now = now_unix_ms();
         let session_id = new_session_id()?;
         self.index.create_session(&session_id, name, now)?;
+        self.index
+            .set_session_crypto_scheme(&session_id, u8::from(self.crypto.is_some()))?;
         Ok(session_id)
     }
 
@@ -1208,7 +1379,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         &mut self,
         session_id: &str,
         seq: u32,
-        mut reader: R,
+        reader: R,
     ) -> Result<(Blake3, u32)> {
         let _session = self
             .index
@@ -1216,17 +1387,28 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             .ok_or_else(|| Error::SessionNotFound {
                 session_id: session_id.to_string(),
             })?;
-        let mut staged = self.blobs.stage(session_id, seq)?;
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut len = 0u32;
-        loop {
-            let n = reader.read(&mut buf).map_err(Error::Stream)?;
-            if n == 0 {
-                break;
-            }
-            staged.write(&buf[..n])?;
-            len += n as u32;
+        let mut plain = Vec::new();
+        let max = crate::chunk::CHUNK_SIZE;
+        reader
+            .take((max + 1) as u64)
+            .read_to_end(&mut plain)
+            .map_err(Error::Stream)?;
+        if plain.len() > max {
+            return Err(Error::SessionChunkTooLarge {
+                session_id: session_id.to_string(),
+                max,
+            });
         }
+
+        let stored = if let Some(crypto) = &self.crypto {
+            let (ciphertext, _) = crypto.encrypt_chunk(&plain)?;
+            ciphertext
+        } else {
+            plain
+        };
+        let len = stored.len() as u32;
+        let mut staged = self.blobs.stage(session_id, seq)?;
+        staged.write(&stored)?;
         let sealed = self.blobs.seal(staged)?;
         let hash = sealed.hash;
         self.blobs.link(sealed)?;
@@ -1253,6 +1435,21 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 session_id: session_id.to_string(),
             })?;
         let chunks = self.index.session_chunks(session_id)?;
+        let session_scheme = self
+            .index
+            .session_crypto_scheme(session_id)?
+            .ok_or_else(|| Error::SessionNotFound {
+                session_id: session_id.to_string(),
+            })?;
+        let current_scheme = u8::from(self.crypto.is_some());
+        if session_scheme != current_scheme {
+            if session_scheme == 1 && self.crypto.is_none() {
+                return Err(Error::KeyRequired);
+            }
+            return Err(Error::Crypto(format!(
+                "upload session uses crypto scheme {session_scheme}, but this engine uses {current_scheme}"
+            )));
+        }
         if chunks.is_empty() {
             return Err(Error::InvalidSessionSequence {
                 session_id: session_id.to_string(),
@@ -1268,14 +1465,32 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             }
         }
 
-        let total_size: u64 = chunks.iter().map(|(_, _, len)| u64::from(*len)).sum();
         let now = now_unix_ms();
 
         let mut content_hasher = crate::hash::Blake3Hasher::new();
         let mut body_chunks = Vec::with_capacity(chunks.len());
+        let mut total_size = 0u64;
         for (_, hash, len) in &chunks {
             let chunk_bytes = self.blobs.get(hash)?;
-            content_hasher.update(&chunk_bytes);
+            let plain_bytes = if let Some(crypto) = &self.crypto {
+                crypto.decrypt_chunk(&chunk_bytes)?
+            } else {
+                chunk_bytes.clone()
+            };
+            let expected_len = if self.crypto.is_some() {
+                plain_bytes.len() as u64 + crate::crypto::CRYPTO_OVERHEAD as u64
+            } else {
+                plain_bytes.len() as u64
+            };
+            if expected_len != u64::from(*len) {
+                return Err(Error::ChunkLenMismatch {
+                    hash: hash.to_hex(),
+                    expected: u64::from(*len),
+                    actual: expected_len,
+                });
+            }
+            content_hasher.update(&plain_bytes);
+            total_size += plain_bytes.len() as u64;
             body_chunks.push(crate::journal::ChunkRef {
                 hash: *hash,
                 len: *len,
@@ -1364,7 +1579,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         collection.commit()?;
 
         if stats.packed_blobs_removed > 0 {
-            let _ = self.compact_packs();
+            self.compact_packs()?;
         }
 
         Ok(stats)
@@ -1395,7 +1610,10 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             if live_entries.is_empty() {
                 // All blobs in this pack are dead; remove packfile from disk
                 let pack_path = packs_dir.join(format!("{pack_id}.pack"));
-                let _ = std::fs::remove_file(&pack_path);
+                crate::failpoint!("pack.compact.before_pack_remove");
+                self.durability
+                    .remove_file(&pack_path)
+                    .map_err(|e| Error::io(&pack_path, e))?;
                 packs_compacted += 1;
             } else if live_entries.len() < disk_blobs.len() {
                 // Pack contains dead blobs: rewrite live blobs into a fresh pack
@@ -1408,12 +1626,20 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                     writer.append(hash, &bytes)?;
                 }
 
-                let new_index_entries = writer.finish()?;
+                let new_index_entries = writer.finish_with(&self.durability)?;
+                self.durability
+                    .sync_dir(&packs_dir)
+                    .map_err(|e| Error::io(&packs_dir, e))?;
+                crate::failpoint!("pack.compact.after_write");
                 self.index.insert_pack_entries(&new_index_entries)?;
+                crate::failpoint!("pack.compact.after_index_insert");
 
                 // Remove old pack file now that the new pack is durable and indexed
                 let old_pack_path = packs_dir.join(format!("{pack_id}.pack"));
-                let _ = std::fs::remove_file(&old_pack_path);
+                crate::failpoint!("pack.compact.before_old_remove");
+                self.durability
+                    .remove_file(&old_pack_path)
+                    .map_err(|e| Error::io(&old_pack_path, e))?;
                 packs_compacted += 1;
             }
         }
@@ -1452,6 +1678,28 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         report.blobs_checked = checked;
         report.bytes_checked = bytes;
         report.corrupt = corrupt;
+
+        let mut packed_checked = 0u64;
+        let mut packed_bytes = 0u64;
+        let mut packed_corrupt = Vec::new();
+        for pack_id in self.index.list_pack_ids()? {
+            for (hash, offset, len) in self.index.pack_entries_for_pack(&pack_id)? {
+                packed_checked += 1;
+                match crate::pack::read_pack_blob(
+                    &self.layout.packs(),
+                    &pack_id,
+                    offset,
+                    len,
+                    &hash,
+                ) {
+                    Ok(payload) => packed_bytes += payload.len() as u64,
+                    Err(_) => packed_corrupt.push(hash),
+                }
+            }
+        }
+        report.packed_blobs_checked = packed_checked;
+        report.packed_bytes_checked = packed_bytes;
+        report.packed_corrupt = packed_corrupt;
         Ok(report)
     }
 
@@ -1543,34 +1791,63 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             let mut scratch = Vec::new();
             let mut records_to_copy = Vec::new();
 
-            while let Ok(outcome) = crate::journal::frame::read_frame(&mut reader, &mut scratch) {
+            loop {
+                use std::io::Seek;
+                let before = reader.stream_position().map_err(Error::Stream)?;
+                let outcome = crate::journal::frame::read_frame(&mut reader, &mut scratch)
+                    .map_err(|e| Error::io(&segment_info.path, e))?;
                 match outcome {
                     crate::journal::FrameOutcome::Record { kind, .. } => {
-                        if let Ok(Some(record)) = Record::decode(kind, &scratch, current_lsn) {
-                            match &record {
-                                Record::ObjectCommit(commit) => {
-                                    if let Ok(Some(head)) = self.index.head(&commit.name) {
-                                        if head.object_id == commit.object_id
-                                            && head.version == commit.version
-                                        {
-                                            records_to_copy.push(record);
-                                        }
+                        let record =
+                            Record::decode(kind, &scratch, current_lsn)?.ok_or_else(|| {
+                                Error::Decode {
+                                    lsn: current_lsn,
+                                    reason: "unknown optional record kind during compaction"
+                                        .to_string(),
+                                }
+                            })?;
+                        match &record {
+                            Record::ObjectCommit(commit) => {
+                                if let Some(head) = self.index.head(&commit.name)? {
+                                    if head.object_id == commit.object_id
+                                        && head.version == commit.version
+                                    {
+                                        records_to_copy.push(record);
                                     }
                                 }
-                                Record::ConfigSet(cfg) => {
-                                    if let Ok(Some(val)) = self.index.config(&cfg.key) {
-                                        if val == cfg.value {
-                                            records_to_copy.push(record);
-                                        }
-                                    }
-                                }
-                                _ => {}
                             }
+                            Record::ConfigSet(cfg) => {
+                                if let Some(val) = self.index.config(&cfg.key)? {
+                                    if val == cfg.value {
+                                        records_to_copy.push(record);
+                                    }
+                                }
+                            }
+                            Record::QuotaUsage(usage)
+                                if self.index.quota_usage(&usage.scope_id)? == usage.bytes =>
+                            {
+                                records_to_copy.push(record);
+                            }
+                            _ => {}
                         }
                         current_lsn += 1;
                     }
-                    crate::journal::FrameOutcome::Incomplete
-                    | crate::journal::FrameOutcome::Corrupt(_) => break,
+                    crate::journal::FrameOutcome::Incomplete => {
+                        let after = reader.stream_position().map_err(Error::Stream)?;
+                        if after != before {
+                            return Err(Error::Decode {
+                                lsn: current_lsn,
+                                reason: "incomplete frame in a closed segment".to_string(),
+                            });
+                        }
+                        break;
+                    }
+                    crate::journal::FrameOutcome::Corrupt(reason) => {
+                        return Err(Error::Decode {
+                            lsn: current_lsn,
+                            reason: format!("corrupt frame during compaction: {reason}"),
+                        });
+                    }
                 }
             }
 
@@ -1581,23 +1858,35 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 }
             }
 
-            // Copy-forward live records
+            // Copy-forward live records. The copied journal records must be
+            // durable before the derived index cursor can advance.
+            let mut copied = Vec::with_capacity(records_to_copy.len());
             for record in records_to_copy {
                 let new_lsn = self.journal.append_record(&record)?;
-                self.index.apply(new_lsn, &record)?;
-                stats.records_copied += 1;
+                copied.push((new_lsn, record));
             }
             self.journal.sync()?;
+
+            crate::failpoint!("compact.after_journal_sync");
+
+            if !copied.is_empty() {
+                self.index.apply_all(&copied)?;
+                crate::failpoint!("compact.after_index_apply");
+                stats.records_copied += copied.len() as u64;
+            }
 
             let file_size = std::fs::metadata(&segment_info.path)
                 .map(|m| m.len())
                 .unwrap_or(0);
-            let _ = std::fs::remove_file(&segment_info.path);
+            crate::failpoint!("compact.before_segment_remove");
+            self.durability
+                .remove_file(&segment_info.path)
+                .map_err(|e| Error::io(&segment_info.path, e))?;
             stats.segments_compacted += 1;
             stats.bytes_reclaimed += file_size;
         }
 
-        let _ = self.compact_packs();
+        self.compact_packs()?;
 
         Ok(stats)
     }

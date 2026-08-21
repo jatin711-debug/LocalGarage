@@ -158,7 +158,10 @@ pub async fn try_upnp_port_forward(local_ip: IpAddr, local_port: u16, external_p
     };
     let _ = socket.set_broadcast(true);
 
-    let multicast_addr: SocketAddr = "239.255.255.250:1900".parse().unwrap();
+    let multicast_addr: SocketAddr = match "239.255.255.250:1900".parse() {
+        Ok(addr) => addr,
+        Err(_) => return false,
+    };
     if socket
         .send_to(ssdp_msg.as_bytes(), multicast_addr)
         .await

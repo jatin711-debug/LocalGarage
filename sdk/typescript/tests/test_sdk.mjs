@@ -22,7 +22,10 @@ async function runTests() {
   const lgBin = path.join(repoRoot, "target", "release", "lg.exe");
 
   // 1. Initialize data directory
-  const initRes = spawnSync(lgBin, ["init", storagePath], { encoding: "utf-8" });
+  const initRes = spawnSync(lgBin, ["init", storagePath, "--admin-username", "admin", "--admin-password-stdin"], {
+    encoding: "utf-8",
+    input: "admin-password-123\n",
+  });
   assert.strictEqual(initRes.status, 0, `lg init failed: ${initRes.stderr}`);
 
   // 2. Start daemon

@@ -1,5 +1,5 @@
 # LocalGarage System Architecture
-**Status:** v0.5.0 implemented and verified. This document describes the locked architecture for LocalGarage.
+**Status:** v0.7.0 multi-user/media implementation completed and verified. This document describes the locked architecture for LocalGarage.
 Anything not written here is not decided. Anything written here changes only by
 editing this file first.
 
@@ -182,7 +182,96 @@ Implementing it as a stream wrapper is the wrong shape and will hurt.
 
 ---
 
-## The two paths
+## Terminal Operator Console (`lg-tui`)
+
+The TUI is a thin, read-mostly operator client over the daemon API. It does not
+open the data directory, duplicate storage logic, or mint credentials locally.
+Its production contract is:
+
+- Build one bounded `reqwest` connection pool for the process, with explicit
+  connect and request timeouts. Platform certificate validation is enabled by
+  default; `--insecure` is an explicit development-only override and
+  `--ca-cert` adds a trusted PEM root.
+- Fetch health, metrics, and the object list concurrently, but permit only one
+  refresh in flight. A slow or offline node must not create an unbounded task
+  queue. Host CPU, RAM, and disk statistics are collected in blocking worker
+  tasks and are labelled as TUI-host telemetry, never as remote node capacity.
+- Keep derived view state, such as case-insensitive object-filter indices, in
+  memory and rebuild it only when source data or the filter changes. Rendering
+  performs no network or blocking filesystem work and is skipped when state
+  is unchanged.
+- Maintenance actions call authenticated daemon endpoints (`/v1/system/pack`,
+  `/v1/system/scrub`, `/v1/system/gc`, and `/v1/system/compact`). The daemon
+  remains responsible for authorization, follower read-only policy, and all
+  durability boundaries.
+- Token and P2P panels show commands or operator guidance; they never generate
+  fake bearer tokens or fake tickets. P2P tickets are minted on the daemon host,
+  require HTTPS, and carry the certificate fingerprint used by the pinned
+  Rustls/ring client.
+- Terminal raw mode and the alternate screen are managed by an RAII cleanup
+  guard so startup failures, interrupts, and runtime errors restore the user's
+  terminal.
+
+The TUI is intentionally excluded from the journal and blob-store trust model.
+The daemon's journal fsync remains the only write commit point.
+
+### Operator maintenance API
+
+The authenticated maintenance routes are explicit control-plane operations:
+
+| Route | Effect | Follower policy |
+|---|---|---|
+| `POST /v1/system/pack` | Pack eligible loose chunks after durable creation and index update. | Reject (`read_only_replica`) |
+| `POST /v1/system/scrub` | Verify loose and packed payload CRC/BLAKE3 integrity; read-only. | Allowed |
+| `POST /v1/system/gc` | Reclaim expired tombstones and compact dead pack entries. | Reject |
+| `POST /v1/system/compact` | Copy-forward journal records and reclaim old segments. | Reject |
+
+The response from scrub is a complete report, not a boolean. Clients must
+surface authorization failures, follower rejection, and durability errors rather
+than treating a failed operation as a successful no-op.
+
+## The two paths: v0.7 multi-user and media library
+
+The v0.7 web library is a client of the storage engine, not a second storage
+system. Accounts, account status, password verifiers, and user-scoped API
+tokens are journaled through the existing journaled configuration path.
+Browser sessions are node-local and disposable; a restart requires the user to
+log in again.
+
+Objects are scoped by a private logical owner prefix (`users/<account-id>/`)
+before reaching the existing journal/index path. The prefix is an internal
+authorization boundary and is removed from API responses. Blobs remain global
+and content-addressed, so identical chunks uploaded by different users are
+stored once. Logical user quotas count plaintext bytes in live owner-scoped
+names; physical deduplication is reported separately as node telemetry.
+
+The embedded frontend is served from `/app`. It uses account sessions for
+the browser and the same owner-scoped `/v1/objects` API used by the Rust SDK
+and WebDAV bridge. Photos and videos are views selected by server-side metadata
+filters. Photo thumbnails are derived cache files and can be deleted without
+affecting replay. Encrypted vaults do not persist plaintext thumbnails. Videos
+use verified HTTP range reads and native browser playback; no ffmpeg runtime is
+part of the single binary.
+
+### Account onboarding and logical quotas
+
+Administrator-created members are journaled with a random Argon2id-backed
+temporary password and `must_change_password=true`. The plaintext onboarding
+secret is returned once by the create endpoint and is not retained in the
+journal. A first-login browser session can call only the CSRF-protected
+`POST /v1/auth/password`; every normal library or administration route rejects
+that session until the password change is durably journaled.
+
+The Admin dashboard reads derived logical usage and edits the account's
+plaintext-byte quota. Upload admission checks the authenticated owner prefix
+against that quota, while global content-addressed blobs continue to share
+physical storage between accounts. Clearing a quota means unlimited logical
+usage; it does not alter or duplicate any blob.
+
+The PC frontend is intentionally Bun-built and Bun-proxied, with local Preact
+and shadcn-inspired CSS primitives. The production bundle is embedded in the
+daemon, keeping the Termux deployment free of Node, Bun, Vite, Tailwind, CDN,
+or external font runtime dependencies.
 
 ```
 WRITE                                            touches
@@ -282,7 +371,7 @@ unknown one is skipped. One convention now, one avoided format break later.
 | 2 | `ObjectDelete` | Tombstone for an object version, or the whole object. |
 | 3 | `ConfigSet` | Quotas, tokens, retention policy — journaled so rebuild restores them. |
 | 4 | `Checkpoint` | Index is materialized through this LSN. Enables retention. |
-| 5 | *reserved* | `NameRebind` — rename/copy without moving bytes. |
+| 5 | `QuotaUsage` | Durable committed Drop-quota delta; replay rebuilds usage. |
 | 128 | `Annotation` | Free-form operator notes, safely ignorable. |
 
 ```rust
@@ -495,6 +584,12 @@ either node, writes to primary, manual failover.
 - Rich interactive Terminal UI dashboard (`lg-tui`).
 - Zero-Knowledge At-Rest Encryption (ChaCha20-Poly1305 AEAD + Argon2id KDF).
 
+**v0.6 — operator and production hardening.** The storage hardening pass is
+implemented and verified, including strict contiguous replication, packed-blob
+scrubbing and repair, durable Drop quota usage, bounded encrypted sessions,
+platform durability diagnostics, and the production-safe `lg-tui` operator
+console described above.
+
 **v0.4+ — native OS integration & gateways.**
 - Native OS Mount via Embedded WebDAV Loopback Bridge (`lg mount Z:` / macOS / Linux).
 - Web Dashboard / Lightweight Admin Web UI.
@@ -554,10 +649,11 @@ heterogeneous links this project targets.
 - **Time Bounds**: Expired drop tokens are rejected at the edge before allocating any storage resources.
 
 ### 6. P2P Replication & Capability Ticket Security
-- **Topology & Capability Model**: P2P pairing between daemons is established via base64-encoded `P2pTicket` tokens (`lgtick_<b64>`) minted by a primary node.
-- **TLS Fingerprint Pinning**: Tickets contain the SHA-256 fingerprint of the remote node's self-signed TLS certificate. Connecting followers pin this fingerprint during the TLS handshake, making man-in-the-middle attacks impossible even across public networks or dynamic DNS relays.
+- **Topology & Capability Model**: P2P pairing between daemons is established via base64-encoded `P2pTicket` tokens (`lg-ticket://<b64>`) minted by a primary node.
+- **HTTPS and TLS Fingerprint Pinning**: Tickets are valid only for HTTPS endpoints and contain the SHA-256 fingerprint of the remote node's certificate. Connecting followers pin this fingerprint during the Rustls/ring handshake; the advertised endpoint and certificate must both match.
 - **Capabilities & Scope**:
-  - A ticket grants read access to journal records from a specified LSN and immutable chunks referenced by those records.
+  - A dedicated replication-scoped bearer token grants read access to contiguous journal records from a specified LSN and immutable chunks referenced by those records.
+  - Ordinary authenticated client tokens cannot invoke follower mutation or replication-control endpoints.
   - A follower can never perform mutating writes on the primary; follower nodes strictly run in read-only replica mode (`403 read_only_replica`).
 - **Revocation & Expiration**: Tickets can be revoked at any time by dropping the bearer token from the primary node's journaled config (`lg token revoke <token_id>`). Once revoked, ongoing and new replication sessions are rejected with `401 unauthorized`.
 

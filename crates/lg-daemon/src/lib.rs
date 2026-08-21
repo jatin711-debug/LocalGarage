@@ -42,7 +42,7 @@ use lg_core::engine::Engine;
 use lg_core::NodeId;
 
 use crate::api_error::ApiError;
-use crate::auth::TokenStore;
+use crate::auth::{Principal, TokenStore};
 use crate::metrics::Metrics;
 use crate::replication::FollowConfig;
 use crate::tls::TlsConfig;
@@ -102,6 +102,7 @@ pub struct AppState {
     config: Arc<DaemonConfig>,
     metrics: Arc<Metrics>,
     node_id: NodeId,
+    data_root: std::path::PathBuf,
     started: Instant,
 }
 
@@ -111,6 +112,7 @@ impl AppState {
             engine.set_crypto(Some(lg_core::crypto::CryptoSuite::new(key.clone())));
         }
         let node_id = engine.node_id();
+        let data_root = engine.layout().root().to_path_buf();
         let reader = engine.reader();
         AppState {
             engine: Arc::new(Mutex::new(engine)),
@@ -119,6 +121,7 @@ impl AppState {
             config: Arc::new(config),
             metrics: Arc::new(Metrics::default()),
             node_id,
+            data_root,
             started: Instant::now(),
         }
     }
@@ -151,8 +154,86 @@ impl AppState {
         self.started.elapsed().as_secs()
     }
 
+    pub fn data_root(&self) -> &std::path::Path {
+        &self.data_root
+    }
+
+    pub fn durability(&self) -> PlatformDurability {
+        self.engine.lock().durability()
+    }
+
     /// Authorize a request.
     pub fn authorize(&self, header: Option<&str>) -> Result<(), ApiError> {
+        self.principal(header, None).map(|_| ())
+    }
+
+    /// Authenticate either a bearer token or the node-local browser session
+    /// cookie. The returned principal is the only source of object scope in
+    /// the HTTP layer; callers must not trust user-supplied prefixes.
+    pub fn principal(
+        &self,
+        header: Option<&str>,
+        cookie: Option<&str>,
+    ) -> Result<Principal, ApiError> {
+        if self.config.allow_anonymous {
+            return Ok(Principal {
+                account_id: None,
+                username: "anonymous".to_string(),
+                role: "admin".to_string(),
+                scopes: vec!["*".to_string()],
+                must_change_password: false,
+            });
+        }
+
+        if let Some(value) = header {
+            if let Some(presented) = value.strip_prefix("Bearer ") {
+                if let Some(principal) = self.tokens.read().principal_for_token(presented.trim()) {
+                    return Ok(principal);
+                }
+                return Err(ApiError::unauthorized("token not recognized"));
+            }
+        }
+
+        if let Some(session_id) = cookie.and_then(parse_session_cookie) {
+            if let Some((principal, _)) = self.tokens.write().session_principal(session_id) {
+                return Ok(principal);
+            }
+        }
+
+        Err(ApiError::unauthorized(
+            "a bearer token or authenticated browser session is required",
+        ))
+    }
+
+    pub fn session(&self, cookie: Option<&str>) -> Option<(Principal, String)> {
+        let session_id = cookie.and_then(parse_session_cookie)?;
+        self.tokens.write().session_principal(session_id)
+    }
+
+    pub fn revoke_session(&self, cookie: Option<&str>) {
+        if let Some(session_id) = cookie.and_then(parse_session_cookie) {
+            self.tokens.write().remove_session(session_id);
+        }
+    }
+
+    /// Authorize a replication control-plane request. Ordinary API tokens do
+    /// not satisfy this scope, even though they may read normal endpoints.
+    pub fn authorize_replication(&self, header: Option<&str>) -> Result<(), ApiError> {
+        self.authorize_with(header, true)
+    }
+
+    /// Authorize a blob read for either an ordinary client or a replication
+    /// worker. Replication needs to fetch verified payloads before applying
+    /// metadata, but its credential must not gain access to mutation routes.
+    pub fn authorize_blob_read(&self, header: Option<&str>) -> Result<(), ApiError> {
+        if self.config.allow_anonymous {
+            return Ok(());
+        }
+        self.authorize(header)
+            .or_else(|_| self.authorize_replication(header))
+    }
+
+    fn authorize_with(&self, header: Option<&str>, replication: bool) -> Result<(), ApiError> {
         if self.config.allow_anonymous {
             return Ok(());
         }
@@ -164,11 +245,29 @@ impl AppState {
                 "authorization must be a bearer token",
             ));
         };
-        match self.tokens.read().verify(presented.trim()) {
-            Some(_) => Ok(()),
-            None => Err(ApiError::unauthorized("token not recognized")),
+        let tokens = self.tokens.read();
+        let recognized = if replication {
+            tokens.verify_replication(presented.trim()).is_some()
+        } else {
+            tokens.verify(presented.trim()).is_some()
+        };
+        if recognized {
+            Ok(())
+        } else if replication {
+            Err(ApiError::unauthorized(
+                "a replication-scoped bearer token is required",
+            ))
+        } else {
+            Err(ApiError::unauthorized("token not recognized"))
         }
     }
+}
+
+fn parse_session_cookie(cookie: &str) -> Option<&str> {
+    cookie.split(';').find_map(|part| {
+        let (name, value) = part.trim().split_once('=')?;
+        (name == "lg_session" && !value.is_empty()).then_some(value)
+    })
 }
 
 /// Build the router. Separated from `serve` so tests can drive it directly
@@ -181,6 +280,26 @@ pub fn router(state: AppState) -> axum::Router {
 
     axum::Router::new()
         .route("/", get(routes::dashboard))
+        .route("/app", get(routes::web_index))
+        .route("/app/", get(routes::web_index))
+        .route("/app/app.js", get(routes::web_app))
+        .route("/app/app.css", get(routes::web_css))
+        .route("/v1/auth/login", post(routes::login))
+        .route("/v1/auth/logout", post(routes::logout))
+        .route("/v1/auth/password", post(routes::reset_password))
+        .route("/v1/auth/me", get(routes::current_user))
+        .route(
+            "/v1/admin/users",
+            get(routes::list_users).post(routes::create_user),
+        )
+        .route(
+            "/v1/admin/users/{username}",
+            post(routes::set_user_state).delete(routes::delete_user),
+        )
+        .route(
+            "/v1/admin/users/{username}/password",
+            post(routes::reset_user_password),
+        )
         .route("/v1/health", get(routes::health))
         .route("/v1/metrics", get(routes::metrics))
         .route("/v1/replication/records", get(routes::replication_records))
@@ -193,6 +312,7 @@ pub fn router(state: AppState) -> axum::Router {
             get(routes::get_blob).put(routes::put_blob),
         )
         .route("/v1/objects", get(routes::list_objects))
+        .route("/v1/thumbnails/{*name}", get(routes::thumbnail))
         .route(
             "/v1/objects/{*name}",
             put(routes::put_object)
@@ -216,6 +336,8 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/v1/system/compact", post(routes::compact))
         .route("/v1/system/promote", post(routes::promote))
         .route("/v1/system/pack", post(routes::pack_blobs))
+        .route("/v1/system/scrub", post(routes::scrub))
+        .route("/v1/system/gc", post(routes::gc))
         .route("/drop/{token_id}", get(routes::drop_page))
         .route("/drop/{token_id}/upload", post(routes::drop_upload))
         .route(

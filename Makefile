@@ -34,7 +34,7 @@ all: help
 
 help:
 	@echo "========================================================================"
-	@echo "LocalGarage v0.5.0 - Automation Makefile (Platform: $(DETECTED_OS))"
+	@echo "LocalGarage v0.7.0 - Automation Makefile (Platform: $(DETECTED_OS))"
 	@echo "========================================================================"
 	@echo "Available commands:"
 	@echo "  make build       - Build release binaries with cargo"

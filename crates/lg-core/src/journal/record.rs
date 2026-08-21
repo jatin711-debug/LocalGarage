@@ -14,6 +14,7 @@ pub const KIND_OBJECT_COMMIT: u8 = 1;
 pub const KIND_OBJECT_DELETE: u8 = 2;
 pub const KIND_CONFIG_SET: u8 = 3;
 pub const KIND_CHECKPOINT: u8 = 4;
+pub const KIND_QUOTA_USAGE: u8 = 5;
 pub const KIND_ANNOTATION: u8 = 128;
 
 /// Bodies at or below this go inline in the journal rather than to the blob
@@ -131,6 +132,18 @@ pub struct Checkpoint {
     pub created_at_unix_ms: u64,
 }
 
+/// A durable delta to a node-local quota counter.
+///
+/// The delta is journaled beside the object commit that caused it. The index
+/// sums these records, so deleting and rebuilding `index.db` cannot reset a
+/// Drop token's usage or make a retry under-count bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaUsage {
+    pub scope_id: String,
+    pub bytes: u64,
+    pub committed_at_unix_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Annotation {
     pub text: String,
@@ -142,6 +155,7 @@ pub enum Record {
     ObjectDelete(ObjectDelete),
     ConfigSet(ConfigSet),
     Checkpoint(Checkpoint),
+    QuotaUsage(QuotaUsage),
     Annotation(Annotation),
 }
 
@@ -152,19 +166,19 @@ impl Record {
             Record::ObjectDelete(_) => KIND_OBJECT_DELETE,
             Record::ConfigSet(_) => KIND_CONFIG_SET,
             Record::Checkpoint(_) => KIND_CHECKPOINT,
+            Record::QuotaUsage(_) => KIND_QUOTA_USAGE,
             Record::Annotation(_) => KIND_ANNOTATION,
         }
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate_at(0)?;
         let encoded = match self {
-            Record::ObjectCommit(r) => {
-                r.validate()?;
-                postcard::to_stdvec(r)
-            }
+            Record::ObjectCommit(r) => postcard::to_stdvec(r),
             Record::ObjectDelete(r) => postcard::to_stdvec(r),
             Record::ConfigSet(r) => postcard::to_stdvec(r),
             Record::Checkpoint(r) => postcard::to_stdvec(r),
+            Record::QuotaUsage(r) => postcard::to_stdvec(r),
             Record::Annotation(r) => postcard::to_stdvec(r),
         };
         encoded.map_err(|e| Error::Encode(e.to_string()))
@@ -195,6 +209,9 @@ impl Record {
             KIND_CHECKPOINT => {
                 Record::Checkpoint(postcard::from_bytes(payload).map_err(decode_error)?)
             }
+            KIND_QUOTA_USAGE => {
+                Record::QuotaUsage(postcard::from_bytes(payload).map_err(decode_error)?)
+            }
             KIND_ANNOTATION => {
                 Record::Annotation(postcard::from_bytes(payload).map_err(decode_error)?)
             }
@@ -203,6 +220,21 @@ impl Record {
             }
             _ => return Ok(None),
         };
+        record.validate_at(lsn)?;
         Ok(Some(record))
+    }
+
+    /// Validate the logical shape of a record before it is persisted or
+    /// applied. Replication uses the same check as local replay.
+    pub fn validate_at(&self, lsn: Lsn) -> Result<()> {
+        match self {
+            Record::ObjectCommit(commit) => commit.validate(),
+            Record::QuotaUsage(usage) if usage.scope_id.is_empty() => Err(Error::Decode {
+                lsn,
+                reason: "quota usage has an empty scope id".to_string(),
+            }),
+            Record::QuotaUsage(_) => Ok(()),
+            _ => Ok(()),
+        }
     }
 }

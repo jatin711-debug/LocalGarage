@@ -1,8 +1,8 @@
-# LocalGarage (`lg`)
+# LocalGarage (`lg`) — v0.7.0
 
 [![Rust](https://img.shields.io/badge/rust-stable-brightgreen.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-127%20passed%20(100%25)-success.svg)]()
+[![Status](https://img.shields.io/badge/status-v0.7.0-blue.svg)]()
 
 > **A durable, content-addressed storage engine in a single binary.**  
 > Turn any ordinary machine — Windows PC, Linux box, macOS, NAS, or Raspberry Pi — into a verifiable network storage endpoint for your LAN.
@@ -79,6 +79,7 @@ crates/
 ├── lg-daemon/      Axum REST API, TLS engine, token authentication, and background workers
 ├── lg-cli/         The unified `lg` single-binary CLI
 ├── lg-sdk/         High-performance asynchronous Rust client SDK
+├── lg-tui/         Production-safe interactive operator console
 └── lg-testkit/     Crash-injection harness, failpoints, and invariant validation suite
 ```
 
@@ -103,13 +104,35 @@ Run test suite (including crash-injection failpoint tests):
 cargo test --workspace
 ```
 
+### Operator console (`lg-tui`)
+
+`lg-tui` is a thin authenticated console over the daemon. It keeps one bounded
+connection pool, fetches health/metrics/objects concurrently, and moves host
+telemetry off the render loop. Host RAM, CPU, and disk values are explicitly
+labelled as the machine running the TUI; they are not remote node capacity.
+
+```bash
+# Normal production use: platform certificate validation remains enabled.
+lg-tui https://storage.local:7700 --token "$LG_TOKEN" --ca-cert ./node-ca.pem
+
+# Development only for a deliberately trusted self-signed endpoint.
+lg-tui https://127.0.0.1:7700 --token "$LG_TOKEN" --insecure
+```
+
+Use `1`–`5` or `Tab` to switch views, `j/k` to navigate, `/` to filter, `R` to
+refresh, and `?` for the complete keymap. The Operations view calls the real
+authenticated pack, scrub, GC, and journal-compaction endpoints. Token and P2P
+panels copy commands for minting real credentials on the daemon host; they do
+not fabricate usable secrets. P2P tickets require HTTPS and certificate
+fingerprint pinning.
+
 ---
 
 ## Quick Start Guide
 
 ### 1. Initialize Storage Directory
 ```bash
-lg init ./my-storage
+printf '%s\n' 'use-a-long-local-password' | lg init ./my-storage --admin-username admin --admin-password-stdin
 ```
 
 ### 2. Mint an Authentication Token
@@ -139,8 +162,11 @@ The `lg` single binary provides a complete suite of commands for serving, admini
 ### 1. Storage Node Administration & Lifecycle
 
 #### `lg init <PATH>`
-Initialize a fresh LocalGarage storage directory with a unique cryptographic Node ID.
+Initialize a fresh LocalGarage storage directory with a unique cryptographic Node ID
+and the first administrator account. Secure bootstrap credentials are required.
 * `<PATH>`: Path to the data directory to create.
+* `--admin-username <NAME>`: Initial administrator username.
+* `--admin-password-stdin`: Read the initial administrator password without exposing it in process arguments.
 
 #### `lg serve <PATH> [OPTIONS]`
 Start the LocalGarage storage daemon (HTTP/HTTPS REST engine and background workers).
@@ -243,7 +269,7 @@ Query node health and uptime or fetch Prometheus metrics counters.
 ### 4. WAN Peer-to-Peer (P2P) Replication & Discovery
 
 #### `lg p2p ticket <PATH> [OPTIONS]`
-Generate a portable WAN P2P ticket (`lg-ticket://<base64>`) containing the node's public IP, STUN endpoints, and TLS fingerprint.
+Generate a portable WAN P2P ticket (`lg-ticket://<base64>`) containing HTTPS endpoints and the TLS certificate fingerprint used for pinning.
 * `<PATH>`: Path to the data directory.
 * `--endpoint <URL>`: Override public endpoint URL (defaults to auto-discovering STUN public IP).
 * `--token <TOKEN>`: Optional replication bearer token to embed in ticket.
@@ -282,6 +308,71 @@ Generate an OS background service supervisor configuration.
 * `--target <TARGET>`: `systemd` (Linux), `launchd` (macOS), or `windows` (Default: `systemd`).
 
 ---
+
+## Multi-user web library
+
+LocalGarage v0.7 uses local accounts with journaled Argon2id password
+verifiers. Account creation is administrator-only; there is no external
+identity provider or public registration flow.
+
+Initialize a fresh multi-user vault with an administrator:
+
+```powershell
+"use-a-long-local-password" | lg init .\my-storage --admin-username admin --admin-password-stdin
+lg user create .\my-storage alice --password-stdin --quota 53687091200
+lg user token .\my-storage alice laptop
+lg user disable .\my-storage alice
+lg user reset-password .\my-storage alice --password-stdin
+lg user delete .\my-storage alice
+lg serve .\my-storage
+```
+
+Open the embedded library at `http://127.0.0.1:7700/app`. The library
+keeps Photos, Videos, Documents, Audio, Archives, and other files as filtered
+views over the same globally deduplicated object store. User-visible names are
+relative to the authenticated account; internal account prefixes are never
+exposed.
+
+Administrators can also provision users from the dashboard. A dashboard-created
+account receives a generated one-time password that is displayed only in the
+creation response. The first browser login is limited to `POST
+/v1/auth/password`; protected library routes remain unavailable until the user
+chooses a permanent password. The Admin panel displays logical plaintext usage
+and lets administrators edit or clear each user quota without changing the
+shared physical deduplicated store.
+
+The API supports server-side filtering without downloading the full library:
+
+```text
+GET /v1/objects?kind=photo&q=vacation&limit=120
+GET /v1/thumbnails/<object-name>
+POST /v1/auth/login
+GET /v1/auth/me
+GET /v1/admin/users
+```
+
+Photos receive bounded WebP thumbnails on demand. Videos use native browser
+range playback; LocalGarage does not bundle ffmpeg or a video transcoder.
+
+For frontend development:
+
+```powershell
+cd web
+bun install
+bun run typecheck
+bun run build
+```
+
+The frontend is built and proxied by Bun using lightweight Preact components
+with shadcn-style design tokens. Vite, Tailwind, CDN assets, and a JavaScript
+runtime are not required in the production daemon: the compiled bundle is
+embedded in `lgd`.
+
+`bun run dev` starts the local Bun development proxy. Set
+`LG_DAEMON_URL=http://127.0.0.1:7700` (or `PORT=3000`) to target another node.
+
+The production bundle is embedded in `lgd`, so Termux and offline
+deployments do not need Bun or Node at runtime.
 
 ## Rust Client SDK (`lg-sdk`)
 
@@ -345,6 +436,10 @@ All requests accept `Authorization: Bearer <TOKEN>` header unless `--allow-anony
 ### System & Diagnostics
 * `GET /v1/health` — Node health status, uptime, next LSN, and in-flight upload counts.
 * `GET /v1/metrics` — Prometheus-compatible metrics (`lg_requests_total`, `lg_bytes_in_total`, `lg_bytes_out_total`, `lg_puts_total`, `lg_gets_total`, `lg_deletes_total`, `lg_active_sessions`).
+* `POST /v1/system/pack` — Authenticated packfile maintenance on a writable node.
+* `POST /v1/system/scrub` — Authenticated read-only CRC/BLAKE3 verification for loose and packed blobs.
+* `POST /v1/system/gc` — Authenticated tombstone and pack-entry reclamation on a writable node.
+* `POST /v1/system/compact` — Authenticated journal copy-forward compaction on a writable node.
 
 ---
 
@@ -353,12 +448,24 @@ All requests accept `Authorization: Bearer <TOKEN>` header unless `--allow-anony
 LocalGarage includes a dedicated crash-injection test harness (`lg-testkit`) verifying recovery across failpoints:
 
 ```bash
-# Run all workspace tests (127 tests)
+# Run all workspace tests
 cargo test --workspace
 
 # Run crash-injection failpoint suite
 cargo test -p lg-testkit --release
 ```
+
+Run the local end-to-end PowerShell smoke test (Windows/PowerShell 7):
+
+```powershell
+.\e2e-smoke.ps1
+```
+
+It creates isolated nodes, starts real daemons, tests CRUD, resumable uploads,
+encryption, Drop quota accounting, maintenance routes, replication, TLS/P2P,
+index rebuild, and offline maintenance. Test data is removed on success and
+preserved on failure; use `-KeepData` to preserve a successful run or
+`-CleanupPath <PATH>` to remove a preserved run.
 
 ### Verified Invariants:
 1. **The commit point is the journal fsync**: Nothing acknowledges success until the commit record is durable on disk.
