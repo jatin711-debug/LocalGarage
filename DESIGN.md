@@ -359,7 +359,11 @@ machines when Bun is installed. Termux and hosts without Bun use `/app` from
 the daemon. `make serve` is deliberately a supervisor-friendly existing-vault
 path: it does not initialize storage, mint credentials, or start a second
 frontend process. Vault deletion is never part of `make clean`; it requires
-the explicit `make purge-data CONFIRM=DELETE` guard.
+the explicit `make purge-data CONFIRM=DELETE` guard. `BACKUP_ROOT` is passed
+through the Makefile and platform bootstrap scripts to `lg serve --backup-root`;
+when omitted, verified backup bundles are stored under `<DATA_DIR>/backups`.
+The Makefile also exposes `doctor`, `backup-verify`, `restore`, `crash-test`,
+and `soak-test` wrappers for the v0.7.1 operational workflows.
 
 ```
 WRITE                                            touches

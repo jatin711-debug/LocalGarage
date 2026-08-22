@@ -166,6 +166,8 @@ LG_ADMIN_PASSWORD_FILE=./admin-password.txt ./start-localgarage.sh
 LG_DESKTOP=0 ./start-localgarage.sh       # embedded dashboard only
 make up DATA_DIR=./vault BIND_ADDR=127.0.0.1:8800 WEB_PORT=3001
 make serve DATA_DIR=./vault              # existing vault, no new token/UI
+make up DATA_DIR=./vault BACKUP_ROOT=/mnt/localgarage-backups
+make doctor DATA_DIR=./vault JSON=1
 ```
 
 The password-file option reads only the first line and does not copy it into

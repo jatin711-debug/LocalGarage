@@ -1,4 +1,4 @@
-# LocalGarage v0.7 deployment automation.
+# LocalGarage v0.7.1 deployment automation.
 #
 # Safe defaults:
 #   - authentication is always enabled;
@@ -13,6 +13,7 @@
 .SILENT:
 
 DATA_DIR          ?= data
+BACKUP_ROOT       ?= $(DATA_DIR)/backups
 PORT              ?= 7700
 BIND_ADDR         ?= 127.0.0.1:$(PORT)
 WEB_PORT          ?= 3001
@@ -54,6 +55,7 @@ endif
 
 ifeq ($(OS),Windows_NT)
   BOOTSTRAP_ARGS := -DataDir "$(DATA_DIR)" \
+                    -BackupRoot "$(BACKUP_ROOT)" \
                     -Bind "$(BIND_ADDR)" \
                     -WebPort "$(WEB_PORT)" \
                     -AdminUsername "$(ADMIN_USERNAME)" \
@@ -64,6 +66,7 @@ ifeq ($(OS),Windows_NT)
   endif
 else
   BOOTSTRAP_ARGS := --data-dir "$(DATA_DIR)" \
+                    --backup-root "$(BACKUP_ROOT)" \
                     --bind "$(BIND_ADDR)" \
                     --web-port "$(WEB_PORT)" \
                     --admin-username "$(ADMIN_USERNAME)" \
@@ -92,13 +95,13 @@ else
   BIN_OPTION       := --bin
 endif
 
-.PHONY: all help build web-build init setup token serve up run start desktop tunnel drop status \
-        service clean purge-data test check fmt clippy
+.PHONY: all help build web-build init setup token serve up run start desktop tunnel drop status doctor \
+        backup-verify restore service clean purge-data test crash-test soak-test check fmt clippy
 
 all: help
 
 help:
-	@echo "LocalGarage v0.7 deployment ($(PLATFORM))"
+	@echo "LocalGarage v0.7.1 deployment ($(PLATFORM))"
 	@echo ""
 	@echo "  make build       Build the Rust release binaries"
 	@echo "  make web-build   Build the PC React desktop bundle (requires Bun)"
@@ -113,8 +116,13 @@ help:
 	@echo "  make tunnel      Run a named Cloudflare Tunnel from $(TUNNEL_CONFIG)"
 	@echo "  make drop        Create a Magic Drop link"
 	@echo "  make status      Inspect the local vault"
+	@echo "  make doctor      Show sanitized local diagnostics"
+	@echo "  make backup-verify BUNDLE=...  Verify a backup bundle"
+	@echo "  make restore BUNDLE=... TARGET=...  Restore into a new target directory"
 	@echo "  make service     Generate an OS service definition"
 	@echo "  make test        Run the workspace test suite"
+	@echo "  make crash-test  Run the release crash-injection suite"
+	@echo "  make soak-test   Run the extended deterministic restart suite"
 	@echo "  make check       Run fmt check, Clippy, and web type checks"
 	@echo "  make clean       Remove build artifacts only; vault data is preserved"
 	@echo "  make purge-data  Explicitly delete the vault with CONFIRM=DELETE"
@@ -122,6 +130,7 @@ help:
 	@echo "Examples:"
 	@echo "  make up DATA_DIR=./vault ADMIN_USERNAME=admin"
 	@echo "  make up DATA_DIR=./vault DESKTOP=0"
+	@echo "  make up DATA_DIR=./vault BACKUP_ROOT=E:/lg-backups"
 	@echo "  make up DATA_DIR=./vault TLS=1"
 	@echo "  make purge-data DATA_DIR=./vault CONFIRM=DELETE"
 
@@ -179,6 +188,33 @@ endif
 status: build
 	@$(BIN_PATH) status "$(DATA_DIR)"
 
+doctor: build
+ifeq ($(JSON),1)
+	@$(BIN_PATH) doctor "$(DATA_DIR)" --json
+else
+	@$(BIN_PATH) doctor "$(DATA_DIR)"
+endif
+
+backup-verify: build
+ifeq ($(OS),Windows_NT)
+	@if "$(BUNDLE)"=="" (echo Set BUNDLE to a backup bundle directory. & exit /b 1)
+	@"$(BIN_PATH)" verify-backup "$(BUNDLE)"
+else
+	@test -n "$(BUNDLE)" || (echo "Set BUNDLE to a backup bundle directory."; exit 1)
+	@$(BIN_PATH) verify-backup "$(BUNDLE)"
+endif
+
+restore: build
+ifeq ($(OS),Windows_NT)
+	@if "$(BUNDLE)"=="" (echo Set BUNDLE to a backup bundle directory. ^& exit /b 1)
+	@if "$(TARGET)"=="" (echo Set TARGET to a new or empty restore directory. ^& exit /b 1)
+	@"$(BIN_PATH)" restore "$(BUNDLE)" "$(TARGET)"
+else
+	@test -n "$(BUNDLE)" || (echo "Set BUNDLE to a backup bundle directory."; exit 1)
+	@test -n "$(TARGET)" || (echo "Set TARGET to a new or empty restore directory."; exit 1)
+	@$(BIN_PATH) restore "$(BUNDLE)" "$(TARGET)"
+endif
+
 ifeq ($(PLATFORM),Android/Termux)
 service:
 	@echo "Termux does not provide a durable service manager through LocalGarage."; echo "Use ./start-localgarage.sh with Termux:Boot or a supervisor such as termux-services."; exit 1
@@ -189,6 +225,12 @@ endif
 
 test:
 	cargo test --workspace --no-fail-fast
+
+crash-test:
+	cargo test -p lg-testkit --release
+
+soak-test:
+	cargo test -p lg-testkit --release --test crash extended_deterministic_restart_soak -- --ignored
 
 fmt:
 	cargo fmt --all
