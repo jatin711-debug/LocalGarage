@@ -146,12 +146,16 @@ function contentType(pathname: string): string {
 async function staticFile(pathname: string): Promise<Response> {
   const fileUrl = resolveStaticUrl(pathname);
   if (!fileUrl) return errorResponse(404, "Not found");
+  const responsePath = pathname === "/" ? "/index.html" : pathname;
   try {
     const info = await Deno.stat(fileUrl);
     if (!info.isFile) return errorResponse(404, "Not found");
     const body = await Deno.readFile(fileUrl);
-    const headers = new Headers({ "content-type": contentType(pathname) });
-    applySecurityHeaders(headers, pathname.startsWith("/assets/") ? "asset" : "app");
+    const headers = new Headers({ "content-type": contentType(responsePath) });
+    applySecurityHeaders(
+      headers,
+      responsePath.startsWith("/assets/") ? "asset" : "app",
+    );
     return new Response(body, { headers });
   } catch (cause) {
     if (cause instanceof Deno.errors.NotFound) {
