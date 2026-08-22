@@ -1,5 +1,5 @@
 # LocalGarage System Architecture
-**Status:** v0.7.1 trust and operations hardening. This document describes the locked architecture for LocalGarage.
+**Status:** v0.7.2 trust and operations hardening plus safe deletion workflows. This document describes the locked architecture for LocalGarage.
 Anything not written here is not decided. Anything written here changes only by
 editing this file first.
 
@@ -97,6 +97,21 @@ lose in-flight uploads and nothing else.
 
 Any box in the architecture that does not survive that test and is not labelled
 derived or transient is mislabelled.
+
+## Trash and deletion retention
+
+`DELETE /v1/objects/{name}` is a journaled soft delete. The live name is removed
+immediately, while its deleted manifest remains owner-scoped and recoverable in
+Trash for 30 days. Restore is another journal record and verifies every
+referenced chunk before making the version live again. Automatic expiry emits a
+permanent-purge record; the explicit “delete forever” action emits the same
+kind of record immediately.
+
+Permanent purge removes the historical manifest from the derived index and
+leaves any released chunks to the normal tombstone/GC path. Shared
+content-addressed chunks are therefore never unlinked merely because one
+user’s trash entry was purged. A rebuild reconstructs the exact live/trash
+state by replaying object commit, delete, restore, and purge records.
 
 ---
 
@@ -236,9 +251,9 @@ The response from scrub is a complete report, not a boolean. Clients must
 surface authorization failures, follower rejection, and durability errors rather
 than treating a failed operation as a successful no-op.
 
-## v0.7.1 trust and operations hardening
+## v0.7.2 trust and operations hardening plus safe deletion workflows
 
-The v0.7.1 operational layer adds verified directory backups, new-target-only
+The v0.7.2 operational layer adds verified directory backups, new-target-only
 restore, journal-authoritative security events, bounded rate limiting, and a
 shared sanitized diagnostics snapshot. These features do not change the core
 authority model:
@@ -369,7 +384,7 @@ the explicit `make purge-data CONFIRM=DELETE` guard. `BACKUP_ROOT` is passed
 through the Makefile and platform bootstrap scripts to `lg serve --backup-root`;
 when omitted, verified backup bundles are stored under `<DATA_DIR>/backups`.
 The Makefile also exposes `doctor`, `backup-verify`, `restore`, `crash-test`,
-and `soak-test` wrappers for the v0.7.1 operational workflows.
+and `soak-test` wrappers for the v0.7.2 operational workflows.
 
 ```
 WRITE                                            touches
@@ -688,7 +703,7 @@ scrubbing and repair, durable Drop quota usage, bounded encrypted sessions,
 platform durability diagnostics, and the production-safe `lg-tui` operator
 console described above.
 
-**v0.7.1 — trust and operations hardening.** Verified online directory backups,
+**v0.7.2 — trust and operations hardening plus safe deletion workflows.** Verified online directory backups,
 new-target restore, journaled security audit events, automatic
 credential/session revocation, bounded mutation rate limits, sanitized
 diagnostics, low-cardinality operations metrics, and the extended deterministic

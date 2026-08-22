@@ -51,6 +51,31 @@ pub struct ListResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashObject {
+    pub name: String,
+    pub size: u64,
+    pub version: u64,
+    pub content_hash: String,
+    #[serde(default)]
+    pub created_at_unix_ms: u64,
+    #[serde(default)]
+    pub deleted_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub expires_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashResponse {
+    #[serde(default)]
+    pub objects: Vec<TrashObject>,
+    pub next_after: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub status: String,
     pub node_id: String,

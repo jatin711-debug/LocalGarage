@@ -1,8 +1,8 @@
-# LocalGarage (`lg`) — v0.7.1
+# LocalGarage (`lg`) — v0.7.2
 
 [![Rust](https://img.shields.io/badge/rust-stable-brightgreen.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE)
-[![Status](https://img.shields.io/badge/status-v0.7.1-blue.svg)]()
+[![Status](https://img.shields.io/badge/status-v0.7.2-blue.svg)]()
 
 > **A durable, content-addressed storage engine in a single binary.**  
 > Turn any ordinary machine — Windows PC, Linux box, macOS, NAS, or Raspberry Pi — into a verifiable network storage endpoint for your LAN.

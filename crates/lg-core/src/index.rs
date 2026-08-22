@@ -23,8 +23,8 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::hash::Blake3;
 use crate::journal::{
-    Body, ChunkRef, ObjectCommit, ObjectDelete, ObjectId, Record, SecurityEvent,
-    IDEMPOTENCY_META_KEY,
+    Body, ChunkRef, ObjectCommit, ObjectDelete, ObjectId, ObjectPurge, ObjectRestore, Record,
+    SecurityEvent, IDEMPOTENCY_META_KEY,
 };
 use crate::{Error, Lsn, NodeId, Result};
 
@@ -357,6 +357,67 @@ impl Index {
         rows.collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
             .collect()
+    }
+
+    /// Deleted object versions that are still recoverable, ordered by visible
+    /// name and newest version. The name is already owner-scoped by callers.
+    pub fn list_trash(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ObjectVersion>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT object_id, version, name, size, content_hash, created_at, lsn, deleted_at, crypto_scheme
+             FROM object_versions
+             WHERE deleted_at IS NOT NULL
+               AND name >= ?1 AND name < (?1 || CHAR(0x10FFFF))
+               AND (?2 IS NULL OR name > ?2)
+               AND NOT EXISTS (
+                   SELECT 1 FROM object_versions newer
+                   WHERE newer.name = object_versions.name
+                     AND newer.deleted_at IS NOT NULL
+                     AND newer.lsn > object_versions.lsn
+               )
+             ORDER BY name, version DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![prefix, after, i64_of(limit as u64)], read_version)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .collect()
+    }
+
+    /// Deleted versions whose retention deadline has passed.
+    pub fn expired_trash(&self, cutoff_ms: u64, limit: usize) -> Result<Vec<ObjectVersion>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT object_id, version, name, size, content_hash, created_at, lsn, deleted_at, crypto_scheme
+             FROM object_versions
+             WHERE deleted_at IS NOT NULL AND deleted_at <= ?1
+             ORDER BY deleted_at, lsn LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![i64_of(cutoff_ms), i64_of(limit as u64)],
+            read_version,
+        )?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .collect()
+    }
+
+    /// Latest deleted version for a visible name, used by restore-by-name.
+    pub fn trash_head(&self, name: &str) -> Result<Option<ObjectVersion>> {
+        self.conn
+            .query_row(
+                "SELECT object_id, version, name, size, content_hash,
+                        created_at, lsn, deleted_at, crypto_scheme
+                 FROM object_versions
+                 WHERE name = ?1 AND deleted_at IS NOT NULL
+                 ORDER BY deleted_at DESC, lsn DESC LIMIT 1",
+                params![name],
+                read_version,
+            )
+            .optional()?
+            .transpose()
     }
 
     /// Live names under a prefix, ordered, starting after `after`.
@@ -894,6 +955,8 @@ fn apply_in(tx: &Transaction, lsn: Lsn, record: &Record) -> Result<bool> {
     match record {
         Record::ObjectCommit(commit) => apply_commit(tx, lsn, commit)?,
         Record::ObjectDelete(delete) => apply_delete(tx, delete)?,
+        Record::ObjectRestore(restore) => apply_restore(tx, restore)?,
+        Record::ObjectPurge(purge) => apply_purge(tx, purge)?,
         Record::ConfigSet(set) => {
             tx.execute(
                 "INSERT INTO config (key, value, lsn) VALUES (?1, ?2, ?3)
@@ -974,7 +1037,8 @@ fn apply_commit(tx: &Transaction, lsn: Lsn, commit: &ObjectCommit) -> Result<()>
             name = excluded.name, size = excluded.size,
             content_hash = excluded.content_hash, inline_body = excluded.inline_body,
             user_meta = excluded.user_meta, created_at = excluded.created_at,
-            lsn = excluded.lsn, deleted_at = NULL, crypto_scheme = excluded.crypto_scheme",
+            lsn = excluded.lsn, deleted_at = object_versions.deleted_at,
+            crypto_scheme = excluded.crypto_scheme",
         params![
             &commit.object_id.0[..],
             i64_of(commit.version),
@@ -1091,6 +1155,64 @@ fn apply_delete(tx: &Transaction, delete: &ObjectDelete) -> Result<()> {
     }
 
     refresh_head(tx, &delete.name)?;
+    Ok(())
+}
+
+fn apply_restore(tx: &Transaction, restore: &ObjectRestore) -> Result<()> {
+    let changed = tx.execute(
+        "UPDATE object_versions SET deleted_at = NULL
+         WHERE object_id = ?1 AND version = ?2 AND deleted_at IS NOT NULL",
+        params![&restore.object_id.0[..], i64_of(restore.version)],
+    )?;
+    if changed == 0 {
+        return Ok(());
+    }
+
+    let hashes: Vec<Vec<u8>> = {
+        let mut stmt =
+            tx.prepare("SELECT hash FROM version_chunks WHERE object_id = ?1 AND version = ?2")?;
+        let rows = stmt.query_map(
+            params![&restore.object_id.0[..], i64_of(restore.version)],
+            |row| row.get(0),
+        )?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for hash in hashes {
+        take_reference(tx, &Blake3::from_bytes(bytes32(&hash)?))?;
+    }
+    refresh_head(tx, &restore.name)?;
+    Ok(())
+}
+
+fn apply_purge(tx: &Transaction, purge: &ObjectPurge) -> Result<()> {
+    let deleted_at: Option<Option<i64>> = tx
+        .query_row(
+            "SELECT deleted_at FROM object_versions
+             WHERE object_id = ?1 AND version = ?2",
+            params![&purge.object_id.0[..], i64_of(purge.version)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if deleted_at.flatten().is_none() {
+        return Ok(());
+    }
+
+    // ObjectDelete already released this version's chunk references and
+    // started their grace period. Purging removes the historical manifest;
+    // releasing again would under-count shared chunks.
+    tx.execute(
+        "DELETE FROM version_chunks WHERE object_id = ?1 AND version = ?2",
+        params![&purge.object_id.0[..], i64_of(purge.version)],
+    )?;
+    tx.execute(
+        "DELETE FROM idempotency WHERE object_id = ?1 AND version = ?2",
+        params![&purge.object_id.0[..], i64_of(purge.version)],
+    )?;
+    tx.execute(
+        "DELETE FROM object_versions WHERE object_id = ?1 AND version = ?2 AND deleted_at IS NOT NULL",
+        params![&purge.object_id.0[..], i64_of(purge.version)],
+    )?;
+    refresh_head(tx, &purge.name)?;
     Ok(())
 }
 
@@ -1361,6 +1483,47 @@ impl IndexReader {
         rows.collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
             .collect()
+    }
+
+    pub fn list_trash(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ObjectVersion>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT object_id, version, name, size, content_hash, created_at, lsn, deleted_at, crypto_scheme
+             FROM object_versions
+             WHERE deleted_at IS NOT NULL
+               AND name >= ?1 AND name < (?1 || CHAR(0x10FFFF))
+               AND (?2 IS NULL OR name > ?2)
+               AND NOT EXISTS (
+                   SELECT 1 FROM object_versions newer
+                   WHERE newer.name = object_versions.name
+                     AND newer.deleted_at IS NOT NULL
+                     AND newer.lsn > object_versions.lsn
+               )
+             ORDER BY name, version DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![prefix, after, i64_of(limit as u64)], read_version)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .collect()
+    }
+
+    pub fn trash_head(&self, name: &str) -> Result<Option<ObjectVersion>> {
+        self.conn
+            .query_row(
+                "SELECT object_id, version, name, size, content_hash,
+                        created_at, lsn, deleted_at, crypto_scheme
+                 FROM object_versions
+                 WHERE name = ?1 AND deleted_at IS NOT NULL
+                 ORDER BY deleted_at DESC, lsn DESC LIMIT 1",
+                params![name],
+                read_version,
+            )
+            .optional()?
+            .transpose()
     }
 
     pub fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>> {

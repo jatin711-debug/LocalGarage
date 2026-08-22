@@ -17,8 +17,9 @@ mod writer;
 pub use frame::{is_critical, FrameOutcome, FIRST_OPTIONAL_KIND, MAX_RECORD_LEN};
 pub use record::{
     Annotation, Body, Checkpoint, ChunkRef, ConfigSet, ObjectCommit, ObjectDelete, ObjectId,
-    QuotaUsage, Record, SecurityEvent, IDEMPOTENCY_META_KEY, INLINE_MAX, KIND_ANNOTATION,
-    KIND_CHECKPOINT, KIND_CONFIG_SET, KIND_OBJECT_COMMIT, KIND_OBJECT_DELETE, KIND_QUOTA_USAGE,
+    ObjectPurge, ObjectRestore, QuotaUsage, Record, SecurityEvent, IDEMPOTENCY_META_KEY,
+    INLINE_MAX, KIND_ANNOTATION, KIND_CHECKPOINT, KIND_CONFIG_SET, KIND_OBJECT_COMMIT,
+    KIND_OBJECT_DELETE, KIND_OBJECT_PURGE, KIND_OBJECT_RESTORE, KIND_QUOTA_USAGE,
     KIND_SECURITY_EVENT,
 };
 pub use replay::{

@@ -34,8 +34,8 @@ use crate::durability::Durability;
 use crate::hash::Blake3;
 use crate::index::{Index, IndexStats, ObjectVersion, Session};
 use crate::journal::{
-    Body, ConfigSet, JournalConfig, JournalWriter, ObjectCommit, ObjectDelete, ObjectId, Record,
-    ReplayOutcome, SecurityEvent, IDEMPOTENCY_META_KEY,
+    Body, ConfigSet, JournalConfig, JournalWriter, ObjectCommit, ObjectDelete, ObjectId,
+    ObjectPurge, ObjectRestore, Record, ReplayOutcome, SecurityEvent, IDEMPOTENCY_META_KEY,
 };
 use crate::{Error, Lsn, NodeId, Result};
 
@@ -102,14 +102,19 @@ impl Layout {
     }
 }
 
+/// Deleted objects remain recoverable for this long. GC and automatic purge
+/// must not use a shorter window.
+pub const TRASH_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub journal: JournalConfig,
     /// Upload sessions untouched for longer than this are swept at open.
     pub session_ttl: Duration,
-    /// How long a chunk sits tombstoned before it may be collected. Must exceed
-    /// the longest upload the node will accept, or the collector could remove a
-    /// chunk an in-flight commit is about to reference.
+    /// How long a released chunk sits tombstoned before it may be collected.
+    /// The default equals the 30-day trash retention window; shorter custom
+    /// values are suitable only for test configurations that do not expose
+    /// recoverable trash.
     pub gc_grace: Duration,
     /// Absolute free-space floor. Writes are refused below it.
     pub free_bytes_floor: u64,
@@ -122,7 +127,7 @@ impl Default for EngineConfig {
         EngineConfig {
             journal: JournalConfig::default(),
             session_ttl: Duration::from_secs(24 * 60 * 60),
-            gc_grace: Duration::from_secs(24 * 60 * 60),
+            gc_grace: TRASH_RETENTION,
             free_bytes_floor: 1024 * 1024 * 1024,
             free_fraction_floor: 0.02,
         }
@@ -728,6 +733,146 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         Ok(Some(lsn))
     }
 
+    /// Restore every deleted version belonging to a visible name. All payloads
+    /// are verified before the journal commit, so a corrupt or missing blob
+    /// leaves the trash entry untouched.
+    pub fn restore_with_lsn(&mut self, name: &str) -> Result<Option<Lsn>> {
+        let records = self.restore_records_for_name(name)?;
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let lsns = self.commit_batch(&records)?;
+        Ok(lsns.last().copied())
+    }
+
+    /// Restore every recoverable object below an owner-scoped prefix in one
+    /// journal sync. A failed verification aborts the complete operation.
+    pub fn restore_all_with_lsn(&mut self, prefix: &str) -> Result<Option<Lsn>> {
+        let names = self
+            .index
+            .list_trash(prefix, None, usize::MAX)?
+            .into_iter()
+            .map(|version| version.name)
+            .collect::<Vec<_>>();
+        let mut records = Vec::new();
+        for name in names {
+            records.extend(self.restore_records_for_name(&name)?);
+        }
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let lsns = self.commit_batch(&records)?;
+        Ok(lsns.last().copied())
+    }
+
+    /// Permanently remove every deleted version for a name. This is the
+    /// explicit "delete forever" path; payload bytes still pass through the
+    /// normal tombstone and GC safety rules.
+    pub fn purge_with_lsn(&mut self, name: &str) -> Result<Option<Lsn>> {
+        let records = self.purge_records_for_name(name)?;
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let lsns = self.commit_batch(&records)?;
+        Ok(lsns.last().copied())
+    }
+
+    /// Permanently remove all deleted versions below an owner-scoped prefix.
+    pub fn purge_all_with_lsn(&mut self, prefix: &str) -> Result<Option<Lsn>> {
+        let names = self
+            .index
+            .list_trash(prefix, None, usize::MAX)?
+            .into_iter()
+            .map(|version| version.name)
+            .collect::<Vec<_>>();
+        let mut records = Vec::new();
+        for name in names {
+            records.extend(self.purge_records_for_name(&name)?);
+        }
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let lsns = self.commit_batch(&records)?;
+        Ok(lsns.last().copied())
+    }
+
+    /// Journal permanent purge records for all trash entries older than the
+    /// retention deadline. This is called by the GC worker before collection.
+    pub fn purge_expired_with_lsn(&mut self, now_ms: u64) -> Result<Option<Lsn>> {
+        let cutoff = now_ms.saturating_sub(TRASH_RETENTION.as_millis() as u64);
+        let versions = self.index.expired_trash(cutoff, usize::MAX)?;
+        let records = versions
+            .into_iter()
+            .filter_map(|version| {
+                version.deleted_at_unix_ms.map(|_| {
+                    Record::ObjectPurge(ObjectPurge {
+                        object_id: version.object_id,
+                        name: version.name,
+                        version: version.version,
+                        purged_at_unix_ms: now_ms,
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let lsns = self.commit_batch(&records)?;
+        Ok(lsns.last().copied())
+    }
+
+    fn restore_records_for_name(&self, name: &str) -> Result<Vec<Record>> {
+        let mut records = Vec::new();
+        for version in self.index.versions_of(name)? {
+            if version.deleted_at_unix_ms.is_none() {
+                continue;
+            }
+            self.verify_version_payload(&version.object_id, version.version)?;
+            records.push(Record::ObjectRestore(ObjectRestore {
+                object_id: version.object_id,
+                name: version.name,
+                version: version.version,
+                restored_at_unix_ms: now_unix_ms(),
+            }));
+        }
+        Ok(records)
+    }
+
+    fn purge_records_for_name(&self, name: &str) -> Result<Vec<Record>> {
+        Ok(self
+            .index
+            .versions_of(name)?
+            .into_iter()
+            .filter(|version| version.deleted_at_unix_ms.is_some())
+            .map(|version| {
+                Record::ObjectPurge(ObjectPurge {
+                    object_id: version.object_id,
+                    name: version.name,
+                    version: version.version,
+                    purged_at_unix_ms: now_unix_ms(),
+                })
+            })
+            .collect())
+    }
+
+    fn verify_version_payload(&self, object_id: &ObjectId, version: u64) -> Result<()> {
+        let Some(body) = self.index.body(object_id, version)? else {
+            return Err(Error::BlobMissing {
+                hash: format!("object {version} manifest"),
+            });
+        };
+        if let Body::Chunked(chunks) = body {
+            for chunk in chunks {
+                if !self.verify_blob(&chunk.hash)? {
+                    return Err(Error::BlobMissing {
+                        hash: chunk.hash.to_hex(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Append several records and force them all with a single fsync.
     ///
     /// The group commit primitive. The async layer batches concurrent requests
@@ -1051,6 +1196,15 @@ impl EngineReader {
         limit: usize,
     ) -> Result<Vec<ObjectVersion>> {
         self.index_reader()?.list_details(prefix, after, limit)
+    }
+
+    pub fn list_trash(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ObjectVersion>> {
+        self.index_reader()?.list_trash(prefix, after, limit)
     }
 
     pub fn logical_usage(&self, prefix: &str) -> Result<u64> {
@@ -1388,16 +1542,35 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
 
         crate::failpoint!("replication.before_chunk_link");
 
-        if let Record::ObjectCommit(commit) = record {
-            if let Body::Chunked(chunks) = &commit.body {
-                for chunk_ref in chunks {
-                    if !self.verify_blob(&chunk_ref.hash)? {
-                        return Err(Error::BlobMissing {
-                            hash: chunk_ref.hash.to_hex(),
-                        });
+        match record {
+            Record::ObjectCommit(commit) => {
+                if let Body::Chunked(chunks) = &commit.body {
+                    for chunk_ref in chunks {
+                        if !self.verify_blob(&chunk_ref.hash)? {
+                            return Err(Error::BlobMissing {
+                                hash: chunk_ref.hash.to_hex(),
+                            });
+                        }
                     }
                 }
             }
+            Record::ObjectRestore(restore) => {
+                let Some(body) = self.index.body(&restore.object_id, restore.version)? else {
+                    return Err(Error::BlobMissing {
+                        hash: format!("object {} manifest", restore.version),
+                    });
+                };
+                if let Body::Chunked(chunks) = body {
+                    for chunk_ref in chunks {
+                        if !self.verify_blob(&chunk_ref.hash)? {
+                            return Err(Error::BlobMissing {
+                                hash: chunk_ref.hash.to_hex(),
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
 
         crate::failpoint!("replication.after_chunk_link");
@@ -1897,12 +2070,37 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                             })?;
                         match &record {
                             Record::ObjectCommit(commit) => {
-                                if let Some(head) = self.index.head(&commit.name)? {
-                                    if head.object_id == commit.object_id
-                                        && head.version == commit.version
-                                    {
+                                if let Some(version) =
+                                    self.index.version(&commit.object_id, commit.version)?
+                                {
+                                    let retained_live = version.deleted_at_unix_ms.is_none();
+                                    let retained_trash = version
+                                        .deleted_at_unix_ms
+                                        .map(|deleted| {
+                                            deleted
+                                                > now.saturating_sub(
+                                                    TRASH_RETENTION.as_millis() as u64
+                                                )
+                                        })
+                                        .unwrap_or(false);
+                                    if retained_live || retained_trash {
                                         records_to_copy.push(record);
                                     }
+                                }
+                            }
+                            Record::ObjectDelete(delete) => {
+                                let retained =
+                                    self.index.versions_of(&delete.name)?.iter().any(|version| {
+                                        version.object_id == delete.object_id
+                                            && version.deleted_at_unix_ms.map(|deleted| {
+                                                deleted
+                                                    > now.saturating_sub(
+                                                        TRASH_RETENTION.as_millis() as u64,
+                                                    )
+                                            }) == Some(true)
+                                    });
+                                if retained {
+                                    records_to_copy.push(record);
                                 }
                             }
                             Record::ConfigSet(cfg) => {

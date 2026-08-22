@@ -379,6 +379,13 @@ pub fn router(state: AppState) -> axum::Router {
             get(routes::get_blob).put(routes::put_blob),
         )
         .route("/v1/objects", get(routes::list_objects))
+        .route(
+            "/v1/trash",
+            get(routes::list_trash).delete(routes::purge_all_trash),
+        )
+        .route("/v1/trash/restore", post(routes::restore_trash))
+        .route("/v1/trash/restore-all", post(routes::restore_all_trash))
+        .route("/v1/trash/purge", post(routes::purge_trash))
         .route("/v1/thumbnails/{*name}", get(routes::thumbnail))
         .route(
             "/v1/objects/{*name}",
@@ -566,7 +573,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        if state_worker.backups().is_active() {
+                        if state_worker.backups().is_active() || state_worker.config().follow.is_some() {
                             continue;
                         }
                         let engine = state_worker.engine();
@@ -576,10 +583,17 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                                 .duration_since(UNIX_EPOCH)
                                 .unwrap_or_default()
                                 .as_millis() as u64;
-                            guard.collect_garbage(now).map_err(|e| e.to_string())
+                            let purge_lsn = guard.purge_expired_with_lsn(now).map_err(|e| e.to_string())?;
+                            let stats = guard.collect_garbage(now).map_err(|e| e.to_string())?;
+                            Ok::<_, String>((purge_lsn, stats))
                         }).await;
                         match res {
-                            Ok(Ok(stats)) => {
+                            Ok(Ok((purge_lsn, stats))) => {
+                                if let Some(lsn) = purge_lsn {
+                                    if let Err(error) = routes::push_sync_replication(&state_worker, lsn).await {
+                                        tracing::warn!(?error, "periodic trash purge replication failed");
+                                    }
+                                }
                                 if stats.chunks_claimed > 0 || stats.blobs_removed > 0 {
                                     tracing::info!(claimed = stats.chunks_claimed, removed = stats.blobs_removed, "periodic gc: reclaimed space");
                                 }
