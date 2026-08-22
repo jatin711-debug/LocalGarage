@@ -15,18 +15,21 @@ journal as the source of truth, and a derived SQLite index.
 
 **Status: v0.7.2 trust and operations hardening plus deletion workflows are implemented and verified.** The layout below is the active codebase architecture.
 
-The embedded dashboard is built with Bun and local Preact components. It is the
-dependency-light UI for Termux, mobile browsers, and the single-binary
+The embedded dashboard is built ahead of time with local Preact components. It
+is the dependency-light UI for Termux, mobile browsers, and the single-binary
 fallback: shadcn-style primitives and CSS tokens are preferred so React,
 Vite, and desktop-only dependencies never enter the daemon bundle. PC
 deployments may explicitly run the enhanced React desktop client under
-`web/desktop`, built with Vite and served by Bun; it must use the same API and
-must not duplicate authorization, storage, or upload logic. Administrator
+`web/desktop`, built with Vite and served by Bun or Deno; Bun is preferred and
+Deno is the Android/Termux fallback when Bun is unavailable. It must use the
+same API and must not duplicate authorization, storage, or upload logic.
+Administrator
 account creation returns a one-time temporary password;
 `must_change_password` is a security boundary enforced by the daemon, not
 merely a frontend state.
-When published through Cloudflare Tunnel, the daemon and Bun server remain
-loopback-only origins. Production uses `desktop:serve` with a built bundle;
+When published through Cloudflare Tunnel, the daemon and desktop runtime remain
+loopback-only origins. Production uses `desktop:serve` or the Deno adapter with
+a built bundle;
 the Vite development server is not a tunnel origin. API responses are private
 by default, and Cloudflare cache bypass rules for `/v1/*` are part of the
 deployment contract.

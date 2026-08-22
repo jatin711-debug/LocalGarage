@@ -108,6 +108,47 @@ function kindIcon(kind: string): string {
   } as Record<string, string>)[kind] || "◇";
 }
 
+function MobileNav(props: {
+  sections: Array<[Kind, string, string]>;
+  active: Kind;
+  onNavigate: (kind: Kind) => void;
+  trashOpen: boolean;
+  onTrash: () => void;
+  adminOpen: boolean;
+  isAdmin: boolean;
+  onAdmin: () => void;
+}) {
+  const [moreOpen, setMoreOpen] = useState(false);
+  const primary = props.sections.slice(0, 4);
+  const secondary = props.sections.slice(4);
+  const moreActive = moreOpen || props.trashOpen || props.adminOpen || secondary.some(([key]) => key === props.active);
+  const closeMore = () => setMoreOpen(false);
+
+  return <>
+    <nav class="mobile-nav" aria-label="Mobile library navigation">
+      {primary.map(([key, label, icon]) => <button type="button" class={`mobile-nav-item ${props.active === key ? "active" : ""}`} aria-current={props.active === key ? "page" : undefined} onClick={() => { closeMore(); props.onNavigate(key); }} key={key}>
+        <span aria-hidden="true">{icon}</span><small>{label === "Library" ? "Home" : label}</small>
+      </button>)}
+      <button type="button" class={`mobile-nav-item ${moreActive ? "active" : ""}`} aria-expanded={moreOpen} onClick={() => setMoreOpen((current) => !current)}>
+        <span aria-hidden="true">•••</span><small>More</small>
+      </button>
+    </nav>
+    {moreOpen && <>
+      <button type="button" class="mobile-nav-backdrop" aria-label="Close navigation menu" onClick={closeMore} />
+      <div class="mobile-nav-menu" role="dialog" aria-label="More navigation">
+        <div class="mobile-nav-menu-heading"><strong>More</strong><button type="button" onClick={closeMore} aria-label="Close navigation menu">×</button></div>
+        <div class="mobile-nav-menu-grid">
+          {secondary.map(([key, label, icon]) => <button type="button" class={`mobile-nav-menu-item ${props.active === key ? "active" : ""}`} onClick={() => { closeMore(); props.onNavigate(key); }} key={key}>
+            <span aria-hidden="true">{icon}</span>{label}
+          </button>)}
+          <button type="button" class={`mobile-nav-menu-item ${props.trashOpen ? "active" : ""}`} onClick={() => { closeMore(); props.onTrash(); }}><span aria-hidden="true">♢</span>Trash</button>
+          {props.isAdmin && <button type="button" class={`mobile-nav-menu-item ${props.adminOpen ? "active" : ""}`} onClick={() => { closeMore(); props.onAdmin(); }}><span aria-hidden="true">⚙</span>Admin</button>}
+        </div>
+      </div>
+    </>}
+  </>;
+}
+
 function ScreenLoader(props: { label: string }) {
   return <div class="screen-loader" role="status" aria-live="polite">
     <div class="screen-loader-card">
@@ -952,6 +993,7 @@ function Library(props: { user: User; logout: () => void }) {
           <div class={`library-list ${loading ? "is-refreshing" : ""}`} aria-busy={loading}>{rows.map((row) => <LibraryItem key={`${row.name}-${row.version}`} row={row} view={view} selecting={selectMode} selected={selectedNames.includes(row.name)} onSelect={toggleSelection} open={() => setSelected(row)} />)}</div>}
        {rows.length > 0 && <Pagination page={page} pageSize={120} hasPrevious={page > 1} hasNext={Boolean(nextAfter)} loading={loading} onPrevious={goPrevious} onNext={goNext} />}
     </main>
+    <MobileNav sections={sections} active={kind} onNavigate={navigate} trashOpen={trashOpen} onTrash={() => setTrashOpen(true)} adminOpen={admin} isAdmin={props.user.role === "admin"} onAdmin={() => setAdmin(true)} />
     {selected && <Preview row={selected} close={() => setSelected(null)} deleted={(result) => { setSelected(null); setCleanupResult(result); setPage(1); setPageCursors([null]); void loadPage(1, null); void refreshStorage(); if (trashOpen) void loadTrash(); }} />}
     {trashOpen && <TrashScreen rows={trashRows} loading={trashLoading} error={trashError} close={() => setTrashOpen(false)} restore={restoreTrash} purge={(row) => void purgeTrash(row)} restoreAll={() => void restoreAllTrash()} purgeAll={() => void purgeTrash()} />}
     {admin && <Admin close={() => setAdmin(false)} currentUser={props.user} />}

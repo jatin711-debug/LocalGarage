@@ -182,11 +182,38 @@ if [ "$desktop_mode" = 1 ] || { [ "$desktop_mode" = auto ] && [ "$is_android" -e
       >"$data_dir_abs/logs/desktop.log" 2>&1 &
     desktop_pid=$!
     echo "PC dashboard: http://127.0.0.1:$web_port"
+    echo "Desktop runtime: Bun (PID $desktop_pid)"
+  elif command -v deno >/dev/null 2>&1; then
+    web_dir=$repo_root/web
+    if [ ! -d "$web_dir/node_modules" ]; then
+      (cd "$web_dir" && deno install)
+    fi
+    if [ "$is_android" -eq 1 ]; then
+      echo "Android/Termux: TypeScript 7 native typecheck is unavailable; running the Vite production build."
+      (cd "$web_dir" && deno task desktop:build)
+    else
+      (cd "$web_dir" && deno task typecheck && deno task desktop:build)
+    fi
+    mkdir -p "$data_dir_abs/logs"
+    daemon_port=${bind_addr##*:}
+    (
+      cd "$web_dir"
+      LG_DAEMON_URL="http://127.0.0.1:$daemon_port" \
+        DESKTOP_PORT="$web_port" \
+        exec deno run \
+          --allow-env \
+          "--allow-net=127.0.0.1:$web_port,127.0.0.1:$daemon_port" \
+          "--allow-read=$web_dir/desktop-dist" \
+          desktop-server.deno.ts
+    ) >"$data_dir_abs/logs/desktop.log" 2>&1 &
+    desktop_pid=$!
+    echo "PC dashboard: http://127.0.0.1:$web_port"
+    echo "Desktop runtime: Deno (PID $desktop_pid)"
   elif [ "$desktop_mode" = 1 ]; then
-    echo "LG_DESKTOP=1 was requested but Bun is not installed." >&2
+    echo "LG_DESKTOP=1 was requested but neither Bun nor Deno is installed." >&2
     exit 1
   else
-    echo "Bun not found; using the embedded /app dashboard."
+    echo "Bun/Deno not found; using the embedded /app dashboard."
   fi
 fi
 

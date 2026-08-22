@@ -3,7 +3,9 @@
 This directory contains two clients for the same v0.7 API. The embedded
 Preact/TypeScript application is the low-memory universal fallback used by the
 daemon and Termux. The desktop target is a richer React/TypeScript application
-with local shadcn-style primitives, Vite builds, and a Bun production server.
+with local shadcn-style primitives, Vite builds, and a Bun/Deno production
+server. Bun is preferred on PC; Deno is supported for Termux hosts where Bun
+is unavailable.
 Neither target uses CDN assets, remote fonts, or an external identity provider.
 
 ```powershell
@@ -15,8 +17,11 @@ bun run dev
 For a complete local deployment, use the repository launcher instead of
 starting the frontend separately: `./start-localgarage.sh` on Linux/macOS/
 Termux, `start-localgarage.cmd` on Windows, or `make up`. The launcher uses
-the React/Vite+Bun server when Bun is available on a PC and otherwise leaves
-the daemon's embedded Preact app as the low-memory fallback.
+the React/Vite server when Bun or Deno is available and otherwise leaves the
+daemon's embedded Preact app as the low-memory fallback. Runtime selection is
+Bun first, then Deno. `LG_DESKTOP=1` explicitly requests the richer React
+server even on Android; `LG_DESKTOP=auto` keeps the embedded UI as the default
+on Android.
 
 The development server proxies `/v1/*` to `LG_DAEMON_URL` (default
 `http://127.0.0.1:7700`) and serves the embedded-style `/app` routes locally.
@@ -59,13 +64,47 @@ bun run desktop:build
 bun run desktop:serve
 ```
 
+On Termux without Bun, use Deno with the same prebuilt bundle:
+
+```sh
+deno install
+# PC/Linux/macOS/Windows only: TypeScript 7 native typecheck
+deno task typecheck
+# Android/Termux: skip the command above and build directly
+deno task desktop:build
+LG_DAEMON_URL=http://127.0.0.1:7700 DESKTOP_PORT=3001 \
+  deno run --allow-env \
+  --allow-net=127.0.0.1:3001,127.0.0.1:7700 \
+  --allow-read=./desktop-dist desktop-server.deno.ts
+```
+
+TypeScript 7.0.2 uses a native compiler and currently has no published
+Android/ARM64 compiler package. Therefore the Android launcher skips only the
+`tsc` typecheck and still runs the Vite production build; PC, Linux, macOS, and
+Windows Deno launches continue to run the full typecheck. The `bun.lock`
+compatibility warning printed by some Deno versions is non-fatal; Deno installs
+the package graph from `package.json` and continues.
+
+The repository launcher and Makefile perform this Bun-then-Deno selection
+automatically. Use `make runtime-status` to see the available runtimes and
+`make desktop-memory PID=<pid>` to monitor current RSS and peak memory for the
+running Bun or Deno process. The Deno adapter serves static assets and proxies
+`/v1/*`; it does not own authentication, storage, or upload logic.
+
+The memory report measures the desktop server process only. On Android, the
+browser tab hosting the React app and the Rust daemon have their own memory
+usage, so measure those processes separately when checking the device budget.
+RSS is the current resident memory and peak/HWM is the highest observed process
+resident memory; neither is a fixed guarantee because workload, browser state,
+and the runtime determine the final footprint.
+
 This serves `http://127.0.0.1:3001` and keeps the embedded Preact app available
 as the explicit lightweight fallback at the daemon's `/app` route. Both UIs
 use the same authentication, filtering, resumable upload, quota, and
 owner-isolation API contracts.
 
 For an Internet-facing PC deployment, use the production server behind a
-Cloudflare Tunnel and keep both the daemon and Bun server on loopback. The
+Cloudflare Tunnel and keep both the daemon and desktop server on loopback. The
 desktop server rejects missing production bundles, applies browser security
 headers, strips hop-by-hop proxy headers, and defaults proxied API responses to
 private non-caching behavior. See
