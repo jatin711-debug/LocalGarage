@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "bun --watch dev.ts",
-    "typecheck": "tsc --noEmit && bun run desktop:typecheck",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.desktop.json --noEmit",
     "build": "bun run build.ts",
     "desktop:typecheck": "tsc -p tsconfig.desktop.json --noEmit",
     "desktop:dev": "vite --config vite.config.ts",

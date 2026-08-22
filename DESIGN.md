@@ -346,8 +346,10 @@ The web layer has two explicitly selectable clients over the same API. The
 embedded `/app` client is local Preact with shadcn-inspired CSS primitives; it
 is the low-memory, offline-safe fallback embedded in the daemon for Termux,
 mobile browsers, and single-binary deployments. PC operators may instead run
-the React desktop client from `web/desktop`, built by Vite and served by Bun.
-Its Bun server proxies `/v1/*` to the daemon and returns a structured 502 when
+the React desktop client from `web/desktop`, built by Vite and served by Bun or
+Deno. Bun is preferred on PC; the Deno adapter is intended for Termux and
+other hosts where Bun is unavailable. The server proxies `/v1/*` to the daemon
+and returns a structured 502 when
 the daemon is unavailable. The desktop bundle is not a second authorization or
 storage layer: authentication, owner scoping, quotas, filtering, resumable
 uploads, and verified reads all remain daemon responsibilities. This keeps the
@@ -356,7 +358,7 @@ runtime dependencies while allowing a richer PC UI.
 
 For a public PC deployment, Cloudflare Tunnel may publish the desktop server
 and daemon as separate hostnames, but both origins remain loopback services.
-The production Bun server serves only the built bundle, strips hop-by-hop
+The production Bun/Deno server serves only the built bundle, strips hop-by-hop
 headers before proxying, and applies a private no-cache default to API
 responses. The daemon applies security headers and private no-store defaults to
 API responses, while route-specific derived caches such as photo thumbnails
@@ -375,9 +377,10 @@ and keep the daemon in the foreground. `start-localgarage.sh`,
 security and startup behavior stays identical on Linux, macOS, Termux, and
 Windows. Secrets are displayed once and are never persisted by the launcher.
 
-The optional Bun desktop process is enabled automatically on non-Android
-machines when Bun is installed. Termux and hosts without Bun use `/app` from
-the daemon. `make serve` is deliberately a supervisor-friendly existing-vault
+The optional desktop process is enabled automatically on non-Android machines
+when Bun or Deno is installed, with Bun preferred. Termux uses `/app` by
+default, while `LG_DESKTOP=1` can run the React bundle through Deno when Bun is
+unavailable. `make serve` is deliberately a supervisor-friendly existing-vault
 path: it does not initialize storage, mint credentials, or start a second
 frontend process. Vault deletion is never part of `make clean`; it requires
 the explicit `make purge-data CONFIRM=DELETE` guard. `BACKUP_ROOT` is passed

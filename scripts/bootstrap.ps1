@@ -119,6 +119,7 @@ $DesktopEnabled = $false
 
 if (-not $NoDesktop -and ($Desktop -eq "1" -or $Desktop -eq "auto")) {
     $BunCommand = Get-Command bun -ErrorAction SilentlyContinue
+    $DenoCommand = Get-Command deno -ErrorAction SilentlyContinue
     if ($BunCommand) {
         if (-not (Test-Path -LiteralPath (Join-Path $WebDir "node_modules"))) {
             Push-Location $WebDir
@@ -151,11 +152,48 @@ if (-not $NoDesktop -and ($Desktop -eq "1" -or $Desktop -eq "auto")) {
         Start-Sleep -Milliseconds 500
         if ($DesktopProcess.HasExited) { throw "desktop server exited; see $LogsDir\desktop.error.log" }
         $DesktopEnabled = $true
+        Write-Host "Desktop runtime: Bun (PID $($DesktopProcess.Id))"
+        Write-Host "PC dashboard: http://127.0.0.1:$WebPort"
+    } elseif ($DenoCommand) {
+        if (-not (Test-Path -LiteralPath (Join-Path $WebDir "node_modules"))) {
+            Push-Location $WebDir
+            try { & $DenoCommand.Source install } finally { Pop-Location }
+            if ($LASTEXITCODE -ne 0) { throw "deno install failed" }
+        }
+        Push-Location $WebDir
+        try {
+            & $DenoCommand.Source task typecheck
+            if ($LASTEXITCODE -ne 0) { throw "Deno desktop typecheck failed" }
+            & $DenoCommand.Source task desktop:build
+            if ($LASTEXITCODE -ne 0) { throw "Deno desktop build failed" }
+        } finally { Pop-Location }
+
+        New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
+        $oldDaemonUrl = $env:LG_DAEMON_URL
+        $oldDesktopPort = $env:DESKTOP_PORT
+        $env:LG_DAEMON_URL = "http://127.0.0.1:$($Bind.Split(':')[-1])"
+        $env:DESKTOP_PORT = [string]$WebPort
+        try {
+            $allowNet = "--allow-net=127.0.0.1:$WebPort,127.0.0.1:$($Bind.Split(':')[-1])"
+            $allowRead = "--allow-read=$(Join-Path $WebDir 'desktop-dist')"
+            $DesktopProcess = Start-Process -FilePath $DenoCommand.Source `
+                -ArgumentList @("run", "--allow-env", $allowNet, $allowRead, "desktop-server.deno.ts") `
+                -WorkingDirectory $WebDir -WindowStyle Hidden -PassThru `
+                -RedirectStandardOutput (Join-Path $LogsDir "desktop.log") `
+                -RedirectStandardError (Join-Path $LogsDir "desktop.error.log")
+        } finally {
+            if ($oldDaemonUrl) { $env:LG_DAEMON_URL = $oldDaemonUrl } else { Remove-Item Env:LG_DAEMON_URL -ErrorAction SilentlyContinue }
+            if ($oldDesktopPort) { $env:DESKTOP_PORT = $oldDesktopPort } else { Remove-Item Env:DESKTOP_PORT -ErrorAction SilentlyContinue }
+        }
+        Start-Sleep -Milliseconds 500
+        if ($DesktopProcess.HasExited) { throw "desktop server exited; see $LogsDir\desktop.error.log" }
+        $DesktopEnabled = $true
+        Write-Host "Desktop runtime: Deno (PID $($DesktopProcess.Id))"
         Write-Host "PC dashboard: http://127.0.0.1:$WebPort"
     } elseif ($Desktop -eq "1") {
-        throw "LG_DESKTOP=1 was requested but Bun is not installed"
+        throw "LG_DESKTOP=1 was requested but neither Bun nor Deno is installed"
     } else {
-        Write-Host "Bun not found; using the embedded /app dashboard."
+        Write-Host "Bun/Deno not found; using the embedded /app dashboard."
     }
 }
 

@@ -7,7 +7,8 @@
 #   - `clean` never deletes a vault.
 #
 # GNU Make works on Linux, macOS, and Termux. On Windows, use Git Bash, MSYS2,
-# or the checked-in start-localgarage.cmd launcher.
+# or the checked-in start-localgarage.cmd launcher. The React desktop runtime
+# prefers Bun and falls back to Deno when Bun is unavailable.
 
 .DEFAULT_GOAL := help
 .SILENT:
@@ -20,7 +21,7 @@ WEB_PORT          ?= 3001
 ENDPOINT          ?= http://127.0.0.1:$(PORT)
 ADMIN_USERNAME    ?= admin
 TOKEN_LABEL       ?= admin-local
-DESKTOP           ?= auto
+DESKTOP           ?= $(if $(LG_DESKTOP),$(LG_DESKTOP),auto)
 TLS               ?= 0
 TUNNEL_NAME       ?= localgarage
 TUNNEL_CONFIG     ?= ops/cloudflared/config.yml
@@ -95,7 +96,7 @@ else
   BIN_OPTION       := --bin
 endif
 
-.PHONY: all help build web-build init setup token serve up run start desktop tunnel drop status doctor \
+.PHONY: all help build web-typecheck web-build runtime-status desktop-memory init setup token serve up run start desktop tunnel drop status doctor \
         backup-verify restore service clean purge-data test crash-test soak-test check fmt clippy
 
 all: help
@@ -104,7 +105,8 @@ help:
 	@echo "LocalGarage v0.7.2 deployment ($(PLATFORM))"
 	@echo ""
 	@echo "  make build       Build the Rust release binaries"
-	@echo "  make web-build   Build the PC React desktop bundle (requires Bun)"
+	@echo "  make web-typecheck  Typecheck the web clients with Bun or Deno"
+	@echo "  make web-build   Build the React desktop bundle (Bun preferred, Deno fallback)"
 	@echo "  make init        Initialize the vault and mint an admin token"
 	@echo "  make setup       Alias for make init"
 	@echo "  make up          Build, initialize if needed, and start the node"
@@ -113,6 +115,8 @@ help:
 	@echo "  make serve       Start an existing vault without reinitializing it"
 	@echo "  make token       Mint another user-scoped admin token"
 	@echo "  make desktop     Build and serve the PC dashboard only"
+	@echo "  make runtime-status  Show available Bun/Deno runtimes"
+	@echo "  make desktop-memory PID=<pid>  Monitor frontend RSS and peak RSS"
 	@echo "  make tunnel      Run a named Cloudflare Tunnel from $(TUNNEL_CONFIG)"
 	@echo "  make drop        Create a Magic Drop link"
 	@echo "  make status      Inspect the local vault"
@@ -130,6 +134,7 @@ help:
 	@echo "Examples:"
 	@echo "  make up DATA_DIR=./vault ADMIN_USERNAME=admin"
 	@echo "  make up DATA_DIR=./vault DESKTOP=0"
+	@echo "  LG_DESKTOP=1 make up DATA_DIR=./vault  # React desktop on Termux"
 	@echo "  make up DATA_DIR=./vault BACKUP_ROOT=E:/lg-backups"
 	@echo "  make up DATA_DIR=./vault TLS=1"
 	@echo "  make purge-data DATA_DIR=./vault CONFIRM=DELETE"
@@ -138,9 +143,38 @@ build:
 	@echo "Building LocalGarage release binaries..."
 	cargo build --workspace --release
 
-web-build:
-	@echo "Building the PC desktop bundle..."
-	cd web && bun install --frozen-lockfile && bun run typecheck && bun run desktop:build
+web-typecheck:
+	@echo "Checking web clients with the available JavaScript runtime..."
+ifeq ($(OS),Windows_NT)
+	@powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$ErrorActionPreference='Stop'; if (Get-Command bun -ErrorAction SilentlyContinue) { Push-Location web; try { bun install --frozen-lockfile; bun run typecheck } finally { Pop-Location } } elseif (Get-Command deno -ErrorAction SilentlyContinue) { Push-Location web; try { deno install; deno task typecheck } finally { Pop-Location } } else { throw 'Neither Bun nor Deno is installed.' }"
+else
+	@if command -v bun >/dev/null 2>&1; then (cd web && bun install --frozen-lockfile && bun run typecheck); elif command -v deno >/dev/null 2>&1; then (cd web && deno install && deno task typecheck); else echo "Neither Bun nor Deno is installed." >&2; exit 1; fi
+endif
+
+web-build: web-typecheck
+	@echo "Building the React desktop bundle..."
+ifeq ($(OS),Windows_NT)
+	@powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$ErrorActionPreference='Stop'; if (Get-Command bun -ErrorAction SilentlyContinue) { Push-Location web; try { bun run desktop:build } finally { Pop-Location } } elseif (Get-Command deno -ErrorAction SilentlyContinue) { Push-Location web; try { deno task desktop:build } finally { Pop-Location } } else { throw 'Neither Bun nor Deno is installed.' }"
+else
+	@if command -v bun >/dev/null 2>&1; then (cd web && bun run desktop:build); elif command -v deno >/dev/null 2>&1; then (cd web && deno task desktop:build); else echo "Neither Bun nor Deno is installed." >&2; exit 1; fi
+endif
+
+runtime-status:
+ifeq ($(OS),Windows_NT)
+	@powershell.exe -NoProfile -Command "if (Get-Command bun -ErrorAction SilentlyContinue) { Write-Host ('Bun:  ' + (bun --version)) } else { Write-Host 'Bun:  unavailable' }; if (Get-Command deno -ErrorAction SilentlyContinue) { Write-Host ('Deno: ' + (deno --version | Select-Object -First 1)) } else { Write-Host 'Deno: unavailable' }"
+else
+	@printf 'Bun:  '; if command -v bun >/dev/null 2>&1; then bun --version; else echo unavailable; fi
+	@printf 'Deno: '; if command -v deno >/dev/null 2>&1; then deno --version | sed -n '1p'; else echo unavailable; fi
+endif
+
+desktop-memory:
+ifeq ($(OS),Windows_NT)
+	@if "$(PID)"=="" (echo Set PID to the Bun or Deno desktop process ID. ^& exit /b 1)
+	@powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/memory-report.ps1 -ProcessId "$(PID)" -IntervalSeconds "$(if $(INTERVAL),$(INTERVAL),2)"
+else
+	@test -n "$(PID)" || (echo "Set PID to the Bun or Deno desktop process ID."; exit 1)
+	@sh ./scripts/memory-report.sh "$(PID)" "$(if $(INTERVAL),$(INTERVAL),2)"
+endif
 
 # Fresh setup is intentionally delegated to a platform-native script. Both
 # scripts generate a password in memory, pass it through stdin, mint an
@@ -241,7 +275,7 @@ clippy:
 check:
 	cargo fmt --all -- --check
 	$(MAKE) clippy
-	cd web && bun run typecheck
+	$(MAKE) web-typecheck
 
 clean:
 	cargo clean
