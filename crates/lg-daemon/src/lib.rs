@@ -22,6 +22,7 @@ pub mod api_error;
 pub mod auth;
 pub mod backup;
 pub mod body;
+pub mod cache;
 pub mod diagnostics;
 pub mod discovery;
 pub mod drop_ui;
@@ -120,6 +121,7 @@ pub struct AppState {
     tokens: Arc<RwLock<TokenStore>>,
     config: Arc<DaemonConfig>,
     metrics: Arc<Metrics>,
+    cache: Arc<cache::CacheManager>,
     rate_limiter: Arc<RateLimiter>,
     backups: Arc<backup::BackupManager>,
     recovery: Arc<Mutex<RecoverySnapshot>>,
@@ -138,12 +140,14 @@ impl AppState {
         let reader = engine.reader();
         let backup_root = config.backup_root.clone();
         let metrics = Arc::new(Metrics::default());
+        let cache = Arc::new(cache::CacheManager::new(metrics.clone()));
         AppState {
             engine: Arc::new(Mutex::new(engine)),
             reader,
             tokens: Arc::new(RwLock::new(tokens)),
             config: Arc::new(config),
             metrics: metrics.clone(),
+            cache,
             rate_limiter: Arc::new(RateLimiter::default()),
             backups: Arc::new(backup::BackupManager::new(backup_root, metrics)),
             recovery: Arc::new(Mutex::new(RecoverySnapshot::default())),
@@ -167,6 +171,10 @@ impl AppState {
 
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
+    }
+
+    pub fn cache(&self) -> &Arc<cache::CacheManager> {
+        &self.cache
     }
 
     pub fn rate_limiter(&self) -> &RateLimiter {

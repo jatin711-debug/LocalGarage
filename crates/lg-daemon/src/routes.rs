@@ -1042,6 +1042,7 @@ pub async fn thumbnail(
     let internal_name = scoped_name(&principal, &name)?;
     let reader = state.reader();
     let durability = state.durability();
+    let cache = state.cache().clone();
     let cache_root = state.data_root().join("cache").join("thumbnails");
     let persist_cache = state.config().encryption_key.is_none();
     let bytes = blocking(move || {
@@ -1059,48 +1060,70 @@ pub async fn thumbnail(
             ));
         }
         let cache_path = cache_root.join(format!("{}.webp", plan.head.content_hash.to_hex()));
-        if persist_cache {
-            if let Ok(cached) = std::fs::read(&cache_path) {
-                if !cached.is_empty() {
-                    return Ok(cached);
+        let key = crate::cache::ThumbnailKey {
+            content_hash: plan.head.content_hash.to_hex(),
+            width: 320,
+            height: 320,
+            format_version: 1,
+        };
+        let result = cache.get_or_generate_thumbnail(key, || {
+            if persist_cache {
+                if let Ok(cached) = std::fs::read(&cache_path) {
+                    if !cached.is_empty() && image::load_from_memory(&cached).is_ok() {
+                        return Ok(std::sync::Arc::<[u8]>::from(cached));
+                    }
                 }
             }
-        }
 
-        let mut source = Vec::with_capacity(plan.head.size.min(16 * 1024 * 1024) as usize);
-        reader.blob_reader().stream(&plan, &mut source)?;
-        let decoded = image::load_from_memory(&source)
-            .map_err(|e| lg_core::Error::Encode(format!("image decode failed: {e}")))?;
-        let thumbnail = decoded.thumbnail(320, 320);
-        let mut output = std::io::Cursor::new(Vec::new());
-        thumbnail
-            .write_to(&mut output, image::ImageFormat::WebP)
-            .map_err(|e| lg_core::Error::Encode(format!("thumbnail encode failed: {e}")))?;
-        let bytes = output.into_inner();
+            let mut source = Vec::with_capacity(plan.head.size.min(16 * 1024 * 1024) as usize);
+            reader
+                .blob_reader()
+                .stream(&plan, &mut source)
+                .map_err(thumbnail_failure)?;
+            let decoded = image::load_from_memory(&source).map_err(|error| {
+                crate::cache::ThumbnailFailure::new(
+                    crate::cache::ThumbnailFailureKind::Corrupt,
+                    format!("image decode failed: {error}"),
+                )
+            })?;
+            let thumbnail = decoded.thumbnail(320, 320);
+            let mut output = std::io::Cursor::new(Vec::new());
+            thumbnail
+                .write_to(&mut output, image::ImageFormat::WebP)
+                .map_err(|error| {
+                    crate::cache::ThumbnailFailure::new(
+                        crate::cache::ThumbnailFailureKind::Internal,
+                        format!("thumbnail encode failed: {error}"),
+                    )
+                })?;
+            let bytes = output.into_inner();
 
-        if persist_cache {
-            std::fs::create_dir_all(&cache_root).map_err(|e| lg_core::Error::io(&cache_root, e))?;
-            let temp = cache_root.join(format!(".{}.tmp", plan.head.content_hash.to_hex()));
-            let mut file =
-                std::fs::File::create(&temp).map_err(|e| lg_core::Error::io(&temp, e))?;
-            file.write_all(&bytes)
-                .map_err(|e| lg_core::Error::io(&temp, e))?;
-            durability
-                .sync_file(&file)
-                .map_err(|e| lg_core::Error::io(&temp, e))?;
-            drop(file);
-            durability
-                .atomic_replace(&temp, &cache_path)
-                .map_err(|e| lg_core::Error::io(&cache_path, e))?;
-            durability
-                .sync_dir(&cache_root)
-                .map_err(|e| lg_core::Error::io(&cache_root, e))?;
-        }
-        Ok(bytes)
+            if persist_cache {
+                std::fs::create_dir_all(&cache_root)
+                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&cache_root, error)))?;
+                let temp = cache_root.join(format!(".{}.tmp", plan.head.content_hash.to_hex()));
+                let mut file = std::fs::File::create(&temp)
+                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&temp, error)))?;
+                file.write_all(&bytes)
+                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&temp, error)))?;
+                durability
+                    .sync_file(&file)
+                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&temp, error)))?;
+                drop(file);
+                durability
+                    .atomic_replace(&temp, &cache_path)
+                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&cache_path, error)))?;
+                durability
+                    .sync_dir(&cache_root)
+                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&cache_root, error)))?;
+            }
+            Ok(std::sync::Arc::<[u8]>::from(bytes))
+        });
+        result.map_err(thumbnail_api_error)
     })
     .await?;
 
-    let mut response = (StatusCode::OK, bytes).into_response();
+    let mut response = (StatusCode::OK, Bytes::copy_from_slice(&bytes)).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("image/webp"),
@@ -1110,6 +1133,40 @@ pub async fn thumbnail(
         header::HeaderValue::from_static("private, max-age=3600"),
     );
     Ok(response)
+}
+
+fn thumbnail_failure(error: lg_core::Error) -> crate::cache::ThumbnailFailure {
+    use crate::cache::ThumbnailFailureKind as Kind;
+
+    let kind = match &error {
+        lg_core::Error::BlobMissing { .. } => Kind::Missing,
+        lg_core::Error::BlobCorrupt { .. }
+        | lg_core::Error::ChecksumMismatch { .. }
+        | lg_core::Error::ChunkLenMismatch { .. }
+        | lg_core::Error::WrongKey => Kind::Corrupt,
+        _ => Kind::Internal,
+    };
+    crate::cache::ThumbnailFailure::new(kind, error.to_string())
+}
+
+fn thumbnail_api_error(error: crate::cache::ThumbnailFailure) -> ApiError {
+    use crate::cache::ThumbnailFailureKind as Kind;
+
+    match error.kind {
+        Kind::Missing => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "data_missing",
+            error.message,
+        ),
+        Kind::Corrupt => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "data_corrupt",
+            error.message,
+        ),
+        Kind::Internal => {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", error.message)
+        }
+    }
 }
 
 pub async fn delete_object(
@@ -2373,10 +2430,26 @@ pub async fn gc(
 }
 
 /// Detailed sanitized diagnostics require administrator authorization.
-pub async fn diagnostics(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+#[derive(Debug, Default, Deserialize)]
+pub struct DiagnosticsQuery {
+    #[serde(default)]
+    pub fresh: bool,
+}
+
+pub async fn diagnostics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<DiagnosticsQuery>,
+) -> ApiResult<Response> {
     let _principal = require_admin(authenticate(&state, &headers)?)?;
-    let snapshot =
-        blocking(move || crate::diagnostics::collect(&state).map_err(ApiError::from)).await?;
+    let snapshot = blocking(move || {
+        if query.fresh {
+            crate::diagnostics::collect_fresh(&state).map_err(ApiError::from)
+        } else {
+            crate::diagnostics::collect(&state).map_err(ApiError::from)
+        }
+    })
+    .await?;
     Ok(Json(snapshot).into_response())
 }
 

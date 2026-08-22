@@ -59,6 +59,12 @@ the difference between a design and a diagram.
 | `index.db` | Materialized view of the journal, plus node-local upload sessions | Rebuild, minus in-flight uploads |
 | `staging/` | Transient, non-authoritative | Expected; swept every boot |
 
+The daemon may keep bounded process-local Moka caches for derived work such as
+thumbnail bytes and short-lived diagnostic snapshots. These caches are never
+read as authority, are safe to discard on restart, and must invalidate or
+regenerate when their source cannot be verified. Thumbnail memory is weighted
+by encoded bytes; diagnostics have a short TTL and an explicit fresh-scan path.
+
 Two consequences that fall out of this and should drive real decisions:
 
 - **The ignorance is mutual.** The blob store cannot tell you what is live. The

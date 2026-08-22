@@ -691,7 +691,12 @@ deferred.
 - HTTP handlers stream ranges; they do not buffer full objects.
 - Blocking file I/O, hashing, decoding, and thumbnails run through
   `spawn_blocking` with bounded worker concurrency.
-- Thumbnail cache eviction uses size and age, and is observable separately from
+- The daemon uses a process-local Moka cache for generated thumbnails. It is
+  weighted by encoded bytes, bounded to 32 MiB, and expires idle entries after
+  ten minutes. Concurrent misses for the same content hash and transform share
+  one generation; failures are evicted immediately.
+- Diagnostics use a five-second Moka cache with an explicit fresh-scan bypass.
+  Both cache families are disposable and are observable separately from
   logical usage and physical deduplicated usage.
 - Pack creation, repair, replacement, deletion, and thumbnail writes sync via
   the `Durability` abstraction.
@@ -1035,8 +1040,10 @@ flowchart LR
 
 `GET /v1/health` stays unauthenticated and intentionally small. Detailed
 diagnostics and audit history require administrator authorization. Diagnostics
-report journal/index cursors, recovery state, payload integrity, missing live
-chunks, quotas, physical capacity, sessions, staging bytes, replication state,
+use a five-second process-local derived cache by default; administrators can
+request `GET /v1/system/diagnostics?fresh=1` for an immediate scan. They report
+journal/index cursors, recovery state, payload integrity, missing live chunks,
+quotas, physical capacity, sessions, staging bytes, replication state,
 backup placement warning, durability implementation, and lock status without
 revealing secrets or arbitrary host paths.
 

@@ -123,6 +123,18 @@ function kindIcon(kind: string): string {
   );
 }
 
+function ScreenLoader({ label }: { label: string }) {
+  return (
+    <div className="screen-loader" role="status" aria-live="polite">
+      <div className="screen-loader-card">
+        <div className="screen-loader-spinner" aria-hidden="true" />
+        <strong>{label}</strong>
+        <span>Preparing your library…</span>
+      </div>
+    </div>
+  );
+}
+
 function StorageWidget({ user }: { user: SessionUser }) {
   const hasQuota = user.quota_bytes !== null && user.quota_bytes !== undefined;
   const hasDevice = user.node_capacity_bytes !== undefined;
@@ -133,8 +145,9 @@ function StorageWidget({ user }: { user: SessionUser }) {
           <span>Storage</span>
           <strong>Unlimited</strong>
         </div>
-        <small>
-          {formatBytes(user.usage_bytes || 0)} used · no quota limit
+        <small className="storage-meta">
+          <span>{formatBytes(user.usage_bytes || 0)} used</span>
+          <span>No quota limit</span>
         </small>
       </Card>
     );
@@ -155,9 +168,9 @@ function StorageWidget({ user }: { user: SessionUser }) {
       <div className="progress">
         <span style={{ width: `${percent(used, total)}%` }} />
       </div>
-      <small>
-        {formatBytes(used)} used · {formatBytes(free)}{" "}
-        {hasQuota ? "remaining" : "free"}
+      <small className="storage-meta">
+        <span>{formatBytes(used)} used</span>
+        <span>{formatBytes(free)} {hasQuota ? "remaining" : "free"}</span>
       </small>
       {!hasQuota && user.role === "admin" && (
         <small className="storage-overall">
@@ -733,6 +746,7 @@ function Library({
   const [rows, setRows] = useState<LibraryObject[]>([]);
   const [nextAfter, setNextAfter] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [screenTransitioning, setScreenTransitioning] = useState(true);
   const [error, setError] = useState("");
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [view, setView] = useState<"grid" | "list">("grid");
@@ -778,9 +792,22 @@ function Library({
           cause instanceof Error ? cause.message : "Could not load library",
         );
     } finally {
-      if (id === loadId.current) setLoading(false);
+      if (id === loadId.current) {
+        setLoading(false);
+        setScreenTransitioning(false);
+      }
     }
   }
+
+  function navigate(nextSection: LibraryKind) {
+    if (nextSection === section) return;
+    loadId.current += 1;
+    setLoading(true);
+    setScreenTransitioning(true);
+    setSelected(null);
+    setSection(nextSection);
+  }
+
   useEffect(() => {
     const timer = window.setTimeout(() => void load(true), search ? 220 : 0);
     return () => window.clearTimeout(timer);
@@ -897,7 +924,7 @@ function Library({
             <button
               className={`side-link ${section === key ? "active" : ""}`}
               key={key}
-              onClick={() => setSection(key)}
+              onClick={() => navigate(key)}
             >
               <Icon name={icon} />
               <span>{label}</span>
@@ -1042,6 +1069,12 @@ function Library({
             Server-side filtering · verified reads
           </span>
         </div>
+        {loading && visibleRows.length > 0 && (
+          <div className="refresh-strip" role="status">
+            <span className="mini-spinner" />
+            Refreshing {sectionLabel.toLowerCase()}…
+          </div>
+        )}
         {error && <div className="form-error banner">{error}</div>}
         {loading && !visibleRows.length ? (
           <div className="loading-grid">
@@ -1063,7 +1096,7 @@ function Library({
             </label>
           </div>
         ) : (
-          <div className={view === "grid" ? "desktop-grid" : "desktop-list"}>
+          <div className={`${view === "grid" ? "desktop-grid" : "desktop-list"} ${loading ? "is-refreshing" : ""}`} aria-busy={loading}>
             {visibleRows.map((row) => (
               <ObjectCard
                 row={row}
@@ -1096,6 +1129,9 @@ function Library({
           onClose={() => setAdminOpen(false)}
           onUserRefresh={onUserRefresh}
         />
+      )}
+      {screenTransitioning && loading && (
+        <ScreenLoader label={`Loading ${sectionLabel.toLowerCase()}`} />
       )}
     </div>
   );

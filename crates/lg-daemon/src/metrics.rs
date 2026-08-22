@@ -35,6 +35,12 @@ pub struct Metrics {
     pub replication_lag_lsn: AtomicU64,
     pub replication_resync_required: AtomicU64,
     pub diagnostic_healthy: AtomicU64,
+    pub thumbnail_cache_hits: AtomicU64,
+    pub thumbnail_cache_misses: AtomicU64,
+    pub thumbnail_cache_entries: AtomicU64,
+    pub thumbnail_cache_bytes: AtomicU64,
+    pub diagnostics_cache_hits: AtomicU64,
+    pub diagnostics_cache_misses: AtomicU64,
 }
 
 impl Metrics {
@@ -123,6 +129,26 @@ impl Metrics {
                 "Completed backup outcomes.",
                 load(&self.backup_outcomes),
             ),
+            (
+                "lg_thumbnail_cache_hits_total",
+                "Thumbnail memory-cache hits.",
+                load(&self.thumbnail_cache_hits),
+            ),
+            (
+                "lg_thumbnail_cache_misses_total",
+                "Thumbnail memory-cache misses.",
+                load(&self.thumbnail_cache_misses),
+            ),
+            (
+                "lg_diagnostics_cache_hits_total",
+                "Diagnostics cache hits.",
+                load(&self.diagnostics_cache_hits),
+            ),
+            (
+                "lg_diagnostics_cache_misses_total",
+                "Diagnostics cache misses.",
+                load(&self.diagnostics_cache_misses),
+            ),
         ] {
             let _ = writeln!(out, "# HELP {name} {help}");
             let _ = writeln!(out, "# TYPE {name} counter");
@@ -174,6 +200,16 @@ impl Metrics {
                 "lg_diagnostic_healthy",
                 "Whether the last diagnostic snapshot was healthy.",
                 load(&self.diagnostic_healthy),
+            ),
+            (
+                "lg_thumbnail_cache_entries",
+                "Thumbnail entries currently held in memory.",
+                load(&self.thumbnail_cache_entries),
+            ),
+            (
+                "lg_thumbnail_cache_bytes",
+                "Weighted thumbnail bytes currently held in memory.",
+                load(&self.thumbnail_cache_bytes),
             ),
         ] {
             let _ = writeln!(out, "# HELP {name} {help}");

@@ -49,7 +49,20 @@ pub struct DiagnosticSnapshot {
     pub resync_required: bool,
 }
 
+/// Return a short-lived cached snapshot when one is available.
+///
+/// Diagnostics are derived observations, not authority. The cache is safe to
+/// discard and a caller that needs an immediate scan can use [`collect_fresh`].
 pub fn collect(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
+    if let Some(snapshot) = state.cache().diagnostics() {
+        return Ok((*snapshot).clone());
+    }
+
+    collect_fresh(state)
+}
+
+/// Run the complete diagnostic scan and replace the short-lived cached view.
+pub fn collect_fresh(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
     let reader = state.reader();
     let data_root = state.data_root().to_path_buf();
     let backup_root = state.backups().root().to_path_buf();
@@ -181,6 +194,9 @@ pub fn collect(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
         .diagnostic_healthy
         .store(u64::from(snapshot.status == "healthy"), Ordering::Relaxed);
     Metrics::incr(&state.metrics().scrub_corrupt, snapshot.corrupt_payloads);
+    state
+        .cache()
+        .store_diagnostics(std::sync::Arc::new(snapshot.clone()));
     Ok(snapshot)
 }
 
