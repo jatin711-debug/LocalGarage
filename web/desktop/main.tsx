@@ -140,6 +140,72 @@ function kindIcon(kind: string): string {
   );
 }
 
+function MobileNav({
+  sections,
+  active,
+  onNavigate,
+  trashOpen,
+  onTrash,
+  adminOpen,
+  isAdmin,
+  onAdmin,
+}: {
+  sections: Array<[LibraryKind, string, string]>;
+  active: LibraryKind;
+  onNavigate: (kind: LibraryKind) => void;
+  trashOpen: boolean;
+  onTrash: () => void;
+  adminOpen: boolean;
+  isAdmin: boolean;
+  onAdmin: () => void;
+}) {
+  const [moreOpen, setMoreOpen] = useState(false);
+  const primary = sections.slice(0, 4);
+  const secondary = sections.slice(4);
+  const moreActive = moreOpen || trashOpen || adminOpen || secondary.some(([key]) => key === active);
+  const closeMore = () => setMoreOpen(false);
+
+  return (
+    <>
+      <nav className="mobile-nav" aria-label="Mobile library navigation">
+        {primary.map(([key, label, icon]) => (
+          <button
+            type="button"
+            className={`mobile-nav-item ${active === key ? "active" : ""}`}
+            aria-current={active === key ? "page" : undefined}
+            onClick={() => { closeMore(); onNavigate(key); }}
+            key={key}
+          >
+            <Icon name={icon} />
+            <small>{label === "Overview" ? "Home" : label}</small>
+          </button>
+        ))}
+        <button type="button" className={`mobile-nav-item ${moreActive ? "active" : ""}`} aria-expanded={moreOpen} onClick={() => setMoreOpen((current) => !current)}>
+          <Icon name="•••" />
+          <small>More</small>
+        </button>
+      </nav>
+      {moreOpen && (
+        <>
+          <button type="button" className="mobile-nav-backdrop" aria-label="Close navigation menu" onClick={closeMore} />
+          <div className="mobile-nav-menu" role="dialog" aria-label="More navigation">
+            <div className="mobile-nav-menu-heading"><strong>More</strong><button type="button" onClick={closeMore} aria-label="Close navigation menu">×</button></div>
+            <div className="mobile-nav-menu-grid">
+              {secondary.map(([key, label, icon]) => (
+                <button type="button" className={`mobile-nav-menu-item ${active === key ? "active" : ""}`} onClick={() => { closeMore(); onNavigate(key); }} key={key}>
+                  <Icon name={icon} />{label}
+                </button>
+              ))}
+              <button type="button" className={`mobile-nav-menu-item ${trashOpen ? "active" : ""}`} onClick={() => { closeMore(); onTrash(); }}><Icon name="♢" />Trash</button>
+              {isAdmin && <button type="button" className={`mobile-nav-menu-item ${adminOpen ? "active" : ""}`} onClick={() => { closeMore(); onAdmin(); }}><Icon name="⚙" />Admin</button>}
+            </div>
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+
 function ScreenLoader({ label }: { label: string }) {
   return (
     <div className="screen-loader" role="status" aria-live="polite">
@@ -1618,6 +1684,7 @@ function Library({
           />
         )}
       </main>
+      <MobileNav sections={sections} active={section} onNavigate={navigate} trashOpen={trashOpen} onTrash={() => setTrashOpen(true)} adminOpen={adminOpen} isAdmin={user.role === "admin"} onAdmin={() => setAdminOpen(true)} />
       {uploadItems.length > 0 && (
         <UploadPanel items={uploadItems} onClose={() => setUploadItems([])} />
       )}

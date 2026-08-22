@@ -398,6 +398,11 @@ a {
   display: flex;
   min-height: 100vh;
 }
+.mobile-nav,
+.mobile-nav-backdrop,
+.mobile-nav-menu {
+  display: none;
+}
 .desktop-sidebar {
   position: sticky;
   top: 0;
@@ -1857,6 +1862,9 @@ kbd {
     padding: 0;
     justify-content: space-around;
   }
+  .desktop-sidebar {
+    display: none;
+  }
   .side-link {
     width: auto;
     flex-direction: column;
@@ -1868,7 +1876,7 @@ kbd {
     display: none;
   }
   .desktop-main {
-    padding: 27px 16px 92px;
+    padding: 27px 16px calc(104px + env(safe-area-inset-bottom));
   }
   .desktop-header {
     display: block;
@@ -1877,26 +1885,155 @@ kbd {
     font-size: 35px;
   }
   .header-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
     align-items: stretch;
     margin-top: 20px;
   }
   .header-storage {
     display: grid;
-    width: auto;
+    width: 100%;
     min-height: 86px;
-    flex: 1;
   }
   .storage-widget {
     flex: 1;
   }
+  .header-actions > .upload-button {
+    width: 100%;
+    justify-content: center;
+  }
   .toolbar {
+    flex-wrap: wrap;
     margin-top: 24px;
+    gap: 10px;
   }
   .search-field {
+    flex: 1 1 100%;
     max-width: none;
+    min-width: 0;
   }
   .search-field kbd {
     display: none;
+  }
+  .toolbar .view-toggle {
+    margin-left: 0;
+  }
+  .toolbar > .button {
+    min-width: 0;
+    padding-right: 10px;
+    padding-left: 10px;
+    white-space: nowrap;
+  }
+  .mobile-nav {
+    position: fixed;
+    z-index: 40;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    min-height: calc(68px + env(safe-area-inset-bottom));
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--line-strong);
+    background: rgba(9, 9, 11, .96);
+    box-shadow: 0 -14px 35px #0009;
+    backdrop-filter: blur(18px);
+  }
+  .mobile-nav-item {
+    display: grid;
+    min-width: 0;
+    place-items: center;
+    gap: 3px;
+    border: 0;
+    border-radius: 9px;
+    padding: 5px 3px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 19px;
+  }
+  .mobile-nav-item small {
+    overflow: hidden;
+    max-width: 100%;
+    color: inherit;
+    font-size: 10px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .mobile-nav-item.active {
+    background: #1c1c20;
+    color: #fff;
+    box-shadow: inset 0 -2px #fff;
+  }
+  .mobile-nav-backdrop {
+    position: fixed;
+    z-index: 41;
+    inset: 0;
+    display: block;
+    border: 0;
+    background: #0009;
+  }
+  .mobile-nav-menu {
+    position: fixed;
+    z-index: 42;
+    right: 12px;
+    bottom: calc(78px + env(safe-area-inset-bottom));
+    left: 12px;
+    display: block;
+    padding: 13px;
+    border: 1px solid var(--line-strong);
+    border-radius: 14px;
+    background: rgba(17, 17, 19, .98);
+    box-shadow: 0 24px 70px #000c;
+  }
+  .mobile-nav-menu-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+    color: #fafafa;
+    font-size: 13px;
+  }
+  .mobile-nav-menu-heading button {
+    width: 30px;
+    height: 30px;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--muted);
+    font-size: 22px;
+  }
+  .mobile-nav-menu-heading button:hover {
+    background: #27272a;
+    color: #fff;
+  }
+  .mobile-nav-menu-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+  }
+  .mobile-nav-menu-item {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 9px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    padding: 12px 10px;
+    background: #09090b;
+    color: var(--muted);
+    text-align: left;
+  }
+  .mobile-nav-menu-item .icon {
+    width: 20px;
+    flex: 0 0 20px;
+    color: #e4e4e7;
+    text-align: center;
+  }
+  .mobile-nav-menu-item.active,
+  .mobile-nav-menu-item:hover {
+    border-color: var(--line-strong);
+    background: #1c1c20;
+    color: #fff;
   }
   .filter-panel,
   .admin-form {
