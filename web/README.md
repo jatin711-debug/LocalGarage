@@ -68,13 +68,22 @@ On Termux without Bun, use Deno with the same prebuilt bundle:
 
 ```sh
 deno install
+# PC/Linux/macOS/Windows only: TypeScript 7 native typecheck
 deno task typecheck
+# Android/Termux: skip the command above and build directly
 deno task desktop:build
 LG_DAEMON_URL=http://127.0.0.1:7700 DESKTOP_PORT=3001 \
   deno run --allow-env \
   --allow-net=127.0.0.1:3001,127.0.0.1:7700 \
   --allow-read=./desktop-dist desktop-server.deno.ts
 ```
+
+TypeScript 7.0.2 uses a native compiler and currently has no published
+Android/ARM64 compiler package. Therefore the Android launcher skips only the
+`tsc` typecheck and still runs the Vite production build; PC, Linux, macOS, and
+Windows Deno launches continue to run the full typecheck. The `bun.lock`
+compatibility warning printed by some Deno versions is non-fatal; Deno installs
+the package graph from `package.json` and continues.
 
 The repository launcher and Makefile perform this Bun-then-Deno selection
 automatically. Use `make runtime-status` to see the available runtimes and

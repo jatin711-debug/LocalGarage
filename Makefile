@@ -148,7 +148,18 @@ web-typecheck:
 ifeq ($(OS),Windows_NT)
 	@powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$ErrorActionPreference='Stop'; if (Get-Command bun -ErrorAction SilentlyContinue) { Push-Location web; try { bun install --frozen-lockfile; bun run typecheck } finally { Pop-Location } } elseif (Get-Command deno -ErrorAction SilentlyContinue) { Push-Location web; try { deno install; deno task typecheck } finally { Pop-Location } } else { throw 'Neither Bun nor Deno is installed.' }"
 else
-	@if command -v bun >/dev/null 2>&1; then (cd web && bun install --frozen-lockfile && bun run typecheck); elif command -v deno >/dev/null 2>&1; then (cd web && deno install && deno task typecheck); else echo "Neither Bun nor Deno is installed." >&2; exit 1; fi
+	@if command -v bun >/dev/null 2>&1; then \
+		(cd web && bun install --frozen-lockfile && bun run typecheck); \
+	elif command -v deno >/dev/null 2>&1; then \
+		(cd web && deno install); \
+		if uname -a 2>/dev/null | grep -qi android || [ -d /data/data/com.termux ]; then \
+			echo "Android/Termux: TypeScript 7 native typecheck is unavailable; Vite build validation remains enabled."; \
+		else \
+			(cd web && deno task typecheck); \
+		fi; \
+	else \
+		echo "Neither Bun nor Deno is installed." >&2; exit 1; \
+	fi
 endif
 
 web-build: web-typecheck

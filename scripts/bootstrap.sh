@@ -188,7 +188,12 @@ if [ "$desktop_mode" = 1 ] || { [ "$desktop_mode" = auto ] && [ "$is_android" -e
     if [ ! -d "$web_dir/node_modules" ]; then
       (cd "$web_dir" && deno install)
     fi
-    (cd "$web_dir" && deno task typecheck && deno task desktop:build)
+    if [ "$is_android" -eq 1 ]; then
+      echo "Android/Termux: TypeScript 7 native typecheck is unavailable; running the Vite production build."
+      (cd "$web_dir" && deno task desktop:build)
+    else
+      (cd "$web_dir" && deno task typecheck && deno task desktop:build)
+    fi
     mkdir -p "$data_dir_abs/logs"
     daemon_port=${bind_addr##*:}
     (
