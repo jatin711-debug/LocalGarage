@@ -255,6 +255,40 @@ async fn deleting_returns_no_content_then_not_found() {
 }
 
 #[tokio::test]
+async fn trash_lists_restores_and_permanently_purges_objects() {
+    let h = open_daemon();
+    h.put("recoverable.txt", b"keep me").await;
+
+    let request = h.request("DELETE", "/v1/objects/recoverable.txt").build();
+    assert_eq!(h.send(request).await.0, StatusCode::NO_CONTENT);
+
+    let request = h.request("GET", "/v1/trash?limit=10").build();
+    let (status, body, _) = h.send(request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body)["objects"][0]["name"], "recoverable.txt");
+    assert!(json(&body)["objects"][0]["expires_at_unix_ms"].is_number());
+
+    let request = h
+        .request("POST", "/v1/trash/restore")
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&serde_json::json!({ "name": "recoverable.txt" })).unwrap())
+        .build();
+    assert_eq!(h.send(request).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(h.get("recoverable.txt").await.0, StatusCode::OK);
+
+    let request = h.request("DELETE", "/v1/objects/recoverable.txt").build();
+    assert_eq!(h.send(request).await.0, StatusCode::NO_CONTENT);
+    let request = h.request("DELETE", "/v1/trash").build();
+    assert_eq!(h.send(request).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(h.get("recoverable.txt").await.0, StatusCode::NOT_FOUND);
+    let request = h.request("GET", "/v1/trash").build();
+    assert!(json(&h.send(request).await.1)["objects"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn names_with_slashes_survive_the_route() {
     let h = open_daemon();
     let name = "deeply/nested/path/to/a/file.bin";

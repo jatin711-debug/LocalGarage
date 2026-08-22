@@ -8,7 +8,8 @@ use std::path::Path;
 
 use lg_core::index::Index;
 use lg_core::journal::{
-    Body, Checkpoint, ChunkRef, ConfigSet, ObjectCommit, ObjectDelete, ObjectId, Record,
+    Body, Checkpoint, ChunkRef, ConfigSet, ObjectCommit, ObjectDelete, ObjectId, ObjectPurge,
+    ObjectRestore, Record,
 };
 use lg_core::{Blake3, Error, NodeId};
 
@@ -151,6 +152,57 @@ fn deleting_without_a_version_tombstones_every_live_version() {
     assert!(idx.head("doc").unwrap().is_none());
     assert_eq!(idx.chunk_state(&a.hash).unwrap().unwrap().refcount, 0);
     assert_eq!(idx.chunk_state(&b.hash).unwrap().unwrap().refcount, 0);
+}
+
+#[test]
+fn restore_resurrects_a_deleted_version_and_purge_removes_its_manifest() {
+    let mut idx = index();
+    let c = chunk(8, 16);
+    idx.apply(0, &commit("recover", 8, 1, &[c])).unwrap();
+    idx.apply(1, &delete("recover", 8, Some(1), 5_000)).unwrap();
+    assert!(idx.head("recover").unwrap().is_none());
+
+    idx.apply(
+        2,
+        &Record::ObjectRestore(ObjectRestore {
+            object_id: ObjectId([8; 16]),
+            name: "recover".into(),
+            version: 1,
+            restored_at_unix_ms: 6_000,
+        }),
+    )
+    .unwrap();
+    assert_eq!(idx.head("recover").unwrap().unwrap().version, 1);
+    assert_eq!(idx.chunk_state(&c.hash).unwrap().unwrap().refcount, 1);
+
+    idx.apply(3, &delete("recover", 8, Some(1), 7_000)).unwrap();
+    idx.apply(
+        4,
+        &Record::ObjectPurge(ObjectPurge {
+            object_id: ObjectId([8; 16]),
+            name: "recover".into(),
+            version: 1,
+            purged_at_unix_ms: 8_000,
+        }),
+    )
+    .unwrap();
+    assert!(idx.versions_of("recover").unwrap().is_empty());
+    assert_eq!(idx.chunk_state(&c.hash).unwrap().unwrap().refcount, 0);
+}
+
+#[test]
+fn trash_listing_is_keyset_paginated_and_excludes_live_names() {
+    let mut idx = index();
+    idx.apply(0, &commit("a", 1, 1, &[chunk(1, 4)])).unwrap();
+    idx.apply(1, &commit("b", 2, 1, &[chunk(2, 4)])).unwrap();
+    idx.apply(2, &delete("a", 1, Some(1), 5_000)).unwrap();
+    idx.apply(3, &delete("b", 2, Some(1), 5_000)).unwrap();
+
+    let first = idx.list_trash("", None, 1).unwrap();
+    assert_eq!(first.len(), 1);
+    let second = idx.list_trash("", Some(&first[0].name), 1).unwrap();
+    assert_eq!(second.len(), 1);
+    assert_ne!(first[0].name, second[0].name);
 }
 
 #[test]

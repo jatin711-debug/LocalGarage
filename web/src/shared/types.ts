@@ -52,3 +52,13 @@ export type LibraryResponse = {
   next_after?: string | null;
   facets?: Record<string, number>;
 };
+
+export type TrashObject = LibraryObject & {
+  deleted_at_unix_ms: number;
+  expires_at_unix_ms: number;
+};
+
+export type TrashResponse = {
+  objects?: TrashObject[];
+  next_after?: string | null;
+};

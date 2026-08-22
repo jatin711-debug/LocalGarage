@@ -1,4 +1,4 @@
-# LocalGarage v0.7.1 deployment automation.
+# LocalGarage v0.7.2 deployment automation.
 #
 # Safe defaults:
 #   - authentication is always enabled;
@@ -101,7 +101,7 @@ endif
 all: help
 
 help:
-	@echo "LocalGarage v0.7.1 deployment ($(PLATFORM))"
+	@echo "LocalGarage v0.7.2 deployment ($(PLATFORM))"
 	@echo ""
 	@echo "  make build       Build the Rust release binaries"
 	@echo "  make web-build   Build the PC React desktop bundle (requires Bun)"
