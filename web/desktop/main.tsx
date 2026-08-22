@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { ChangeEvent, DragEvent, FormEvent } from "react";
-import { Badge, Button, Card, Dialog, Icon, Input } from "./components";
+import { AlertDialog, Badge, Button, Card, Dialog, Icon, Input } from "./components";
 import type {
   AdminUser,
   LibraryKind,
   LibraryObject,
   LibraryResponse,
   SessionUser,
+  TrashObject,
 } from "../src/shared/types";
+import { groupObjectsByTimeline, timelineTimestamp } from "../src/shared/timeline";
 import "./styles.css";
 
 const CHUNK_SIZE = 4 * 1024 * 1024;
@@ -38,6 +40,21 @@ type DiagnosticSnapshot = {
   stray_payloads: number;
   durability: string;
   role: string;
+};
+
+type CleanupResult = {
+  requested: number;
+  moved: number;
+  failed: number;
+  bytes: number;
+};
+
+type DeleteProgressState = {
+  total: number;
+  completed: number;
+  failed: number;
+  bytes: number;
+  totalBytes: number;
 };
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -129,18 +146,154 @@ function ScreenLoader({ label }: { label: string }) {
       <div className="screen-loader-card">
         <div className="screen-loader-spinner" aria-hidden="true" />
         <strong>{label}</strong>
-        <span>Preparing your library…</span>
+        <span className="shimmer">Preparing your library…</span>
       </div>
     </div>
   );
 }
 
-function StorageWidget({ user }: { user: SessionUser }) {
+function TrashCanIcon() {
+  return (
+    <svg className="trash-can-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M4 7h16" /><path d="M9 7V4h6v3" /><path d="M6 7l1 13h10l1-13" /><path d="M10 11v5M14 11v5" />
+    </svg>
+  );
+}
+
+function DeleteProgress({ progress }: { progress: DeleteProgressState }) {
+  const { total, completed, failed, bytes: cleanedBytes, totalBytes } = progress;
+  const completion = total ? Math.min(100, ((completed + failed) / total) * 100) : 0;
+  return (
+    <div className="delete-progress-backdrop" role="status" aria-live="polite">
+      <section className="delete-progress-card">
+        <div className="delete-progress-ring" style={{ background: `conic-gradient(#f87171 ${completion}%, #27272a 0)` }}>
+          <div className="delete-progress-inner"><TrashCanIcon /><strong>{Math.round(completion)}%</strong></div>
+        </div>
+        <p className="eyebrow">CLEANING UP</p>
+        <h2>Moving files to Trash</h2>
+        <p className="muted">{completed + failed} of {total} processed · {formatBytes(cleanedBytes)} of {formatBytes(totalBytes)}</p>
+        {failed > 0 && <small className="delete-progress-warning">{failed} item{failed === 1 ? "" : "s"} could not be moved.</small>}
+      </section>
+    </div>
+  );
+}
+
+function CleanupToast({ result, onClose }: { result: CleanupResult; onClose: () => void }) {
+  return (
+    <div className="cleanup-toast" role="status" aria-live="polite">
+      <div className="cleanup-toast-icon">✦</div>
+      <div className="cleanup-toast-copy">
+        <strong>{result.failed ? "Cleanup partially complete" : "Cleanup complete"}</strong>
+        <span>{result.moved} file{result.moved === 1 ? "" : "s"} moved to Trash · {formatBytes(result.bytes)} logical space released</span>
+        {result.failed > 0 && <small>{result.failed} item{result.failed === 1 ? "" : "s"} failed. You can retry them.</small>}
+      </div>
+      <Button size="sm" variant="ghost" onClick={onClose} aria-label="Dismiss cleanup summary">×</Button>
+    </div>
+  );
+}
+
+function CommandPalette({
+  section,
+  search,
+  view,
+  sections,
+  onSearch,
+  onSection,
+  onFilters,
+  onToggleView,
+  onClose,
+}: {
+  section: LibraryKind;
+  search: string;
+  view: "grid" | "list";
+  sections: Array<[LibraryKind, string, string]>;
+  onSearch: (value: string) => void;
+  onSection: (value: LibraryKind) => void;
+  onFilters: () => void;
+  onToggleView: () => void;
+  onClose: () => void;
+}) {
+  const [query, setQuery] = useState(search);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+
+  const commands = [
+    ...(query.trim()
+      ? [{
+          id: "search",
+          label: `Search for “${query.trim()}”`,
+          detail: "Apply server-side library search",
+          icon: "⌕",
+          run: () => { onSearch(query.trim()); onClose(); },
+        }]
+      : []),
+    ...sections.map(([key, label, icon]) => ({
+      id: key,
+      label: `Open ${label.toLowerCase()}`,
+      detail: key === section ? "Currently open" : "Switch library view",
+      icon,
+      run: () => { onSection(key); onClose(); },
+    })),
+    {
+      id: "filters",
+      label: "Open filters",
+      detail: "Narrow by path, size, or metadata",
+      icon: "≡",
+      run: () => { onFilters(); onClose(); },
+    },
+    {
+      id: "view",
+      label: view === "grid" ? "Switch to list view" : "Switch to grid view",
+      detail: "Change how your library is arranged",
+      icon: view === "grid" ? "☷" : "▦",
+      run: () => { onToggleView(); onClose(); },
+    },
+  ];
+  const normalizedQuery = query.trim().toLowerCase();
+  const filtered = commands.filter((command) =>
+    !normalizedQuery || `${command.label} ${command.detail}`.toLowerCase().includes(normalizedQuery),
+  );
+
+  useEffect(() => {
+    setActiveIndex((current) => filtered.length ? Math.min(current, filtered.length - 1) : 0);
+  }, [query, filtered.length]);
+
+  function onKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
+    if (event.key === "Escape") { event.preventDefault(); onClose(); }
+    else if (event.key === "ArrowDown") { event.preventDefault(); setActiveIndex((current) => filtered.length ? (current + 1) % filtered.length : 0); }
+    else if (event.key === "ArrowUp") { event.preventDefault(); setActiveIndex((current) => filtered.length ? (current - 1 + filtered.length) % filtered.length : 0); }
+    else if (event.key === "Enter") { event.preventDefault(); filtered[activeIndex]?.run(); }
+  }
+
+  return (
+    <div className="command-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="command-palette" role="dialog" aria-modal="true" aria-label="Library command palette" onMouseDown={(event) => event.stopPropagation()}>
+        <div className="command-input-row"><Icon name="⌕" /><input ref={inputRef} value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={onKeyDown} placeholder="Search files, views, and actions…" aria-label="Search commands" /><kbd>ESC</kbd></div>
+        <div className="command-list scroll-fade-y" role="listbox" aria-label="Commands">
+          {filtered.length ? filtered.map((command, index) => (
+            <button className={`command-item ${index === activeIndex ? "active" : ""}`} key={command.id} type="button" role="option" aria-selected={index === activeIndex} onMouseEnter={() => setActiveIndex(index)} onClick={command.run}>
+              <span className="command-item-icon"><Icon name={command.icon} /></span>
+              <span className="command-item-copy"><strong>{command.label}</strong><small>{command.detail}</small></span>
+              <span className="command-item-arrow">↵</span>
+            </button>
+          )) : <div className="command-empty">No matching actions.</div>}
+        </div>
+        <footer className="command-footer"><span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span><span><kbd>↵</kbd> Select</span><span><kbd>ESC</kbd> Close</span></footer>
+      </section>
+    </div>
+  );
+}
+
+function StorageWidget({ user, className = "" }: { user: SessionUser; className?: string }) {
   const hasQuota = user.quota_bytes !== null && user.quota_bytes !== undefined;
   const hasDevice = user.node_capacity_bytes !== undefined;
   if (!hasQuota && !hasDevice) {
     return (
-      <Card className="storage-widget">
+      <Card className={`storage-widget ${className}`.trim()}>
         <div>
           <span>Storage</span>
           <strong>Unlimited</strong>
@@ -158,7 +311,7 @@ function StorageWidget({ user }: { user: SessionUser }) {
     ? Math.max(total - used, 0)
     : user.node_available_bytes || 0;
   return (
-    <Card className="storage-widget">
+    <Card className={`storage-widget ${className}`.trim()}>
       <div>
         <span>{hasQuota ? "Your quota" : "Device storage"}</span>
         <strong>
@@ -371,7 +524,7 @@ function UploadPanel({
           ×
         </Button>
       </div>
-      <div className="upload-items">
+      <div className="upload-items scroll-fade-y">
         {items.map((item) => (
           <div className="upload-item" key={item.id}>
             <div>
@@ -397,17 +550,69 @@ function UploadPanel({
   );
 }
 
+function UploadStatusBar({
+  items,
+  fading,
+  onDismiss,
+}: {
+  items: UploadItem[];
+  fading: boolean;
+  onDismiss: () => void;
+}) {
+  if (!items.length) return null;
+  const active = items.filter((item) => item.state === "uploading").length;
+  const failed = items.filter((item) => item.state === "error").length;
+  const completed = items.filter((item) => item.state === "done").length;
+  const progress = items.reduce((total, item) => total + item.progress, 0) / items.length;
+  const current = items.find((item) => item.state === "uploading");
+  const label = active
+    ? `Uploading ${active} file${active === 1 ? "" : "s"}`
+    : failed
+      ? `${failed} upload${failed === 1 ? "" : "s"} failed`
+      : "Uploads complete";
+  const detail = current?.name || (failed ? "Review the upload queue for details" : `${completed} file${completed === 1 ? "" : "s"} saved`);
+  return (
+    <div className={`upload-status-bar ${failed ? "has-error" : ""} ${fading ? "is-fading" : ""}`} role="status" aria-live="polite">
+      <div className="upload-status-heading">
+        <span className={`upload-status-dot ${failed ? "danger" : active ? "active" : "complete"}`} aria-hidden="true" />
+        <strong>{label}</strong>
+        <span className="upload-status-detail" title={detail}>{detail}</span>
+        <span className="upload-status-percent">{Math.round(progress)}%</span>
+        <button className="upload-status-dismiss" type="button" onClick={onDismiss} aria-label="Dismiss upload status">×</button>
+      </div>
+      <div className="upload-status-track" aria-hidden="true"><span style={{ width: `${progress}%` }} /></div>
+    </div>
+  );
+}
+
 function Preview({
   row,
   onClose,
+  onDeleted,
 }: {
   row: LibraryObject;
   onClose: () => void;
+  onDeleted: (result: CleanupResult) => void;
 }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  async function deleteObject() {
+    setConfirmOpen(false);
+    setBusy(true);
+    setError("");
+    try {
+      await request(objectUrl(row.name), { method: "DELETE" });
+      onDeleted({ requested: 1, moved: 1, failed: 0, bytes: row.size });
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not move file to Trash");
+      setBusy(false);
+    }
+  }
   return (
     <Dialog
       title={row.name}
-      description={`${row.kind} · ${formatBytes(row.size)} · ${formatDate(row.created_at_unix_ms)}`}
+      description={`${row.kind} · ${formatBytes(row.size)} · ${formatDate(timelineTimestamp(row))}`}
       onClose={onClose}
       className="preview-dialog"
     >
@@ -422,8 +627,9 @@ function Preview({
             <strong>{row.name}</strong>
             <p>Preview is not available for this file type.</p>
           </div>
-        )}
+         )}
       </div>
+      {error && <div className="form-error banner">{error}</div>}
       <div className="preview-actions">
         <a
           className="button button-default"
@@ -432,10 +638,79 @@ function Preview({
         >
           Download ↗
         </a>
+        <Button variant="destructive" disabled={busy} onClick={() => setConfirmOpen(true)}>
+          {busy ? "Moving…" : "Delete"}
+        </Button>
         <Button variant="ghost" onClick={onClose}>
           Close
         </Button>
       </div>
+      <AlertDialog
+        open={confirmOpen}
+        title="Move file to Trash?"
+        description={`“${row.name}” will be recoverable for 30 days before automatic purge.`}
+        confirmLabel="Move to Trash"
+        busy={busy}
+        onConfirm={() => void deleteObject()}
+        onCancel={() => setConfirmOpen(false)}
+      />
+    </Dialog>
+  );
+}
+
+function TrashScreen({
+  rows,
+  loading,
+  error,
+  onClose,
+  onRestore,
+  onPurge,
+  onRestoreAll,
+  onPurgeAll,
+}: {
+  rows: TrashObject[];
+  loading: boolean;
+  error: string;
+  onClose: () => void;
+  onRestore: (row: TrashObject) => void;
+  onPurge: (row: TrashObject) => void;
+  onRestoreAll: () => void;
+  onPurgeAll: () => void;
+}) {
+  const [confirmation, setConfirmation] = useState<"restore-all" | "purge-all" | TrashObject | null>(null);
+  const confirmAction = () => {
+    const action = confirmation;
+    setConfirmation(null);
+    if (action === "restore-all") onRestoreAll();
+    else if (action === "purge-all") onPurgeAll();
+    else if (action) onPurge(action);
+  };
+  return (
+    <Dialog
+      title="Trash"
+      description="Deleted files stay recoverable for 30 days, then are permanently purged."
+      onClose={onClose}
+      className="trash-dialog"
+    >
+      <div className="trash-toolbar">
+        <Badge>{rows.length} shown</Badge>
+        <div className="trash-actions">
+          <Button size="sm" variant="outline" disabled={!rows.length || loading} onClick={() => setConfirmation("restore-all")}>Restore all</Button>
+          <Button size="sm" variant="destructive" disabled={!rows.length || loading} onClick={() => setConfirmation("purge-all")}>Delete all forever</Button>
+        </div>
+      </div>
+      {error && <div className="form-error banner">{error}</div>}
+      {loading ? <div className="trash-loading"><div className="spinner" />Loading deleted files…</div> : rows.length ? <div className="trash-list">{rows.map((row) => <div className="trash-row" key={`${row.name}-${row.version}`}><div className={`trash-icon kind-${row.kind}`}>{kindIcon(row.kind)}</div><div className="trash-copy"><strong title={row.name}>{row.name}</strong><small>{row.kind} · {formatBytes(row.size)} · deleted {formatDate(row.deleted_at_unix_ms)}</small><small className="trash-expiry">Auto-purges {formatDate(row.expires_at_unix_ms)}</small></div><div className="trash-row-actions"><Button size="sm" variant="outline" onClick={() => onRestore(row)}>Restore</Button><Button size="sm" variant="ghost" onClick={() => setConfirmation(row)}>Delete forever</Button></div></div>)}</div> : <div className="empty-library trash-empty"><div className="empty-orb">♢</div><h2>Trash is empty.</h2><p>Deleted files will appear here for 30 days.</p></div>}
+      <AlertDialog
+        open={confirmation !== null}
+        title={confirmation === "restore-all" ? "Restore all files?" : "Delete forever?"}
+        description={confirmation === "restore-all" ? "Every recoverable item will return to your library." : confirmation === "purge-all" ? "Every item in Trash will be permanently removed. This cannot be undone." : `“${confirmation?.name || "This file"}” will be permanently removed. This cannot be undone.`}
+        confirmLabel={confirmation === "restore-all" ? "Restore all" : "Delete forever"}
+        confirmVariant={confirmation === "restore-all" ? "default" : "destructive"}
+        busy={loading}
+        onConfirm={confirmAction}
+        onCancel={() => setConfirmation(null)}
+      />
     </Dialog>
   );
 }
@@ -745,15 +1020,28 @@ function Library({
   const [maxSize, setMaxSize] = useState("");
   const [rows, setRows] = useState<LibraryObject[]>([]);
   const [nextAfter, setNextAfter] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
+  const [pageCursors, setPageCursors] = useState<Array<string | null>>([null]);
   const [loading, setLoading] = useState(true);
   const [screenTransitioning, setScreenTransitioning] = useState(true);
   const [error, setError] = useState("");
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [view, setView] = useState<"grid" | "list">("grid");
   const [selected, setSelected] = useState<LibraryObject | null>(null);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [trashRows, setTrashRows] = useState<TrashObject[]>([]);
+  const [trashLoading, setTrashLoading] = useState(false);
+  const [trashError, setTrashError] = useState("");
   const [adminOpen, setAdminOpen] = useState(false);
   const [uploadItems, setUploadItems] = useState<UploadItem[]>([]);
+  const [uploadFading, setUploadFading] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [commandOpen, setCommandOpen] = useState(false);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedNames, setSelectedNames] = useState<string[]>([]);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [deleteProgress, setDeleteProgress] = useState<DeleteProgressState | null>(null);
+  const [cleanupResult, setCleanupResult] = useState<CleanupResult | null>(null);
   const loadId = useRef(0);
   const sectionLabel =
     section === "all"
@@ -768,7 +1056,7 @@ function Library({
     ["archive", "Archives", "▧"],
   ];
 
-  async function load(reset = true) {
+  async function loadPage(targetPage: number, after: string | null) {
     const id = ++loadId.current;
     setLoading(true);
     setError("");
@@ -779,13 +1067,19 @@ function Library({
       if (prefix.trim()) params.set("prefix", prefix.trim());
       if (minSize.trim()) params.set("min_size", minSize.trim());
       if (maxSize.trim()) params.set("max_size", maxSize.trim());
-      if (!reset && nextAfter) params.set("after", nextAfter);
+      if (after) params.set("after", after);
       const result = await request<LibraryResponse>(`/v1/objects?${params}`);
       if (id !== loadId.current) return;
-      setRows((current) =>
-        reset ? result.objects || [] : [...current, ...(result.objects || [])],
-      );
-      setNextAfter(result.next_after || null);
+      setRows(result.objects || []);
+      const nextCursor = result.next_after || null;
+      setNextAfter(nextCursor);
+      if (nextCursor) {
+        setPageCursors((current) => {
+          const updated = [...current];
+          updated[targetPage] = nextCursor;
+          return updated;
+        });
+      }
     } catch (cause) {
       if (id === loadId.current)
         setError(
@@ -805,13 +1099,169 @@ function Library({
     setLoading(true);
     setScreenTransitioning(true);
     setSelected(null);
+    setSelectMode(false);
+    setSelectedNames([]);
+    setPage(1);
+    setPageCursors([null]);
+    setNextAfter(null);
     setSection(nextSection);
   }
 
+  async function loadTrash() {
+    setTrashLoading(true);
+    setTrashError("");
+    try {
+      const result = await request<{ objects?: TrashObject[] }>("/v1/trash?limit=120");
+      setTrashRows(result.objects || []);
+    } catch (cause) {
+      setTrashError(cause instanceof Error ? cause.message : "Could not load trash");
+    } finally {
+      setTrashLoading(false);
+    }
+  }
+
   useEffect(() => {
-    const timer = window.setTimeout(() => void load(true), search ? 220 : 0);
+    if (trashOpen) void loadTrash();
+  }, [trashOpen]);
+
+  async function refreshAfterTrashChange() {
+    setTrashOpen(true);
+    setPage(1);
+    setPageCursors([null]);
+    await Promise.all([loadTrash(), loadPage(1, null)]);
+  }
+
+  async function restoreTrash(row: TrashObject) {
+    try {
+      await request("/v1/trash/restore", { method: "POST", body: JSON.stringify({ name: row.name }) });
+      await refreshAfterTrashChange();
+    } catch (cause) {
+      setTrashError(cause instanceof Error ? cause.message : "Could not restore file");
+    }
+  }
+
+  async function purgeTrash(row?: TrashObject) {
+    const all = !row;
+    try {
+      await request(all ? "/v1/trash" : "/v1/trash/purge", { method: all ? "DELETE" : "POST", ...(row ? { body: JSON.stringify({ name: row.name }) } : {}) });
+      await refreshAfterTrashChange();
+    } catch (cause) {
+      setTrashError(cause instanceof Error ? cause.message : "Could not permanently delete file");
+    }
+  }
+
+  async function restoreAllTrash() {
+    try {
+      await request("/v1/trash/restore-all", { method: "POST" });
+      await refreshAfterTrashChange();
+    } catch (cause) {
+      setTrashError(cause instanceof Error ? cause.message : "Could not restore files");
+    }
+  }
+
+  function toggleSelection(name: string) {
+    setSelectedNames((current) => current.includes(name) ? current.filter((item) => item !== name) : [...current, name]);
+  }
+
+  async function deleteSelected() {
+    const targets = rows.filter((row) => selectedNames.includes(row.name));
+    if (!targets.length) return;
+    const totalBytes = targets.reduce((total, row) => total + row.size, 0);
+    setDeleteDialogOpen(false);
+    setDeleteProgress({ total: targets.length, completed: 0, failed: 0, bytes: 0, totalBytes });
+    let moved = 0;
+    let failed = 0;
+    let cleanedBytes = 0;
+    for (const row of targets) {
+      try {
+        await request(objectUrl(row.name), { method: "DELETE" });
+        moved += 1;
+        cleanedBytes += row.size;
+        setDeleteProgress((current) => current ? { ...current, completed: current.completed + 1, bytes: cleanedBytes } : current);
+      } catch (_) {
+        failed += 1;
+        setDeleteProgress((current) => current ? { ...current, failed: current.failed + 1 } : current);
+      }
+    }
+    setSelectMode(false);
+    setSelectedNames([]);
+    setDeleteProgress(null);
+    setCleanupResult({ requested: targets.length, moved, failed, bytes: cleanedBytes });
+    setPage(1);
+    setPageCursors([null]);
+    await loadPage(1, null);
+    await onUserRefresh();
+  }
+
+  useEffect(() => {
+    if (!cleanupResult) return;
+    const timer = window.setTimeout(() => setCleanupResult(null), 5200);
+    return () => window.clearTimeout(timer);
+  }, [cleanupResult]);
+
+  function goNext() {
+    if (!nextAfter || loading) return;
+    const targetPage = page + 1;
+    const cursor = nextAfter;
+    setPageCursors((current) => {
+      const updated = [...current];
+      updated[targetPage - 1] = cursor;
+      return updated;
+    });
+    setPage(targetPage);
+    void loadPage(targetPage, cursor);
+  }
+
+  function goPrevious() {
+    if (page <= 1 || loading) return;
+    const targetPage = page - 1;
+    setPage(targetPage);
+    void loadPage(targetPage, pageCursors[targetPage - 1] ?? null);
+  }
+
+  useEffect(() => {
+    setPage(1);
+    setPageCursors([null]);
+    const timer = window.setTimeout(() => void loadPage(1, null), search ? 220 : 0);
     return () => window.clearTimeout(timer);
   }, [section, search, prefix, minSize, maxSize]);
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      const target = event.target as HTMLElement | null;
+      const typing = target?.tagName === "INPUT" || target?.tagName === "TEXTAREA";
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setCommandOpen(true);
+      } else if (event.key === "/" && !typing) {
+        event.preventDefault();
+        setCommandOpen(true);
+      } else if (event.key === "Escape") {
+        setCommandOpen(false);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    if (!uploadItems.length) return;
+    const hasActive = uploadItems.some((item) => item.state === "uploading");
+    const hasFailure = uploadItems.some((item) => item.state === "error");
+    if (hasActive || hasFailure) {
+      setUploadFading(false);
+      return;
+    }
+    const fadeTimer = window.setTimeout(() => setUploadFading(true), 2600);
+    const dismissTimer = window.setTimeout(() => {
+      setUploadItems([]);
+      setUploadFading(false);
+    }, 3100);
+    return () => {
+      window.clearTimeout(fadeTimer);
+      window.clearTimeout(dismissTimer);
+    };
+  }, [uploadItems]);
 
   function updateUpload(id: string, patch: Partial<UploadItem>) {
     setUploadItems((items) =>
@@ -819,11 +1269,13 @@ function Library({
     );
   }
   async function uploadOne(file: File, id: string) {
+    let sessionId: string | null = null;
     try {
       const session = await request<{ session_id: string }>(
         "/v1/uploads/sessions",
         { method: "POST", body: JSON.stringify({ name: file.name }) },
       );
+      sessionId = session.session_id;
       const chunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
       for (
         let offset = 0, sequence = 0;
@@ -855,6 +1307,13 @@ function Library({
       );
       updateUpload(id, { progress: 100, state: "done" });
     } catch (cause) {
+      if (sessionId) {
+        try {
+          await request(`/v1/uploads/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+        } catch (_) {
+          // Preserve the original upload error in the queue.
+        }
+      }
       updateUpload(id, {
         state: "error",
         error: cause instanceof Error ? cause.message : "Upload failed",
@@ -862,6 +1321,7 @@ function Library({
     }
   }
   async function uploadFiles(files: File[]) {
+    setUploadFading(false);
     const queue = files.map((file) => ({
       file,
       id: `${file.name}-${crypto.randomUUID()}`,
@@ -887,7 +1347,9 @@ function Library({
     await Promise.all(
       Array.from({ length: Math.min(3, queue.length) }, () => worker()),
     );
-    await load(true);
+    setPage(1);
+    setPageCursors([null]);
+    await loadPage(1, null);
     await onUserRefresh();
   }
   function onFiles(event: ChangeEvent<HTMLInputElement>) {
@@ -902,6 +1364,7 @@ function Library({
     if (files.length) void uploadFiles(files);
   }
   const visibleRows = rows;
+  const selectedSize = rows.filter((row) => selectedNames.includes(row.name)).reduce((total, row) => total + row.size, 0);
   return (
     <div
       className="desktop-shell"
@@ -936,6 +1399,10 @@ function Library({
             </button>
           ))}
         </nav>
+        <button className={`side-link trash-link ${trashOpen ? "active" : ""}`} onClick={() => setTrashOpen(true)}>
+          <Icon name="♢" />
+          <span>Trash</span>
+        </button>
         <div className="sidebar-spacer" />
         {user.role === "admin" && (
           <button
@@ -946,6 +1413,7 @@ function Library({
             <span>Administration</span>
           </button>
         )}
+        <StorageWidget user={user} className="sidebar-storage" />
         <div className="desktop-user">
           <div className="avatar">
             {user.username.slice(0, 1).toUpperCase()}
@@ -976,7 +1444,7 @@ function Library({
             </p>
           </div>
           <div className="header-actions">
-            <StorageWidget user={user} />
+            <StorageWidget user={user} className="header-storage" />
             <label className="upload-button">
               <span>＋</span> Upload
               <input type="file" multiple onChange={onFiles} />
@@ -991,7 +1459,7 @@ function Library({
               onChange={(event) => setSearch(event.target.value)}
               placeholder="Search your library…"
             />
-            <kbd>⌘ K</kbd>
+            <kbd role="button" tabIndex={0} onClick={() => setCommandOpen(true)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") setCommandOpen(true); }}>⌘ K</kbd>
           </div>
           <Button
             size="sm"
@@ -999,6 +1467,16 @@ function Library({
             onClick={() => setFiltersOpen(!filtersOpen)}
           >
             <Icon name="≡" /> Filters
+          </Button>
+          <Button
+            size="sm"
+            variant={selectMode ? "default" : "outline"}
+            onClick={() => {
+              setSelectMode((current) => !current);
+              setSelectedNames([]);
+            }}
+          >
+            {selectMode ? "Cancel selection" : "Delete multiple"}
           </Button>
           <div className="view-toggle">
             <Button
@@ -1019,6 +1497,15 @@ function Library({
             </Button>
           </div>
         </section>
+        {selectMode && (
+          <div className="selection-toolbar">
+            <span><strong>{selectedNames.length}</strong> selected{selectedNames.length > 0 && ` · ${formatBytes(selectedSize)}`}</span>
+            <div>
+              <Button size="sm" variant="ghost" onClick={() => setSelectedNames([])} disabled={!selectedNames.length}>Clear</Button>
+              <Button size="sm" variant="destructive" onClick={() => setDeleteDialogOpen(true)} disabled={!selectedNames.length}>Delete selected</Button>
+            </div>
+          </div>
+        )}
         {filtersOpen && (
           <Card className="filter-panel">
             <label>
@@ -1095,34 +1582,49 @@ function Library({
               <input type="file" multiple onChange={onFiles} />
             </label>
           </div>
+        ) : view === "grid" ? (
+          <TimelineGrid
+            rows={visibleRows}
+            refreshing={loading}
+            onOpen={(row) => setSelected(row)}
+            selecting={selectMode}
+            selectedNames={selectedNames}
+            onSelect={toggleSelection}
+          />
         ) : (
-          <div className={`${view === "grid" ? "desktop-grid" : "desktop-list"} ${loading ? "is-refreshing" : ""}`} aria-busy={loading}>
+          <div className={`desktop-list ${loading ? "is-refreshing" : ""}`} aria-busy={loading}>
             {visibleRows.map((row) => (
               <ObjectCard
                 row={row}
                 key={`${row.name}-${row.version}`}
                 view={view}
                 onOpen={() => setSelected(row)}
+                selecting={selectMode}
+                selected={selectedNames.includes(row.name)}
+                onSelect={toggleSelection}
               />
             ))}
           </div>
         )}
-        {nextAfter && (
-          <div className="load-more">
-            <Button
-              variant="outline"
-              onClick={() => void load(false)}
-              disabled={loading}
-            >
-              {loading ? "Loading…" : "Load more"}
-            </Button>
-          </div>
+        {visibleRows.length > 0 && (
+          <Pagination
+            page={page}
+            pageSize={120}
+            hasPrevious={page > 1}
+            hasNext={Boolean(nextAfter)}
+            loading={loading}
+            onPrevious={goPrevious}
+            onNext={goNext}
+          />
         )}
       </main>
       {uploadItems.length > 0 && (
         <UploadPanel items={uploadItems} onClose={() => setUploadItems([])} />
       )}
-      {selected && <Preview row={selected} onClose={() => setSelected(null)} />}
+      <UploadStatusBar items={uploadItems} fading={uploadFading} onDismiss={() => { setUploadItems([]); setUploadFading(false); }} />
+      {commandOpen && <CommandPalette section={section} search={search} view={view} sections={sections} onSearch={setSearch} onSection={navigate} onFilters={() => setFiltersOpen(true)} onToggleView={() => setView((current) => current === "grid" ? "list" : "grid")} onClose={() => setCommandOpen(false)} />}
+      {selected && <Preview row={selected} onClose={() => setSelected(null)} onDeleted={(result) => { setSelected(null); setCleanupResult(result); setPage(1); setPageCursors([null]); void loadPage(1, null); void onUserRefresh(); if (trashOpen) void loadTrash(); }} />}
+      {trashOpen && <TrashScreen rows={trashRows} loading={trashLoading} error={trashError} onClose={() => setTrashOpen(false)} onRestore={(row) => void restoreTrash(row)} onPurge={(row) => void purgeTrash(row)} onRestoreAll={() => void restoreAllTrash()} onPurgeAll={() => void purgeTrash()} />}
       {adminOpen && (
         <AdminDialog
           user={user}
@@ -1133,7 +1635,100 @@ function Library({
       {screenTransitioning && loading && (
         <ScreenLoader label={`Loading ${sectionLabel.toLowerCase()}`} />
       )}
+      <AlertDialog
+        open={deleteDialogOpen}
+        title={`Move ${selectedNames.length} file${selectedNames.length === 1 ? "" : "s"} to Trash?`}
+        description={<span>These files will be recoverable for 30 days. <strong>{formatBytes(selectedSize)}</strong> of logical quota will be released.</span>}
+        confirmLabel="Move to Trash"
+        onConfirm={() => void deleteSelected()}
+        onCancel={() => setDeleteDialogOpen(false)}
+      />
+      {deleteProgress && <DeleteProgress progress={deleteProgress} />}
+      {cleanupResult && <CleanupToast result={cleanupResult} onClose={() => setCleanupResult(null)} />}
     </div>
+  );
+}
+
+function TimelineGrid({
+  rows,
+  refreshing,
+  onOpen,
+  selecting,
+  selectedNames,
+  onSelect,
+}: {
+  rows: LibraryObject[];
+  refreshing: boolean;
+  onOpen: (row: LibraryObject) => void;
+  selecting: boolean;
+  selectedNames: string[];
+  onSelect: (name: string) => void;
+}) {
+  const buckets = groupObjectsByTimeline(rows);
+  return (
+    <div className={`timeline-library ${refreshing ? "is-refreshing" : ""}`} aria-busy={refreshing}>
+      {buckets.map((bucket, index) => {
+        const previous = buckets[index - 1];
+        const showYear = !previous || previous.yearKey !== bucket.yearKey;
+        const showMonth = showYear || previous.monthKey !== bucket.monthKey;
+        return (
+          <section className="timeline-day" key={bucket.dayKey}>
+            {showYear && <h2 className="timeline-year">{bucket.yearLabel}</h2>}
+            {showMonth && <h3 className="timeline-month">{bucket.monthLabel}</h3>}
+            <div className="timeline-day-heading">
+              <strong>{bucket.dayLabel}</strong>
+              <small>{bucket.rows.length} item{bucket.rows.length === 1 ? "" : "s"}</small>
+            </div>
+            <div className="desktop-grid timeline-grid">
+              {bucket.rows.map((row) => (
+                <ObjectCard
+                  row={row}
+                  key={`${row.name}-${row.version}`}
+                  view="grid"
+                  onOpen={() => onOpen(row)}
+                  selecting={selecting}
+                  selected={selectedNames.includes(row.name)}
+                  onSelect={onSelect}
+                />
+              ))}
+            </div>
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
+function Pagination({
+  page,
+  pageSize,
+  hasPrevious,
+  hasNext,
+  loading,
+  onPrevious,
+  onNext,
+}: {
+  page: number;
+  pageSize: number;
+  hasPrevious: boolean;
+  hasNext: boolean;
+  loading: boolean;
+  onPrevious: () => void;
+  onNext: () => void;
+}) {
+  return (
+    <nav className="pagination" aria-label="Library pagination">
+      <Button variant="outline" size="sm" disabled={!hasPrevious || loading} onClick={onPrevious}>
+        ← Previous
+      </Button>
+      <span className="pagination-status" aria-live="polite">
+        <strong>Page {page}</strong>
+        <small>{pageSize} per page</small>
+      </span>
+      <Button variant="outline" size="sm" disabled={!hasNext || loading} onClick={onNext}>
+        {loading ? "Loading…" : "Next →"}
+      </Button>
+    </nav>
   );
 }
 
@@ -1141,30 +1736,40 @@ function ObjectCard({
   row,
   view,
   onOpen,
+  selecting,
+  selected,
+  onSelect,
 }: {
   row: LibraryObject;
   view: "grid" | "list";
   onOpen: () => void;
+  selecting: boolean;
+  selected: boolean;
+  onSelect: (name: string) => void;
 }) {
+  const activate = () => selecting ? onSelect(row.name) : onOpen();
+  const state = `${selecting ? " is-selecting" : ""}${selected ? " is-selected" : ""}`;
   if (view === "list")
     return (
-      <button className="object-row" onClick={onOpen}>
+      <button className={`object-row${state}`} aria-pressed={selecting ? selected : undefined} aria-label={selecting ? `${selected ? "Deselect" : "Select"} ${row.name}` : `Open ${row.name}`} onClick={activate}>
+        {selecting && <span className="selection-check" aria-hidden="true">{selected ? "✓" : ""}</span>}
         <span className={`row-icon kind-${row.kind}`}>
           {kindIcon(row.kind)}
         </span>
         <span className="row-name">
           <strong>{row.name}</strong>
           <small>
-            {row.kind} · {formatDate(row.created_at_unix_ms)}
+            {row.kind} · {formatDate(timelineTimestamp(row))}
           </small>
         </span>
         <span>{formatBytes(row.size)}</span>
-        <span className="row-date">{formatDate(row.created_at_unix_ms)}</span>
+        <span className="row-date">{formatDate(timelineTimestamp(row))}</span>
         <span>→</span>
       </button>
     );
   return (
-    <button className="object-card" onClick={onOpen}>
+    <button className={`object-card${state}`} aria-pressed={selecting ? selected : undefined} aria-label={selecting ? `${selected ? "Deselect" : "Select"} ${row.name}` : `Open ${row.name}`} onClick={activate}>
+      {selecting && <span className="selection-check selection-check-card" aria-hidden="true">{selected ? "✓" : ""}</span>}
       {row.kind === "photo" ? (
         <img src={thumbnailUrl(row.name)} loading="lazy" alt={row.name} />
       ) : row.kind === "video" ? (
@@ -1181,7 +1786,7 @@ function ObjectCard({
       <div className="object-card-footer">
         <strong title={row.name}>{row.name}</strong>
         <small>
-          {formatBytes(row.size)} · {formatDate(row.created_at_unix_ms)}
+          {formatBytes(row.size)} · {formatDate(timelineTimestamp(row))}
         </small>
       </div>
     </button>

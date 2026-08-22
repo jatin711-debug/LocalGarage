@@ -13,7 +13,7 @@ LocalGarage is a single-binary Rust daemon that turns an ordinary machine into a
 durable network storage endpoint. Content-addressed chunks, an append-only
 journal as the source of truth, and a derived SQLite index.
 
-**Status: v0.7.1 trust and operations hardening is implemented and verified.** The layout below is the active codebase architecture.
+**Status: v0.7.2 trust and operations hardening plus deletion workflows are implemented and verified.** The layout below is the active codebase architecture.
 
 The embedded dashboard is built with Bun and local Preact components. It is the
 dependency-light UI for Termux, mobile browsers, and the single-binary

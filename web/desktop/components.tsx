@@ -51,6 +51,61 @@ export function Badge({
   return <span className={`badge ${className}`.trim()}>{children}</span>;
 }
 
+/** A local shadcn-style destructive confirmation dialog. */
+export function AlertDialog({
+  open,
+  title,
+  description,
+  confirmLabel = "Continue",
+  cancelLabel = "Cancel",
+  confirmVariant = "destructive",
+  busy = false,
+  onConfirm,
+  onCancel,
+}: {
+  open: boolean;
+  title: string;
+  description: ReactNode;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  confirmVariant?: ButtonVariant;
+  busy?: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  if (!open) return null;
+  return (
+    <div
+      className="alert-dialog-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !busy) onCancel();
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !busy) onCancel();
+      }}
+    >
+      <section
+        className="alert-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="alert-dialog-title"
+        onMouseDown={(event) => event.stopPropagation()}
+      >
+        <div className="alert-dialog-icon" aria-hidden="true">!</div>
+        <div className="alert-dialog-copy">
+          <h2 id="alert-dialog-title">{title}</h2>
+          <div className="muted">{description}</div>
+        </div>
+        <div className="alert-dialog-actions">
+          <Button variant="ghost" disabled={busy} onClick={onCancel}>{cancelLabel}</Button>
+          <Button variant={confirmVariant} disabled={busy} onClick={onConfirm}>{busy ? "Working…" : confirmLabel}</Button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
 export function Dialog({
   children,
   title,

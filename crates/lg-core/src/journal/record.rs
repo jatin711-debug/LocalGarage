@@ -16,6 +16,8 @@ pub const KIND_CONFIG_SET: u8 = 3;
 pub const KIND_CHECKPOINT: u8 = 4;
 pub const KIND_QUOTA_USAGE: u8 = 5;
 pub const KIND_SECURITY_EVENT: u8 = 6;
+pub const KIND_OBJECT_RESTORE: u8 = 7;
+pub const KIND_OBJECT_PURGE: u8 = 8;
 pub const KIND_ANNOTATION: u8 = 128;
 
 /// Bodies at or below this go inline in the journal rather than to the blob
@@ -119,6 +121,28 @@ pub struct ObjectDelete {
     pub deleted_at_unix_ms: u64,
 }
 
+/// Makes one deleted object version live again before its trash retention
+/// deadline. The payload is intentionally a journal record rather than an
+/// index-only mutation so restore survives rebuild and replication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectRestore {
+    pub object_id: ObjectId,
+    pub name: String,
+    pub version: u64,
+    pub restored_at_unix_ms: u64,
+}
+
+/// Permanently removes one deleted object version from the derived index.
+/// Chunk references are released while applying this record and normal GC
+/// reclaims their payloads after the configured grace period.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectPurge {
+    pub object_id: ObjectId,
+    pub name: String,
+    pub version: u64,
+    pub purged_at_unix_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigSet {
     pub key: String,
@@ -205,6 +229,8 @@ pub struct Annotation {
 pub enum Record {
     ObjectCommit(ObjectCommit),
     ObjectDelete(ObjectDelete),
+    ObjectRestore(ObjectRestore),
+    ObjectPurge(ObjectPurge),
     ConfigSet(ConfigSet),
     Checkpoint(Checkpoint),
     QuotaUsage(QuotaUsage),
@@ -217,6 +243,8 @@ impl Record {
         match self {
             Record::ObjectCommit(_) => KIND_OBJECT_COMMIT,
             Record::ObjectDelete(_) => KIND_OBJECT_DELETE,
+            Record::ObjectRestore(_) => KIND_OBJECT_RESTORE,
+            Record::ObjectPurge(_) => KIND_OBJECT_PURGE,
             Record::ConfigSet(_) => KIND_CONFIG_SET,
             Record::Checkpoint(_) => KIND_CHECKPOINT,
             Record::QuotaUsage(_) => KIND_QUOTA_USAGE,
@@ -230,6 +258,8 @@ impl Record {
         let encoded = match self {
             Record::ObjectCommit(r) => postcard::to_stdvec(r),
             Record::ObjectDelete(r) => postcard::to_stdvec(r),
+            Record::ObjectRestore(r) => postcard::to_stdvec(r),
+            Record::ObjectPurge(r) => postcard::to_stdvec(r),
             Record::ConfigSet(r) => postcard::to_stdvec(r),
             Record::Checkpoint(r) => postcard::to_stdvec(r),
             Record::QuotaUsage(r) => postcard::to_stdvec(r),
@@ -257,6 +287,12 @@ impl Record {
             }
             KIND_OBJECT_DELETE => {
                 Record::ObjectDelete(postcard::from_bytes(payload).map_err(decode_error)?)
+            }
+            KIND_OBJECT_RESTORE => {
+                Record::ObjectRestore(postcard::from_bytes(payload).map_err(decode_error)?)
+            }
+            KIND_OBJECT_PURGE => {
+                Record::ObjectPurge(postcard::from_bytes(payload).map_err(decode_error)?)
             }
             KIND_CONFIG_SET => {
                 Record::ConfigSet(postcard::from_bytes(payload).map_err(decode_error)?)
@@ -333,7 +369,7 @@ mod tests {
 
     #[test]
     fn unknown_critical_security_kind_is_not_skipped() {
-        let error = Record::decode(7, &[], 9).expect_err("unknown critical kind");
+        let error = Record::decode(9, &[], 9).expect_err("unknown critical kind");
         assert!(error.to_string().contains("unknown critical"));
     }
 }

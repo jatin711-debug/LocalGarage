@@ -10,6 +10,7 @@ pub mod webdav;
 pub use error::{Error, Result};
 pub use types::{
     HealthResponse, LibraryQuery, ListResponse, ObjectMeta, SessionStatus, StageChunkMeta,
+    TrashObject, TrashResponse,
 };
 pub use vfs::{VfsNode, VirtualFileSystem};
 pub use webdav::{serve_webdav, WebDavState};
@@ -482,6 +483,123 @@ impl Client {
                 status,
                 kind: "error".to_string(),
                 message: text,
+            })
+        }
+    }
+
+    /// List objects in the authenticated owner's recoverable trash.
+    pub async fn list_trash(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<TrashResponse> {
+        let mut req = self
+            .http
+            .get(self.url("/v1/trash"))
+            .headers(self.auth_headers())
+            .query(&[("prefix", prefix)]);
+        if let Some(after) = after {
+            req = req.query(&[("after", after)]);
+        }
+        if let Some(limit) = limit {
+            req = req.query(&[("limit", limit.to_string())]);
+        }
+        let res = req.send().await?;
+        if !res.status().is_success() {
+            return Err(Error::Api {
+                status: res.status(),
+                kind: "error".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(res.json().await?)
+    }
+
+    /// Restore a deleted object name. Returns false when there is no trash
+    /// entry by that name.
+    pub async fn restore(&self, name: &str) -> Result<bool> {
+        let res = self
+            .http
+            .post(self.url("/v1/trash/restore"))
+            .headers(self.auth_headers())
+            .json(&json!({ "name": name }))
+            .send()
+            .await?;
+        if res.status() == StatusCode::NO_CONTENT {
+            Ok(true)
+        } else if res.status() == StatusCode::NOT_FOUND {
+            Ok(false)
+        } else {
+            Err(Error::Api {
+                status: res.status(),
+                kind: "error".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            })
+        }
+    }
+
+    /// Restore every recoverable object in the authenticated owner's trash.
+    pub async fn restore_all(&self) -> Result<bool> {
+        let res = self
+            .http
+            .post(self.url("/v1/trash/restore-all"))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        if res.status() == StatusCode::NO_CONTENT {
+            Ok(true)
+        } else if res.status() == StatusCode::NOT_FOUND {
+            Ok(false)
+        } else {
+            Err(Error::Api {
+                status: res.status(),
+                kind: "error".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            })
+        }
+    }
+
+    /// Permanently purge one deleted object name.
+    pub async fn purge_trash(&self, name: &str) -> Result<bool> {
+        let res = self
+            .http
+            .post(self.url("/v1/trash/purge"))
+            .headers(self.auth_headers())
+            .json(&json!({ "name": name }))
+            .send()
+            .await?;
+        if res.status() == StatusCode::NO_CONTENT {
+            Ok(true)
+        } else if res.status() == StatusCode::NOT_FOUND {
+            Ok(false)
+        } else {
+            Err(Error::Api {
+                status: res.status(),
+                kind: "error".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            })
+        }
+    }
+
+    /// Permanently purge every deleted object in the authenticated owner's
+    /// trash. Physical chunks remain subject to safe background GC.
+    pub async fn purge_all_trash(&self) -> Result<bool> {
+        let res = self
+            .http
+            .delete(self.url("/v1/trash"))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        if res.status() == StatusCode::NO_CONTENT {
+            Ok(true)
+        } else if res.status() == StatusCode::NOT_FOUND {
+            Ok(false)
+        } else {
+            Err(Error::Api {
+                status: res.status(),
+                kind: "error".to_string(),
+                message: res.text().await.unwrap_or_default(),
             })
         }
     }

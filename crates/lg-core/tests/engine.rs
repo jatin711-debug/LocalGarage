@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use lg_core::durability::PlatformDurability;
-use lg_core::engine::{init, Engine, EngineConfig};
+use lg_core::engine::{init, Engine, EngineConfig, TRASH_RETENTION};
 use lg_core::journal::{self, INLINE_MAX};
 use lg_core::{Blake3, Error};
 
@@ -419,6 +419,36 @@ fn collection_never_removes_a_chunk_that_was_referenced_again() {
         "the reference cleared the tombstone"
     );
     assert_eq!(read(&engine, "second").as_deref(), Some(&data[..]));
+}
+
+#[test]
+fn trash_restore_and_expiry_survive_index_rebuild() {
+    let (tmp, mut engine) = fresh();
+    let data = big(42);
+    engine.put("recover-me", &data[..]).unwrap();
+    engine.delete("recover-me").unwrap();
+
+    let trash = engine.reader().list_trash("", None, 10).unwrap();
+    assert_eq!(trash.len(), 1);
+    assert!(trash[0].deleted_at_unix_ms.is_some());
+
+    engine.restore_with_lsn("recover-me").unwrap().unwrap();
+    assert_eq!(read(&engine, "recover-me").as_deref(), Some(&data[..]));
+
+    engine.delete("recover-me").unwrap();
+    let deleted_at = engine
+        .versions("recover-me")
+        .unwrap()
+        .iter()
+        .find_map(|version| version.deleted_at_unix_ms)
+        .unwrap();
+    let expiry = deleted_at + TRASH_RETENTION.as_millis() as u64;
+    engine.purge_expired_with_lsn(expiry).unwrap().unwrap();
+    assert!(engine.versions("recover-me").unwrap().is_empty());
+
+    drop(engine);
+    let rebuilt = open(tmp.path());
+    assert!(rebuilt.versions("recover-me").unwrap().is_empty());
 }
 
 #[test]

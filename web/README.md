@@ -34,6 +34,12 @@ password that must be handed to the user securely. The first login renders a
 mandatory password-change screen, and the user cannot access library routes
 until it succeeds. Quotas can be edited or cleared from the same panel.
 
+Both dashboards expose a Trash screen. Object deletion is soft for 30 days:
+the item leaves the live library immediately, can be restored after verifying
+its chunks, and can be permanently purged individually or in bulk. Expired
+trash is purged by the daemon before its normal safe GC pass; shared chunks
+are reclaimed only when the content-addressed reference rules allow it.
+
 The embedded UI uses small local Preact primitives in `src/components/ui.tsx`
 with shadcn-inspired variants. Its output is embedded into the Rust daemon.
 

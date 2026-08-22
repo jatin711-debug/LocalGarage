@@ -1,5 +1,5 @@
 /**
- * Official TypeScript/JavaScript client for LocalGarage v0.7.1.
+ * Official TypeScript/JavaScript client for LocalGarage v0.7.2.
  *
  * The daemon is the authority for authentication, ownership, quota, and
  * integrity. This client only wraps HTTP and validates response boundaries; it

@@ -816,6 +816,143 @@ pub async fn list_objects(
     Ok(Json(json!({ "names": names, "objects": objects, "next_after": next })).into_response())
 }
 
+#[derive(Debug, Deserialize)]
+pub struct TrashActionRequest {
+    pub name: String,
+}
+
+fn trash_json(principal: &Principal, detail: &lg_core::index::ObjectVersion) -> serde_json::Value {
+    json!({
+        "name": visible_name(principal, &detail.name),
+        "size": detail.size,
+        "version": detail.version,
+        "content_hash": detail.content_hash.to_hex(),
+        "mime_type": content_type_for_name(&detail.name),
+        "kind": media_kind(&detail.name),
+        "created_at_unix_ms": detail.created_at_unix_ms,
+        "deleted_at_unix_ms": detail.deleted_at_unix_ms,
+        "expires_at_unix_ms": detail.deleted_at_unix_ms.map(|deleted| {
+            deleted.saturating_add(lg_core::engine::TRASH_RETENTION.as_millis() as u64)
+        }),
+    })
+}
+
+/// List recoverable objects. This is owner-scoped and never exposes internal
+/// account prefixes to the caller.
+pub async fn list_trash(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> ApiResult<Response> {
+    let principal = authenticate(&state, &headers)?;
+    let limit = query.limit.unwrap_or(120).clamp(1, 10_000);
+    let internal_prefix = scoped_prefix(&principal, &query.prefix)?;
+    let internal_after = query
+        .after
+        .as_deref()
+        .map(|value| scoped_name(&principal, value))
+        .transpose()?;
+    let reader = state.reader();
+    let details = blocking(move || {
+        Ok(reader.list_trash(&internal_prefix, internal_after.as_deref(), limit)?)
+    })
+    .await?;
+    let next_after = details
+        .last()
+        .map(|detail| visible_name(&principal, &detail.name));
+    let objects = details
+        .iter()
+        .map(|detail| trash_json(&principal, detail))
+        .collect::<Vec<_>>();
+    Ok(Json(json!({ "objects": objects, "next_after": next_after })).into_response())
+}
+
+/// Restore one visible object name from trash.
+pub async fn restore_trash(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TrashActionRequest>,
+) -> ApiResult<Response> {
+    let principal = authenticate_mutating(&state, &headers)?;
+    check_writable(&state)?;
+    check_backup_idle(&state)?;
+    let name = scoped_name(&principal, &req.name)?;
+    let engine = state.engine();
+    let last_lsn = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        guard
+            .restore_with_lsn(&name)?
+            .ok_or_else(|| ApiError::not_found("no recoverable object by that name"))
+    })
+    .await?;
+    push_sync_replication(&state, last_lsn).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Restore every recoverable object in the authenticated owner's library.
+pub async fn restore_all_trash(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let principal = authenticate_mutating(&state, &headers)?;
+    check_writable(&state)?;
+    check_backup_idle(&state)?;
+    let prefix = scoped_prefix(&principal, "")?;
+    let engine = state.engine();
+    let last_lsn = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        guard
+            .restore_all_with_lsn(&prefix)?
+            .ok_or_else(|| ApiError::not_found("trash is empty"))
+    })
+    .await?;
+    push_sync_replication(&state, last_lsn).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Permanently purge one recoverable object name.
+pub async fn purge_trash(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TrashActionRequest>,
+) -> ApiResult<Response> {
+    let principal = authenticate_mutating(&state, &headers)?;
+    check_writable(&state)?;
+    check_backup_idle(&state)?;
+    let name = scoped_name(&principal, &req.name)?;
+    let engine = state.engine();
+    let last_lsn = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        guard
+            .purge_with_lsn(&name)?
+            .ok_or_else(|| ApiError::not_found("no recoverable object by that name"))
+    })
+    .await?;
+    push_sync_replication(&state, last_lsn).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Permanently purge all recoverable objects owned by the caller.
+pub async fn purge_all_trash(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let principal = authenticate_mutating(&state, &headers)?;
+    check_writable(&state)?;
+    check_backup_idle(&state)?;
+    let prefix = scoped_prefix(&principal, "")?;
+    let engine = state.engine();
+    let last_lsn = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        guard
+            .purge_all_with_lsn(&prefix)?
+            .ok_or_else(|| ApiError::not_found("trash is empty"))
+    })
+    .await?;
+    push_sync_replication(&state, last_lsn).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 fn check_writable(state: &AppState) -> ApiResult<()> {
     if let Some(follow) = &state.config().follow {
         return Err(ApiError::read_only_replica(Some(&follow.primary_url)));

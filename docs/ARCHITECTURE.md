@@ -1,6 +1,6 @@
 # LocalGarage architecture
 
-> **v0.7.1 · durable local storage, multi-user ownership, media views, and operations hardening**
+> **v0.7.2 · durable local storage, multi-user ownership, media views, operations hardening, and safe deletion workflows**
 
 This is the implementation-oriented tour of LocalGarage. It explains how the
 workspace is assembled, where data is authoritative, how a request moves
