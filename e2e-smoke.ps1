@@ -422,13 +422,19 @@ try {
     $resetLogin = @{ username = "alice"; password = "alice-password-reset" } | ConvertTo-Json -Compress
     $resetAuth = Invoke-WebRequest -Method Post -Uri "$PrimaryBase/v1/auth/login" -Body $resetLogin -ContentType "application/json"
     Assert-True ([int]$resetAuth.StatusCode -eq 200) "administrator can reset an account password"
+    $revokedAliceTokenStatus = Get-HttpStatus -Method Get -Uri "$PrimaryBase/v1/objects" -Token $aliceToken
+    Assert-True ($revokedAliceTokenStatus -eq 401) "password reset revokes existing user tokens"
+    $aliceLoginAfterReset = @{ username = "alice"; password = "alice-password-reset" } | ConvertTo-Json -Compress
+    $aliceResetAuth = Invoke-WebRequest -Method Post -Uri "$PrimaryBase/v1/auth/login" -Body $aliceLoginAfterReset -ContentType "application/json" -SessionVariable aliceSession
+    $aliceResetLoginResult = $aliceResetAuth.Content | ConvertFrom-Json
 
     $pngPath = Join-Path $TestRoot "e2e-photo.png"
     [System.IO.File]::WriteAllBytes($pngPath, [Convert]::FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
-    $null = Invoke-Api -Method Put -Uri "$PrimaryBase/v1/objects/e2e-photo.png" -Token $aliceToken -InFile $pngPath -ContentType "image/png"
-    $photoListing = Invoke-Api -Method Get -Uri "$PrimaryBase/v1/objects?kind=photo" -Token $aliceToken
+    $aliceMutationHeaders = @{ "X-CSRF-Token" = $aliceResetLoginResult.csrf_token }
+    $null = Invoke-WebRequest -Method Put -Uri "$PrimaryBase/v1/objects/e2e-photo.png" -WebSession $aliceSession -Headers $aliceMutationHeaders -InFile $pngPath -ContentType "image/png"
+    $photoListing = Invoke-RestMethod -Method Get -Uri "$PrimaryBase/v1/objects?kind=photo" -WebSession $aliceSession
     Assert-True ($photoListing.names -contains "e2e-photo.png") "server-side photo filtering returns media rows"
-    $thumbnail = Invoke-WebRequest -Method Get -Uri "$PrimaryBase/v1/thumbnails/e2e-photo.png" -Headers @{ Authorization = "Bearer $aliceToken" }
+    $thumbnail = Invoke-WebRequest -Method Get -Uri "$PrimaryBase/v1/thumbnails/e2e-photo.png" -WebSession $aliceSession
     Assert-True ([int]$thumbnail.StatusCode -eq 200 -and $thumbnail.Headers["Content-Type"] -like "image/webp*") "photo thumbnail endpoint returns WebP"
     $app = Invoke-WebRequest -Method Get -Uri "$PrimaryBase/app"
     Assert-True ($app.Content -match "LocalGarage Library") "embedded frontend is available"

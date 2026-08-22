@@ -18,6 +18,7 @@ pub struct ApiError {
     /// Stable machine-readable slug. Clients should branch on this, not on prose.
     pub kind: &'static str,
     pub message: String,
+    pub retry_after_secs: Option<u64>,
 }
 
 impl ApiError {
@@ -26,6 +27,7 @@ impl ApiError {
             status,
             kind,
             message: message.into(),
+            retry_after_secs: None,
         }
     }
 
@@ -65,6 +67,12 @@ impl ApiError {
         };
         ApiError::new(StatusCode::FORBIDDEN, "read_only_replica", msg)
     }
+
+    pub fn rate_limited(retry_after_secs: u64, message: impl Into<String>) -> Self {
+        let mut error = ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", message);
+        error.retry_after_secs = Some(retry_after_secs);
+        error
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -73,7 +81,13 @@ impl IntoResponse for ApiError {
             "error": self.message,
             "kind": self.kind,
         }));
-        (self.status, body).into_response()
+        let mut response = (self.status, body).into_response();
+        if let Some(seconds) = self.retry_after_secs {
+            if let Ok(value) = seconds.to_string().parse() {
+                response.headers_mut().insert("retry-after", value);
+            }
+        }
+        response
     }
 }
 
@@ -118,6 +132,7 @@ impl From<Error> for ApiError {
             status,
             kind,
             message,
+            retry_after_secs: None,
         }
     }
 }

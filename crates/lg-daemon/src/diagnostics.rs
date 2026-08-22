@@ -1,0 +1,285 @@
+//! Sanitized operator diagnostics shared by API, CLI, dashboard, and TUI.
+
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
+use serde::Serialize;
+
+use crate::{metrics::Metrics, AppState};
+use lg_core::durability::Durability;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagnosticSnapshot {
+    pub status: String,
+    pub node_id: String,
+    pub role: String,
+    pub journal_first_lsn: u64,
+    pub journal_last_lsn: Option<u64>,
+    pub next_lsn: u64,
+    pub sqlite_cursor: Option<u64>,
+    pub checkpoint_lsn: Option<u64>,
+    pub journal_segments: u64,
+    pub journal_bytes: u64,
+    pub recovery_state: String,
+    pub journal_truncated: bool,
+    pub recovery_records_applied: u64,
+    pub index_integrity: String,
+    pub live_objects: u64,
+    pub logical_bytes: u64,
+    pub accounts: u64,
+    pub enabled_accounts: u64,
+    pub allocated_quota_bytes: u64,
+    pub logical_usage_bytes: u64,
+    pub physical_capacity_bytes: u64,
+    pub physical_used_bytes: u64,
+    pub physical_available_bytes: u64,
+    pub loose_blobs_checked: u64,
+    pub packed_blobs_checked: u64,
+    pub corrupt_payloads: u64,
+    pub missing_payloads: u64,
+    pub stray_payloads: u64,
+    pub active_sessions: u64,
+    pub staging_entries: u64,
+    pub encrypted: bool,
+    pub durability: String,
+    pub lock_status: String,
+    pub backup_root_same_filesystem: bool,
+    pub replication_lag_lsn: Option<u64>,
+    pub resync_required: bool,
+}
+
+pub fn collect(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
+    let reader = state.reader();
+    let data_root = state.data_root().to_path_buf();
+    let backup_root = state.backups().root().to_path_buf();
+    let (stats, volume, integrity, cursor, checkpoint, usage) = (
+        reader.stats()?,
+        reader.volume_stats()?,
+        reader.integrity_check(true)?,
+        reader.last_applied_lsn()?,
+        reader.index_reader()?.checkpoint_lsn()?,
+        account_usage(&reader, state.tokens().read().accounts())?,
+    );
+    let (next_lsn, first_lsn, encrypted, durability) = {
+        let engine = state.engine();
+        let guard = engine.lock();
+        (
+            guard.next_lsn(),
+            guard.journal_history_floor()?,
+            guard.is_encrypted(),
+            guard.durability().describe().to_string(),
+        )
+    };
+    let segments = journal_stats(&data_root.join("journal"))?;
+    let staging_entries = count_entries(&data_root.join("staging"))?;
+    let recovery = state.recovery();
+    let (scrub, missing_payloads) = {
+        let engine = state.engine();
+        let guard = engine.lock();
+        let scrub = guard.scrub()?;
+        let active_chunks = reader.index_reader()?.active_chunk_hashes()?;
+        let mut missing = 0u64;
+        for hash in active_chunks {
+            match guard.verify_blob(&hash) {
+                Ok(true) => {}
+                Ok(false) | Err(lg_core::Error::BlobMissing { .. }) => {
+                    missing = missing.saturating_add(1);
+                }
+                Err(_) => {}
+            }
+        }
+        (scrub, missing)
+    };
+    let accounts = state.tokens().read().accounts().to_vec();
+    let enabled_accounts = accounts.iter().filter(|account| account.enabled).count() as u64;
+    let status = if integrity == "ok"
+        && scrub.is_clean()
+        && missing_payloads == 0
+        && scrub.strays.is_empty()
+    {
+        "healthy"
+    } else {
+        "degraded"
+    };
+    let checkpoint_lsn = checkpoint;
+    let snapshot = DiagnosticSnapshot {
+        status: status.to_string(),
+        node_id: state.node_id().to_string(),
+        role: if state.config().follow.is_some() {
+            "follower".to_string()
+        } else {
+            "primary".to_string()
+        },
+        journal_first_lsn: first_lsn,
+        journal_last_lsn: next_lsn.checked_sub(1),
+        next_lsn,
+        sqlite_cursor: cursor,
+        checkpoint_lsn,
+        journal_segments: segments.0,
+        journal_bytes: segments.1,
+        recovery_state: if recovery.journal_truncated {
+            "truncated"
+        } else if recovery.records_applied > 0 {
+            "replayed"
+        } else {
+            "clean"
+        }
+        .to_string(),
+        journal_truncated: recovery.journal_truncated,
+        recovery_records_applied: recovery.records_applied,
+        index_integrity: integrity,
+        live_objects: stats.live_objects,
+        logical_bytes: stats.logical_bytes,
+        accounts: accounts.len() as u64,
+        enabled_accounts,
+        allocated_quota_bytes: accounts.iter().filter_map(|a| a.quota_bytes).sum(),
+        logical_usage_bytes: usage,
+        physical_capacity_bytes: volume.capacity_bytes,
+        physical_used_bytes: volume.used_bytes,
+        physical_available_bytes: volume.available_bytes,
+        loose_blobs_checked: scrub.blobs_checked,
+        packed_blobs_checked: scrub.packed_blobs_checked,
+        corrupt_payloads: (scrub.corrupt.len() + scrub.packed_corrupt.len()) as u64,
+        missing_payloads,
+        stray_payloads: scrub.strays.len() as u64,
+        active_sessions: stats.active_sessions,
+        staging_entries,
+        encrypted,
+        durability,
+        lock_status: "held by daemon".to_string(),
+        backup_root_same_filesystem: same_filesystem(&data_root, &backup_root),
+        replication_lag_lsn: None,
+        resync_required: false,
+    };
+    state
+        .metrics()
+        .active_sessions
+        .store(snapshot.active_sessions, Ordering::Relaxed);
+    state
+        .metrics()
+        .logical_usage_bytes
+        .store(snapshot.logical_usage_bytes, Ordering::Relaxed);
+    state
+        .metrics()
+        .physical_capacity_bytes
+        .store(snapshot.physical_capacity_bytes, Ordering::Relaxed);
+    state
+        .metrics()
+        .physical_used_bytes
+        .store(snapshot.physical_used_bytes, Ordering::Relaxed);
+    state
+        .metrics()
+        .physical_available_bytes
+        .store(snapshot.physical_available_bytes, Ordering::Relaxed);
+    state.metrics().staging_bytes.store(
+        directory_bytes(&data_root.join("staging"))?,
+        Ordering::Relaxed,
+    );
+    state
+        .metrics()
+        .diagnostic_healthy
+        .store(u64::from(snapshot.status == "healthy"), Ordering::Relaxed);
+    Metrics::incr(&state.metrics().scrub_corrupt, snapshot.corrupt_payloads);
+    Ok(snapshot)
+}
+
+fn account_usage(
+    reader: &lg_core::EngineReader,
+    accounts: &[crate::auth::Account],
+) -> lg_core::Result<u64> {
+    accounts.iter().try_fold(0u64, |total, account| {
+        reader
+            .logical_usage(&format!("users/{}/", account.id))
+            .map(|value| total.saturating_add(value))
+    })
+}
+
+fn journal_stats(path: &Path) -> lg_core::Result<(u64, u64)> {
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    if !path.exists() {
+        return Ok((0, 0));
+    }
+    for entry in fs::read_dir(path).map_err(|e| lg_core::Error::io(path, e))? {
+        let entry = entry.map_err(|e| lg_core::Error::io(path, e))?;
+        let metadata = entry
+            .metadata()
+            .map_err(|e| lg_core::Error::io(entry.path(), e))?;
+        if metadata.is_file() {
+            count = count.saturating_add(1);
+            bytes = bytes.saturating_add(metadata.len());
+        }
+    }
+    Ok((count, bytes))
+}
+
+fn count_entries(path: &Path) -> lg_core::Result<u64> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let mut count = 0u64;
+    for entry in fs::read_dir(path).map_err(|e| lg_core::Error::io(path, e))? {
+        let _entry = entry.map_err(|e| lg_core::Error::io(path, e))?;
+        count = count.saturating_add(1);
+    }
+    Ok(count)
+}
+
+fn directory_bytes(path: &Path) -> lg_core::Result<u64> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    for entry in fs::read_dir(path).map_err(|e| lg_core::Error::io(path, e))? {
+        let entry = entry.map_err(|e| lg_core::Error::io(path, e))?;
+        let metadata = entry
+            .metadata()
+            .map_err(|e| lg_core::Error::io(entry.path(), e))?;
+        if metadata.is_dir() {
+            total = total.saturating_add(directory_bytes(&entry.path())?);
+        } else {
+            total = total.saturating_add(metadata.len());
+        }
+    }
+    Ok(total)
+}
+
+fn same_filesystem(data_root: &Path, backup_root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let existing = |path: &Path| {
+            let mut candidate = path.to_path_buf();
+            while !candidate.exists() {
+                if !candidate.pop() {
+                    return None;
+                }
+            }
+            fs::metadata(candidate).ok().map(|metadata| metadata.dev())
+        };
+        if let (Some(data_device), Some(backup_device)) =
+            (existing(data_root), existing(backup_root))
+        {
+            return data_device == backup_device;
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let prefix = |path: &Path| {
+            path.components().find_map(|component| match component {
+                Component::Prefix(prefix) => {
+                    Some(prefix.as_os_str().to_string_lossy().into_owned())
+                }
+                _ => None,
+            })
+        };
+        if let (Some(data_prefix), Some(backup_prefix)) = (prefix(data_root), prefix(backup_root)) {
+            return data_prefix.eq_ignore_ascii_case(&backup_prefix);
+        }
+    }
+
+    backup_root.starts_with(data_root)
+}

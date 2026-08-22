@@ -1,5 +1,5 @@
 # LocalGarage System Architecture
-**Status:** v0.7.0 multi-user/media implementation completed and verified. This document describes the locked architecture for LocalGarage.
+**Status:** v0.7.1 trust and operations hardening. This document describes the locked architecture for LocalGarage.
 Anything not written here is not decided. Anything written here changes only by
 editing this file first.
 
@@ -229,6 +229,54 @@ The authenticated maintenance routes are explicit control-plane operations:
 The response from scrub is a complete report, not a boolean. Clients must
 surface authorization failures, follower rejection, and durability errors rather
 than treating a failed operation as a successful no-op.
+
+## v0.7.1 trust and operations hardening
+
+The v0.7.1 operational layer adds verified directory backups, new-target-only
+restore, journal-authoritative security events, bounded rate limiting, and a
+shared sanitized diagnostics snapshot. These features do not change the core
+authority model:
+
+```mermaid
+flowchart TD
+    CUTOFF["fsync journal\nand capture cutoff LSN"] --> COPY["Copy authoritative segments\nand immutable payloads"]
+    COPY --> HASH["Hash + size verify\nevery bundle file"]
+    HASH --> MANIFEST["Sync complete manifest"]
+    MANIFEST --> PUBLISH["Atomic publish"]
+    PUBLISH --> RESTORE["Verify bundle\ninto empty new target"]
+    RESTORE --> REPLAY["Rebuild SQLite\nfrom LSN zero"]
+    REPLAY --> SCRUB["Full loose + packed scrub"]
+```
+
+The daemon accepts only a single relative backup name under the configured
+`--backup-root`; remote callers cannot select an arbitrary filesystem path.
+Backup jobs are single-flight. GC, pack removal, and compaction are paused
+while a job copies, while reads and ordinary writes remain available. The
+bundle contains journal segments through the durable cutoff, payload files,
+node identity, and `SALT` when present. It excludes `index.db`, staging, keys,
+and plaintext. A temporary bundle without a complete manifest is not a
+backup.
+
+The following operator surfaces share the same contracts:
+
+| Surface | Contract |
+| --- | --- |
+| `POST /v1/system/backups` | Admin-only asynchronous backup start; followers reject it |
+| `GET /v1/system/backups/{job_id}` | Admin-only job state and verified publish result |
+| `GET /v1/system/diagnostics` | Admin-only sanitized health, integrity, quota, capacity, and recovery snapshot |
+| `GET /v1/admin/audit?after=&limit=` | Admin-only keyset audit history, capped at 200 records |
+| `lg doctor <DATA_DIR> [--json]` | Local version of the diagnostics snapshot |
+
+Security mutations append a bounded, redacted `SecurityEvent` in the same
+journal commit boundary as their state change. Token/session revocation is
+immediate in memory and durable for user tokens. Self-disable/delete and
+last-enabled-admin disable/delete are rejected before mutation. Login and
+admin/password mutation rate limits are process-local, return `429` with
+`Retry-After`, and are intentionally not journaled.
+
+`/v1/health` remains unauthenticated but exposes only sanitized node health;
+passwords, bearer secrets, keys, request bodies, and arbitrary host paths are
+never returned by diagnostics or audit.
 
 ## The two paths: v0.7 multi-user and media library
 
@@ -517,7 +565,7 @@ them changes the replication protocol.
 | Deletes | Grace-period tombstones with atomic resurrection | GC never unlinks in the same transaction that drops a reference |
 | Durability | Platform trait from commit one | Unix fsync-and-rename; Windows `FlushFileBuffers` + `MOVEFILE_WRITE_THROUGH` |
 | Identity | `node_id` in the journal record format from migration one | Free now, expensive later |
-| Client | SDK and CLI are the only interface | No S3 unless someone contributes a gateway |
+| Client | SDK, CLI, WebDAV, and the web clients share the daemon API | No S3 compatibility |
 | Resumable uploads | tus-style (`HEAD` returns offset, `PATCH` appends) | Do not invent a protocol; clients exist in every language |
 
 ### Why standalone chunk hashes, not BLAKE3 subtree hashes
@@ -630,10 +678,18 @@ scrubbing and repair, durable Drop quota usage, bounded encrypted sessions,
 platform durability diagnostics, and the production-safe `lg-tui` operator
 console described above.
 
-**v0.4+ — native OS integration & gateways.**
+**v0.7.1 — trust and operations hardening.** Verified online directory backups,
+new-target restore, journaled security audit events, automatic
+credential/session revocation, bounded mutation rate limits, sanitized
+diagnostics, low-cardinality operations metrics, and the extended deterministic
+crash/restart harness are implemented without adding a runtime dependency.
+
+**v0.4+ — native OS integration.**
 - Native OS Mount via Embedded WebDAV Loopback Bridge (`lg mount Z:` / macOS / Linux).
 - Web Dashboard / Lightweight Admin Web UI.
-- S3 / WebDAV Read-Through Gateway.
+
+WebDAV remains a scoped client protocol. S3 compatibility is intentionally
+excluded from the product boundary.
 
 **Explicitly not on the roadmap:** Raft. For object storage you need consistent
 *placement*, not a consistent *log*, and hash-based placement plus anti-entropy

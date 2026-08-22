@@ -23,11 +23,12 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::hash::Blake3;
 use crate::journal::{
-    Body, ChunkRef, ObjectCommit, ObjectDelete, ObjectId, Record, IDEMPOTENCY_META_KEY,
+    Body, ChunkRef, ObjectCommit, ObjectDelete, ObjectId, Record, SecurityEvent,
+    IDEMPOTENCY_META_KEY,
 };
 use crate::{Error, Lsn, NodeId, Result};
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -94,6 +95,22 @@ CREATE TABLE IF NOT EXISTS quota_usage (
     scope_id TEXT PRIMARY KEY,
     bytes    INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS security_events (
+    event_id          TEXT PRIMARY KEY,
+    lsn               INTEGER NOT NULL,
+    actor_account_id  TEXT,
+    target_account_id TEXT,
+    target_token_id   TEXT,
+    action            TEXT NOT NULL,
+    result            TEXT NOT NULL,
+    created_at        INTEGER NOT NULL,
+    correlation_id    TEXT NOT NULL,
+    detail            TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_security_events_lsn ON security_events(lsn);
+CREATE INDEX IF NOT EXISTS idx_security_events_target
+    ON security_events(target_account_id, lsn);
 
 -- Node-local and never journaled. Rebuilding the index drops these on purpose:
 -- an in-flight upload was never acknowledged, so losing it loses nothing.
@@ -482,6 +499,21 @@ impl Index {
                 },
             )
             .optional()?)
+    }
+
+    /// Return every chunk currently referenced by a live object. This is used
+    /// by diagnostics to distinguish a missing payload from an unreferenced
+    /// orphan that can be reclaimed by GC.
+    pub fn active_chunk_hashes(&self) -> Result<Vec<Blake3>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT hash FROM chunk_refs WHERE refcount > 0 ORDER BY hash")?;
+        let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut hashes = Vec::new();
+        for row in rows {
+            hashes.push(Blake3::from_bytes(bytes32(&row?)?));
+        }
+        Ok(hashes)
     }
 
     /// What an earlier request carrying this token produced, if any.
@@ -880,6 +912,36 @@ fn apply_in(tx: &Transaction, lsn: Lsn, record: &Record) -> Result<bool> {
                 params![usage.scope_id, i64_of(usage.bytes)],
             )?;
         }
+        Record::SecurityEvent(event) => {
+            tx.execute(
+                "INSERT INTO security_events
+                    (event_id, lsn, actor_account_id, target_account_id, target_token_id,
+                     action, result, created_at, correlation_id, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(event_id) DO UPDATE SET
+                    lsn = excluded.lsn,
+                    actor_account_id = excluded.actor_account_id,
+                    target_account_id = excluded.target_account_id,
+                    target_token_id = excluded.target_token_id,
+                    action = excluded.action,
+                    result = excluded.result,
+                    created_at = excluded.created_at,
+                    correlation_id = excluded.correlation_id,
+                    detail = excluded.detail",
+                params![
+                    event.event_id,
+                    i64_of(lsn),
+                    event.actor_account_id,
+                    event.target_account_id,
+                    event.target_token_id,
+                    event.action,
+                    event.result,
+                    i64_of(event.created_at_unix_ms),
+                    event.correlation_id,
+                    event.detail,
+                ],
+            )?;
+        }
         Record::Annotation(_) => {}
     }
 
@@ -1154,6 +1216,14 @@ pub struct IndexStats {
     pub tombstoned_chunks: u64,
     pub logical_bytes: u64,
     pub active_sessions: u64,
+    pub security_events: u64,
+}
+
+/// A journal-backed audit event with its authoritative LSN.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AuditEvent {
+    pub lsn: Lsn,
+    pub event: SecurityEvent,
 }
 
 /// Read-only snapshot connection to index.db.
@@ -1213,6 +1283,43 @@ impl IndexReader {
             )
             .optional()?;
         Ok(value.map(|v| v as Lsn))
+    }
+
+    /// Return redacted security events after a journal LSN using keyset
+    /// pagination. The caller is responsible for enforcing administrator scope.
+    pub fn security_events_after(
+        &self,
+        after_lsn: Option<Lsn>,
+        limit: usize,
+    ) -> Result<Vec<AuditEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT lsn, event_id, actor_account_id, target_account_id,
+                    target_token_id, action, result, created_at, correlation_id, detail
+             FROM security_events
+             WHERE (?1 IS NULL OR lsn > ?1)
+             ORDER BY lsn ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![after_lsn.map(i64_of), i64_of(limit as u64)],
+            |row| {
+                Ok(AuditEvent {
+                    lsn: row.get::<_, i64>(0)? as u64,
+                    event: SecurityEvent {
+                        event_id: row.get(1)?,
+                        actor_account_id: row.get(2)?,
+                        target_account_id: row.get(3)?,
+                        target_token_id: row.get(4)?,
+                        action: row.get(5)?,
+                        result: row.get(6)?,
+                        created_at_unix_ms: row.get::<_, i64>(7)? as u64,
+                        correlation_id: row.get(8)?,
+                        detail: row.get(9)?,
+                    },
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn head(&self, name: &str) -> Result<Option<ObjectVersion>> {
@@ -1369,6 +1476,19 @@ impl IndexReader {
             .optional()?)
     }
 
+    /// Return every chunk currently referenced by a live object.
+    pub fn active_chunk_hashes(&self) -> Result<Vec<Blake3>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT hash FROM chunk_refs WHERE refcount > 0 ORDER BY hash")?;
+        let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut hashes = Vec::new();
+        for row in rows {
+            hashes.push(Blake3::from_bytes(bytes32(&row?)?));
+        }
+        Ok(hashes)
+    }
+
     pub fn idempotent_result(&self, token: &str) -> Result<Option<(ObjectId, u64)>> {
         self.conn
             .query_row(
@@ -1515,6 +1635,9 @@ impl IndexReader {
         let active_sessions: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM upload_sessions", [], |row| row.get(0))?;
+        let security_events: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM security_events", [], |row| row.get(0))?;
 
         Ok(IndexStats {
             live_objects: live_objects as u64,
@@ -1523,6 +1646,7 @@ impl IndexReader {
             tombstoned_chunks: tombstoned_chunks as u64,
             logical_bytes: logical_bytes as u64,
             active_sessions: active_sessions as u64,
+            security_events: security_events as u64,
         })
     }
 }

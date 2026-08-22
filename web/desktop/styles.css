@@ -909,6 +909,36 @@ kbd {
   font-size: 19px;
   letter-spacing: -0.05em;
 }
+
+.diagnostics-card {
+  margin-top: 18px;
+}
+
+.diagnostics-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.diagnostics-grid span {
+  display: grid;
+  gap: 5px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.diagnostics-grid strong {
+  color: var(--text);
+  font-size: 15px;
+}
+
+.diagnostics-grid small {
+  color: var(--muted);
+}
 .provision {
   padding: 17px;
   background: #09090b;
@@ -1074,6 +1104,9 @@ kbd {
   }
 }
 @media (max-width: 760px) {
+  .diagnostics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   .auth-shell {
     display: block;
     padding: 34px 18px;

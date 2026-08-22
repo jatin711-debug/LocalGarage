@@ -1565,13 +1565,14 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "lg-cli"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "clap",
  "indicatif",
  "lg-core",
  "lg-daemon",
  "lg-sdk",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
@@ -1580,7 +1581,7 @@ dependencies = [
 
 [[package]]
 name = "lg-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "argon2",
  "blake3",
@@ -1600,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "lg-daemon"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "argon2",
  "axum",
@@ -1632,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "lg-sdk"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "axum",
  "bytes",
@@ -1650,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "lg-testkit"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "lg-core",
  "tempfile",
@@ -1658,7 +1659,7 @@ dependencies = [
 
 [[package]]
 name = "lg-tui"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "arboard",

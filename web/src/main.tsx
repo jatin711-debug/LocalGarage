@@ -7,6 +7,20 @@ import "./styles.css";
 type Kind = import("./shared/types").LibraryKind;
 type Row = LibraryObject;
 type User = SessionUser;
+type DiagnosticSnapshot = {
+  status: string;
+  next_lsn: number;
+  journal_segments: number;
+  journal_bytes: number;
+  recovery_state: string;
+  physical_capacity_bytes: number;
+  physical_used_bytes: number;
+  physical_available_bytes: number;
+  corrupt_payloads: number;
+  missing_payloads: number;
+  stray_payloads: number;
+  durability: string;
+};
 
 let csrfToken = "";
 
@@ -200,6 +214,7 @@ function Admin(props: { close: () => void; currentUser: User }) {
   const [temporaryPassword, setTemporaryPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [diagnostic, setDiagnostic] = useState<DiagnosticSnapshot | null>(null);
   const [nodeStorage, setNodeStorage] = useState({
     capacity: props.currentUser.node_capacity_bytes ?? 0,
     used: props.currentUser.node_used_bytes ?? 0,
@@ -278,6 +293,14 @@ function Admin(props: { close: () => void; currentUser: User }) {
     }
   }
 
+  async function inspectDiagnostics() {
+    try {
+      setDiagnostic(await request("/v1/system/diagnostics"));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load diagnostics");
+    }
+  }
+
   const totalUsage = users.reduce((total, user) => total + user.usage_bytes, 0);
   const totalAllocated = users.reduce((total, user) => total + (user.quota_bytes ?? 0), 0);
   const allocatedRemaining = Math.max(totalAllocated - totalUsage, 0);
@@ -304,6 +327,10 @@ function Admin(props: { close: () => void; currentUser: User }) {
             <Button disabled={busy}>{busy ? "Creating…" : "Create user"}</Button>
           </form>
           {temporaryPassword && <div class="secret-callout"><div><strong>Temporary password</strong><p>Copy this now. It will not be displayed again.</p><code>{temporaryPassword}</code></div><Button size="sm" variant="outline" onClick={() => void navigator.clipboard?.writeText(temporaryPassword)}>Copy</Button></div>}
+        </Card>
+        <Card class="diagnostics-card">
+          <div class="section-heading"><div><h3>Node diagnostics</h3><p class="muted">Authoritative health and capacity from the daemon.</p></div><Button size="sm" variant="outline" onClick={() => void inspectDiagnostics()}>Refresh</Button></div>
+          {diagnostic && <div class="diagnostics-grid"><span>Health<strong>{diagnostic.status}</strong></span><span>Journal<strong>LSN {diagnostic.next_lsn}</strong><small>{diagnostic.journal_segments} segments · {bytes(diagnostic.journal_bytes)} · recovery {diagnostic.recovery_state}</small></span><span>Capacity<strong>{bytes(diagnostic.physical_used_bytes)} used</strong><small>{bytes(diagnostic.physical_available_bytes)} free / {bytes(diagnostic.physical_capacity_bytes)} total</small></span><span>Integrity<strong>{diagnostic.corrupt_payloads ? diagnostic.corrupt_payloads + " corrupt" : "clean"}</strong><small>{diagnostic.stray_payloads} stray · {diagnostic.missing_payloads} missing · {diagnostic.durability}</small></span></div>}
         </Card>
         {error && <div class="error-banner">{error}</div>}
         <div class="user-table">
