@@ -87,9 +87,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             let config = DaemonConfig {
                 bind,
+                backup_root: root.join("backups"),
                 ..DaemonConfig::default()
             };
             let state = AppState::new(engine, tokens, config);
+            state.set_recovery(&recovery);
 
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()

@@ -1,8 +1,8 @@
-# LocalGarage (`lg`) — v0.7.0
+# LocalGarage (`lg`) — v0.7.1
 
 [![Rust](https://img.shields.io/badge/rust-stable-brightgreen.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE)
-[![Status](https://img.shields.io/badge/status-v0.7.0-blue.svg)]()
+[![Status](https://img.shields.io/badge/status-v0.7.1-blue.svg)]()
 
 > **A durable, content-addressed storage engine in a single binary.**  
 > Turn any ordinary machine — Windows PC, Linux box, macOS, NAS, or Raspberry Pi — into a verifiable network storage endpoint for your LAN.
@@ -166,6 +166,8 @@ LG_ADMIN_PASSWORD_FILE=./admin-password.txt ./start-localgarage.sh
 LG_DESKTOP=0 ./start-localgarage.sh       # embedded dashboard only
 make up DATA_DIR=./vault BIND_ADDR=127.0.0.1:8800 WEB_PORT=3001
 make serve DATA_DIR=./vault              # existing vault, no new token/UI
+make up DATA_DIR=./vault BACKUP_ROOT=/mnt/localgarage-backups
+make doctor DATA_DIR=./vault JSON=1
 ```
 
 The password-file option reads only the first line and does not copy it into
@@ -518,11 +520,30 @@ All requests accept `Authorization: Bearer <TOKEN>` header unless `--allow-anony
 
 ### System & Diagnostics
 * `GET /v1/health` — Node health status, uptime, next LSN, and in-flight upload counts.
-* `GET /v1/metrics` — Prometheus-compatible metrics (`lg_requests_total`, `lg_bytes_in_total`, `lg_bytes_out_total`, `lg_puts_total`, `lg_gets_total`, `lg_deletes_total`, `lg_active_sessions`).
+* `GET /v1/metrics` — Prometheus-compatible low-cardinality counters and gauges for requests, auth, replay, scrub, maintenance, backups, quotas, capacity, sessions, and replication.
+* `GET /v1/system/diagnostics` — Admin-only sanitized journal/index, payload, quota, capacity, session, replication, and durability snapshot.
+* `POST /v1/system/backups` / `GET /v1/system/backups/{job_id}` — Admin-only asynchronous verified backup job and status.
+* `GET /v1/admin/audit?after=&limit=` — Admin-only keyset security-event history, capped at 200 entries.
 * `POST /v1/system/pack` — Authenticated packfile maintenance on a writable node.
 * `POST /v1/system/scrub` — Authenticated read-only CRC/BLAKE3 verification for loose and packed blobs.
 * `POST /v1/system/gc` — Authenticated tombstone and pack-entry reclamation on a writable node.
 * `POST /v1/system/compact` — Authenticated journal copy-forward compaction on a writable node.
+
+Verified backup and recovery commands:
+
+```text
+lg serve <DATA_DIR> --backup-root <BACKUP_ROOT>
+lg backup start <ENDPOINT> <NAME> --token <ADMIN_TOKEN>
+lg backup status <ENDPOINT> <JOB_ID> --token <ADMIN_TOKEN>
+lg backup verify <BUNDLE_DIR>
+lg restore <BUNDLE_DIR> <EMPTY_TARGET_DIR>
+lg doctor <DATA_DIR> [--json]
+lg audit <ENDPOINT> --token <ADMIN_TOKEN>
+```
+
+Restore is new-target-only. It verifies the complete manifest and all file
+hashes, rebuilds SQLite from the journal, and runs a full scrub before success.
+It never treats an incomplete temporary bundle as restorable.
 
 ---
 
@@ -536,6 +557,9 @@ cargo test --workspace
 
 # Run crash-injection failpoint suite
 cargo test -p lg-testkit --release
+
+# Nightly/release-only extended deterministic restart soak
+cargo test -p lg-testkit --release --test crash -- --ignored --nocapture
 ```
 
 Run the local end-to-end PowerShell smoke test (Windows/PowerShell 7):

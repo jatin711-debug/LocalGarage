@@ -1,6 +1,6 @@
 # LocalGarage architecture
 
-> **v0.7.0 · durable local storage, multi-user ownership, and media views**
+> **v0.7.1 · durable local storage, multi-user ownership, media views, and operations hardening**
 
 This is the implementation-oriented tour of LocalGarage. It explains how the
 workspace is assembled, where data is authoritative, how a request moves
@@ -691,7 +691,12 @@ deferred.
 - HTTP handlers stream ranges; they do not buffer full objects.
 - Blocking file I/O, hashing, decoding, and thumbnails run through
   `spawn_blocking` with bounded worker concurrency.
-- Thumbnail cache eviction uses size and age, and is observable separately from
+- The daemon uses a process-local Moka cache for generated thumbnails. It is
+  weighted by encoded bytes, bounded to 32 MiB, and expires idle entries after
+  ten minutes. Concurrent misses for the same content hash and transform share
+  one generation; failures are evicted immediately.
+- Diagnostics use a five-second Moka cache with an explicit fresh-scan bypass.
+  Both cache families are disposable and are observable separately from
   logical usage and physical deduplicated usage.
 - Pack creation, repair, replacement, deletion, and thumbnail writes sync via
   the `Durability` abstraction.
@@ -964,6 +969,91 @@ LocalGarage intentionally does not become:
 
 These boundaries keep the journal/blob/index invariants testable and keep the
 single-binary Termux deployment viable.
+
+## Verified backup and new-target restore
+
+Backups are directory bundles coordinated by the daemon. They are not an
+archive format and they never become a second authority.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Admin client
+    participant D as Backup coordinator
+    participant J as Journal
+    participant F as Immutable files
+    participant T as Temporary bundle
+    participant P as Published bundle
+
+    A->>D: POST /v1/system/backups {name}
+    D->>J: fsync and capture cutoff LSN
+    D-->>A: 202 {job_id}
+    D->>F: Copy retained journal segments and payloads
+    D->>T: Hash every copied file
+    D->>T: Sync files and manifest
+    D->>P: Atomic publish of completed manifest
+    P-->>A: GET status = completed
+```
+
+Only one backup runs per daemon. The coordinator pauses GC, pack removal, and
+journal compaction while the copy is in progress, but ordinary reads and
+writes continue. A segment is copied only through the captured cutoff length;
+writes after the cutoff cannot leak into the bundle. A temporary directory
+without a complete, versioned manifest is never restorable.
+
+```text
+lg serve <DATA_DIR> --backup-root <BACKUP_ROOT>
+lg backup start <ENDPOINT> <NAME> --token <ADMIN_TOKEN>
+lg backup status <ENDPOINT> <JOB_ID> --token <ADMIN_TOKEN>
+lg backup verify <BUNDLE_DIR>
+lg restore <BUNDLE_DIR> <EMPTY_TARGET_DIR>
+lg doctor <DATA_DIR> [--json]
+```
+
+Verification checks the manifest version, every file size, every BLAKE3 hash,
+the aggregate byte count, and safe relative paths before restore. Restore never
+copies `index.db` or `staging/`; it copies journal/blob payloads, opens the new
+directory, replays from LSN zero, and scrubs before reporting success. The
+destination must be new or empty. Encrypted bundles remain ciphertext-only;
+`SALT` and encryption metadata are copied, but keys and plaintext are not.
+
+## Security events, diagnostics, and operator visibility
+
+Security mutations and backup outcomes append a redacted `SecurityEvent` to the
+authoritative journal. SQLite derives the audit table transactionally with the
+cursor, so deleting `index.db` restores the audit history. Events contain
+stable IDs, actor/target IDs, action/result, time, correlation ID, and bounded
+sanitized detail; they never contain passwords, bearer secrets, encryption
+keys, request bodies, or full object names.
+
+```mermaid
+flowchart LR
+    MUTATION["Admin or backup mutation"] --> LIMIT["Process-local rate limiter"]
+    LIMIT -->|allowed| COMMIT["Journal fsync\nstate + SecurityEvent"]
+    LIMIT -->|blocked| HTTP429["429 + Retry-After"]
+    COMMIT --> AUDIT["SQLite audit projection"]
+    AUDIT --> API["GET /v1/admin/audit\nkeyset by LSN, max 200"]
+    COMMIT --> METRICS["Low-cardinality counters"]
+    DIAG["GET /v1/system/diagnostics"] --> SCRUB["Loose + packed verification"]
+    SCRUB --> HEALTH["Sanitized health state"]
+```
+
+`GET /v1/health` stays unauthenticated and intentionally small. Detailed
+diagnostics and audit history require administrator authorization. Diagnostics
+use a five-second process-local derived cache by default; administrators can
+request `GET /v1/system/diagnostics?fresh=1` for an immediate scan. They report
+journal/index cursors, recovery state, payload integrity, missing live chunks,
+quotas, physical capacity, sessions, staging bytes, replication state,
+backup placement warning, durability implementation, and lock status without
+revealing secrets or arbitrary host paths.
+
+Account disable, delete, password reset, and revoke-all immediately remove
+browser sessions and user tokens. An administrator cannot disable or delete
+itself, and the last enabled administrator is protected. Login failures are
+limited to ten per username per fifteen minutes followed by a five-minute
+cooldown; password and administrator mutations are limited to thirty per
+account per ten minutes. Counters are deliberately process-local and are not
+part of the journal.
 
 ## Terminology cheat sheet
 

@@ -121,7 +121,7 @@ impl Drop for TerminalGuard {
 enum AppEvent {
     Status { message: String, is_error: bool },
     RefreshRequested,
-    DataRefreshed(app::FreshData),
+    DataRefreshed(Box<app::FreshData>),
     SystemStats(app::SystemStats),
     PreviewFetched(Option<String>),
     OpenModal(Modal),
@@ -207,7 +207,7 @@ async fn run_app(
                     dirty = true;
                 }
                 AppEvent::DataRefreshed(data) => {
-                    app.apply_fresh_data(data);
+                    app.apply_fresh_data(*data);
                     dirty = true;
                 }
                 AppEvent::SystemStats(stats) => {
@@ -252,7 +252,7 @@ fn request_refresh(app: &mut App, task_tx: &tokio::sync::mpsc::Sender<AppEvent>)
     tokio::spawn(async move {
         let data =
             app::fetch_remote_data(&endpoint, token.as_deref(), client.as_ref(), &http).await;
-        let _ = tx.send(AppEvent::DataRefreshed(data)).await;
+        let _ = tx.send(AppEvent::DataRefreshed(Box::new(data))).await;
     });
 }
 

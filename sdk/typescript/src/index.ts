@@ -1,3 +1,22 @@
+/**
+ * Official TypeScript/JavaScript client for LocalGarage v0.7.1.
+ *
+ * The daemon is the authority for authentication, ownership, quota, and
+ * integrity. This client only wraps HTTP and validates response boundaries; it
+ * never turns a short verified read into a successful download.
+ */
+
+export const SESSION_CHUNK_MAX = 4 * 1024 * 1024;
+
+export type MediaKind =
+  | "photo"
+  | "video"
+  | "audio"
+  | "document"
+  | "archive"
+  | "code"
+  | "other";
+
 export interface ObjectMeta {
   name: string;
   object_id: string;
@@ -6,16 +25,18 @@ export interface ObjectMeta {
   content_hash: string;
   lsn: number;
   deduplicated: boolean;
-  kind?: string;
-  mime_type?: string;
+  mime_type: string;
+  kind?: MediaKind | string;
 }
 
-export type MediaKind = "photo" | "video" | "audio" | "document" | "archive" | "code" | "other";
-
-export interface ListedObject extends ObjectMeta {
+export interface ListedObject {
+  name: string;
+  size: number;
+  version: number;
+  content_hash: string;
+  mime_type: string;
   created_at_unix_ms: number;
   kind: MediaKind | string;
-  mime_type: string;
 }
 
 export interface LibraryQuery {
@@ -40,9 +61,17 @@ export interface ListResponse {
 export interface LoginResponse {
   account_id: string;
   username: string;
-  role: "admin" | "member";
-  csrf_token: string;
-  expires_at_unix_ms: number;
+  role: "admin" | "member" | string;
+  csrf_token?: string | null;
+  expires_at_unix_ms?: number;
+  must_change_password: boolean;
+  quota_bytes?: number | null;
+  usage_bytes: number;
+  node_capacity_bytes?: number | null;
+  node_used_bytes?: number | null;
+  node_available_bytes?: number | null;
+  node_logical_usage_bytes?: number | null;
+  scopes?: string[];
 }
 
 export interface NodeHealth {
@@ -52,6 +81,8 @@ export interface NodeHealth {
   next_lsn: number;
   uploads_in_flight: number;
   durability: string;
+  role?: string;
+  primary_url?: string | null;
 }
 
 export interface ListOptions {
@@ -60,306 +91,585 @@ export interface ListOptions {
   limit?: number;
 }
 
+export interface SessionStatus {
+  session_id: string;
+  name: string;
+  bytes: number;
+  chunk_count: number;
+  created_at_unix_ms: number;
+  updated_at_unix_ms: number;
+}
+
+export interface StageChunkResponse {
+  session_id: string;
+  seq: number;
+  hash: string;
+  len: number;
+}
+
+export interface AdminUser {
+  id: string;
+  username: string;
+  role: string;
+  enabled: boolean;
+  quota_bytes?: number | null;
+  usage_bytes: number;
+  must_change_password: boolean;
+}
+
+export interface AuditEvent {
+  lsn: number;
+  event_id: string;
+  actor_account_id?: string | null;
+  target_account_id?: string | null;
+  target_token_id?: string | null;
+  action: string;
+  result: string;
+  created_at_unix_ms: number;
+  correlation_id: string;
+  detail: string;
+}
+
+export interface AuditPage {
+  events: AuditEvent[];
+  next_after?: number;
+}
+
+export interface BackupJob {
+  job_id: string;
+  name: string;
+  status: string;
+  cutoff_lsn?: number | null;
+  files: number;
+  bytes: number;
+  bundle?: string | null;
+  error?: string | null;
+}
+
+export interface DiagnosticSnapshot {
+  status: string;
+  node_id: string;
+  role: string;
+  journal_first_lsn: number;
+  journal_last_lsn?: number | null;
+  next_lsn: number;
+  sqlite_cursor?: number | null;
+  checkpoint_lsn?: number | null;
+  journal_segments: number;
+  journal_bytes: number;
+  recovery_state: string;
+  journal_truncated: boolean;
+  recovery_records_applied: number;
+  index_integrity: string;
+  live_objects: number;
+  logical_bytes: number;
+  accounts: number;
+  enabled_accounts: number;
+  allocated_quota_bytes: number;
+  logical_usage_bytes: number;
+  physical_capacity_bytes: number;
+  physical_used_bytes: number;
+  physical_available_bytes: number;
+  loose_blobs_checked: number;
+  packed_blobs_checked: number;
+  corrupt_payloads: number;
+  missing_payloads: number;
+  stray_payloads: number;
+  active_sessions: number;
+  staging_entries: number;
+  encrypted: boolean;
+  durability: string;
+  lock_status: string;
+  backup_root_same_filesystem: boolean;
+  replication_lag_lsn?: number | null;
+  resync_required: boolean;
+}
+
+export interface DropToken {
+  id: string;
+  label: string;
+  prefix: string;
+  created_at_unix_ms: number;
+  expires_at_unix_ms: number;
+  max_bytes?: number | null;
+  bytes_uploaded: number;
+}
+
+export interface ReplicatedRecord {
+  lsn: number;
+  kind: number;
+  payload_base64: string;
+}
+
+export interface ReplicationResponse {
+  requested_lsn: number;
+  first_lsn?: number | null;
+  ending_lsn?: number | null;
+  continuation_lsn: number;
+  history_floor_lsn: number;
+  resync_required: boolean;
+  records: ReplicatedRecord[];
+  has_more: boolean;
+}
+
 export interface ClientConfig {
   endpoint: string;
   token?: string;
+  /** Browser clients should use include to retain the HttpOnly session cookie. */
+  credentials?: RequestCredentials;
+  /** Useful for tests, Bun adapters, and applications with a custom fetch. */
+  fetch?: typeof globalThis.fetch;
 }
 
+export interface ResumableUploadOptions {
+  chunkSize?: number;
+  signal?: AbortSignal;
+  onProgress?: (uploadedBytes: number, totalBytes: number) => void;
+}
+
+/** Stable daemon error with machine-readable kind and optional retry delay. */
+export class LocalGarageError extends Error {
+  readonly status: number;
+  readonly kind: string;
+  readonly retryAfter?: number;
+
+  constructor(message: string, status: number, kind = "http_error", retryAfter?: number) {
+    super(message);
+    this.name = "LocalGarageError";
+    this.status = status;
+    this.kind = kind;
+    this.retryAfter = retryAfter;
+  }
+}
+
+type JsonRecord = Record<string, unknown>;
+
 export class LocalGarageClient {
-  private endpoint: string;
+  private readonly endpoint: string;
   private token?: string;
+  private csrfToken?: string;
+  private sessionCookie?: string;
+  private readonly credentials: RequestCredentials;
+  private readonly requestFetch: typeof globalThis.fetch;
 
   constructor(config: ClientConfig) {
-    let ep = config.endpoint.trim();
-    let tok = config.token;
+    let endpoint = config.endpoint.trim();
+    let token = config.token;
 
-    if (ep.startsWith("lg://")) {
-      const rest = ep.slice(5);
-      const [mainPart, queryPart] = rest.split("?", 2);
-      const hostPort = mainPart.includes("@") ? mainPart.split("@")[1] : mainPart;
-      let isTls = false;
-
-      if (queryPart) {
-        for (const pair of queryPart.split("&")) {
-          const [k, v] = pair.split("=", 2);
-          if (k === "token" && !tok) {
-            tok = v;
-          }
-          if (k === "fp" || k === "tls") {
-            isTls = true;
-          }
-        }
-      }
-
-      const proto = isTls ? "https" : "http";
-      ep = `${proto}://${hostPort}`;
+    if (endpoint.startsWith("lg://")) {
+      const [main, queryText = ""] = endpoint.slice(5).split("?", 2);
+      const host = main.slice(main.lastIndexOf("@") + 1);
+      const query = new URLSearchParams(queryText);
+      const isTls = query.has("tls") || query.has("fp");
+      if (!token) token = query.get("token") ?? undefined;
+      endpoint = `${isTls ? "https" : "http"}://${host}`;
     }
 
-    this.endpoint = ep.replace(/\/+$/, "");
-    this.token = tok;
+    this.endpoint = endpoint.replace(/\/+$/, "");
+    this.token = token;
+    this.credentials = config.credentials ?? "include";
+    this.requestFetch = config.fetch ?? globalThis.fetch.bind(globalThis);
   }
 
-  private headers(custom?: Record<string, string>): HeadersInit {
-    const h: Record<string, string> = {};
-    if (this.token) {
-      h["Authorization"] = `Bearer ${this.token}`;
-    }
-    if (custom) {
-      Object.assign(h, custom);
-    }
-    return h;
+  /** Replace or clear the bearer token without recreating the transport. */
+  setToken(token?: string): void {
+    this.token = token;
+  }
+
+  getEndpoint(): string {
+    return this.endpoint;
+  }
+
+  private headers(custom?: Record<string, string>, mutating = false): Headers {
+    const headers = new Headers();
+    headers.set("Accept", "application/json");
+    if (this.token) headers.set("Authorization", `Bearer ${this.token}`);
+    if (this.sessionCookie) headers.set("Cookie", this.sessionCookie);
+    if (mutating && this.csrfToken) headers.set("X-CSRF-Token", this.csrfToken);
+    for (const [key, value] of Object.entries(custom ?? {})) headers.set(key, value);
+    return headers;
   }
 
   private objectPath(name: string): string {
-    return name.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
+    const clean = name.replace(/^\/+/, "");
+    if (!clean || clean.includes("\\")) {
+      throw new Error("object names must be non-empty and use '/' separators");
+    }
+    return clean.split("/").map((part) => encodeURIComponent(part)).join("/");
   }
 
-  /**
-   * Check node health and uptime.
-   */
+  private component(value: string): string {
+    return encodeURIComponent(value);
+  }
+
+  private async request(path: string, init: RequestInit = {}, mutating = false): Promise<Response> {
+    const response = await this.requestFetch(`${this.endpoint}${path}`, {
+      ...init,
+      headers: this.headers(
+        Object.fromEntries(new Headers(init.headers).entries()),
+        mutating,
+      ),
+      credentials: init.credentials ?? this.credentials,
+    });
+    if (response.ok) return response;
+
+    const retryRaw = response.headers.get("Retry-After");
+    const retryAfter = retryRaw && /^\d+$/.test(retryRaw) ? Number(retryRaw) : undefined;
+    let message = `${response.status} ${response.statusText}`;
+    let kind = "http_error";
+    try {
+      const payload = (await response.clone().json()) as JsonRecord;
+      if (typeof payload.error === "string") message = payload.error;
+      if (typeof payload.kind === "string") kind = payload.kind;
+    } catch {
+      const text = await response.text();
+      if (text) message = text;
+    }
+    throw new LocalGarageError(message, response.status, kind, retryAfter);
+  }
+
+  private async json<T>(path: string, init: RequestInit = {}, mutating = false): Promise<T> {
+    const response = await this.request(path, init, mutating);
+    if (response.status === 204) return undefined as T;
+    return (await response.json()) as T;
+  }
+
   async health(): Promise<NodeHealth> {
-    const res = await fetch(`${this.endpoint}/v1/health`, {
-      headers: this.headers(),
-    });
-    if (!res.ok) {
-      throw new Error(`Health check failed with status ${res.status}`);
-    }
-    return res.json();
+    return this.json<NodeHealth>("/v1/health");
   }
 
-  /**
-   * Fetch Prometheus metrics.
-   */
   async metrics(): Promise<string> {
-    const res = await fetch(`${this.endpoint}/v1/metrics`, {
-      headers: this.headers(),
-    });
-    if (!res.ok) {
-      throw new Error(`Failed to fetch metrics: ${res.status}`);
-    }
-    return res.text();
+    return (await this.request("/v1/metrics")).text();
   }
 
-  /**
-   * Upload an object.
-   */
+  async login(username: string, password: string): Promise<LoginResponse> {
+    const response = await this.request("/v1/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+    const cookie = response.headers.get("Set-Cookie");
+    if (cookie) this.sessionCookie = cookie.split(";", 1)[0];
+    const value = (await response.json()) as LoginResponse;
+    this.csrfToken = value.csrf_token ?? undefined;
+    return value;
+  }
+
+  async logout(): Promise<void> {
+    await this.json<void>("/v1/auth/logout", { method: "POST" }, true);
+    this.sessionCookie = undefined;
+    this.csrfToken = undefined;
+  }
+
+  async currentUser(): Promise<LoginResponse> {
+    const value = await this.json<LoginResponse>("/v1/auth/me");
+    if (value.csrf_token) this.csrfToken = value.csrf_token;
+    return value;
+  }
+
+  async resetPassword(password: string): Promise<LoginResponse> {
+    const value = await this.json<LoginResponse>(
+      "/v1/auth/password",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password }) },
+      true,
+    );
+    if (value.csrf_token) this.csrfToken = value.csrf_token;
+    return value;
+  }
+
   async put(
     name: string,
     data: Uint8Array | ArrayBuffer | Blob | string,
-    idempotencyKey?: string
+    idempotencyKey?: string,
   ): Promise<ObjectMeta> {
-    const cleanName = this.objectPath(name);
-    const customHeaders: Record<string, string> = {};
-    if (idempotencyKey) {
-      customHeaders["x-lg-idempotency-key"] = idempotencyKey;
-    }
-
-    const res = await fetch(`${this.endpoint}/v1/objects/${cleanName}`, {
-      method: "PUT",
-      headers: this.headers(customHeaders),
-      body: data as unknown as BodyInit,
-    });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`PUT '${name}' failed (${res.status}): ${errText}`);
-    }
-
-    return res.json();
+    const headers: Record<string, string> = { "Content-Type": "application/octet-stream" };
+    if (idempotencyKey) headers["x-lg-idempotency-key"] = idempotencyKey;
+    return this.json<ObjectMeta>(
+      `/v1/objects/${this.objectPath(name)}`,
+      { method: "PUT", headers, body: data as unknown as BodyInit },
+      true,
+    );
   }
 
-  /**
-   * Download full object payload as Uint8Array.
-   */
-  async get(name: string): Promise<Uint8Array> {
-    const cleanName = this.objectPath(name);
-    const res = await fetch(`${this.endpoint}/v1/objects/${cleanName}`, {
-      method: "GET",
-      headers: this.headers(),
-    });
-
-    if (!res.ok) {
-      throw new Error(`GET '${name}' failed with status ${res.status}`);
+  async getResponse(name: string, range?: { start: number; end?: number }): Promise<Response> {
+    const headers: Record<string, string> = {};
+    if (range) {
+      if (range.start < 0 || range.end !== undefined && range.end < range.start) {
+        throw new Error("invalid byte range");
+      }
+      headers.Range = `bytes=${range.start}-${range.end ?? ""}`;
     }
+    return this.request(`/v1/objects/${this.objectPath(name)}`, { headers });
+  }
 
-    const arrayBuffer = await res.arrayBuffer();
-    const bytes = new Uint8Array(arrayBuffer);
-    const expectedLength = res.headers.get("content-length");
-    if (expectedLength && bytes.length !== parseInt(expectedLength, 10)) {
-      throw new Error(
-        `Truncated download: expected ${expectedLength} bytes, got ${bytes.length}`
+  async get(name: string): Promise<Uint8Array> {
+    const response = await this.getResponse(name);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const expected = response.headers.get("Content-Length");
+    if (expected !== null && bytes.byteLength !== Number(expected)) {
+      throw new LocalGarageError(
+        `truncated download: expected ${expected} bytes, got ${bytes.byteLength}`,
+        response.status,
+        "truncated_download",
       );
     }
-
     return bytes;
   }
 
-  /**
-   * Download partial byte subrange [start, end].
-   */
-  async getRange(
-    name: string,
-    start: number,
-    end?: number
-  ): Promise<Uint8Array> {
-    const cleanName = this.objectPath(name);
-    const rangeHeader = end !== undefined ? `bytes=${start}-${end}` : `bytes=${start}-`;
-
-    const res = await fetch(`${this.endpoint}/v1/objects/${cleanName}`, {
-      method: "GET",
-      headers: this.headers({ Range: rangeHeader }),
-    });
-
-    if (!res.ok && res.status !== 206) {
-      throw new Error(`Range GET '${name}' failed with status ${res.status}`);
+  async getRange(name: string, start: number, end?: number): Promise<Uint8Array> {
+    const response = await this.getResponse(name, { start, end });
+    if (response.status !== 206) {
+      throw new LocalGarageError(
+        `range request returned HTTP ${response.status}`,
+        response.status,
+        "range_not_partial",
+      );
     }
-
-    const buffer = await res.arrayBuffer();
-    return new Uint8Array(buffer);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const expected = response.headers.get("Content-Length");
+    if (expected !== null && bytes.byteLength !== Number(expected)) {
+      throw new LocalGarageError("truncated range response", response.status, "truncated_download");
+    }
+    return bytes;
   }
 
-  /**
-   * Delete / tombstone an object.
-   */
+  async head(name: string): Promise<ObjectMeta | null> {
+    try {
+      const response = await this.request(`/v1/objects/${this.objectPath(name)}`, { method: "HEAD" });
+      return {
+        name: name.replace(/^\/+/, ""),
+        object_id: response.headers.get("x-lg-object-id") ?? "",
+        version: Number(response.headers.get("x-lg-version") ?? 0),
+        size: Number(response.headers.get("content-length") ?? 0),
+        content_hash: (response.headers.get("etag") ?? "").replace(/^"|"$/g, ""),
+        lsn: Number(response.headers.get("x-lg-lsn") ?? 0),
+        deduplicated: false,
+        mime_type: response.headers.get("content-type") ?? "application/octet-stream",
+        kind: response.headers.get("x-lg-media-kind") ?? undefined,
+      };
+    } catch (error) {
+      if (error instanceof LocalGarageError && error.status === 404) return null;
+      throw error;
+    }
+  }
+
   async delete(name: string): Promise<boolean> {
-    const cleanName = this.objectPath(name);
-    const res = await fetch(`${this.endpoint}/v1/objects/${cleanName}`, {
-      method: "DELETE",
-      headers: this.headers(),
-    });
-
-    if (res.status === 204) return true;
-    if (res.status === 404) return false;
-    throw new Error(`DELETE '${name}' failed with status ${res.status}`);
-  }
-
-  /**
-   * List live objects with optional prefix filtering.
-   */
-  async list(options?: ListOptions): Promise<string[]> {
-    const params = new URLSearchParams();
-    if (options?.prefix) params.set("prefix", options.prefix);
-    if (options?.after) params.set("after", options.after);
-    if (options?.limit !== undefined) params.set("limit", options.limit.toString());
-
-    const query = params.toString() ? `?${params.toString()}` : "";
-    const res = await fetch(`${this.endpoint}/v1/objects${query}`, {
-      method: "GET",
-      headers: this.headers(),
-    });
-
-    const data = await res.json();
-    if (data && Array.isArray(data.names)) {
-      return data.names;
+    try {
+      await this.request(`/v1/objects/${this.objectPath(name)}`, { method: "DELETE" }, true);
+      return true;
+    } catch (error) {
+      if (error instanceof LocalGarageError && error.status === 404) return false;
+      throw error;
     }
-    return Array.isArray(data) ? data : [];
   }
 
-  /** Query the owner-scoped media library without loading the full catalog. */
+  async list(options?: ListOptions): Promise<string[]> {
+    const response = await this.listObjects(options ?? {});
+    return response.names;
+  }
+
   async listObjects(query: LibraryQuery = {}): Promise<ListResponse> {
     const params = new URLSearchParams();
     for (const [key, value] of Object.entries(query)) {
       if (value !== undefined && value !== "") params.set(key, String(value));
     }
-    const suffix = params.toString() ? `?${params}` : "";
-    const res = await fetch(`${this.endpoint}/v1/objects${suffix}`, {
-      headers: this.headers(),
-    });
-    if (!res.ok) throw new Error(`Library query failed with status ${res.status}`);
-    return res.json();
-  }
-
-  /** Return the authenticated user's browser-compatible login session data. */
-  async login(username: string, password: string): Promise<LoginResponse> {
-    const res = await fetch(`${this.endpoint}/v1/auth/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username, password }),
-      credentials: "include",
-    });
-    if (!res.ok) throw new Error(`Login failed with status ${res.status}`);
-    return res.json();
+    const suffix = params.toString() ? `?${params.toString()}` : "";
+    return this.json<ListResponse>(`/v1/objects${suffix}`);
   }
 
   thumbnailUrl(name: string): string {
     return `${this.endpoint}/v1/thumbnails/${this.objectPath(name)}`;
   }
 
-  // Resumable Multipart Upload Sessions
-
-  /**
-   * Create a new upload session for large objects.
-   */
-  async createUploadSession(name: string): Promise<string> {
-    const res = await fetch(`${this.endpoint}/v1/uploads/sessions`, {
-      method: "POST",
-      headers: this.headers({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ name }),
-    });
-
-    if (!res.ok) {
-      throw new Error(`Create upload session failed: ${res.status}`);
-    }
-
-    const data = await res.json();
-    return data.session_id;
+  async thumbnail(name: string): Promise<Uint8Array> {
+    return new Uint8Array(await (await this.request(`/v1/thumbnails/${this.objectPath(name)}`)).arrayBuffer());
   }
 
-  /**
-   * Stage an ordered chunk sequence.
-   */
+  async createUploadSession(name: string): Promise<string> {
+    const value = await this.json<{ session_id: string }>(
+      "/v1/uploads/sessions",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) },
+      true,
+    );
+    return value.session_id;
+  }
+
+  async getUploadSession(sessionId: string): Promise<SessionStatus> {
+    return this.json<SessionStatus>(`/v1/uploads/sessions/${this.component(sessionId)}`);
+  }
+
   async stageChunk(
     sessionId: string,
     seq: number,
-    data: Uint8Array | ArrayBuffer | Blob
-  ): Promise<{ session_id: string; seq: number; hash: string; len: number }> {
-    const res = await fetch(
-      `${this.endpoint}/v1/uploads/sessions/${sessionId}/chunks/${seq}`,
-      {
-        method: "PUT",
-        headers: this.headers({ "Content-Type": "application/octet-stream" }),
-        body: data as unknown as BodyInit,
-      }
+    data: Uint8Array | ArrayBuffer | Blob,
+  ): Promise<StageChunkResponse> {
+    const size = data instanceof Blob ? data.size : data instanceof ArrayBuffer ? data.byteLength : data.byteLength;
+    if (size > SESSION_CHUNK_MAX) throw new Error(`session chunks must be <= ${SESSION_CHUNK_MAX} bytes`);
+    return this.json<StageChunkResponse>(
+      `/v1/uploads/sessions/${this.component(sessionId)}/chunks/${seq}`,
+      { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: data as unknown as BodyInit },
+      true,
     );
-
-    if (!res.ok) {
-      throw new Error(`Stage chunk ${seq} failed: ${res.status}`);
-    }
-
-    return res.json();
   }
 
-  /**
-   * Atomically commit the upload session into a durable object.
-   */
+  async uploadResumable(
+    name: string,
+    data: Uint8Array | ArrayBuffer | Blob,
+    options: ResumableUploadOptions = {},
+  ): Promise<ObjectMeta> {
+    const chunkSize = options.chunkSize ?? SESSION_CHUNK_MAX;
+    if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > SESSION_CHUNK_MAX) {
+      throw new Error(`chunkSize must be between 1 and ${SESSION_CHUNK_MAX}`);
+    }
+    const bytes = data instanceof Blob ? new Uint8Array(await data.arrayBuffer()) : data instanceof ArrayBuffer ? new Uint8Array(data) : data;
+    const sessionId = await this.createUploadSession(name);
+    try {
+      for (let offset = 0, seq = 0; offset < bytes.byteLength; offset += chunkSize, seq += 1) {
+        if (options.signal?.aborted) throw new DOMException("Upload cancelled", "AbortError");
+        const chunk = bytes.slice(offset, Math.min(offset + chunkSize, bytes.byteLength));
+        await this.stageChunk(sessionId, seq, chunk);
+        options.onProgress?.(Math.min(offset + chunk.byteLength, bytes.byteLength), bytes.byteLength);
+      }
+      return this.commitUploadSession(sessionId);
+    } catch (error) {
+      try { await this.abortUploadSession(sessionId); } catch { /* preserve upload error */ }
+      throw error;
+    }
+  }
+
   async commitUploadSession(sessionId: string): Promise<ObjectMeta> {
-    const res = await fetch(
-      `${this.endpoint}/v1/uploads/sessions/${sessionId}/commit`,
-      {
-        method: "POST",
-        headers: this.headers(),
-      }
+    return this.json<ObjectMeta>(
+      `/v1/uploads/sessions/${this.component(sessionId)}/commit`,
+      { method: "POST" },
+      true,
     );
-
-    if (!res.ok) {
-      throw new Error(`Commit upload session failed: ${res.status}`);
-    }
-
-    return res.json();
   }
 
-  /**
-   * Abort upload session and discard uncommitted staging data.
-   */
   async abortUploadSession(sessionId: string): Promise<boolean> {
-    const res = await fetch(
-      `${this.endpoint}/v1/uploads/sessions/${sessionId}`,
-      {
-        method: "DELETE",
-        headers: this.headers(),
-      }
-    );
+    try {
+      const response = await this.request(`/v1/uploads/sessions/${this.component(sessionId)}`, { method: "DELETE" }, true);
+      return response.status === 204;
+    } catch (error) {
+      if (error instanceof LocalGarageError && error.status === 404) return false;
+      throw error;
+    }
+  }
 
-    return res.status === 204;
+  async users(): Promise<AdminUser[]> {
+    return this.json<AdminUser[]>("/v1/admin/users");
+  }
+
+  async createUser(request: {
+    username: string;
+    password?: string;
+    role?: string;
+    quota_bytes?: number | null;
+  }): Promise<JsonRecord> {
+    return this.json<JsonRecord>(
+      "/v1/admin/users",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) },
+      true,
+    );
+  }
+
+  async setUser(username: string, request: { enabled?: boolean; quota_bytes?: number | null; clear_quota?: boolean }): Promise<AdminUser> {
+    return this.json<AdminUser>(
+      `/v1/admin/users/${this.component(username)}`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) },
+      true,
+    );
+  }
+
+  async deleteUser(username: string): Promise<JsonRecord> {
+    return this.json<JsonRecord>(`/v1/admin/users/${this.component(username)}`, { method: "DELETE" }, true);
+  }
+
+  async resetUserPassword(username: string, password: string): Promise<JsonRecord> {
+    return this.json<JsonRecord>(
+      `/v1/admin/users/${this.component(username)}/password`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password }) },
+      true,
+    );
+  }
+
+  async revokeUserTokens(username: string): Promise<{ username: string; revoked: number }> {
+    return this.json<{ username: string; revoked: number }>(
+      `/v1/admin/users/${this.component(username)}/tokens/revoke`,
+      { method: "POST" },
+      true,
+    );
+  }
+
+  async audit(after?: number, limit = 100): Promise<AuditPage> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error("audit limit must be 1..200");
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (after !== undefined) params.set("after", String(after));
+    return this.json<AuditPage>(`/v1/admin/audit?${params}`);
+  }
+
+  async diagnostics(fresh = false): Promise<DiagnosticSnapshot> {
+    return this.json<DiagnosticSnapshot>(`/v1/system/diagnostics${fresh ? "?fresh=1" : ""}`);
+  }
+
+  async startBackup(name: string): Promise<{ job_id: string; status: string }> {
+    return this.json<{ job_id: string; status: string }>(
+      "/v1/system/backups",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) },
+      true,
+    );
+  }
+
+  async backupStatus(jobId: string): Promise<BackupJob> {
+    return this.json<BackupJob>(`/v1/system/backups/${this.component(jobId)}`);
+  }
+
+  async compact(request: { older_than_ms?: number; retention_floor_lsn?: number } = {}): Promise<JsonRecord> {
+    return this.json<JsonRecord>("/v1/system/compact", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) }, true);
+  }
+
+  async pack(maxBlobSize?: number): Promise<JsonRecord> {
+    return this.json<JsonRecord>("/v1/system/pack", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ max_blob_size: maxBlobSize }) }, true);
+  }
+
+  async scrub(): Promise<JsonRecord> {
+    return this.json<JsonRecord>("/v1/system/scrub", { method: "POST" }, true);
+  }
+
+  async gc(nowUnixMs?: number): Promise<JsonRecord> {
+    return this.json<JsonRecord>("/v1/system/gc", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ now_unix_ms: nowUnixMs }) }, true);
+  }
+
+  async promote(): Promise<JsonRecord> {
+    return this.json<JsonRecord>("/v1/system/promote", { method: "POST" }, true);
+  }
+
+  async createDropToken(request: { label: string; prefix?: string; expires_in_secs?: number; max_bytes?: number | null }): Promise<DropToken> {
+    return this.json<DropToken>("/v1/drop-tokens", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) }, true);
+  }
+
+  async listDropTokens(): Promise<DropToken[]> {
+    return this.json<DropToken[]>("/v1/drop-tokens");
+  }
+
+  async replicationRecords(fromLsn: number, limit = 100): Promise<ReplicationResponse> {
+    if (limit < 1 || limit > 500) throw new Error("replication limit must be 1..500");
+    const params = new URLSearchParams({ from_lsn: String(fromLsn), limit: String(limit) });
+    return this.json<ReplicationResponse>(`/v1/replication/records?${params}`);
+  }
+
+  async syncCommit(lsn: number, kind: number, payload: Uint8Array): Promise<void> {
+    await this.json<void>(
+      "/v1/replication/sync-commit",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ lsn, kind, payload: Array.from(payload) }) },
+      true,
+    );
+  }
+
+  async getBlob(hash: string): Promise<Uint8Array> {
+    return new Uint8Array(await (await this.request(`/v1/blobs/${this.component(hash)}`)).arrayBuffer());
+  }
+
+  async putBlob(hash: string, data: Uint8Array | ArrayBuffer | Blob): Promise<void> {
+    await this.request(`/v1/blobs/${this.component(hash)}`, { method: "PUT", body: data as unknown as BodyInit }, true);
   }
 }

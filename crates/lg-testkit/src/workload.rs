@@ -169,3 +169,13 @@ pub fn run_replication(primary_root: &Path, replica_root: &Path) -> Result<u64> 
 
     Ok(replicated)
 }
+
+/// Create a verified backup after seeding one durable object. Used by the
+/// crash harness to exercise backup publication failpoints in a real child.
+pub fn run_backup(root: &Path, backup_root: &Path) -> Result<()> {
+    let mut engine = open(root)?;
+    let body = vec![77u8; 77_777];
+    engine.put("backup/probe.bin", &body[..])?;
+    lg_core::backup::create(&mut engine, backup_root, "snapshot")?;
+    Ok(())
+}

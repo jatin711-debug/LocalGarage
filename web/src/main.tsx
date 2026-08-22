@@ -1,5 +1,5 @@
 import { render } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { Badge, Button, Card, Input } from "./components/ui";
 import type { AdminUser, LibraryObject, SessionUser } from "./shared/types";
 import "./styles.css";
@@ -7,6 +7,20 @@ import "./styles.css";
 type Kind = import("./shared/types").LibraryKind;
 type Row = LibraryObject;
 type User = SessionUser;
+type DiagnosticSnapshot = {
+  status: string;
+  next_lsn: number;
+  journal_segments: number;
+  journal_bytes: number;
+  recovery_state: string;
+  physical_capacity_bytes: number;
+  physical_used_bytes: number;
+  physical_available_bytes: number;
+  corrupt_payloads: number;
+  missing_payloads: number;
+  stray_payloads: number;
+  durability: string;
+};
 
 let csrfToken = "";
 
@@ -49,6 +63,36 @@ function remainingBytes(usage: number, quota: number | null | undefined): number
 
 function usagePercent(usage: number, quota: number | null | undefined): number {
   return quota && quota > 0 ? Math.min((usage / quota) * 100, 100) : 0;
+}
+
+function formatDate(timestamp: number): string {
+  if (!timestamp) return "Unknown date";
+  return new Date(timestamp).toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+}
+
+function kindIcon(kind: string): string {
+  return ({
+    photo: "◉",
+    video: "▶",
+    audio: "◌",
+    document: "▤",
+    archive: "▧",
+    code: "⌘",
+  } as Record<string, string>)[kind] || "◇";
+}
+
+function ScreenLoader(props: { label: string }) {
+  return <div class="screen-loader" role="status" aria-live="polite">
+    <div class="screen-loader-card">
+      <div class="screen-loader-spinner" aria-hidden="true" />
+      <strong>{props.label}</strong>
+      <span>Preparing your library…</span>
+    </div>
+  </div>;
 }
 
 function StorageSummary(props: {
@@ -200,6 +244,7 @@ function Admin(props: { close: () => void; currentUser: User }) {
   const [temporaryPassword, setTemporaryPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [diagnostic, setDiagnostic] = useState<DiagnosticSnapshot | null>(null);
   const [nodeStorage, setNodeStorage] = useState({
     capacity: props.currentUser.node_capacity_bytes ?? 0,
     used: props.currentUser.node_used_bytes ?? 0,
@@ -278,6 +323,14 @@ function Admin(props: { close: () => void; currentUser: User }) {
     }
   }
 
+  async function inspectDiagnostics() {
+    try {
+      setDiagnostic(await request("/v1/system/diagnostics"));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load diagnostics");
+    }
+  }
+
   const totalUsage = users.reduce((total, user) => total + user.usage_bytes, 0);
   const totalAllocated = users.reduce((total, user) => total + (user.quota_bytes ?? 0), 0);
   const allocatedRemaining = Math.max(totalAllocated - totalUsage, 0);
@@ -305,6 +358,10 @@ function Admin(props: { close: () => void; currentUser: User }) {
           </form>
           {temporaryPassword && <div class="secret-callout"><div><strong>Temporary password</strong><p>Copy this now. It will not be displayed again.</p><code>{temporaryPassword}</code></div><Button size="sm" variant="outline" onClick={() => void navigator.clipboard?.writeText(temporaryPassword)}>Copy</Button></div>}
         </Card>
+        <Card class="diagnostics-card">
+          <div class="section-heading"><div><h3>Node diagnostics</h3><p class="muted">Authoritative health and capacity from the daemon.</p></div><Button size="sm" variant="outline" onClick={() => void inspectDiagnostics()}>Refresh</Button></div>
+          {diagnostic && <div class="diagnostics-grid"><span>Health<strong>{diagnostic.status}</strong></span><span>Journal<strong>LSN {diagnostic.next_lsn}</strong><small>{diagnostic.journal_segments} segments · {bytes(diagnostic.journal_bytes)} · recovery {diagnostic.recovery_state}</small></span><span>Capacity<strong>{bytes(diagnostic.physical_used_bytes)} used</strong><small>{bytes(diagnostic.physical_available_bytes)} free / {bytes(diagnostic.physical_capacity_bytes)} total</small></span><span>Integrity<strong>{diagnostic.corrupt_payloads ? diagnostic.corrupt_payloads + " corrupt" : "clean"}</strong><small>{diagnostic.stray_payloads} stray · {diagnostic.missing_payloads} missing · {diagnostic.durability}</small></span></div>}
+        </Card>
         {error && <div class="error-banner">{error}</div>}
         <div class="user-table">
           <div class="user-row user-heading"><span>User</span><span>Usage / remaining</span><span>Quota</span><span>State</span><span /></div>
@@ -321,13 +378,34 @@ function Admin(props: { close: () => void; currentUser: User }) {
   );
 }
 
+function LibraryItem(props: { row: Row; view: "grid" | "list"; open: () => void }) {
+  const objectUrl = "/v1/objects/" + encodeURIComponent(props.row.name);
+  if (props.view === "list") {
+    return <button class="library-row" onClick={props.open}>
+      <span class={`library-row-icon kind-${props.row.kind}`}>{kindIcon(props.row.kind)}</span>
+      <span class="library-row-name"><strong title={props.row.name}>{props.row.name}</strong><small>{props.row.kind} · {formatDate(props.row.created_at_unix_ms)}</small></span>
+      <span class="library-row-size">{bytes(props.row.size)}</span>
+      <span class="library-row-date">{formatDate(props.row.created_at_unix_ms)}</span>
+      <span class="library-row-arrow">→</span>
+    </button>;
+  }
+  return <button class="library-card" onClick={props.open}>
+    {props.row.kind === "photo" ? <img src={`/v1/thumbnails/${encodeURIComponent(props.row.name)}`} loading="lazy" alt={props.row.name} /> :
+      props.row.kind === "video" ? <div class="library-card-media"><video src={objectUrl} preload="metadata" muted /><span class="play-mark">▶</span></div> :
+      <div class={`library-card-file kind-${props.row.kind}`}><span>{kindIcon(props.row.kind)}</span><small>{props.row.kind}</small></div>}
+    <span class="library-card-footer"><strong title={props.row.name}>{props.row.name}</strong><small>{bytes(props.row.size)} · {formatDate(props.row.created_at_unix_ms)}</small></span>
+  </button>;
+}
+
 function Library(props: { user: User; logout: () => void }) {
   const [kind, setKind] = useState<Kind>("all");
   const [search, setSearch] = useState("");
   const [rows, setRows] = useState<Row[]>([]);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const [screenTransitioning, setScreenTransitioning] = useState(true);
   const [selected, setSelected] = useState<Row | null>(null);
+  const [view, setView] = useState<"grid" | "list">("grid");
   const [admin, setAdmin] = useState(false);
   const [uploading, setUploading] = useState(0);
   const [storage, setStorage] = useState({
@@ -338,25 +416,41 @@ function Library(props: { user: User; logout: () => void }) {
     nodeAvailable: props.user.node_available_bytes,
     nodeLogicalUsage: props.user.node_logical_usage_bytes,
   });
+  const loadId = useRef(0);
   const sections: Array<[Kind, string, string]> = [
     ["all", "Library", "⌂"], ["photo", "Photos", "◉"], ["video", "Videos", "▶"],
     ["document", "Documents", "▤"], ["audio", "Audio", "◌"], ["archive", "Archives", "▧"],
   ];
   async function load() {
+    const id = ++loadId.current;
     setLoading(true);
     try {
       const params = new URLSearchParams({ limit: "120" });
       if (kind !== "all") params.set("kind", kind);
       if (search.trim()) params.set("q", search.trim());
       const result = await request("/v1/objects?" + params.toString());
+      if (id !== loadId.current) return;
       setRows(result.objects || []);
       setError("");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not load library");
+      if (id === loadId.current) setError(cause instanceof Error ? cause.message : "Could not load library");
     } finally {
-      setLoading(false);
+      if (id === loadId.current) {
+        setLoading(false);
+        setScreenTransitioning(false);
+      }
     }
   }
+
+  function navigate(nextKind: Kind) {
+    if (nextKind === kind) return;
+    loadId.current += 1;
+    setLoading(true);
+    setScreenTransitioning(true);
+    setSelected(null);
+    setKind(nextKind);
+  }
+
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), 180);
     return () => window.clearTimeout(timer);
@@ -401,25 +495,22 @@ function Library(props: { user: User; logout: () => void }) {
   return <div class="app-shell">
     <aside class="sidebar">
       <div class="brand"><span class="brand-mark small">LG</span><span>LocalGarage</span></div>
-      <nav>{sections.map((section) => <button class={kind === section[0] ? "nav-item active" : "nav-item"} onClick={() => setKind(section[0])}><span>{section[2]}</span>{section[1]}</button>)}</nav>
+      <nav>{sections.map((section) => <button class={kind === section[0] ? "nav-item active" : "nav-item"} onClick={() => navigate(section[0])}><span>{section[2]}</span>{section[1]}</button>)}</nav>
       {props.user.role === "admin" && <button class="nav-item admin-link" onClick={() => setAdmin(true)}><span>⚙</span>Admin</button>}
       <div class="sidebar-footer"><span class="avatar">{props.user.username.slice(0, 1).toUpperCase()}</span><span class="user-name">{props.user.username}</span><Button class="icon-button" variant="ghost" onClick={() => void request("/v1/auth/logout", { method: "POST" }).finally(props.logout)}>↪</Button></div>
     </aside>
     <main class="content">
       <header class="topbar"><div><p class="eyebrow">PRIVATE LIBRARY</p><h1>{title}</h1></div><div class="topbar-actions"><StorageSummary usage={storage.usage} quota={storage.quota} nodeCapacity={storage.nodeCapacity} nodeUsed={storage.nodeUsed} nodeAvailable={storage.nodeAvailable} nodeLogicalUsage={storage.nodeLogicalUsage} showNodeOverall={props.user.role === "admin"} compact /><label class="upload-button">＋ Upload<input type="file" multiple onChange={upload} /></label></div></header>
-      <section class="toolbar"><div class="search-box">⌕<Input value={search} onInput={(e) => setSearch((e.target as HTMLInputElement).value)} placeholder="Search your library" /></div><span class="toolbar-meta">{rows.length} loaded</span></section>
-      {uploading > 0 && <div class="upload-strip">Uploading {uploading} file{uploading === 1 ? "" : "s"}…</div>}
-      {error && <div class="error-banner">{error}</div>}
-      {loading ? <div class="empty-state"><div class="spinner" />Loading library…</div> : rows.length === 0 ? <div class="empty-state"><div class="empty-icon">⌁</div><h2>Nothing here yet</h2><p>Upload something to start building your private library.</p></div> :
-        <div class={kind === "photo" || kind === "video" ? "media-grid" : "file-list"}>{rows.map((row) => {
-          const objectUrl = "/v1/objects/" + encodeURIComponent(row.name);
-          return kind === "photo" ? <button class="media-card" onClick={() => setSelected(row)}><img src={`/v1/thumbnails/${encodeURIComponent(row.name)}`} loading="lazy" alt={row.name} /><span>{row.name}</span></button> :
-            kind === "video" ? <button class="media-card" onClick={() => setSelected(row)}><video src={objectUrl} preload="metadata" muted /><span>{row.name}</span></button> :
-            <button class="file-row" onClick={() => setSelected(row)}><span class="file-icon">▤</span><span class="file-name">{row.name}</span><span class="file-size">{bytes(row.size)}</span></button>;
-        })}</div>}
+       <section class="toolbar"><div class="search-box">⌕<Input value={search} onInput={(e) => setSearch((e.target as HTMLInputElement).value)} placeholder="Search your library" /></div><span class="toolbar-meta">{rows.length} loaded</span><div class="view-toggle" role="group" aria-label="Library view"><Button size="sm" variant={view === "grid" ? "default" : "ghost"} aria-pressed={view === "grid"} onClick={() => setView("grid")} title="Grid view">▦</Button><Button size="sm" variant={view === "list" ? "default" : "ghost"} aria-pressed={view === "list"} onClick={() => setView("list")} title="List view">☷</Button></div></section>
+       {uploading > 0 && <div class="upload-strip">Uploading {uploading} file{uploading === 1 ? "" : "s"}…</div>}
+       {loading && rows.length > 0 && <div class="refresh-strip" role="status"><span class="mini-spinner" />Refreshing {title.toLowerCase()}…</div>}
+       {error && <div class="error-banner">{error}</div>}
+       {loading && rows.length === 0 ? <div class="loading-grid">{Array.from({ length: 8 }, (_, index) => <div class="skeleton" key={index} />)}</div> : rows.length === 0 ? <div class="empty-state"><div class="empty-icon">⌁</div><h2>Nothing here yet</h2><p>Upload something to start building your private library.</p></div> :
+         <div class={`${view === "grid" ? "library-grid" : "library-list"} ${loading ? "is-refreshing" : ""}`} aria-busy={loading}>{rows.map((row) => <LibraryItem key={`${row.name}-${row.version}`} row={row} view={view} open={() => setSelected(row)} />)}</div>}
     </main>
     {selected && <Preview row={selected} close={() => setSelected(null)} />}
     {admin && <Admin close={() => setAdmin(false)} currentUser={props.user} />}
+    {screenTransitioning && loading && <ScreenLoader label={`Loading ${title.toLowerCase()}`} />}
   </div>;
 }
 

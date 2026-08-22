@@ -10,6 +10,7 @@
 //! replicate with everything else when a second node arrives.
 
 use lg_core::engine::Engine;
+use lg_core::journal::SecurityEvent;
 use lg_core::{Blake3, Result};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -87,6 +88,69 @@ struct Session {
 pub struct MintedToken {
     pub label: String,
     pub secret: String,
+}
+
+fn make_security_event(
+    actor_account_id: Option<&str>,
+    target_account_id: Option<&str>,
+    target_token_id: Option<&str>,
+    action: &str,
+    detail: &str,
+) -> Result<SecurityEvent> {
+    Ok(SecurityEvent {
+        event_id: format!("evt_{}", &random_secret()?[..16]),
+        actor_account_id: actor_account_id.map(str::to_string),
+        target_account_id: target_account_id.map(str::to_string),
+        target_token_id: target_token_id.map(str::to_string),
+        action: action.to_string(),
+        result: "success".to_string(),
+        created_at_unix_ms: now_ms(),
+        correlation_id: format!("op_{}", &random_secret()?[..16]),
+        detail: detail.to_string(),
+    })
+}
+
+pub fn security_event(
+    actor_account_id: Option<&str>,
+    target_account_id: Option<&str>,
+    target_token_id: Option<&str>,
+    action: &str,
+    detail: &str,
+) -> Result<SecurityEvent> {
+    make_security_event(
+        actor_account_id,
+        target_account_id,
+        target_token_id,
+        action,
+        detail,
+    )
+}
+
+fn commit_config_with_event<D, C>(
+    engine: &mut Engine<D, C>,
+    key: String,
+    value: String,
+    event: SecurityEvent,
+) -> Result<()>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
+    engine.set_configs_with_security_event(&[(key, value)], event)?;
+    Ok(())
+}
+
+fn commit_configs_with_event<D, C>(
+    engine: &mut Engine<D, C>,
+    entries: Vec<(String, String)>,
+    event: SecurityEvent,
+) -> Result<()>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
+    engine.set_configs_with_security_event(&entries, event)?;
+    Ok(())
 }
 
 /// A capability token for browser-based ephemeral uploads ("Magic Drop").
@@ -274,9 +338,26 @@ impl TokenStore {
         &self.accounts
     }
 
+    pub fn user_tokens(&self) -> &[UserToken] {
+        &self.user_tokens
+    }
+
     pub fn add_account(&mut self, account: Account) {
         self.accounts.retain(|existing| existing.id != account.id);
         self.accounts.push(account);
+    }
+
+    pub fn add_user_token(&mut self, token: UserToken) {
+        self.user_tokens.retain(|existing| existing.id != token.id);
+        self.user_tokens.push(token);
+    }
+
+    pub fn revoke_account_tokens(&mut self, account_id: &str) {
+        for token in &mut self.user_tokens {
+            if token.account_id == account_id {
+                token.enabled = false;
+            }
+        }
     }
 
     pub fn verify_password(&self, username: &str, password: &str) -> Option<Principal> {
@@ -429,9 +510,34 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
+    mint_with_actor(engine, label, None)
+}
+
+/// Mint a node token and record the administrative actor in the audit trail.
+pub fn mint_with_actor<D, C>(
+    engine: &mut Engine<D, C>,
+    label: &str,
+    actor_account_id: Option<&str>,
+) -> Result<MintedToken>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
     let secret = random_secret()?;
     let hash = Blake3::of(secret.as_bytes());
-    engine.set_config(&format!("{TOKEN_PREFIX}{label}"), &hash.to_hex())?;
+    let event = make_security_event(
+        actor_account_id,
+        None,
+        None,
+        "token.minted",
+        "node token minted",
+    )?;
+    commit_config_with_event(
+        engine,
+        format!("{TOKEN_PREFIX}{label}"),
+        hash.to_hex(),
+        event,
+    )?;
     Ok(MintedToken {
         label: label.to_string(),
         secret,
@@ -444,11 +550,34 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
+    mint_replication_with_actor(engine, label, None)
+}
+
+/// Mint a replication token and record the administrative actor in the audit
+/// trail.
+pub fn mint_replication_with_actor<D, C>(
+    engine: &mut Engine<D, C>,
+    label: &str,
+    actor_account_id: Option<&str>,
+) -> Result<MintedToken>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
     let secret = random_secret()?;
     let hash = Blake3::of(secret.as_bytes());
-    engine.set_config(
-        &format!("{REPLICATION_TOKEN_PREFIX}{label}"),
-        &hash.to_hex(),
+    let event = make_security_event(
+        actor_account_id,
+        None,
+        None,
+        "replication_token.minted",
+        "replication token minted",
+    )?;
+    commit_config_with_event(
+        engine,
+        format!("{REPLICATION_TOKEN_PREFIX}{label}"),
+        hash.to_hex(),
+        event,
     )?;
     Ok(MintedToken {
         label: label.to_string(),
@@ -469,7 +598,32 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
-    create_account_record(engine, username, password, role, quota_bytes, false)
+    create_account_with_actor(engine, username, password, role, quota_bytes, None)
+}
+
+/// Create an account and attribute the journaled security event to an
+/// administrator when one is known.
+pub fn create_account_with_actor<D, C>(
+    engine: &mut Engine<D, C>,
+    username: &str,
+    password: &str,
+    role: &str,
+    quota_bytes: Option<u64>,
+    actor_account_id: Option<&str>,
+) -> Result<Account>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
+    create_account_record(
+        engine,
+        username,
+        password,
+        role,
+        quota_bytes,
+        false,
+        actor_account_id,
+    )
 }
 
 /// Create a member account with a one-time password. The returned password is
@@ -484,7 +638,14 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
-    create_account_with_temporary_password(engine, username, role, quota_bytes, None)
+    create_account_with_temporary_password_with_actor(
+        engine,
+        username,
+        role,
+        quota_bytes,
+        None,
+        None,
+    )
 }
 
 /// Create an account whose password must be changed on first login. The
@@ -502,6 +663,29 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
+    create_account_with_temporary_password_with_actor(
+        engine,
+        username,
+        role,
+        quota_bytes,
+        temporary_password,
+        None,
+    )
+}
+
+/// Create an account with a one-time password and an attributed audit event.
+pub fn create_account_with_temporary_password_with_actor<D, C>(
+    engine: &mut Engine<D, C>,
+    username: &str,
+    role: &str,
+    quota_bytes: Option<u64>,
+    temporary_password: Option<&str>,
+    actor_account_id: Option<&str>,
+) -> Result<(Account, String)>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
     let temporary_password = match temporary_password {
         Some(password) => password.to_string(),
         None => random_secret()?,
@@ -513,6 +697,7 @@ where
         role,
         quota_bytes,
         true,
+        actor_account_id,
     )?;
     Ok((account, temporary_password))
 }
@@ -524,6 +709,7 @@ fn create_account_record<D, C>(
     role: &str,
     quota_bytes: Option<u64>,
     must_change_password: bool,
+    actor_account_id: Option<&str>,
 ) -> Result<Account>
 where
     D: lg_core::durability::Durability + Clone,
@@ -552,7 +738,18 @@ where
     };
     let value = serde_json::to_string(&account)
         .map_err(|e| lg_core::Error::Encode(format!("failed to serialize account: {e}")))?;
-    engine.set_config(&format!("{ACCOUNT_PREFIX}{id}"), &value)?;
+    let event = make_security_event(
+        actor_account_id,
+        Some(&id),
+        None,
+        "account.created",
+        if must_change_password {
+            "account created with temporary password"
+        } else {
+            "account created"
+        },
+    )?;
+    commit_config_with_event(engine, format!("{ACCOUNT_PREFIX}{id}"), value, event)?;
     Ok(account)
 }
 
@@ -562,6 +759,21 @@ pub fn mint_user_token<D, C>(
     account: &Account,
     label: &str,
     scopes: Vec<String>,
+) -> Result<MintedToken>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
+    mint_user_token_with_actor(engine, account, label, scopes, None)
+}
+
+/// Mint a user-scoped token and attribute the operation to an administrator.
+pub fn mint_user_token_with_actor<D, C>(
+    engine: &mut Engine<D, C>,
+    account: &Account,
+    label: &str,
+    scopes: Vec<String>,
+    actor_account_id: Option<&str>,
 ) -> Result<MintedToken>
 where
     D: lg_core::durability::Durability + Clone,
@@ -579,7 +791,14 @@ where
     };
     let value = serde_json::to_string(&token)
         .map_err(|e| lg_core::Error::Encode(format!("failed to serialize user token: {e}")))?;
-    engine.set_config(&format!("{USER_TOKEN_PREFIX}{id}"), &value)?;
+    let event = make_security_event(
+        actor_account_id,
+        Some(&account.id),
+        Some(&id),
+        "user_token.minted",
+        "user token minted",
+    )?;
+    commit_config_with_event(engine, format!("{USER_TOKEN_PREFIX}{id}"), value, event)?;
     Ok(MintedToken {
         label: label.to_string(),
         secret,
@@ -595,7 +814,163 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
-    update_account(engine, username, Some(enabled), None)
+    set_account_enabled_with_actor(engine, username, enabled, None)
+}
+
+/// Disable every user-scoped token for an account in one journal commit.
+pub fn revoke_user_tokens_with_actor<D, C>(
+    engine: &mut Engine<D, C>,
+    account_id: &str,
+    actor_account_id: Option<&str>,
+) -> Result<usize>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
+    let store = TokenStore::load(engine)?;
+    let mut entries = Vec::new();
+    for token in store
+        .user_tokens()
+        .iter()
+        .filter(|token| token.account_id == account_id && token.enabled)
+    {
+        let mut revoked = token.clone();
+        revoked.enabled = false;
+        let value = serde_json::to_string(&revoked).map_err(|e| {
+            lg_core::Error::Encode(format!("failed to serialize revoked user token: {e}"))
+        })?;
+        entries.push((format!("{USER_TOKEN_PREFIX}{}", token.id), value));
+    }
+    let count = entries.len();
+    let event = make_security_event(
+        actor_account_id,
+        Some(account_id),
+        None,
+        "user_tokens.revoked",
+        "all user-scoped tokens revoked",
+    )?;
+    if entries.is_empty() {
+        engine.commit_security_event(event)?;
+    } else {
+        commit_configs_with_event(engine, entries, event)?;
+    }
+    Ok(count)
+}
+
+/// Revoke a token selected by its operator-visible label.
+pub fn revoke_token_by_label<D, C>(
+    engine: &mut Engine<D, C>,
+    label: &str,
+    actor_account_id: Option<&str>,
+) -> Result<()>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
+    let store = TokenStore::load(engine)?;
+    if let Some(token) = store
+        .user_tokens()
+        .iter()
+        .find(|token| token.label == label && token.enabled)
+    {
+        let mut revoked = token.clone();
+        revoked.enabled = false;
+        let value = serde_json::to_string(&revoked).map_err(|e| {
+            lg_core::Error::Encode(format!("failed to serialize revoked user token: {e}"))
+        })?;
+        let event = make_security_event(
+            actor_account_id,
+            Some(&token.account_id),
+            Some(&token.id),
+            "user_token.revoked",
+            "user token revoked by label",
+        )?;
+        commit_config_with_event(
+            engine,
+            format!("{USER_TOKEN_PREFIX}{}", token.id),
+            value,
+            event,
+        )?;
+        return Ok(());
+    }
+    for (prefix, action) in [
+        (TOKEN_PREFIX, "token.revoked"),
+        (REPLICATION_TOKEN_PREFIX, "replication_token.revoked"),
+    ] {
+        if engine.config(&format!("{prefix}{label}"))?.is_some() {
+            let event = make_security_event(
+                actor_account_id,
+                None,
+                None,
+                action,
+                "token revoked by label",
+            )?;
+            commit_config_with_event(engine, format!("{prefix}{label}"), String::new(), event)?;
+            return Ok(());
+        }
+    }
+    Err(lg_core::Error::Encode(format!("token not found: {label}")))
+}
+
+pub fn set_account_enabled_with_actor<D, C>(
+    engine: &mut Engine<D, C>,
+    username: &str,
+    enabled: bool,
+    actor_account_id: Option<&str>,
+) -> Result<Account>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
+    update_account_with_actor(engine, username, Some(enabled), None, actor_account_id)
+}
+
+/// Tombstone an account and revoke its user-scoped tokens in the same journal
+/// commit. The account record remains durable so ownership and audit history
+/// remain reconstructable after an index rebuild.
+pub fn delete_account_with_actor<D, C>(
+    engine: &mut Engine<D, C>,
+    username: &str,
+    actor_account_id: Option<&str>,
+) -> Result<Account>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
+    let normalized = normalize_username(username)?;
+    let store = TokenStore::load(engine)?;
+    let account = store
+        .account_by_username(&normalized)
+        .cloned()
+        .ok_or_else(|| lg_core::Error::Encode(format!("account not found: {normalized}")))?;
+    let updated = Account {
+        enabled: false,
+        ..account
+    };
+    let value = serde_json::to_string(&updated)
+        .map_err(|e| lg_core::Error::Encode(format!("failed to serialize account: {e}")))?;
+    let mut entries = vec![(format!("{ACCOUNT_PREFIX}{}", updated.id), value)];
+    for token in store
+        .user_tokens()
+        .iter()
+        .filter(|token| token.account_id == updated.id && token.enabled)
+    {
+        let mut revoked = token.clone();
+        revoked.enabled = false;
+        let serialized = serde_json::to_string(&revoked).map_err(|e| {
+            lg_core::Error::Encode(format!("failed to serialize revoked user token: {e}"))
+        })?;
+        entries.push((format!("{USER_TOKEN_PREFIX}{}", token.id), serialized));
+    }
+    let event = make_security_event(
+        actor_account_id,
+        Some(&updated.id),
+        None,
+        "account.deleted",
+        "account deleted and user tokens revoked",
+    )?;
+    commit_configs_with_event(engine, entries, event)?;
+    Ok(updated)
 }
 
 /// Update account state while preserving all other journaled account fields.
@@ -611,8 +986,23 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
+    update_account_with_actor(engine, username, enabled, quota_bytes, None)
+}
+
+pub fn update_account_with_actor<D, C>(
+    engine: &mut Engine<D, C>,
+    username: &str,
+    enabled: Option<bool>,
+    quota_bytes: Option<Option<u64>>,
+    actor_account_id: Option<&str>,
+) -> Result<Account>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
     let normalized = normalize_username(username)?;
-    let account = TokenStore::load(engine)?
+    let store = TokenStore::load(engine)?;
+    let account = store
         .account_by_username(&normalized)
         .cloned()
         .ok_or_else(|| lg_core::Error::Encode(format!("account not found: {normalized}")))?;
@@ -623,7 +1013,40 @@ where
     };
     let value = serde_json::to_string(&updated)
         .map_err(|e| lg_core::Error::Encode(format!("failed to serialize account: {e}")))?;
-    engine.set_config(&format!("{ACCOUNT_PREFIX}{}", updated.id), &value)?;
+    let mut entries = vec![(format!("{ACCOUNT_PREFIX}{}", updated.id), value)];
+    if !updated.enabled {
+        for token in store
+            .user_tokens()
+            .iter()
+            .filter(|token| token.account_id == updated.id && token.enabled)
+        {
+            let mut revoked = token.clone();
+            revoked.enabled = false;
+            let serialized = serde_json::to_string(&revoked).map_err(|e| {
+                lg_core::Error::Encode(format!("failed to serialize revoked user token: {e}"))
+            })?;
+            entries.push((format!("{USER_TOKEN_PREFIX}{}", token.id), serialized));
+        }
+    }
+    let action = if enabled == Some(false) {
+        "account.disabled"
+    } else if enabled == Some(true) {
+        "account.enabled"
+    } else {
+        "account.updated"
+    };
+    let event = make_security_event(
+        actor_account_id,
+        Some(&updated.id),
+        None,
+        action,
+        if !updated.enabled {
+            "account disabled and user tokens revoked"
+        } else {
+            "account state updated"
+        },
+    )?;
+    commit_configs_with_event(engine, entries, event)?;
     Ok(updated)
 }
 
@@ -639,13 +1062,27 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
+    reset_account_password_with_actor(engine, username, password, None)
+}
+
+pub fn reset_account_password_with_actor<D, C>(
+    engine: &mut Engine<D, C>,
+    username: &str,
+    password: &str,
+    actor_account_id: Option<&str>,
+) -> Result<Account>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
     if password.len() < 12 {
         return Err(lg_core::Error::Encode(
             "password must be at least 12 bytes".to_string(),
         ));
     }
     let normalized = normalize_username(username)?;
-    let account = TokenStore::load(engine)?
+    let store = TokenStore::load(engine)?;
+    let account = store
         .account_by_username(&normalized)
         .cloned()
         .ok_or_else(|| lg_core::Error::Encode(format!("account not found: {normalized}")))?;
@@ -656,7 +1093,27 @@ where
     };
     let value = serde_json::to_string(&updated)
         .map_err(|e| lg_core::Error::Encode(format!("failed to serialize account: {e}")))?;
-    engine.set_config(&format!("{ACCOUNT_PREFIX}{}", updated.id), &value)?;
+    let mut entries = vec![(format!("{ACCOUNT_PREFIX}{}", updated.id), value)];
+    for token in store
+        .user_tokens()
+        .iter()
+        .filter(|token| token.account_id == updated.id && token.enabled)
+    {
+        let mut revoked = token.clone();
+        revoked.enabled = false;
+        let serialized = serde_json::to_string(&revoked).map_err(|e| {
+            lg_core::Error::Encode(format!("failed to serialize revoked user token: {e}"))
+        })?;
+        entries.push((format!("{USER_TOKEN_PREFIX}{}", token.id), serialized));
+    }
+    let event = make_security_event(
+        actor_account_id,
+        Some(&updated.id),
+        None,
+        "account.password_reset",
+        "password reset and user tokens revoked",
+    )?;
+    commit_configs_with_event(engine, entries, event)?;
     Ok(updated)
 }
 
@@ -670,12 +1127,26 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
+    complete_password_reset_with_actor(engine, account_id, password, None)
+}
+
+pub fn complete_password_reset_with_actor<D, C>(
+    engine: &mut Engine<D, C>,
+    account_id: &str,
+    password: &str,
+    actor_account_id: Option<&str>,
+) -> Result<Account>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
     if password.len() < 12 {
         return Err(lg_core::Error::Encode(
             "password must be at least 12 bytes".to_string(),
         ));
     }
-    let account = TokenStore::load(engine)?
+    let store = TokenStore::load(engine)?;
+    let account = store
         .accounts()
         .iter()
         .find(|account| account.id == account_id)
@@ -688,7 +1159,27 @@ where
     };
     let value = serde_json::to_string(&updated)
         .map_err(|e| lg_core::Error::Encode(format!("failed to serialize account: {e}")))?;
-    engine.set_config(&format!("{ACCOUNT_PREFIX}{}", updated.id), &value)?;
+    let mut entries = vec![(format!("{ACCOUNT_PREFIX}{}", updated.id), value)];
+    for token in store
+        .user_tokens()
+        .iter()
+        .filter(|token| token.account_id == updated.id && token.enabled)
+    {
+        let mut revoked = token.clone();
+        revoked.enabled = false;
+        let serialized = serde_json::to_string(&revoked).map_err(|e| {
+            lg_core::Error::Encode(format!("failed to serialize revoked user token: {e}"))
+        })?;
+        entries.push((format!("{USER_TOKEN_PREFIX}{}", token.id), serialized));
+    }
+    let event = make_security_event(
+        actor_account_id,
+        Some(&updated.id),
+        None,
+        "account.password_changed",
+        "temporary password completed and user tokens revoked",
+    )?;
+    commit_configs_with_event(engine, entries, event)?;
     Ok(updated)
 }
 

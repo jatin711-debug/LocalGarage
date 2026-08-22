@@ -48,6 +48,23 @@ pub struct NodeHealth {
     pub durability: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct DiagnosticSnapshot {
+    pub status: String,
+    pub next_lsn: u64,
+    pub journal_segments: u64,
+    pub journal_bytes: u64,
+    pub recovery_state: String,
+    pub journal_truncated: bool,
+    pub recovery_records_applied: u64,
+    pub physical_capacity_bytes: u64,
+    pub physical_used_bytes: u64,
+    pub physical_available_bytes: u64,
+    pub corrupt_payloads: u64,
+    pub stray_payloads: u64,
+    pub durability: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct NodeMetrics {
     pub requests_total: u64,
@@ -191,6 +208,7 @@ pub struct App {
     pub http: HttpClient,
     pub active_tab: ActiveTab,
     pub health: Option<NodeHealth>,
+    pub diagnostics: Option<DiagnosticSnapshot>,
     pub metrics: NodeMetrics,
     pub sys_stats: SystemStats,
     pub objects: Vec<ObjectItem>,
@@ -231,6 +249,7 @@ impl App {
             http,
             active_tab: ActiveTab::Explorer,
             health: None,
+            diagnostics: None,
             metrics: NodeMetrics::default(),
             sys_stats: SystemStats::default(),
             objects: Vec::new(),
@@ -349,6 +368,7 @@ impl App {
 #[derive(Debug, Clone)]
 pub struct FreshData {
     pub health: Option<NodeHealth>,
+    pub diagnostics: Option<DiagnosticSnapshot>,
     pub metrics_text: Option<String>,
     pub objects: Option<Vec<ObjectItem>>,
     pub error: Option<String>,
@@ -364,6 +384,7 @@ pub async fn fetch_remote_data(
     let started = Instant::now();
     let health_url = format!("{}/v1/health", endpoint.trim_end_matches('/'));
     let metrics_url = format!("{}/v1/metrics", endpoint.trim_end_matches('/'));
+    let diagnostics_url = format!("{}/v1/system/diagnostics", endpoint.trim_end_matches('/'));
     let auth = token.map(|value| format!("Bearer {value}"));
     let health_request = async {
         let mut request = http.get(&health_url);
@@ -383,6 +404,18 @@ pub async fn fetch_remote_data(
             request = request.header("Authorization", value);
         }
         request.send().await?.error_for_status()?.text().await
+    };
+    let diagnostics_request = async {
+        let mut request = http.get(&diagnostics_url);
+        if let Some(value) = &auth {
+            request = request.header("Authorization", value);
+        }
+        request
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<DiagnosticSnapshot>()
+            .await
     };
     let objects_request = async {
         let client = client.ok_or_else(|| anyhow::anyhow!("client is not configured"))?;
@@ -413,8 +446,12 @@ pub async fn fetch_remote_data(
         Ok::<_, anyhow::Error>(objects)
     };
 
-    let (health_result, metrics_result, objects_result) =
-        tokio::join!(health_request, metrics_request, objects_request);
+    let (health_result, metrics_result, diagnostics_result, objects_result) = tokio::join!(
+        health_request,
+        metrics_request,
+        diagnostics_request,
+        objects_request
+    );
     let mut failures = Vec::new();
     let health = match health_result {
         Ok(value) => Some(value),
@@ -430,6 +467,9 @@ pub async fn fetch_remote_data(
             None
         }
     };
+    // Detailed diagnostics are administrator-only; ordinary operator tokens
+    // should not appear degraded merely because this panel is unavailable.
+    let diagnostics = diagnostics_result.ok();
     let objects = match objects_result {
         Ok(value) => Some(value),
         Err(error) => {
@@ -440,6 +480,7 @@ pub async fn fetch_remote_data(
 
     FreshData {
         health,
+        diagnostics,
         metrics_text,
         objects,
         error: (!failures.is_empty()).then(|| failures.join("; ")),
@@ -453,6 +494,9 @@ impl App {
         push_history(&mut self.latency_history, data.latency.as_millis() as u64);
         if let Some(h) = data.health {
             self.health = Some(h);
+        }
+        if let Some(diagnostics) = data.diagnostics {
+            self.diagnostics = Some(diagnostics);
         }
         if let Some(m) = data.metrics_text {
             self.parse_metrics(&m);

@@ -8,7 +8,7 @@ import unittest
 # Add sdk/python to path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from localgarage import LocalGarageClient
+from localgarage import LocalGarageClient, LocalGarageError
 
 
 class TestLocalGaragePythonSDK(unittest.TestCase):
@@ -134,6 +134,31 @@ class TestLocalGaragePythonSDK(unittest.TestCase):
         # 4. Download and verify
         downloaded = self.client.get("multipart_dataset.bin")
         self.assertEqual(downloaded, chunk0 + chunk1)
+
+    def test_06_metadata_filters_and_errors(self):
+        head = self.client.head("docs/test.txt")
+        self.assertIsNotNone(head)
+        self.assertEqual(head.size, len(b"Hello from Python SDK testing suite!"))
+
+        page = self.client.list_objects(prefix="docs/", kind="document", limit=20)
+        self.assertIn("docs/test.txt", page.names)
+        self.assertTrue(any(item.name == "docs/test.txt" for item in page.objects))
+
+        with self.assertRaises(LocalGarageError) as context:
+            self.client.get("missing-object.bin")
+        self.assertEqual(context.exception.kind, "not_found")
+
+    def test_07_resumable_helper_and_session_status(self):
+        data = b"resumable-python" * 1000
+        meta = self.client.upload_resumable("resumable-helper.bin", data, chunk_size=4096)
+        self.assertEqual(meta.size, len(data))
+        self.assertEqual(self.client.get("resumable-helper.bin"), data)
+
+        file_path = os.path.join(self.tmp_dir.name, "streamed.bin")
+        with open(file_path, "wb") as stream:
+            stream.write(b"file-resumable" * 1000)
+        file_meta = self.client.upload_file_resumable("streamed.bin", file_path, chunk_size=4096)
+        self.assertEqual(file_meta.size, os.path.getsize(file_path))
 
 
 if __name__ == "__main__":

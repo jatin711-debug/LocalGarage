@@ -147,12 +147,28 @@ pub async fn login(
     State(state): State<AppState>,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
+    let username = crate::auth::normalize_username(&req.username)
+        .map_err(|_| ApiError::unauthorized("invalid username or password"))?;
+    if let Some(retry_after) = state.rate_limiter().allow_login(&username) {
+        Metrics::incr(&state.metrics().auth_rate_limited, 1);
+        return Err(ApiError::rate_limited(
+            retry_after,
+            "too many login failures; try again later",
+        ));
+    }
     let principal = {
         let tokens = state.tokens().read();
-        tokens
-            .verify_password(&req.username, &req.password)
-            .ok_or_else(|| ApiError::unauthorized("invalid username or password"))?
+        match tokens.verify_password(&username, &req.password) {
+            Some(principal) => principal,
+            None => {
+                state.rate_limiter().record_login_failure(&username);
+                Metrics::incr(&state.metrics().auth_failures, 1);
+                return Err(ApiError::unauthorized("invalid username or password"));
+            }
+        }
     };
+    state.rate_limiter().record_login_success(&username);
+    Metrics::incr(&state.metrics().auth_successes, 1);
     let (session, csrf, expires_at_unix_ms) = state
         .tokens()
         .write()
@@ -280,6 +296,19 @@ fn require_admin(principal: Principal) -> ApiResult<Principal> {
     }
 }
 
+fn require_admin_mutating(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal> {
+    let principal = require_admin(authenticate_mutating(state, headers)?)?;
+    if let Some(account_id) = principal.account_id.as_deref() {
+        if let Some(retry_after) = state.rate_limiter().allow_mutation(account_id) {
+            return Err(ApiError::rate_limited(
+                retry_after,
+                "administrator mutation rate limit exceeded",
+            ));
+        }
+    }
+    Ok(principal)
+}
+
 fn ensure_account_deactivation_allowed(
     state: &AppState,
     principal: &Principal,
@@ -345,22 +374,26 @@ pub async fn create_user(
     headers: HeaderMap,
     Json(req): Json<CreateUserRequest>,
 ) -> ApiResult<Response> {
-    let _principal = require_admin(authenticate_mutating(&state, &headers)?)?;
+    let principal = require_admin_mutating(&state, &headers)?;
     check_writable(&state)?;
     let engine = state.engine();
     let username = req.username;
     let password = req.password;
     let role = req.role;
     let quota_bytes = req.quota_bytes;
+    let actor_account_id = principal.account_id.clone();
     let account = blocking(move || {
         let mut guard = engine_lock(&engine)?;
-        Ok(crate::auth::create_account_with_temporary_password(
-            &mut guard,
-            &username,
-            &role,
-            quota_bytes,
-            password.as_deref(),
-        )?)
+        Ok(
+            crate::auth::create_account_with_temporary_password_with_actor(
+                &mut guard,
+                &username,
+                &role,
+                quota_bytes,
+                password.as_deref(),
+                actor_account_id.as_deref(),
+            )?,
+        )
     })
     .await?;
     let (account, temporary_password) = account;
@@ -386,7 +419,7 @@ pub async fn set_user_state(
     headers: HeaderMap,
     Json(req): Json<AccountStateRequest>,
 ) -> ApiResult<Response> {
-    let principal = require_admin(authenticate_mutating(&state, &headers)?)?;
+    let principal = require_admin_mutating(&state, &headers)?;
     if req.enabled == Some(false) {
         ensure_account_deactivation_allowed(&state, &principal, &username)?;
     }
@@ -399,11 +432,13 @@ pub async fn set_user_state(
         } else {
             req.quota_bytes
         };
-        Ok(crate::auth::update_account(
+        let actor_account_id = principal.account_id.clone();
+        Ok(crate::auth::update_account_with_actor(
             &mut guard,
             &username,
             req.enabled,
             quota_bytes,
+            actor_account_id.as_deref(),
         )?)
     })
     .await?;
@@ -412,7 +447,9 @@ pub async fn set_user_state(
     let usage_bytes = blocking(move || Ok(reader.logical_usage(&prefix)?)).await?;
     state.tokens().write().add_account(account.clone());
     if !account.enabled {
-        state.tokens().write().revoke_account_sessions(&account.id);
+        let mut tokens = state.tokens().write();
+        tokens.revoke_account_sessions(&account.id);
+        tokens.revoke_account_tokens(&account.id);
     }
     Ok(Json(json!({
         "id": account.id,
@@ -434,19 +471,23 @@ pub async fn delete_user(
     Path(username): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let principal = require_admin(authenticate_mutating(&state, &headers)?)?;
+    let principal = require_admin_mutating(&state, &headers)?;
     ensure_account_deactivation_allowed(&state, &principal, &username)?;
     check_writable(&state)?;
     let engine = state.engine();
     let account = blocking(move || {
         let mut guard = engine_lock(&engine)?;
-        Ok(crate::auth::set_account_enabled(
-            &mut guard, &username, false,
+        Ok(crate::auth::delete_account_with_actor(
+            &mut guard,
+            &username,
+            principal.account_id.as_deref(),
         )?)
     })
     .await?;
-    state.tokens().write().revoke_account_sessions(&account.id);
-    state.tokens().write().add_account(account.clone());
+    let mut tokens = state.tokens().write();
+    tokens.revoke_account_sessions(&account.id);
+    tokens.revoke_account_tokens(&account.id);
+    tokens.add_account(account.clone());
     Ok(Json(json!({
         "id": account.id,
         "username": account.username,
@@ -461,23 +502,104 @@ pub async fn reset_user_password(
     headers: HeaderMap,
     Json(req): Json<ResetPasswordRequest>,
 ) -> ApiResult<Response> {
-    let _principal = require_admin(authenticate_mutating(&state, &headers)?)?;
+    let principal = require_admin_mutating(&state, &headers)?;
     check_writable(&state)?;
     let engine = state.engine();
     let password = req.password;
     let account = blocking(move || {
         let mut guard = engine_lock(&engine)?;
-        Ok(crate::auth::reset_account_password(
-            &mut guard, &username, &password,
+        Ok(crate::auth::reset_account_password_with_actor(
+            &mut guard,
+            &username,
+            &password,
+            principal.account_id.as_deref(),
         )?)
     })
     .await?;
-    state.tokens().write().revoke_account_sessions(&account.id);
-    state.tokens().write().add_account(account.clone());
+    let mut tokens = state.tokens().write();
+    tokens.revoke_account_sessions(&account.id);
+    tokens.revoke_account_tokens(&account.id);
+    tokens.add_account(account.clone());
     Ok(Json(json!({
         "id": account.id,
         "username": account.username,
         "enabled": account.enabled,
+    }))
+    .into_response())
+}
+
+pub async fn revoke_user_tokens(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let principal = require_admin_mutating(&state, &headers)?;
+    check_writable(&state)?;
+    let normalized = crate::auth::normalize_username(&username).map_err(ApiError::from)?;
+    let account = state
+        .tokens()
+        .read()
+        .account_by_username(&normalized)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("account not found"))?;
+    let engine = state.engine();
+    let account_id = account.id.clone();
+    let actor = principal.account_id.clone();
+    let revoked = blocking(move || {
+        let mut guard = engine_lock(&engine)?;
+        Ok(crate::auth::revoke_user_tokens_with_actor(
+            &mut guard,
+            &account_id,
+            actor.as_deref(),
+        )?)
+    })
+    .await?;
+    {
+        let mut tokens = state.tokens().write();
+        tokens.revoke_account_tokens(&account.id);
+        tokens.revoke_account_sessions(&account.id);
+    }
+    Ok(Json(json!({
+        "username": account.username,
+        "revoked": revoked,
+    }))
+    .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuditQuery {
+    pub after: Option<u64>,
+    pub limit: Option<usize>,
+}
+
+pub async fn audit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AuditQuery>,
+) -> ApiResult<Response> {
+    let _principal = require_admin(authenticate(&state, &headers)?)?;
+    let after = query.after;
+    let limit = query.limit.unwrap_or(100).clamp(1, 200);
+    let reader = state.reader();
+    let events = blocking(move || {
+        let index = reader.index_reader()?;
+        Ok(index.security_events_after(after, limit)?)
+    })
+    .await?;
+    Ok(Json(json!({
+        "events": events.iter().map(|event| json!({
+            "lsn": event.lsn,
+            "event_id": event.event.event_id,
+            "actor_account_id": event.event.actor_account_id,
+            "target_account_id": event.event.target_account_id,
+            "target_token_id": event.event.target_token_id,
+            "action": event.event.action,
+            "result": event.event.result,
+            "created_at_unix_ms": event.event.created_at_unix_ms,
+            "correlation_id": event.event.correlation_id,
+            "detail": event.event.detail,
+        })).collect::<Vec<_>>(),
+        "next_after": events.last().map(|event| event.lsn),
     }))
     .into_response())
 }
@@ -495,19 +617,31 @@ pub async fn reset_password(
     check_writable(&state)?;
     let account_id = principal
         .account_id
+        .clone()
         .ok_or_else(|| ApiError::unauthorized("an account session is required"))?;
+    if let Some(retry_after) = state.rate_limiter().allow_mutation(&account_id) {
+        return Err(ApiError::rate_limited(
+            retry_after,
+            "password mutation rate limit exceeded",
+        ));
+    }
     let engine = state.engine();
     let password = req.password;
     let account = blocking(move || {
         let mut guard = engine_lock(&engine)?;
-        Ok(crate::auth::complete_password_reset(
+        Ok(crate::auth::complete_password_reset_with_actor(
             &mut guard,
             &account_id,
             &password,
+            principal.account_id.as_deref(),
         )?)
     })
     .await?;
-    state.tokens().write().add_account(account.clone());
+    {
+        let mut tokens = state.tokens().write();
+        tokens.revoke_account_tokens(&account.id);
+        tokens.add_account(account.clone());
+    }
     let storage = account_storage(&state, Some(account.id.as_str())).await?;
     let is_admin = account.role.as_str() == "admin";
     let csrf_token = state
@@ -685,6 +819,17 @@ pub async fn list_objects(
 fn check_writable(state: &AppState) -> ApiResult<()> {
     if let Some(follow) = &state.config().follow {
         return Err(ApiError::read_only_replica(Some(&follow.primary_url)));
+    }
+    Ok(())
+}
+
+fn check_backup_idle(state: &AppState) -> ApiResult<()> {
+    if state.backups().is_active() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "backup_in_progress",
+            "maintenance is paused while a verified backup is being published",
+        ));
     }
     Ok(())
 }
@@ -897,6 +1042,7 @@ pub async fn thumbnail(
     let internal_name = scoped_name(&principal, &name)?;
     let reader = state.reader();
     let durability = state.durability();
+    let cache = state.cache().clone();
     let cache_root = state.data_root().join("cache").join("thumbnails");
     let persist_cache = state.config().encryption_key.is_none();
     let bytes = blocking(move || {
@@ -914,48 +1060,70 @@ pub async fn thumbnail(
             ));
         }
         let cache_path = cache_root.join(format!("{}.webp", plan.head.content_hash.to_hex()));
-        if persist_cache {
-            if let Ok(cached) = std::fs::read(&cache_path) {
-                if !cached.is_empty() {
-                    return Ok(cached);
+        let key = crate::cache::ThumbnailKey {
+            content_hash: plan.head.content_hash.to_hex(),
+            width: 320,
+            height: 320,
+            format_version: 1,
+        };
+        let result = cache.get_or_generate_thumbnail(key, || {
+            if persist_cache {
+                if let Ok(cached) = std::fs::read(&cache_path) {
+                    if !cached.is_empty() && image::load_from_memory(&cached).is_ok() {
+                        return Ok(std::sync::Arc::<[u8]>::from(cached));
+                    }
                 }
             }
-        }
 
-        let mut source = Vec::with_capacity(plan.head.size.min(16 * 1024 * 1024) as usize);
-        reader.blob_reader().stream(&plan, &mut source)?;
-        let decoded = image::load_from_memory(&source)
-            .map_err(|e| lg_core::Error::Encode(format!("image decode failed: {e}")))?;
-        let thumbnail = decoded.thumbnail(320, 320);
-        let mut output = std::io::Cursor::new(Vec::new());
-        thumbnail
-            .write_to(&mut output, image::ImageFormat::WebP)
-            .map_err(|e| lg_core::Error::Encode(format!("thumbnail encode failed: {e}")))?;
-        let bytes = output.into_inner();
+            let mut source = Vec::with_capacity(plan.head.size.min(16 * 1024 * 1024) as usize);
+            reader
+                .blob_reader()
+                .stream(&plan, &mut source)
+                .map_err(thumbnail_failure)?;
+            let decoded = image::load_from_memory(&source).map_err(|error| {
+                crate::cache::ThumbnailFailure::new(
+                    crate::cache::ThumbnailFailureKind::Corrupt,
+                    format!("image decode failed: {error}"),
+                )
+            })?;
+            let thumbnail = decoded.thumbnail(320, 320);
+            let mut output = std::io::Cursor::new(Vec::new());
+            thumbnail
+                .write_to(&mut output, image::ImageFormat::WebP)
+                .map_err(|error| {
+                    crate::cache::ThumbnailFailure::new(
+                        crate::cache::ThumbnailFailureKind::Internal,
+                        format!("thumbnail encode failed: {error}"),
+                    )
+                })?;
+            let bytes = output.into_inner();
 
-        if persist_cache {
-            std::fs::create_dir_all(&cache_root).map_err(|e| lg_core::Error::io(&cache_root, e))?;
-            let temp = cache_root.join(format!(".{}.tmp", plan.head.content_hash.to_hex()));
-            let mut file =
-                std::fs::File::create(&temp).map_err(|e| lg_core::Error::io(&temp, e))?;
-            file.write_all(&bytes)
-                .map_err(|e| lg_core::Error::io(&temp, e))?;
-            durability
-                .sync_file(&file)
-                .map_err(|e| lg_core::Error::io(&temp, e))?;
-            drop(file);
-            durability
-                .atomic_replace(&temp, &cache_path)
-                .map_err(|e| lg_core::Error::io(&cache_path, e))?;
-            durability
-                .sync_dir(&cache_root)
-                .map_err(|e| lg_core::Error::io(&cache_root, e))?;
-        }
-        Ok(bytes)
+            if persist_cache {
+                std::fs::create_dir_all(&cache_root)
+                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&cache_root, error)))?;
+                let temp = cache_root.join(format!(".{}.tmp", plan.head.content_hash.to_hex()));
+                let mut file = std::fs::File::create(&temp)
+                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&temp, error)))?;
+                file.write_all(&bytes)
+                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&temp, error)))?;
+                durability
+                    .sync_file(&file)
+                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&temp, error)))?;
+                drop(file);
+                durability
+                    .atomic_replace(&temp, &cache_path)
+                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&cache_path, error)))?;
+                durability
+                    .sync_dir(&cache_root)
+                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&cache_root, error)))?;
+            }
+            Ok(std::sync::Arc::<[u8]>::from(bytes))
+        });
+        result.map_err(thumbnail_api_error)
     })
     .await?;
 
-    let mut response = (StatusCode::OK, bytes).into_response();
+    let mut response = (StatusCode::OK, Bytes::copy_from_slice(&bytes)).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("image/webp"),
@@ -965,6 +1133,40 @@ pub async fn thumbnail(
         header::HeaderValue::from_static("private, max-age=3600"),
     );
     Ok(response)
+}
+
+fn thumbnail_failure(error: lg_core::Error) -> crate::cache::ThumbnailFailure {
+    use crate::cache::ThumbnailFailureKind as Kind;
+
+    let kind = match &error {
+        lg_core::Error::BlobMissing { .. } => Kind::Missing,
+        lg_core::Error::BlobCorrupt { .. }
+        | lg_core::Error::ChecksumMismatch { .. }
+        | lg_core::Error::ChunkLenMismatch { .. }
+        | lg_core::Error::WrongKey => Kind::Corrupt,
+        _ => Kind::Internal,
+    };
+    crate::cache::ThumbnailFailure::new(kind, error.to_string())
+}
+
+fn thumbnail_api_error(error: crate::cache::ThumbnailFailure) -> ApiError {
+    use crate::cache::ThumbnailFailureKind as Kind;
+
+    match error.kind {
+        Kind::Missing => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "data_missing",
+            error.message,
+        ),
+        Kind::Corrupt => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "data_corrupt",
+            error.message,
+        ),
+        Kind::Internal => {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", error.message)
+        }
+    }
 }
 
 pub async fn delete_object(
@@ -2030,6 +2232,7 @@ pub async fn compact(
 ) -> ApiResult<Response> {
     authorize(&state, &headers)?;
     check_writable(&state)?;
+    check_backup_idle(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let older_than_ms = req
@@ -2105,6 +2308,7 @@ pub async fn pack_blobs(
 ) -> ApiResult<Response> {
     authorize(&state, &headers)?;
     check_writable(&state)?;
+    check_backup_idle(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let max_size = req
@@ -2149,6 +2353,10 @@ pub async fn scrub(State(state): State<AppState>, headers: HeaderMap) -> ApiResu
         Ok(guard.scrub()?)
     })
     .await?;
+    Metrics::incr(
+        &state.metrics().scrub_corrupt,
+        (report.corrupt.len() + report.packed_corrupt.len()) as u64,
+    );
 
     Ok(Json(ScrubResponse {
         blobs_checked: report.blobs_checked,
@@ -2191,6 +2399,7 @@ pub async fn gc(
 ) -> ApiResult<Response> {
     authorize(&state, &headers)?;
     check_writable(&state)?;
+    check_backup_idle(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let now_ms = req
@@ -2209,6 +2418,7 @@ pub async fn gc(
         Ok(guard.collect_garbage(now_ms)?)
     })
     .await?;
+    Metrics::incr(&state.metrics().gc_outcomes, 1);
 
     Ok(Json(GcResponse {
         chunks_claimed: stats.chunks_claimed,
@@ -2217,6 +2427,66 @@ pub async fn gc(
         blobs_absent: stats.blobs_absent,
     })
     .into_response())
+}
+
+/// Detailed sanitized diagnostics require administrator authorization.
+#[derive(Debug, Default, Deserialize)]
+pub struct DiagnosticsQuery {
+    #[serde(default)]
+    pub fresh: bool,
+}
+
+pub async fn diagnostics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<DiagnosticsQuery>,
+) -> ApiResult<Response> {
+    let _principal = require_admin(authenticate(&state, &headers)?)?;
+    let snapshot = blocking(move || {
+        if query.fresh {
+            crate::diagnostics::collect_fresh(&state).map_err(ApiError::from)
+        } else {
+            crate::diagnostics::collect(&state).map_err(ApiError::from)
+        }
+    })
+    .await?;
+    Ok(Json(snapshot).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BackupStartRequest {
+    pub name: String,
+}
+
+pub async fn start_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BackupStartRequest>,
+) -> ApiResult<Response> {
+    let principal = require_admin_mutating(&state, &headers)?;
+    check_writable(&state)?;
+    let job_id = state
+        .backups()
+        .start(state.engine(), req.name, principal.account_id.clone())
+        .map_err(|message| ApiError::new(StatusCode::CONFLICT, "backup_busy", message))?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "job_id": job_id, "status": "running" })),
+    )
+        .into_response())
+}
+
+pub async fn backup_status(
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let _principal = require_admin(authenticate(&state, &headers)?)?;
+    let job = state
+        .backups()
+        .status(&job_id)
+        .ok_or_else(|| ApiError::not_found("backup job not found"))?;
+    Ok(Json(job).into_response())
 }
 
 #[derive(Debug, Deserialize)]

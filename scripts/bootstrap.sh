@@ -6,6 +6,7 @@ set -eu
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 data_dir=${LG_DATA_DIR:-data}
+backup_root=${LG_BACKUP_ROOT:-}
 bind_addr=${LG_BIND_ADDR:-127.0.0.1:7700}
 web_port=${LG_WEB_PORT:-3001}
 admin_username=${LG_ADMIN_USERNAME:-admin}
@@ -21,6 +22,7 @@ usage() {
 Usage: scripts/bootstrap.sh [options]
 
   --data-dir PATH          Vault directory (default: data)
+  --backup-root PATH       Verified backup bundle root (default: PATH/backups)
   --bind ADDRESS           Daemon bind address (default: 127.0.0.1:7700)
   --web-port PORT          PC dashboard port (default: 3001)
   --admin-username NAME    Initial administrator username (default: admin)
@@ -45,6 +47,7 @@ EOF
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --data-dir) data_dir=$2; shift 2 ;;
+    --backup-root) backup_root=$2; shift 2 ;;
     --bind) bind_addr=$2; shift 2 ;;
     --web-port) web_port=$2; shift 2 ;;
     --admin-username) admin_username=$2; shift 2 ;;
@@ -85,6 +88,9 @@ data_parent=$(dirname -- "$data_dir")
 data_leaf=$(basename -- "$data_dir")
 mkdir -p "$data_parent"
 data_dir_abs=$(CDPATH= cd -- "$data_parent" && pwd)/$data_leaf
+if [ -z "$backup_root" ]; then
+  backup_root=$data_dir_abs/backups
+fi
 has_vault=0
 if [ -d "$data_dir_abs/journal" ]; then has_vault=1; fi
 
@@ -197,7 +203,7 @@ if [ "$mode" = desktop ]; then
   exit 0
 fi
 
-set -- serve "$data_dir_abs" --bind "$bind_addr"
+set -- serve "$data_dir_abs" --bind "$bind_addr" --backup-root "$backup_root"
 if [ "$tls" -eq 1 ]; then set -- "$@" --tls; fi
 if [ -n "${LG_KEY_FILE:-}" ]; then set -- "$@" --key-file "$LG_KEY_FILE"; fi
 if [ -n "${LG_PASSPHRASE_FILE:-}" ]; then

@@ -87,6 +87,9 @@ enum Commands {
         /// Skip directory mutual exclusion locking (for exotic filesystems or sandbox debugging).
         #[arg(long)]
         skip_lock: bool,
+        /// Root directory for verified backup bundles (default: <PATH>/backups).
+        #[arg(long)]
+        backup_root: Option<PathBuf>,
     },
     /// Discover LocalGarage storage nodes on the local area network.
     Discover {
@@ -129,10 +132,25 @@ enum Commands {
         #[command(subcommand)]
         cmd: DropCommands,
     },
+    /// Create and inspect verified daemon-assisted backups.
+    Backup {
+        #[command(subcommand)]
+        cmd: BackupCommands,
+    },
+    /// Verify a completed backup bundle without opening a vault.
+    VerifyBackup { bundle: PathBuf },
+    /// Restore a verified backup into a new or empty directory.
+    Restore { bundle: PathBuf, target: PathBuf },
     /// Inspect local data directory status, LSN, and health.
     Status {
         /// Path to the data directory.
         path: PathBuf,
+    },
+    /// Run the sanitized local diagnostics snapshot.
+    Doctor {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
     },
     /// Rebuild the materialized index.db from scratch by replaying the journal from LSN 0.
     RebuildIndex {
@@ -292,6 +310,20 @@ enum Commands {
         #[arg(long)]
         ca_cert: Option<PathBuf>,
     },
+    /// Read the redacted administrator audit stream.
+    Audit {
+        endpoint: String,
+        #[arg(long)]
+        after: Option<u64>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        insecure: bool,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -334,6 +366,34 @@ enum TokenCommands {
         /// Skip directory mutual exclusion locking.
         #[arg(long)]
         skip_lock: bool,
+    },
+    /// Revoke a token by its operator-visible label.
+    Revoke { path: PathBuf, label: String },
+}
+
+#[derive(Subcommand)]
+enum BackupCommands {
+    /// Start an administrator-authorized online backup job.
+    Start {
+        endpoint: String,
+        name: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        insecure: bool,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+    },
+    /// Read the status of a backup job.
+    Status {
+        endpoint: String,
+        job_id: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        insecure: bool,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
     },
 }
 
@@ -526,6 +586,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             passphrase,
             key_file,
             skip_lock,
+            backup_root,
         } => {
             if skip_lock {
                 std::env::set_var("LG_SKIP_LOCK", "1");
@@ -677,6 +738,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
 
             let is_enc = master_key.is_some();
+            let backup_root = backup_root.unwrap_or_else(|| path.join("backups"));
             let config = DaemonConfig {
                 bind,
                 allow_anonymous,
@@ -684,9 +746,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 follow: follow_config,
                 sync_follower: sync_follower_config,
                 encryption_key: master_key,
+                backup_root,
                 ..DaemonConfig::default()
             };
             let state = AppState::new(engine, tokens, config);
+            state.set_recovery(&recovery);
 
             let proto = if tls { "https" } else { "http" };
             println!("LocalGarage [{role_str}] serving on {proto}://{bind}");
@@ -871,6 +935,13 @@ Start-Service -Name "LocalGarage""#,
                 }
                 Ok(())
             }
+            TokenCommands::Revoke { path, label } => {
+                let (mut engine, _) =
+                    Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+                lg_daemon::auth::revoke_token_by_label(&mut engine, &label, None)?;
+                println!("Token revoked: {label}");
+                Ok(())
+            }
         },
         Commands::User { cmd } => match cmd {
             UserCommands::Create {
@@ -933,7 +1004,7 @@ Start-Service -Name "LocalGarage""#,
                 Ok(())
             }
             UserCommands::Delete { path, username } => {
-                set_account_enabled(&path, &username, false)?;
+                delete_account(&path, &username)?;
                 println!("Deleted account (journal tombstone): {username}");
                 Ok(())
             }
@@ -1147,6 +1218,75 @@ Start-Service -Name "LocalGarage""#,
                 }
             }
         }
+        Commands::Backup { cmd } => match cmd {
+            BackupCommands::Start {
+                endpoint,
+                name,
+                token,
+                insecure,
+                ca_cert,
+            } => {
+                let client = create_client(&endpoint, Some(token), insecure, ca_cert.as_ref())?;
+                let job = client.start_backup(&name).await?;
+                println!(
+                    "Backup job started: {}",
+                    job["job_id"].as_str().unwrap_or("unknown")
+                );
+                Ok(())
+            }
+            BackupCommands::Status {
+                endpoint,
+                job_id,
+                token,
+                insecure,
+                ca_cert,
+            } => {
+                let client = create_client(&endpoint, Some(token), insecure, ca_cert.as_ref())?;
+                let job = client.backup_status(&job_id).await?;
+                println!("{job}");
+                Ok(())
+            }
+        },
+        Commands::VerifyBackup { bundle } => {
+            let manifest = lg_core::backup::verify_bundle(&bundle)?;
+            println!("Backup verified");
+            println!("Source node: {}", manifest.source_node_id);
+            println!("Cutoff LSN: {}", manifest.cutoff_lsn);
+            println!("Files:      {}", manifest.files.len());
+            println!("Bytes:      {}", manifest.total_bytes);
+            println!("Encrypted:  {}", manifest.encrypted);
+            Ok(())
+        }
+        Commands::Restore { bundle, target } => {
+            let manifest = lg_core::backup::restore(&bundle, &target, PlatformDurability)?;
+            let (mut engine, _) =
+                Engine::open(&target, PlatformDurability, EngineConfig::default())?;
+            let scrub = engine.scrub()?;
+            if !scrub.is_clean() {
+                if let Ok(event) = lg_daemon::auth::security_event(
+                    None,
+                    None,
+                    None,
+                    "restore.failed",
+                    "restored bundle failed verification scrub",
+                ) {
+                    let _ = engine.commit_security_event(event);
+                }
+                return Err("restore verification scrub reported corruption".into());
+            }
+            let event = lg_daemon::auth::security_event(
+                None,
+                None,
+                None,
+                "restore.completed",
+                "verified restore completed",
+            )?;
+            engine.commit_security_event(event)?;
+            println!("Restore verified into {}", target.display());
+            println!("Source node: {}", manifest.source_node_id);
+            println!("Cutoff LSN: {}", manifest.cutoff_lsn);
+            Ok(())
+        }
         Commands::Status { path } => {
             let (engine, recovery) =
                 Engine::open(&path, PlatformDurability, EngineConfig::default())?;
@@ -1163,6 +1303,41 @@ Start-Service -Name "LocalGarage""#,
                 );
             } else {
                 println!("Previous shutdown:   Clean");
+            }
+            Ok(())
+        }
+        Commands::Doctor { path, json } => {
+            let (engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+            let tokens = TokenStore::load(&engine)?;
+            let config = DaemonConfig {
+                backup_root: path.join("backups"),
+                ..DaemonConfig::default()
+            };
+            let state = AppState::new(engine, tokens, config);
+            let snapshot = lg_daemon::diagnostics::collect(&state)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            } else {
+                println!("LocalGarage diagnostics: {}", snapshot.status);
+                println!("Node:                 {}", snapshot.node_id);
+                println!(
+                    "Journal LSN:          {}..{} (next {})",
+                    snapshot.journal_first_lsn,
+                    snapshot.journal_last_lsn.unwrap_or(0),
+                    snapshot.next_lsn
+                );
+                println!("SQLite cursor:        {:?}", snapshot.sqlite_cursor);
+                println!("Index integrity:      {}", snapshot.index_integrity);
+                println!(
+                    "Objects / logical:    {} / {} bytes",
+                    snapshot.live_objects, snapshot.logical_bytes
+                );
+                println!(
+                    "Physical used/free:   {} / {} bytes",
+                    snapshot.physical_used_bytes, snapshot.physical_available_bytes
+                );
+                println!("Payload corruption:   {}", snapshot.corrupt_payloads);
+                println!("Durability:           {}", snapshot.durability);
             }
             Ok(())
         }
@@ -1516,6 +1691,19 @@ Start-Service -Name "LocalGarage""#,
             print!("{metrics}");
             Ok(())
         }
+        Commands::Audit {
+            endpoint,
+            after,
+            limit,
+            token,
+            insecure,
+            ca_cert,
+        } => {
+            let client = create_client(&endpoint, Some(token), insecure, ca_cert.as_ref())?;
+            let audit = client.audit(after, limit).await?;
+            println!("{audit}");
+            Ok(())
+        }
     }
 }
 
@@ -1540,7 +1728,52 @@ fn set_account_enabled(
     enabled: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (mut engine, _) = Engine::open(path, PlatformDurability, EngineConfig::default())?;
-    lg_daemon::auth::set_account_enabled(&mut engine, username, enabled)?;
+    let tokens = TokenStore::load(&engine)?;
+    if !enabled {
+        let target = tokens
+            .account_by_username(username)
+            .ok_or_else(|| format!("account not found: {username}"))?;
+        let enabled_admins = tokens
+            .accounts()
+            .iter()
+            .filter(|account| account.enabled && account.role == "admin")
+            .count();
+        if target.role == "admin" && target.enabled && enabled_admins <= 1 {
+            return Err("the last enabled administrator cannot be disabled".into());
+        }
+    }
+    let account = lg_daemon::auth::set_account_enabled(&mut engine, username, enabled)?;
+    if !account.enabled {
+        println!(
+            "All user tokens and browser sessions for {} were revoked.",
+            account.username
+        );
+    }
+    Ok(())
+}
+
+fn delete_account(
+    path: &std::path::Path,
+    username: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (mut engine, _) = Engine::open(path, PlatformDurability, EngineConfig::default())?;
+    let tokens = TokenStore::load(&engine)?;
+    let target = tokens
+        .account_by_username(username)
+        .ok_or_else(|| format!("account not found: {username}"))?;
+    let enabled_admins = tokens
+        .accounts()
+        .iter()
+        .filter(|account| account.enabled && account.role == "admin")
+        .count();
+    if target.role == "admin" && target.enabled && enabled_admins <= 1 {
+        return Err("the last enabled administrator cannot be deleted".into());
+    }
+    let account = lg_daemon::auth::delete_account_with_actor(&mut engine, username, None)?;
+    println!(
+        "All user tokens and browser sessions for {} were revoked.",
+        account.username
+    );
     Ok(())
 }
 
