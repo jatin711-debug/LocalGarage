@@ -596,6 +596,82 @@ impl Client {
         Ok(res.text().await?)
     }
 
+    /// Start an administrator-authorized asynchronous backup job.
+    pub async fn start_backup(&self, name: &str) -> Result<serde_json::Value> {
+        let res = self
+            .http
+            .post(self.url("/v1/system/backups"))
+            .headers(self.auth_headers())
+            .json(&json!({ "name": name }))
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(Error::Api {
+                status: res.status(),
+                kind: "backup_failed".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(res.json().await?)
+    }
+
+    /// Read an administrator backup job status.
+    pub async fn backup_status(&self, job_id: &str) -> Result<serde_json::Value> {
+        let res = self
+            .http
+            .get(self.url(&format!("/v1/system/backups/{job_id}")))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(Error::Api {
+                status: res.status(),
+                kind: "backup_status_failed".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(res.json().await?)
+    }
+
+    /// Fetch sanitized administrator diagnostics.
+    pub async fn diagnostics(&self) -> Result<serde_json::Value> {
+        let res = self
+            .http
+            .get(self.url("/v1/system/diagnostics"))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(Error::Api {
+                status: res.status(),
+                kind: "diagnostics_failed".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(res.json().await?)
+    }
+
+    /// Read a bounded keyset page of redacted administrator audit events.
+    pub async fn audit(&self, after: Option<u64>, limit: usize) -> Result<serde_json::Value> {
+        let mut req = self
+            .http
+            .get(self.url("/v1/admin/audit"))
+            .headers(self.auth_headers())
+            .query(&[("limit", limit.clamp(1, 200).to_string())]);
+        if let Some(after) = after {
+            req = req.query(&[("after", after.to_string())]);
+        }
+        let res = req.send().await?;
+        if !res.status().is_success() {
+            return Err(Error::Api {
+                status: res.status(),
+                kind: "audit_failed".to_string(),
+                message: res.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(res.json().await?)
+    }
+
     // ---- multipart session APIs ----
 
     /// Start a new multipart upload session.

@@ -23,6 +23,23 @@ type UploadItem = {
   error?: string;
 };
 
+type DiagnosticSnapshot = {
+  status: string;
+  next_lsn: number;
+  sqlite_cursor?: number;
+  journal_segments: number;
+  journal_bytes: number;
+  recovery_state: string;
+  physical_capacity_bytes: number;
+  physical_used_bytes: number;
+  physical_available_bytes: number;
+  corrupt_payloads: number;
+  missing_payloads: number;
+  stray_payloads: number;
+  durability: string;
+  role: string;
+};
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = (init.method || "GET").toUpperCase();
   const headers = new Headers(init.headers);
@@ -106,6 +123,18 @@ function kindIcon(kind: string): string {
   );
 }
 
+function ScreenLoader({ label }: { label: string }) {
+  return (
+    <div className="screen-loader" role="status" aria-live="polite">
+      <div className="screen-loader-card">
+        <div className="screen-loader-spinner" aria-hidden="true" />
+        <strong>{label}</strong>
+        <span>Preparing your library…</span>
+      </div>
+    </div>
+  );
+}
+
 function StorageWidget({ user }: { user: SessionUser }) {
   const hasQuota = user.quota_bytes !== null && user.quota_bytes !== undefined;
   const hasDevice = user.node_capacity_bytes !== undefined;
@@ -116,8 +145,9 @@ function StorageWidget({ user }: { user: SessionUser }) {
           <span>Storage</span>
           <strong>Unlimited</strong>
         </div>
-        <small>
-          {formatBytes(user.usage_bytes || 0)} used · no quota limit
+        <small className="storage-meta">
+          <span>{formatBytes(user.usage_bytes || 0)} used</span>
+          <span>No quota limit</span>
         </small>
       </Card>
     );
@@ -138,9 +168,9 @@ function StorageWidget({ user }: { user: SessionUser }) {
       <div className="progress">
         <span style={{ width: `${percent(used, total)}%` }} />
       </div>
-      <small>
-        {formatBytes(used)} used · {formatBytes(free)}{" "}
-        {hasQuota ? "remaining" : "free"}
+      <small className="storage-meta">
+        <span>{formatBytes(used)} used</span>
+        <span>{formatBytes(free)} {hasQuota ? "remaining" : "free"}</span>
       </small>
       {!hasQuota && user.role === "admin" && (
         <small className="storage-overall">
@@ -424,6 +454,7 @@ function AdminDialog({
   const [username, setUsername] = useState("");
   const [quota, setQuota] = useState("");
   const [temporaryPassword, setTemporaryPassword] = useState("");
+  const [diagnostic, setDiagnostic] = useState<DiagnosticSnapshot | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   async function load() {
@@ -512,6 +543,13 @@ function AdminDialog({
       setError(
         cause instanceof Error ? cause.message : "Could not update account",
       );
+    }
+  }
+  async function inspectDiagnostics() {
+    try {
+      setDiagnostic(await request<DiagnosticSnapshot>("/v1/system/diagnostics"));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load diagnostics");
     }
   }
   const totalUsage = users.reduce(
@@ -606,6 +644,25 @@ function AdminDialog({
           </div>
         )}
       </Card>
+      <Card className="diagnostics-card">
+        <div className="section-heading">
+          <div>
+            <h3>Node diagnostics</h3>
+            <p className="muted">Integrity and capacity from the daemon, not browser estimates.</p>
+          </div>
+          <Button size="sm" variant="outline" onClick={() => void inspectDiagnostics()}>
+            Refresh diagnostics
+          </Button>
+        </div>
+        {diagnostic && (
+          <div className="diagnostics-grid">
+            <span>Health<strong>{diagnostic.status}</strong></span>
+            <span>Journal<strong>LSN {diagnostic.next_lsn}</strong><small>{diagnostic.journal_segments} segments · {formatBytes(diagnostic.journal_bytes)} · recovery {diagnostic.recovery_state}</small></span>
+            <span>Capacity<strong>{formatBytes(diagnostic.physical_used_bytes)} used</strong><small>{formatBytes(diagnostic.physical_available_bytes)} free / {formatBytes(diagnostic.physical_capacity_bytes)} total</small></span>
+            <span>Integrity<strong>{diagnostic.corrupt_payloads ? `${diagnostic.corrupt_payloads} corrupt` : "clean"}</strong><small>{diagnostic.stray_payloads} stray payloads · {diagnostic.missing_payloads} missing · {diagnostic.durability}</small></span>
+          </div>
+        )}
+      </Card>
       {error && <div className="form-error banner">{error}</div>}
       <div className="account-list">
         <div className="account-list-heading">
@@ -689,6 +746,7 @@ function Library({
   const [rows, setRows] = useState<LibraryObject[]>([]);
   const [nextAfter, setNextAfter] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [screenTransitioning, setScreenTransitioning] = useState(true);
   const [error, setError] = useState("");
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [view, setView] = useState<"grid" | "list">("grid");
@@ -734,9 +792,22 @@ function Library({
           cause instanceof Error ? cause.message : "Could not load library",
         );
     } finally {
-      if (id === loadId.current) setLoading(false);
+      if (id === loadId.current) {
+        setLoading(false);
+        setScreenTransitioning(false);
+      }
     }
   }
+
+  function navigate(nextSection: LibraryKind) {
+    if (nextSection === section) return;
+    loadId.current += 1;
+    setLoading(true);
+    setScreenTransitioning(true);
+    setSelected(null);
+    setSection(nextSection);
+  }
+
   useEffect(() => {
     const timer = window.setTimeout(() => void load(true), search ? 220 : 0);
     return () => window.clearTimeout(timer);
@@ -853,7 +924,7 @@ function Library({
             <button
               className={`side-link ${section === key ? "active" : ""}`}
               key={key}
-              onClick={() => setSection(key)}
+              onClick={() => navigate(key)}
             >
               <Icon name={icon} />
               <span>{label}</span>
@@ -998,6 +1069,12 @@ function Library({
             Server-side filtering · verified reads
           </span>
         </div>
+        {loading && visibleRows.length > 0 && (
+          <div className="refresh-strip" role="status">
+            <span className="mini-spinner" />
+            Refreshing {sectionLabel.toLowerCase()}…
+          </div>
+        )}
         {error && <div className="form-error banner">{error}</div>}
         {loading && !visibleRows.length ? (
           <div className="loading-grid">
@@ -1019,7 +1096,7 @@ function Library({
             </label>
           </div>
         ) : (
-          <div className={view === "grid" ? "desktop-grid" : "desktop-list"}>
+          <div className={`${view === "grid" ? "desktop-grid" : "desktop-list"} ${loading ? "is-refreshing" : ""}`} aria-busy={loading}>
             {visibleRows.map((row) => (
               <ObjectCard
                 row={row}
@@ -1052,6 +1129,9 @@ function Library({
           onClose={() => setAdminOpen(false)}
           onUserRefresh={onUserRefresh}
         />
+      )}
+      {screenTransitioning && loading && (
+        <ScreenLoader label={`Loading ${sectionLabel.toLowerCase()}`} />
       )}
     </div>
   );

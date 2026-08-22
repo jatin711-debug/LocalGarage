@@ -1,0 +1,37 @@
+# LocalGarage Python SDK
+
+The Python client is a standard-library-only synchronous client for the
+LocalGarage v0.7.1 API. It works on desktop Python and Termux without adding a
+runtime dependency.
+
+```python
+from localgarage import LocalGarageClient, LocalGarageError
+
+client = LocalGarageClient("http://127.0.0.1:7700", token="...")
+objects = client.list_objects(kind="photo", limit=100)
+payload = client.get("photos/example.jpg")
+```
+
+The client includes:
+
+- bearer-token and browser-session login/logout/password-reset flows;
+- owner-scoped library filters, cursor pagination, HEAD, range reads, and
+  thumbnail access;
+- bounded resumable uploads (`SESSION_CHUNK_MAX` is 4 MiB);
+- administrator account, token-revocation, audit, diagnostics, backup, and
+  maintenance helpers; and replication record/blob transfer helpers for
+  replication-scoped credentials;
+- structured `LocalGarageError` values with HTTP status, stable error kind, and
+  `Retry-After` information.
+
+`verify_tls=True` is the default. Use `ca_file` for a private CA. Disabling TLS
+verification is only suitable for local development. For P2P certificate
+fingerprint pinning, use the Rust client or the daemon's replication worker,
+which use the repository's Rustls/ring verifier.
+
+The Python transport returns complete payloads as `bytes` by default. Use
+`get_response(name, start=..., end=...)` when a caller needs a constant-memory
+range stream and close the returned response. For constant-memory large
+uploads, use `upload_file_resumable` or split a file into chunks and call
+`create_upload_session` and `stage_chunk`; the daemon rejects chunks above the
+fixed 4 MiB limit.

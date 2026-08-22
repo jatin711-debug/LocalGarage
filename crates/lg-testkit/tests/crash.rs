@@ -59,6 +59,27 @@ fn check(case: &Case, context: &str) -> Verdict {
         verdict.violations.len(),
         verdict.violations.join("\n  ")
     );
+    // The index and staging tree are derived/transient. Rebuild after every
+    // crash case so a test cannot pass merely because recovery reused a stale
+    // SQLite view.
+    let index = case.root.join("index.db");
+    let _ = std::fs::remove_file(&index);
+    let _ = std::fs::remove_file(case.root.join("index.db-wal"));
+    let _ = std::fs::remove_file(case.root.join("index.db-shm"));
+    let staging = case.root.join("staging");
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging).unwrap_or_else(|e| {
+            panic!("{context}: failed to remove staging for rebuild test: {e}")
+        });
+    }
+    let rebuilt = lg_testkit::verify::verify(&case.root, &case.ack)
+        .unwrap_or_else(|e| panic!("{context}: rebuild verification failed: {e}"));
+    assert!(
+        rebuilt.is_clean(),
+        "{context}: rebuilt index has {} violation(s)\n  {}",
+        rebuilt.violations.len(),
+        rebuilt.violations.join("\n  ")
+    );
     verdict
 }
 
@@ -86,6 +107,13 @@ const REPLICA_FAILPOINTS: &[&str] = &[
     "replication.after_index_apply",
     "blob.before_repair_link",
     "blob.after_repair_link",
+];
+
+const BACKUP_FAILPOINTS: &[&str] = &[
+    "backup.after_cutoff_capture",
+    "backup.after_payload_copy",
+    "backup.after_manifest_sync",
+    "backup.before_publish",
 ];
 
 struct ReplicaCase {
@@ -131,7 +159,7 @@ fn every_failpoint_survives_being_killed() {
     let mut checked = 0;
 
     for point in lg_core::failpoint::ALL {
-        if REPLICA_FAILPOINTS.contains(point) {
+        if REPLICA_FAILPOINTS.contains(point) || BACKUP_FAILPOINTS.contains(point) {
             continue;
         }
         for nth in [1u32, 4, 17] {
@@ -206,6 +234,58 @@ fn every_replica_failpoint_survives_being_killed_and_resyncs_cleanly() {
         killed >= checked / 2,
         "only {killed} of {checked} replica failpoint cases actually crashed"
     );
+}
+
+#[test]
+fn backup_failpoints_leave_only_verified_bundles() {
+    for point in BACKUP_FAILPOINTS {
+        // Every backup boundary is reached once per child invocation.
+        {
+            let nth = 1u32;
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("data");
+            let backup_root = tmp.path().join("backups");
+            init(&root).unwrap();
+            let status = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+                .arg("--backup")
+                .arg(&root)
+                .arg(&backup_root)
+                .env("LG_FAILPOINTS", format!("{point}=abort:{nth}"))
+                .status()
+                .expect("backup victim should spawn");
+
+            {
+                let engine = lg_testkit::workload::open(&root).unwrap();
+                let mut bytes = Vec::new();
+                assert_eq!(
+                    engine.get("backup/probe.bin", &mut bytes).unwrap(),
+                    Some(77_777)
+                );
+            }
+            let bundle = backup_root.join("snapshot");
+            if bundle.exists() {
+                let manifest = lg_core::backup::verify_bundle(&bundle).unwrap();
+                assert!(
+                    manifest.complete,
+                    "{point}:{nth}: incomplete published bundle"
+                );
+            }
+            assert!(!status.success(), "{point}:{nth}: failpoint did not fire");
+
+            let _ = std::fs::remove_file(root.join("index.db"));
+            let _ = std::fs::remove_file(root.join("index.db-wal"));
+            let _ = std::fs::remove_file(root.join("index.db-shm"));
+            if root.join("staging").exists() {
+                std::fs::remove_dir_all(root.join("staging")).unwrap();
+            }
+            let engine = lg_testkit::workload::open(&root).unwrap();
+            let mut bytes = Vec::new();
+            assert_eq!(
+                engine.get("backup/probe.bin", &mut bytes).unwrap(),
+                Some(77_777)
+            );
+        }
+    }
 }
 
 /// The commit point specifically: the object is durable, the index has not been
@@ -285,6 +365,46 @@ fn repeated_crashes_on_the_same_data_directory_stay_consistent() {
     }
 }
 
+/// Longer deterministic restart coverage for nightly and release validation.
+/// The normal PR suite keeps its bounded matrix; this case deliberately
+/// reuses the same vault across many failpoint/rebuild cycles.
+#[test]
+#[ignore = "extended deterministic restart soak; run in nightly/release validation"]
+fn extended_deterministic_restart_soak() {
+    const POINTS: [&str; 6] = [
+        "journal.after_sync",
+        "blob.after_seal",
+        "engine.after_commit_point",
+        "index.after_apply",
+        "pack.after_write",
+        "compact.after_journal_sync",
+    ];
+    for seed in 0..4u32 {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        init(&root).unwrap();
+        for round in 0..8u32 {
+            let point = POINTS[((seed + round) as usize) % POINTS.len()];
+            let ack = tmp.path().join(format!("soak-{seed}-{round}.log"));
+            let spec = format!("{point}=abort:{}", 1 + (seed + round) % 4);
+            let status = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+                .arg(&root)
+                .arg(&ack)
+                .arg("20")
+                .env("LG_FAILPOINTS", &spec)
+                .status()
+                .expect("soak victim should spawn");
+            let case = Case {
+                _tmp: tempfile::tempdir().unwrap(),
+                root: root.clone(),
+                ack,
+                child_exited_cleanly: status.success(),
+            };
+            check(&case, &format!("seed={seed} round={round} {spec}"));
+        }
+    }
+}
+
 /// A failpoint that never fires still has to leave a clean store; otherwise a
 /// green run tells us nothing about whether the point was reachable.
 #[test]
@@ -326,6 +446,10 @@ fn the_harness_declares_a_failpoint_for_every_durability_boundary() {
         "pack.compact.after_index_insert",
         "pack.compact.before_old_remove",
         "pack.compact.before_pack_remove",
+        "backup.after_cutoff_capture",
+        "backup.after_payload_copy",
+        "backup.after_manifest_sync",
+        "backup.before_publish",
     ];
 
     assert_eq!(

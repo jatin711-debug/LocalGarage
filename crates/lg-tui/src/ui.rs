@@ -652,14 +652,30 @@ fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
         .map(|x| format_uptime(x.uptime_seconds))
         .unwrap_or_else(|| "-".into());
     let bytes_out_str = format_bytes(app.metrics.bytes_out_total);
-    let durability_str = h.map(|x| x.durability.as_str()).unwrap_or("Standard");
-    let connection_str = app.connection_label().0;
     let latency_str = app
         .last_refresh_latency
         .map(|latency| format!("{} ms", latency.as_millis()))
         .unwrap_or_else(|| "-".to_string());
-
-    let stored_objects_str = app.objects.len().to_string();
+    let durability_str = h.map(|x| x.durability.as_str()).unwrap_or("Standard");
+    let diagnostic_status = app
+        .diagnostics
+        .as_ref()
+        .map(|diagnostic| diagnostic.status.as_str())
+        .unwrap_or("pending");
+    let diagnostic_payloads = app
+        .diagnostics
+        .as_ref()
+        .map(|diagnostic| {
+            format!(
+                "{} corrupt / {} stray / {} / recovery {}",
+                diagnostic.corrupt_payloads,
+                diagnostic.stray_payloads,
+                latency_str,
+                diagnostic.recovery_state
+            )
+        })
+        .unwrap_or_else(|| "pending".to_string());
+    let connection_str = app.connection_label().0;
 
     let rows = vec![
         Row::new(vec![
@@ -689,14 +705,14 @@ fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
         Row::new(vec![
             "Durability:",
             durability_str,
-            "Stored Objects:",
-            &stored_objects_str,
+            "Diagnostics:",
+            diagnostic_status,
         ]),
         Row::new(vec![
             "Connection:",
             connection_str,
-            "Last Refresh:",
-            &latency_str,
+            "Payload state:",
+            &diagnostic_payloads,
         ]),
     ];
 

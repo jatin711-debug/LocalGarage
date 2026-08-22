@@ -20,12 +20,16 @@
 
 pub mod api_error;
 pub mod auth;
+pub mod backup;
 pub mod body;
+pub mod cache;
+pub mod diagnostics;
 pub mod discovery;
 pub mod drop_ui;
 pub mod metrics;
 pub mod nat;
 pub mod p2p;
+pub mod rate_limit;
 pub mod replication;
 pub mod routes;
 pub mod tls;
@@ -48,10 +52,19 @@ use lg_core::NodeId;
 use crate::api_error::ApiError;
 use crate::auth::{Principal, TokenStore};
 use crate::metrics::Metrics;
+use crate::rate_limit::RateLimiter;
 use crate::replication::FollowConfig;
 use crate::tls::TlsConfig;
 
 pub type DaemonEngine = Engine<PlatformDurability, FixedChunker>;
+
+#[derive(Debug, Clone, Default)]
+pub struct RecoverySnapshot {
+    pub records_applied: u64,
+    pub sessions_swept: u64,
+    pub staging_swept: u64,
+    pub journal_truncated: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -78,6 +91,8 @@ pub struct DaemonConfig {
     pub sync_follower: Option<FollowConfig>,
     /// Optional cryptographic master key for zero-knowledge at-rest encryption.
     pub encryption_key: Option<lg_core::crypto::MasterKey>,
+    /// Destination root for verified backup bundles.
+    pub backup_root: std::path::PathBuf,
 }
 
 impl Default for DaemonConfig {
@@ -94,6 +109,7 @@ impl Default for DaemonConfig {
             follow: None,
             sync_follower: None,
             encryption_key: None,
+            backup_root: std::path::PathBuf::from("backups"),
         }
     }
 }
@@ -105,6 +121,10 @@ pub struct AppState {
     tokens: Arc<RwLock<TokenStore>>,
     config: Arc<DaemonConfig>,
     metrics: Arc<Metrics>,
+    cache: Arc<cache::CacheManager>,
+    rate_limiter: Arc<RateLimiter>,
+    backups: Arc<backup::BackupManager>,
+    recovery: Arc<Mutex<RecoverySnapshot>>,
     node_id: NodeId,
     data_root: std::path::PathBuf,
     started: Instant,
@@ -118,12 +138,19 @@ impl AppState {
         let node_id = engine.node_id();
         let data_root = engine.layout().root().to_path_buf();
         let reader = engine.reader();
+        let backup_root = config.backup_root.clone();
+        let metrics = Arc::new(Metrics::default());
+        let cache = Arc::new(cache::CacheManager::new(metrics.clone()));
         AppState {
             engine: Arc::new(Mutex::new(engine)),
             reader,
             tokens: Arc::new(RwLock::new(tokens)),
             config: Arc::new(config),
-            metrics: Arc::new(Metrics::default()),
+            metrics: metrics.clone(),
+            cache,
+            rate_limiter: Arc::new(RateLimiter::default()),
+            backups: Arc::new(backup::BackupManager::new(backup_root, metrics)),
+            recovery: Arc::new(Mutex::new(RecoverySnapshot::default())),
             node_id,
             data_root,
             started: Instant::now(),
@@ -144,6 +171,36 @@ impl AppState {
 
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
+    }
+
+    pub fn cache(&self) -> &Arc<cache::CacheManager> {
+        &self.cache
+    }
+
+    pub fn rate_limiter(&self) -> &RateLimiter {
+        &self.rate_limiter
+    }
+
+    pub fn backups(&self) -> &Arc<backup::BackupManager> {
+        &self.backups
+    }
+
+    /// Record startup recovery details for the shared diagnostics snapshot.
+    /// The values are process-local observations; journal replay remains the
+    /// authority and the next restart recomputes them.
+    pub fn set_recovery(&self, recovery: &lg_core::engine::Recovery) {
+        let mut snapshot = self.recovery.lock();
+        snapshot.records_applied = recovery.records_applied;
+        snapshot.sessions_swept = recovery.sessions_swept;
+        snapshot.staging_swept = recovery.staging_swept;
+        snapshot.journal_truncated = recovery.journal.truncation.is_some();
+        if snapshot.journal_truncated {
+            Metrics::incr(&self.metrics.replay_truncations, 1);
+        }
+    }
+
+    pub fn recovery(&self) -> RecoverySnapshot {
+        self.recovery.lock().clone()
     }
 
     pub fn config(&self) -> &DaemonConfig {
@@ -304,8 +361,14 @@ pub fn router(state: AppState) -> axum::Router {
             "/v1/admin/users/{username}/password",
             post(routes::reset_user_password),
         )
+        .route(
+            "/v1/admin/users/{username}/tokens/revoke",
+            post(routes::revoke_user_tokens),
+        )
+        .route("/v1/admin/audit", get(routes::audit))
         .route("/v1/health", get(routes::health))
         .route("/v1/metrics", get(routes::metrics))
+        .route("/v1/system/diagnostics", get(routes::diagnostics))
         .route("/v1/replication/records", get(routes::replication_records))
         .route(
             "/v1/replication/sync-commit",
@@ -342,6 +405,8 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/v1/system/pack", post(routes::pack_blobs))
         .route("/v1/system/scrub", post(routes::scrub))
         .route("/v1/system/gc", post(routes::gc))
+        .route("/v1/system/backups", post(routes::start_backup))
+        .route("/v1/system/backups/{job_id}", get(routes::backup_status))
         .route("/drop/{token_id}", get(routes::drop_page))
         .route("/drop/{token_id}/upload", post(routes::drop_upload))
         .route(
@@ -501,6 +566,9 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
+                        if state_worker.backups().is_active() {
+                            continue;
+                        }
                         let engine = state_worker.engine();
                         let res = tokio::task::spawn_blocking(move || {
                             let mut guard = engine.lock();
@@ -566,6 +634,9 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                 loop {
                     tokio::select! {
                         _ = ticker.tick() => {
+                            if state_worker.backups().is_active() {
+                                continue;
+                            }
                             let engine = state_worker.engine();
                             let res = tokio::task::spawn_blocking(move || {
                                 let mut guard = engine.lock();

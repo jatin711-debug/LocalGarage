@@ -9,7 +9,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");
 
 // Import TypeScript SDK
-import { LocalGarageClient } from "../src/index.ts";
+import { LocalGarageClient, LocalGarageError } from "../src/index.ts";
 
 async function runTests() {
   console.log("Starting LocalGarage TypeScript SDK Integration Tests...");
@@ -56,7 +56,7 @@ async function runTests() {
     assert.ok(ready, "Daemon failed to start in time");
 
     // Test 1: Health & Metrics
-    console.log("  [1/5] Testing Health and Metrics...");
+    console.log("  [1/7] Testing Health and Metrics...");
     const health = await client.health();
     assert.strictEqual(health.status, "ok");
     assert.ok(health.node_id.length > 0);
@@ -65,7 +65,7 @@ async function runTests() {
     assert.ok(metrics.includes("lg_requests_total"));
 
     // Test 2: Put and Get
-    console.log("  [2/5] Testing Put and Get...");
+    console.log("  [2/7] Testing Put, Get, HEAD, and filtered listing...");
     const testData = "Hello from TypeScript SDK!";
     const meta = await client.put("docs/ts_greeting.txt", testData);
     assert.strictEqual(meta.name, "docs/ts_greeting.txt");
@@ -75,13 +75,21 @@ async function runTests() {
     const downloadedStr = new TextDecoder().decode(downloaded);
     assert.strictEqual(downloadedStr, testData);
 
+    const head = await client.head("docs/ts_greeting.txt");
+    assert.ok(head);
+    assert.strictEqual(head.size, testData.length);
+
+    const filtered = await client.listObjects({ prefix: "docs/", kind: "document", limit: 20 });
+    assert.ok(filtered.names.includes("docs/ts_greeting.txt"));
+    assert.ok(filtered.objects.some((item) => item.name === "docs/ts_greeting.txt"));
+
     // Test 3: Range Get
-    console.log("  [3/5] Testing HTTP Range Reads...");
+    console.log("  [3/7] Testing HTTP Range Reads...");
     const partial = await client.getRange("docs/ts_greeting.txt", 0, 4);
     assert.strictEqual(new TextDecoder().decode(partial), "Hello");
 
     // Test 4: List and Delete
-    console.log("  [4/5] Testing List and Delete...");
+    console.log("  [4/7] Testing List and Delete...");
     await client.put("docs/sub/another.txt", "another file");
     const list = await client.list({ prefix: "docs/" });
     assert.ok(list.includes("docs/ts_greeting.txt"));
@@ -94,9 +102,11 @@ async function runTests() {
     assert.ok(!listAfter.includes("docs/sub/another.txt"));
 
     // Test 5: Multipart Upload Session
-    console.log("  [5/5] Testing Multipart Upload Session...");
+    console.log("  [5/7] Testing Multipart Upload Session and status...");
     const sessionId = await client.createUploadSession("big_upload.bin");
     assert.ok(sessionId.length > 0);
+    const session = await client.getUploadSession(sessionId);
+    assert.strictEqual(session.session_id, sessionId);
 
     const chunk0 = new Uint8Array(10240).fill(65); // 'A'
     const chunk1 = new Uint8Array(10240).fill(66); // 'B'
@@ -112,7 +122,21 @@ async function runTests() {
     assert.strictEqual(fullDownloaded[0], 65);
     assert.strictEqual(fullDownloaded[10240], 66);
 
-    console.log("\n✅ ALL 5 TYPESCRIPT SDK TESTS PASSED SUCCESSFULLY!\n");
+    console.log("  [6/7] Testing structured daemon errors...");
+    try {
+      await client.get("missing-object.bin");
+      assert.fail("missing object should fail");
+    } catch (error) {
+      assert.ok(error instanceof LocalGarageError);
+      assert.strictEqual(error.kind, "not_found");
+    }
+
+    console.log("  [7/7] Testing high-level resumable upload...");
+    const resumableData = new Uint8Array(12000).fill(82);
+    const resumableMeta = await client.uploadResumable("helper-upload.bin", resumableData, { chunkSize: 4096 });
+    assert.strictEqual(resumableMeta.size, resumableData.length);
+
+    console.log("\n✅ ALL 7 TYPESCRIPT SDK CHECKS PASSED SUCCESSFULLY!\n");
   } finally {
     daemonProc.kill();
     await new Promise((r) => setTimeout(r, 200));

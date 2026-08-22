@@ -35,7 +35,7 @@ use crate::hash::Blake3;
 use crate::index::{Index, IndexStats, ObjectVersion, Session};
 use crate::journal::{
     Body, ConfigSet, JournalConfig, JournalWriter, ObjectCommit, ObjectDelete, ObjectId, Record,
-    ReplayOutcome, IDEMPOTENCY_META_KEY,
+    ReplayOutcome, SecurityEvent, IDEMPOTENCY_META_KEY,
 };
 use crate::{Error, Lsn, NodeId, Result};
 
@@ -302,6 +302,13 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// True if at-rest encryption is active.
     pub fn is_encrypted(&self) -> bool {
         self.crypto.is_some()
+    }
+
+    /// Flush the active journal segment and return the last LSN included in a
+    /// consistent maintenance snapshot.
+    pub fn backup_cutoff_lsn(&mut self) -> Result<Lsn> {
+        self.journal.sync()?;
+        Ok(self.journal.next_lsn().saturating_sub(1))
     }
 
     /// Open an initialized data directory, recovering it in the process.
@@ -622,6 +629,62 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             });
         }
         Ok(lsn)
+    }
+
+    /// Commit one configuration mutation and its redacted security event in
+    /// the same journal fsync boundary.
+    pub fn set_config_with_security_event(
+        &mut self,
+        key: &str,
+        value: &str,
+        event: SecurityEvent,
+    ) -> Result<Lsn> {
+        let records = [
+            Record::ConfigSet(ConfigSet {
+                key: key.to_string(),
+                value: value.to_string(),
+                set_at_unix_ms: now_unix_ms(),
+            }),
+            Record::SecurityEvent(event),
+        ];
+        let lsns = self.commit_batch(&records)?;
+        lsns.first()
+            .copied()
+            .ok_or_else(|| Error::Encode("security event commit returned no LSN".to_string()))
+    }
+
+    /// Commit several configuration mutations and one redacted security event
+    /// in one journal sync. The configuration list must not be empty.
+    pub fn set_configs_with_security_event(
+        &mut self,
+        entries: &[(String, String)],
+        event: SecurityEvent,
+    ) -> Result<Vec<Lsn>> {
+        if entries.is_empty() {
+            return Err(Error::Encode(
+                "configuration event commit requires at least one entry".to_string(),
+            ));
+        }
+        let mut records = Vec::with_capacity(entries.len() + 1);
+        for (key, value) in entries {
+            records.push(Record::ConfigSet(ConfigSet {
+                key: key.clone(),
+                value: value.clone(),
+                set_at_unix_ms: now_unix_ms(),
+            }));
+        }
+        records.push(Record::SecurityEvent(event));
+        self.commit_batch(&records)
+    }
+
+    /// Commit a redacted security event through the normal journal commit
+    /// point. This is used for durable operational actions that do not alter
+    /// object metadata.
+    pub fn commit_security_event(&mut self, event: SecurityEvent) -> Result<Lsn> {
+        let lsns = self.commit_batch(&[Record::SecurityEvent(event)])?;
+        lsns.first()
+            .copied()
+            .ok_or_else(|| Error::Encode("security event commit returned no LSN".to_string()))
     }
 
     pub fn config(&self, key: &str) -> Result<Option<String>> {
@@ -1854,6 +1917,12 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                             {
                                 records_to_copy.push(record);
                             }
+                            Record::SecurityEvent(_) => {
+                                // Audit history is authoritative too. Never
+                                // discard a security event merely because it
+                                // has already been materialized in SQLite.
+                                records_to_copy.push(record);
+                            }
                             _ => {}
                         }
                         current_lsn += 1;
@@ -2144,5 +2213,59 @@ mod tests {
             c2.deduplicated,
             "Identical encrypted files must be deduplicated"
         );
+    }
+
+    #[test]
+    fn security_event_replays_and_rebuilds_with_state() {
+        let dir = tempdir().unwrap();
+        init(dir.path()).unwrap();
+        let (mut engine, _) =
+            Engine::open(dir.path(), PlatformDurability, EngineConfig::default()).unwrap();
+
+        let event = crate::journal::SecurityEvent {
+            event_id: "evt_test_security".to_string(),
+            actor_account_id: Some("usr_admin".to_string()),
+            target_account_id: Some("usr_member".to_string()),
+            target_token_id: None,
+            action: "account.disabled".to_string(),
+            result: "success".to_string(),
+            created_at_unix_ms: 1,
+            correlation_id: "op_test_security".to_string(),
+            detail: "account disabled".to_string(),
+        };
+        engine
+            .set_config_with_security_event("test.security.state", "disabled", event.clone())
+            .unwrap();
+        assert_eq!(
+            engine.config("test.security.state").unwrap(),
+            Some("disabled".to_string())
+        );
+        assert_eq!(
+            engine
+                .reader()
+                .index_reader()
+                .unwrap()
+                .security_events_after(None, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        drop(engine);
+        std::fs::remove_file(dir.path().join("index.db")).unwrap();
+        let (rebuilt, _) =
+            Engine::open(dir.path(), PlatformDurability, EngineConfig::default()).unwrap();
+        assert_eq!(
+            rebuilt.config("test.security.state").unwrap(),
+            Some("disabled".to_string())
+        );
+        let events = rebuilt
+            .reader()
+            .index_reader()
+            .unwrap()
+            .security_events_after(None, 10)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, event);
     }
 }

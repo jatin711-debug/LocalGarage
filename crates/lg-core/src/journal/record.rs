@@ -15,6 +15,7 @@ pub const KIND_OBJECT_DELETE: u8 = 2;
 pub const KIND_CONFIG_SET: u8 = 3;
 pub const KIND_CHECKPOINT: u8 = 4;
 pub const KIND_QUOTA_USAGE: u8 = 5;
+pub const KIND_SECURITY_EVENT: u8 = 6;
 pub const KIND_ANNOTATION: u8 = 128;
 
 /// Bodies at or below this go inline in the journal rather than to the blob
@@ -144,6 +145,57 @@ pub struct QuotaUsage {
     pub committed_at_unix_ms: u64,
 }
 
+/// A durable, redacted security/audit event.
+///
+/// This record deliberately contains identifiers and bounded descriptive
+/// fields only. Passwords, bearer tokens, encryption keys, object bytes, and
+/// raw request bodies must never be placed here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityEvent {
+    pub event_id: String,
+    pub actor_account_id: Option<String>,
+    pub target_account_id: Option<String>,
+    pub target_token_id: Option<String>,
+    pub action: String,
+    pub result: String,
+    pub created_at_unix_ms: u64,
+    pub correlation_id: String,
+    pub detail: String,
+}
+
+impl SecurityEvent {
+    pub fn validate(&self) -> Result<()> {
+        let fields = [
+            ("event_id", self.event_id.as_str(), 128usize),
+            ("action", self.action.as_str(), 64usize),
+            ("result", self.result.as_str(), 32usize),
+            ("correlation_id", self.correlation_id.as_str(), 128usize),
+            ("detail", self.detail.as_str(), 512usize),
+        ];
+        for (name, value, max) in fields {
+            if value.is_empty() || value.len() > max || value.bytes().any(|b| b == 0) {
+                return Err(Error::Encode(format!(
+                    "security event {name} is empty, contains nul, or exceeds {max} bytes"
+                )));
+            }
+        }
+        for (name, value) in [
+            ("actor_account_id", self.actor_account_id.as_deref()),
+            ("target_account_id", self.target_account_id.as_deref()),
+            ("target_token_id", self.target_token_id.as_deref()),
+        ] {
+            if let Some(value) = value {
+                if value.is_empty() || value.len() > 128 || value.bytes().any(|b| b == 0) {
+                    return Err(Error::Encode(format!(
+                        "security event {name} is empty, contains nul, or exceeds 128 bytes"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Annotation {
     pub text: String,
@@ -156,6 +208,7 @@ pub enum Record {
     ConfigSet(ConfigSet),
     Checkpoint(Checkpoint),
     QuotaUsage(QuotaUsage),
+    SecurityEvent(SecurityEvent),
     Annotation(Annotation),
 }
 
@@ -167,6 +220,7 @@ impl Record {
             Record::ConfigSet(_) => KIND_CONFIG_SET,
             Record::Checkpoint(_) => KIND_CHECKPOINT,
             Record::QuotaUsage(_) => KIND_QUOTA_USAGE,
+            Record::SecurityEvent(_) => KIND_SECURITY_EVENT,
             Record::Annotation(_) => KIND_ANNOTATION,
         }
     }
@@ -179,6 +233,7 @@ impl Record {
             Record::ConfigSet(r) => postcard::to_stdvec(r),
             Record::Checkpoint(r) => postcard::to_stdvec(r),
             Record::QuotaUsage(r) => postcard::to_stdvec(r),
+            Record::SecurityEvent(r) => postcard::to_stdvec(r),
             Record::Annotation(r) => postcard::to_stdvec(r),
         };
         encoded.map_err(|e| Error::Encode(e.to_string()))
@@ -212,6 +267,9 @@ impl Record {
             KIND_QUOTA_USAGE => {
                 Record::QuotaUsage(postcard::from_bytes(payload).map_err(decode_error)?)
             }
+            KIND_SECURITY_EVENT => {
+                Record::SecurityEvent(postcard::from_bytes(payload).map_err(decode_error)?)
+            }
             KIND_ANNOTATION => {
                 Record::Annotation(postcard::from_bytes(payload).map_err(decode_error)?)
             }
@@ -234,7 +292,48 @@ impl Record {
                 reason: "quota usage has an empty scope id".to_string(),
             }),
             Record::QuotaUsage(_) => Ok(()),
+            Record::SecurityEvent(event) => event.validate(),
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Record, SecurityEvent, KIND_SECURITY_EVENT};
+
+    #[test]
+    fn security_event_round_trips_and_rejects_unbounded_detail() {
+        let event = SecurityEvent {
+            event_id: "evt_1".to_string(),
+            actor_account_id: Some("usr_admin".to_string()),
+            target_account_id: Some("usr_member".to_string()),
+            target_token_id: None,
+            action: "account.disabled".to_string(),
+            result: "success".to_string(),
+            created_at_unix_ms: 42,
+            correlation_id: "op_1".to_string(),
+            detail: "account disabled".to_string(),
+        };
+        let encoded = Record::SecurityEvent(event.clone())
+            .encode()
+            .expect("encode");
+        let decoded = Record::decode(KIND_SECURITY_EVENT, &encoded, 7)
+            .expect("decode")
+            .expect("critical record");
+        assert_eq!(decoded, Record::SecurityEvent(event));
+
+        let mut invalid = match decoded {
+            Record::SecurityEvent(event) => event,
+            _ => unreachable!(),
+        };
+        invalid.detail = "x".repeat(513);
+        assert!(Record::SecurityEvent(invalid).encode().is_err());
+    }
+
+    #[test]
+    fn unknown_critical_security_kind_is_not_skipped() {
+        let error = Record::decode(7, &[], 9).expect_err("unknown critical kind");
+        assert!(error.to_string().contains("unknown critical"));
     }
 }

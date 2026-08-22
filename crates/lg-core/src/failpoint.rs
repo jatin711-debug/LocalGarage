@@ -53,6 +53,11 @@ pub const ALL: &[&str] = &[
     "pack.compact.after_index_insert",
     "pack.compact.before_old_remove",
     "pack.compact.before_pack_remove",
+    // Verified backup boundaries.
+    "backup.after_cutoff_capture",
+    "backup.after_payload_copy",
+    "backup.after_manifest_sync",
+    "backup.before_publish",
 ];
 
 /// Evaluate a failpoint by name.

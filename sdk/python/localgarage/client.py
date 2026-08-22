@@ -1,9 +1,47 @@
+"""Dependency-free Python client for the LocalGarage v0.7.1 API.
+
+The client intentionally uses only the Python standard library so it can run on
+desktop Python, Termux, and small maintenance scripts. Object downloads are
+validated against the daemon's declared ``Content-Length``; a short verified
+read is surfaced as an error instead of being returned as a successful object.
+"""
+
+from __future__ import annotations
+
 import json
 import ssl
-import urllib.request
 import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
-from typing import Optional, List, Dict, Any, Union
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Union
+
+
+SESSION_CHUNK_MAX = 4 * 1024 * 1024
+_UNSET = object()
+
+
+class LocalGarageError(RuntimeError):
+    """An HTTP or transport error returned by a LocalGarage node.
+
+    ``kind`` is the stable machine-readable daemon error code. Callers should
+    branch on it rather than parsing ``message``. ``retry_after`` is populated
+    for rate-limited requests.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: Optional[int] = None,
+        kind: str = "client_error",
+        retry_after: Optional[int] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.kind = kind
+        self.retry_after = retry_after
 
 
 @dataclass
@@ -15,6 +53,26 @@ class ObjectMeta:
     content_hash: str
     lsn: int
     deduplicated: bool
+    mime_type: str = "application/octet-stream"
+    kind: Optional[str] = None
+
+
+@dataclass
+class ListedObject:
+    name: str
+    size: int
+    version: int
+    content_hash: str
+    mime_type: str
+    created_at_unix_ms: int
+    kind: str
+
+
+@dataclass
+class ListResponse:
+    names: List[str]
+    objects: List[ListedObject]
+    next_after: Optional[str]
 
 
 @dataclass
@@ -25,193 +83,745 @@ class NodeHealth:
     next_lsn: int
     uploads_in_flight: int
     durability: str
+    role: Optional[str] = None
+    primary_url: Optional[str] = None
+
+
+@dataclass
+class LoginResponse:
+    account_id: str
+    username: str
+    role: str
+    csrf_token: Optional[str] = None
+    expires_at_unix_ms: Optional[int] = None
+    must_change_password: bool = False
+    quota_bytes: Optional[int] = None
+    usage_bytes: int = 0
+    node_capacity_bytes: Optional[int] = None
+    node_used_bytes: Optional[int] = None
+    node_available_bytes: Optional[int] = None
+    node_logical_usage_bytes: Optional[int] = None
+    scopes: Optional[List[str]] = None
+
+
+@dataclass
+class AdminUser:
+    id: str
+    username: str
+    role: str
+    enabled: bool
+    quota_bytes: Optional[int]
+    usage_bytes: int
+    must_change_password: bool
+
+
+@dataclass
+class AuditEvent:
+    lsn: int
+    event_id: str
+    actor_account_id: Optional[str]
+    target_account_id: Optional[str]
+    target_token_id: Optional[str]
+    action: str
+    result: str
+    created_at_unix_ms: int
+    correlation_id: str
+    detail: str
+
+
+@dataclass
+class AuditPage:
+    events: List[AuditEvent]
+    next_after: Optional[int]
+
+
+@dataclass
+class SessionStatus:
+    session_id: str
+    name: str
+    bytes: int
+    chunk_count: int
+    created_at_unix_ms: int
+    updated_at_unix_ms: int
+
+
+@dataclass
+class BackupJob:
+    job_id: str
+    name: str
+    status: str
+    cutoff_lsn: Optional[int]
+    files: int
+    bytes: int
+    bundle: Optional[str]
+    error: Optional[str]
+
+
+@dataclass
+class DropToken:
+    id: str
+    label: str
+    prefix: str
+    created_at_unix_ms: int
+    expires_at_unix_ms: int
+    max_bytes: Optional[int]
+    bytes_uploaded: int
+
+
+def _object_meta(value: Mapping[str, Any]) -> ObjectMeta:
+    return ObjectMeta(
+        name=str(value["name"]),
+        object_id=str(value.get("object_id", "")),
+        version=int(value.get("version", 0)),
+        size=int(value.get("size", 0)),
+        content_hash=str(value.get("content_hash", "")),
+        lsn=int(value.get("lsn", 0)),
+        deduplicated=bool(value.get("deduplicated", False)),
+        mime_type=str(value.get("mime_type", "application/octet-stream")),
+        kind=value.get("kind"),
+    )
 
 
 class LocalGarageClient:
-    """Client for interacting with a LocalGarage storage node."""
+    """Synchronous client for a LocalGarage storage node.
+
+    ``verify_tls`` defaults to ``True``. For private certificate authorities,
+    pass ``ca_file``. Disabling verification is intended only for local
+    development and should never be used for a public tunnel.
+    """
 
     def __init__(
         self,
         endpoint: str,
         token: Optional[str] = None,
         verify_tls: bool = True,
-    ):
-        if endpoint.startswith("lg://"):
-            rest = endpoint[5:]
-            main_part, *q = rest.split("?", 1)
-            host_port = main_part.split("@", 1)[1] if "@" in main_part else main_part
-            is_tls = False
-            if q:
-                for param in q[0].split("&"):
-                    if "=" in param:
-                        k, v = param.split("=", 1)
-                        if k == "token" and not token:
-                            token = v
-                        if k in ("fp", "tls"):
-                            is_tls = True
-            proto = "https" if is_tls else "http"
-            endpoint = f"{proto}://{host_port}"
-
+        *,
+        ca_file: Optional[Union[str, Path]] = None,
+        timeout: float = 30.0,
+    ) -> None:
+        endpoint, uri_token, _ = self._parse_endpoint(endpoint)
         self.endpoint = endpoint.rstrip("/")
-        self.token = token
+        self.token = token or uri_token
+        self.timeout = timeout
         self.verify_tls = verify_tls
+        self._session_cookie: Optional[str] = None
+        self._csrf_token: Optional[str] = None
 
         if not verify_tls:
             self.ssl_context = ssl._create_unverified_context()
         else:
-            self.ssl_context = ssl.create_default_context()
+            self.ssl_context = ssl.create_default_context(
+                cafile=str(ca_file) if ca_file else None
+            )
 
-    def _headers(self, custom: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-        headers = {}
+    def set_token(self, token: Optional[str]) -> None:
+        """Replace the bearer token on a long-lived client."""
+        self.token = token
+
+    @staticmethod
+    def _parse_endpoint(endpoint: str):
+        if not endpoint.startswith("lg://"):
+            return endpoint.strip(), None, endpoint.startswith("https://")
+        main, _, query_text = endpoint[5:].partition("?")
+        host = main.rsplit("@", 1)[-1]
+        query = urllib.parse.parse_qs(query_text)
+        is_tls = "tls" in query or "fp" in query
+        token_values = query.get("token", [])
+        return (
+            f"{'https' if is_tls else 'http'}://{host}",
+            token_values[0] if token_values else None,
+            is_tls,
+        )
+
+    def _headers(
+        self,
+        custom: Optional[Mapping[str, str]] = None,
+        *,
+        mutating: bool = False,
+    ) -> Dict[str, str]:
+        headers: Dict[str, str] = {"Accept": "application/json"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
+        if self._session_cookie:
+            headers["Cookie"] = self._session_cookie
+        if mutating and self._csrf_token:
+            headers["X-CSRF-Token"] = self._csrf_token
         if custom:
             headers.update(custom)
         return headers
+
+    @staticmethod
+    def _object_path(name: str) -> str:
+        clean = name.lstrip("/")
+        if not clean or "\\" in clean:
+            raise ValueError("object names must be non-empty and use '/' separators")
+        return "/".join(urllib.parse.quote(part, safe="") for part in clean.split("/"))
+
+    @staticmethod
+    def _component(value: str) -> str:
+        return urllib.parse.quote(value, safe="")
 
     def _request(
         self,
         method: str,
         path: str,
         data: Optional[bytes] = None,
-        headers: Optional[Dict[str, str]] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        *,
+        mutating: bool = False,
     ) -> urllib.request.Request:
-        url = f"{self.endpoint}{path}"
-        req = urllib.request.Request(
-            url,
+        return urllib.request.Request(
+            f"{self.endpoint}{path}",
             data=data,
-            headers=self._headers(headers),
+            headers=self._headers(headers, mutating=mutating),
             method=method,
         )
-        return req
+
+    def _open(self, request: urllib.request.Request) -> Any:
+        try:
+            return urllib.request.urlopen(
+                request, context=self.ssl_context, timeout=self.timeout
+            )
+        except urllib.error.HTTPError as error:
+            raw = error.read()
+            message = str(error.reason or f"HTTP {error.code}")
+            kind = "http_error"
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                message = str(payload.get("error", message))
+                kind = str(payload.get("kind", kind))
+            except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+                if raw:
+                    message = raw.decode("utf-8", errors="replace")
+            retry_after = error.headers.get("Retry-After")
+            retry = int(retry_after) if retry_after and retry_after.isdigit() else None
+            raise LocalGarageError(
+                message, status=error.code, kind=kind, retry_after=retry
+            ) from error
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            raise LocalGarageError(str(error), kind="transport_error") from error
+
+    def _json(
+        self,
+        method: str,
+        path: str,
+        body: Optional[Mapping[str, Any]] = None,
+        *,
+        mutating: bool = False,
+    ) -> Any:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        request = self._request(
+            method,
+            path,
+            data=data,
+            headers={"Content-Type": "application/json"} if body is not None else None,
+            mutating=mutating,
+        )
+        with self._open(request) as response:
+            raw = response.read()
+            if not raw:
+                return None
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise LocalGarageError(
+                    f"invalid JSON response: {error}", kind="invalid_response"
+                ) from error
 
     def health(self) -> NodeHealth:
-        """Query node health and status."""
-        req = self._request("GET", "/v1/health")
-        with urllib.request.urlopen(req, context=self.ssl_context) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return NodeHealth(**data)
+        """Return the unauthenticated sanitized node health snapshot."""
+        return NodeHealth(**self._json("GET", "/v1/health"))
 
     def metrics(self) -> str:
-        """Fetch Prometheus metrics."""
-        req = self._request("GET", "/v1/metrics")
-        with urllib.request.urlopen(req, context=self.ssl_context) as resp:
-            return resp.read().decode("utf-8")
+        """Fetch Prometheus exposition text."""
+        with self._open(self._request("GET", "/v1/metrics")) as response:
+            return response.read().decode("utf-8")
+
+    def login(self, username: str, password: str) -> LoginResponse:
+        """Create a browser session and retain its HttpOnly cookie in this client."""
+        request = self._request(
+            "POST",
+            "/v1/auth/login",
+            data=json.dumps({"username": username, "password": password}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with self._open(request) as response:
+            cookie = response.headers.get("Set-Cookie")
+            if cookie:
+                self._session_cookie = cookie.split(";", 1)[0]
+            value = json.loads(response.read().decode("utf-8"))
+        self._csrf_token = value.get("csrf_token")
+        return LoginResponse(**value)
+
+    def logout(self) -> None:
+        """Revoke the current browser session."""
+        request = self._request("POST", "/v1/auth/logout", mutating=True)
+        with self._open(request):
+            pass
+        self._session_cookie = None
+        self._csrf_token = None
+
+    def current_user(self) -> LoginResponse:
+        value = self._json("GET", "/v1/auth/me")
+        if value.get("csrf_token"):
+            self._csrf_token = value["csrf_token"]
+        return LoginResponse(**value)
+
+    def reset_password(self, password: str) -> LoginResponse:
+        """Complete the one-time password flow using the browser session."""
+        value = self._json(
+            "POST", "/v1/auth/password", {"password": password}, mutating=True
+        )
+        if value.get("csrf_token"):
+            self._csrf_token = value["csrf_token"]
+        return LoginResponse(**value)
 
     def put(
         self,
         name: str,
-        data: Union[bytes, bytearray],
+        data: Union[bytes, bytearray, memoryview],
         idempotency_key: Optional[str] = None,
     ) -> ObjectMeta:
-        """Upload a binary payload."""
-        headers = {}
+        """Upload bytes; acknowledgement means the journal commit is durable."""
+        headers = {"Content-Type": "application/octet-stream"}
         if idempotency_key:
             headers["x-lg-idempotency-key"] = idempotency_key
+        request = self._request(
+            "PUT",
+            f"/v1/objects/{self._object_path(name)}",
+            data=bytes(data),
+            headers=headers,
+            mutating=True,
+        )
+        with self._open(request) as response:
+            return _object_meta(json.loads(response.read().decode("utf-8")))
 
-        name_path = name.lstrip("/")
-        req = self._request("PUT", f"/v1/objects/{name_path}", data=bytes(data), headers=headers)
-        with urllib.request.urlopen(req, context=self.ssl_context) as resp:
-            res_data = json.loads(resp.read().decode("utf-8"))
-            return ObjectMeta(**res_data)
+    def put_file(
+        self, name: str, path: Union[str, Path], idempotency_key: Optional[str] = None
+    ) -> ObjectMeta:
+        """Upload a local file using the stdlib transport.
+
+        The stdlib transport does not expose a portable streaming request body,
+        so callers needing constant-memory uploads should use the resumable API
+        with ``stage_chunk`` and a bounded chunk size.
+        """
+        return self.put(name, Path(path).read_bytes(), idempotency_key)
 
     def get(self, name: str) -> bytes:
-        """Download full object payload."""
-        name_path = name.lstrip("/")
-        req = self._request("GET", f"/v1/objects/{name_path}")
-        with urllib.request.urlopen(req, context=self.ssl_context) as resp:
-            body = resp.read()
-            expected_len = resp.headers.get("Content-Length")
-            if expected_len and len(body) != int(expected_len):
-                raise IOError(f"Truncated download: expected {expected_len} bytes, got {len(body)}")
+        """Download and length-check a complete object."""
+        with self.get_response(name) as response:
+            body = response.read()
+            expected = response.headers.get("Content-Length")
+            if expected is not None and len(body) != int(expected):
+                raise LocalGarageError(
+                    f"truncated download: expected {expected} bytes, got {len(body)}",
+                    kind="truncated_download",
+                )
             return body
 
-    def get_range(self, name: str, start: int, end: Optional[int] = None) -> bytes:
-        """Download partial byte subrange [start, end]."""
-        name_path = name.lstrip("/")
-        range_header = f"bytes={start}-{end}" if end is not None else f"bytes={start}-"
-        req = self._request(
-            "GET",
-            f"/v1/objects/{name_path}",
-            headers={"Range": range_header},
+    def get_response(
+        self, name: str, start: Optional[int] = None, end: Optional[int] = None
+    ) -> Any:
+        """Return an open verified HTTP response for constant-memory reads.
+
+        The caller owns and must close the returned response. When a range is
+        requested, the method requires the daemon's ``206 Partial Content``
+        response before returning it.
+        """
+        headers: Dict[str, str] = {}
+        if start is not None:
+            if start < 0 or (end is not None and end < start):
+                raise ValueError("invalid byte range")
+            headers["Range"] = f"bytes={start}-{end if end is not None else ''}"
+        response = self._open(
+            self._request("GET", f"/v1/objects/{self._object_path(name)}", headers=headers)
         )
-        with urllib.request.urlopen(req, context=self.ssl_context) as resp:
-            return resp.read()
+        if start is not None and response.status != 206:
+            response.close()
+            raise LocalGarageError(
+                f"range request returned HTTP {response.status}",
+                status=response.status,
+                kind="range_not_partial",
+            )
+        return response
+
+    def get_range(self, name: str, start: int, end: Optional[int] = None) -> bytes:
+        """Download a verified HTTP byte range and require a 206 response."""
+        if start < 0 or (end is not None and end < start):
+            raise ValueError("invalid byte range")
+        value = f"bytes={start}-{end if end is not None else ''}"
+        request = self._request(
+            "GET",
+            f"/v1/objects/{self._object_path(name)}",
+            headers={"Range": value},
+        )
+        with self._open(request) as response:
+            if response.status != 206:
+                raise LocalGarageError(
+                    f"range request returned HTTP {response.status}",
+                    status=response.status,
+                    kind="range_not_partial",
+                )
+            body = response.read()
+            expected = response.headers.get("Content-Length")
+            if expected is not None and len(body) != int(expected):
+                raise LocalGarageError(
+                    f"truncated range: expected {expected} bytes, got {len(body)}",
+                    kind="truncated_download",
+                )
+            return body
+
+    def head(self, name: str) -> Optional[ObjectMeta]:
+        """Read object metadata without downloading its payload."""
+        try:
+            with self._open(
+                self._request("HEAD", f"/v1/objects/{self._object_path(name)}")
+            ) as response:
+                return ObjectMeta(
+                    name=name.lstrip("/"),
+                    object_id=response.headers.get("X-Lg-Object-Id", ""),
+                    version=int(response.headers.get("X-Lg-Version", "0")),
+                    size=int(response.headers.get("Content-Length", "0")),
+                    content_hash=response.headers.get("ETag", "").strip('"'),
+                    lsn=int(response.headers.get("X-Lg-Lsn", "0")),
+                    deduplicated=False,
+                    mime_type=response.headers.get(
+                        "Content-Type", "application/octet-stream"
+                    ),
+                    kind=response.headers.get("X-Lg-Media-Kind"),
+                )
+        except LocalGarageError as error:
+            if error.status == 404:
+                return None
+            raise
+
+    def thumbnail(self, name: str) -> bytes:
+        """Fetch a server-generated photo thumbnail."""
+        with self._open(
+            self._request("GET", f"/v1/thumbnails/{self._object_path(name)}")
+        ) as response:
+            return response.read()
+
+    def thumbnail_url(self, name: str) -> str:
+        return f"{self.endpoint}/v1/thumbnails/{self._object_path(name)}"
 
     def delete(self, name: str) -> bool:
-        """Tombstone an object."""
-        name_path = name.lstrip("/")
-        req = self._request("DELETE", f"/v1/objects/{name_path}")
+        """Tombstone an object, returning ``False`` when it is already absent."""
         try:
-            with urllib.request.urlopen(req, context=self.ssl_context) as resp:
-                return resp.status == 204
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
+            request = self._request(
+                "DELETE",
+                f"/v1/objects/{self._object_path(name)}",
+                mutating=True,
+            )
+            with self._open(request) as response:
+                return response.status == 204
+        except LocalGarageError as error:
+            if error.status == 404:
                 return False
             raise
 
-    def list(
+    def list_objects(
         self,
+        *,
         prefix: str = "",
         after: Optional[str] = None,
         limit: Optional[int] = None,
+        kind: Optional[str] = None,
+        mime: Optional[str] = None,
+        q: Optional[str] = None,
+        from_unix_ms: Optional[int] = None,
+        to_unix_ms: Optional[int] = None,
+        min_size: Optional[int] = None,
+        max_size: Optional[int] = None,
+    ) -> ListResponse:
+        """Query the owner-scoped library with server-side filters and a cursor."""
+        values = {
+            "prefix": prefix,
+            "after": after,
+            "limit": limit,
+            "kind": kind,
+            "mime": mime,
+            "q": q,
+            "from_unix_ms": from_unix_ms,
+            "to_unix_ms": to_unix_ms,
+            "min_size": min_size,
+            "max_size": max_size,
+        }
+        query = urllib.parse.urlencode(
+            {key: value for key, value in values.items() if value is not None and value != ""}
+        )
+        value = self._json("GET", f"/v1/objects{'?' + query if query else ''}")
+        objects = [ListedObject(**item) for item in value.get("objects", [])]
+        return ListResponse(value.get("names", []), objects, value.get("next_after"))
+
+    def list(
+        self, prefix: str = "", after: Optional[str] = None, limit: Optional[int] = None
     ) -> List[str]:
-        """List live object names."""
-        params = []
-        if prefix:
-            params.append(f"prefix={urllib.parse.quote(prefix)}")
-        if after:
-            params.append(f"after={urllib.parse.quote(after)}")
-        if limit is not None:
-            params.append(f"limit={limit}")
-
-        query = f"?{'&'.join(params)}" if params else ""
-        req = self._request("GET", f"/v1/objects{query}")
-        with urllib.request.urlopen(req, context=self.ssl_context) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            if isinstance(data, dict):
-                return data.get("names", [])
-            return data
-
-    # Multipart Session Operations
+        """Compatibility helper returning only visible object names."""
+        return self.list_objects(prefix=prefix, after=after, limit=limit).names
 
     def create_upload_session(self, name: str) -> str:
-        """Open a new resumable upload session."""
-        req = self._request(
-            "POST",
-            "/v1/uploads/sessions",
-            data=json.dumps({"name": name}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+        value = self._json(
+            "POST", "/v1/uploads/sessions", {"name": name}, mutating=True
         )
-        with urllib.request.urlopen(req, context=self.ssl_context) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return data["session_id"]
+        return str(value["session_id"])
+
+    def get_upload_session(self, session_id: str) -> SessionStatus:
+        value = self._json(
+            "GET", f"/v1/uploads/sessions/{self._component(session_id)}"
+        )
+        return SessionStatus(**value)
 
     def stage_chunk(self, session_id: str, seq: int, data: bytes) -> Dict[str, Any]:
-        """Stage an ordered chunk in an upload session."""
-        req = self._request(
+        if len(data) > SESSION_CHUNK_MAX:
+            raise ValueError(f"session chunks must be <= {SESSION_CHUNK_MAX} bytes")
+        request = self._request(
             "PUT",
-            f"/v1/uploads/sessions/{session_id}/chunks/{seq}",
-            data=data,
+            f"/v1/uploads/sessions/{self._component(session_id)}/chunks/{seq}",
+            data=bytes(data),
+            headers={"Content-Type": "application/octet-stream"},
+            mutating=True,
         )
-        with urllib.request.urlopen(req, context=self.ssl_context) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        with self._open(request) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    def upload_resumable(
+        self,
+        name: str,
+        data: Union[bytes, bytearray, memoryview],
+        *,
+        chunk_size: int = SESSION_CHUNK_MAX,
+    ) -> ObjectMeta:
+        """Upload a bounded-chunk resumable object and commit it atomically."""
+        if not 1 <= chunk_size <= SESSION_CHUNK_MAX:
+            raise ValueError(f"chunk_size must be between 1 and {SESSION_CHUNK_MAX}")
+        session_id = self.create_upload_session(name)
+        try:
+            payload = bytes(data)
+            for seq, offset in enumerate(range(0, len(payload), chunk_size)):
+                self.stage_chunk(session_id, seq, payload[offset : offset + chunk_size])
+            return self.commit_upload_session(session_id)
+        except Exception:
+            try:
+                self.abort_upload_session(session_id)
+            except Exception:
+                pass
+            raise
+
+    def upload_file_resumable(
+        self,
+        name: str,
+        path: Union[str, Path],
+        *,
+        chunk_size: int = SESSION_CHUNK_MAX,
+    ) -> ObjectMeta:
+        """Upload a local file with bounded memory through upload sessions."""
+        if not 1 <= chunk_size <= SESSION_CHUNK_MAX:
+            raise ValueError(f"chunk_size must be between 1 and {SESSION_CHUNK_MAX}")
+        session_id = self.create_upload_session(name)
+        file_path = Path(path)
+        try:
+            with file_path.open("rb") as stream:
+                for offset in range(0, file_path.stat().st_size, chunk_size):
+                    chunk = stream.read(chunk_size)
+                    if not chunk:
+                        break
+                    self.stage_chunk(session_id, offset // chunk_size, chunk)
+            return self.commit_upload_session(session_id)
+        except Exception:
+            try:
+                self.abort_upload_session(session_id)
+            except Exception:
+                pass
+            raise
 
     def commit_upload_session(self, session_id: str) -> ObjectMeta:
-        """Commit an upload session into a durable object."""
-        req = self._request(
+        value = self._json(
             "POST",
-            f"/v1/uploads/sessions/{session_id}/commit",
+            f"/v1/uploads/sessions/{self._component(session_id)}/commit",
+            mutating=True,
         )
-        with urllib.request.urlopen(req, context=self.ssl_context) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return ObjectMeta(**data)
+        return _object_meta(value)
 
     def abort_upload_session(self, session_id: str) -> bool:
-        """Abort an upload session and purge staged chunks."""
-        req = self._request(
-            "DELETE",
-            f"/v1/uploads/sessions/{session_id}",
+        try:
+            request = self._request(
+                "DELETE",
+                f"/v1/uploads/sessions/{self._component(session_id)}",
+                mutating=True,
+            )
+            with self._open(request) as response:
+                return response.status == 204
+        except LocalGarageError as error:
+            if error.status == 404:
+                return False
+            raise
+
+    def users(self) -> List[AdminUser]:
+        return [AdminUser(**item) for item in self._json("GET", "/v1/admin/users")]
+
+    def create_user(
+        self,
+        username: str,
+        *,
+        password: Optional[str] = None,
+        role: str = "member",
+        quota_bytes: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "username": username,
+            "role": role,
+            "quota_bytes": quota_bytes,
+        }
+        if password is not None:
+            body["password"] = password
+        return self._json("POST", "/v1/admin/users", body, mutating=True)
+
+    def set_user(
+        self,
+        username: str,
+        *,
+        enabled: Optional[bool] = None,
+        quota_bytes: Any = _UNSET,
+    ) -> AdminUser:
+        body: Dict[str, Any] = {}
+        if enabled is not None:
+            body["enabled"] = enabled
+        if quota_bytes is not _UNSET:
+            body["quota_bytes"] = quota_bytes
+        value = self._json(
+            "POST",
+            f"/v1/admin/users/{self._component(username)}",
+            body,
+            mutating=True,
         )
-        with urllib.request.urlopen(req, context=self.ssl_context) as resp:
-            return resp.status == 204
+        return AdminUser(**value)
+
+    def delete_user(self, username: str) -> Dict[str, Any]:
+        return self._json(
+            "DELETE", f"/v1/admin/users/{self._component(username)}", mutating=True
+        )
+
+    def reset_user_password(self, username: str, password: str) -> Dict[str, Any]:
+        return self._json(
+            "POST",
+            f"/v1/admin/users/{self._component(username)}/password",
+            {"password": password},
+            mutating=True,
+        )
+
+    def revoke_user_tokens(self, username: str) -> Dict[str, Any]:
+        return self._json(
+            "POST",
+            f"/v1/admin/users/{self._component(username)}/tokens/revoke",
+            mutating=True,
+        )
+
+    def audit(self, *, after: Optional[int] = None, limit: int = 100) -> AuditPage:
+        if not 1 <= limit <= 200:
+            raise ValueError("audit limit must be between 1 and 200")
+        query = urllib.parse.urlencode(
+            {key: value for key, value in {"after": after, "limit": limit}.items() if value is not None}
+        )
+        value = self._json("GET", f"/v1/admin/audit?{query}")
+        return AuditPage(
+            [AuditEvent(**item) for item in value["events"]], value.get("next_after")
+        )
+
+    def diagnostics(self, *, fresh: bool = False) -> Dict[str, Any]:
+        path = "/v1/system/diagnostics?fresh=1" if fresh else "/v1/system/diagnostics"
+        return self._json("GET", path)
+
+    def start_backup(self, name: str) -> Dict[str, Any]:
+        return self._json("POST", "/v1/system/backups", {"name": name}, mutating=True)
+
+    def backup_status(self, job_id: str) -> BackupJob:
+        return BackupJob(
+            **self._json("GET", f"/v1/system/backups/{self._component(job_id)}")
+        )
+
+    def compact(
+        self,
+        older_than_ms: Optional[int] = None,
+        retention_floor_lsn: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        body = {
+            "older_than_ms": older_than_ms,
+            "retention_floor_lsn": retention_floor_lsn,
+        }
+        return self._json("POST", "/v1/system/compact", body, mutating=True)
+
+    def pack(self, max_blob_size: Optional[int] = None) -> Dict[str, Any]:
+        return self._json(
+            "POST", "/v1/system/pack", {"max_blob_size": max_blob_size}, mutating=True
+        )
+
+    def scrub(self) -> Dict[str, Any]:
+        return self._json("POST", "/v1/system/scrub", mutating=True)
+
+    def gc(self, now_unix_ms: Optional[int] = None) -> Dict[str, Any]:
+        return self._json(
+            "POST", "/v1/system/gc", {"now_unix_ms": now_unix_ms}, mutating=True
+        )
+
+    def promote(self) -> Dict[str, Any]:
+        return self._json("POST", "/v1/system/promote", mutating=True)
+
+    def replication_records(self, from_lsn: int, limit: int = 100) -> Dict[str, Any]:
+        """Read a contiguous replication page using a replication-scoped token."""
+        if not 1 <= limit <= 500:
+            raise ValueError("replication limit must be between 1 and 500")
+        query = urllib.parse.urlencode({"from_lsn": from_lsn, "limit": limit})
+        return self._json("GET", f"/v1/replication/records?{query}")
+
+    def sync_commit(self, lsn: int, kind: int, payload: bytes) -> None:
+        """Apply one replication record; the daemon verifies its LSN and payload."""
+        self._json(
+            "POST",
+            "/v1/replication/sync-commit",
+            {"lsn": lsn, "kind": kind, "payload": list(payload)},
+            mutating=True,
+        )
+
+    def get_blob(self, content_hash: str) -> bytes:
+        """Fetch one verified blob using an ordinary or replication credential."""
+        with self._open(
+            self._request("GET", f"/v1/blobs/{self._component(content_hash)}")
+        ) as response:
+            return response.read()
+
+    def put_blob(self, content_hash: str, data: bytes) -> None:
+        """Repair/transfer a blob; the daemon verifies the supplied hash."""
+        request = self._request(
+            "PUT",
+            f"/v1/blobs/{self._component(content_hash)}",
+            data=bytes(data),
+            headers={"Content-Type": "application/octet-stream"},
+            mutating=True,
+        )
+        with self._open(request):
+            pass
+
+    def create_drop_token(
+        self,
+        label: str,
+        *,
+        prefix: str = "",
+        expires_in_secs: int = 86400,
+        max_bytes: Optional[int] = None,
+    ) -> DropToken:
+        value = self._json(
+            "POST",
+            "/v1/drop-tokens",
+            {
+                "label": label,
+                "prefix": prefix,
+                "expires_in_secs": expires_in_secs,
+                "max_bytes": max_bytes,
+            },
+            mutating=True,
+        )
+        return DropToken(**value)
+
+    def list_drop_tokens(self) -> List[DropToken]:
+        return [DropToken(**item) for item in self._json("GET", "/v1/drop-tokens")]

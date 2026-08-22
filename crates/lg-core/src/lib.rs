@@ -6,6 +6,7 @@
 //! > An object is readable **iff** its commit record is durable in the journal
 //! > **and** every chunk it references is present and verifying in the blob store.
 
+pub mod backup;
 pub mod blob;
 pub mod chunk;
 pub mod crypto;

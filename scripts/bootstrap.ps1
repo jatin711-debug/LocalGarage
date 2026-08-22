@@ -4,6 +4,7 @@
 [CmdletBinding()]
 param(
     [string]$DataDir = $(if ($env:LG_DATA_DIR) { $env:LG_DATA_DIR } else { "data" }),
+    [string]$BackupRoot = $(if ($env:LG_BACKUP_ROOT) { $env:LG_BACKUP_ROOT } else { "" }),
     [string]$Bind = $(if ($env:LG_BIND_ADDR) { $env:LG_BIND_ADDR } else { "127.0.0.1:7700" }),
     [int]$WebPort = $(if ($env:LG_WEB_PORT) { [int]$env:LG_WEB_PORT } else { 3001 }),
     [string]$AdminUsername = $(if ($env:LG_ADMIN_USERNAME) { $env:LG_ADMIN_USERNAME } else { "admin" }),
@@ -22,6 +23,11 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $DataDir = [System.IO.Path]::GetFullPath($DataDir)
+if ([string]::IsNullOrWhiteSpace($BackupRoot)) {
+    $BackupRoot = Join-Path $DataDir "backups"
+} else {
+    $BackupRoot = [System.IO.Path]::GetFullPath($BackupRoot)
+}
 $WebDir = Join-Path $RepoRoot "web"
 $LogsDir = Join-Path $DataDir "logs"
 
@@ -164,7 +170,7 @@ if ($env:LG_PASSPHRASE_FILE) {
     $env:LG_PASSPHRASE = (Get-Content -LiteralPath $env:LG_PASSPHRASE_FILE -Raw).Trim()
 }
 
-$ServeArgs = @("serve", $DataDir, "--bind", $Bind)
+$ServeArgs = @("serve", $DataDir, "--bind", $Bind, "--backup-root", $BackupRoot)
 if ($Tls) { $ServeArgs += "--tls" }
 if ($env:LG_KEY_FILE) { $ServeArgs += @("--key-file", $env:LG_KEY_FILE) }
 
