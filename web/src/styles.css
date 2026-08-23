@@ -167,7 +167,9 @@ label { display: grid; gap: 8px; color: #d4d4d8; font-size: 12px; font-weight: 7
 .library-card:hover { border-color: #71717a; box-shadow: 0 14px 35px #0008; transform: translateY(-2px); }
 .library-card > img, .library-card-media { display: block; width: 100%; aspect-ratio: 1.12; object-fit: cover; background: #050505; }
 .library-card-media { position: relative; }
-.library-card-media video { width: 100%; height: 100%; object-fit: cover; }
+.video-placeholder { display: grid; place-items: center; background: radial-gradient(circle at 50% 25%, #312e81, #111113 68%); }
+.video-placeholder::before { content: ""; position: absolute; inset: 14%; border: 1px solid #ffffff12; border-radius: 50%; }
+.play-mark { position: relative; z-index: 1; display: grid; width: 42px; height: 42px; place-items: center; border: 1px solid #ffffff35; border-radius: 50%; background: #09090bcc; color: #fff; box-shadow: 0 10px 30px #0008; font-size: 15px; }
 .library-card-file { display: grid; width: 100%; aspect-ratio: 1.12; place-items: center; align-content: center; gap: 13px; background: radial-gradient(circle at 50% 20%, #25252a, #0e0e10 72%); }
 .library-card-file.kind-document { background: radial-gradient(circle at 50% 20%, #1e293b, #0e0e10 72%); }
 .library-card-file.kind-archive { background: radial-gradient(circle at 50% 20%, #29201a, #0e0e10 72%); }
@@ -179,7 +181,7 @@ label { display: grid; gap: 8px; color: #d4d4d8; font-size: 12px; font-weight: 7
 .library-card-footer small { color: var(--muted); font-size: 10px; }
 .library-list { display: grid; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; transition: opacity .18s ease; }
 .library-list.is-refreshing { opacity: .58; }
-.library-row { display: grid; grid-template-columns: 36px minmax(0, 1fr) 100px 120px 24px; gap: 12px; align-items: center; border: 0; border-bottom: 1px solid var(--line); padding: 13px 15px; background: var(--panel); color: #e4e4e7; text-align: left; }
+.library-row { display: grid; grid-template-columns: 36px minmax(0, 1fr) 100px 120px 24px; gap: 12px; align-items: center; border: 0; border-bottom: 1px solid var(--line); padding: 13px 15px; background: var(--panel); color: #e4e4e7; text-align: left; content-visibility: auto; contain-intrinsic-size: 58px; }
 .library-row:last-child { border-bottom: 0; }
 .library-row:hover { background: var(--panel2); }
 .library-row-icon { display: grid; width: 30px; height: 30px; place-items: center; border-radius: 7px; background: #27272a; color: #d4d4d8; }
@@ -315,7 +317,9 @@ label { display: grid; gap: 8px; color: #d4d4d8; font-size: 12px; font-weight: 7
   .toolbar-meta { flex: 1 1 auto; order: 3; }
   .view-toggle { margin-left: 0; }
   .toolbar > .ui-button { min-width: 0; padding-right: 10px; padding-left: 10px; white-space: nowrap; }
-  .mobile-nav { position: fixed; z-index: 40; right: 0; bottom: 0; left: 0; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); min-height: calc(68px + env(safe-area-inset-bottom)); padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line-strong); background: rgba(9, 9, 11, .96); box-shadow: 0 -14px 35px #0009; backdrop-filter: blur(18px); }
+  .mobile-nav { position: fixed; z-index: 40; right: 0; bottom: 0; left: 0; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); min-height: calc(68px + env(safe-area-inset-bottom)); padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line-strong); background: rgba(9, 9, 11, .98); box-shadow: 0 -14px 35px #0009; backdrop-filter: none; }
+  .screen-loader, .command-backdrop, .alert-dialog-backdrop, .delete-progress-backdrop, .cleanup-toast, .upload-status-bar { backdrop-filter: none; }
+  .upload-status-bar { right: 12px; bottom: calc(82px + env(safe-area-inset-bottom)); width: calc(100vw - 24px); }
   .mobile-nav-item { display: grid; min-width: 0; place-items: center; gap: 3px; border: 0; border-radius: 9px; padding: 5px 3px; background: transparent; color: var(--muted); font-size: 19px; }
   .mobile-nav-item small { overflow: hidden; max-width: 100%; color: inherit; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
   .mobile-nav-item.active { color: #fff; background: #1c1c20; box-shadow: inset 0 -2px #fff; }

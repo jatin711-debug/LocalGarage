@@ -39,6 +39,14 @@ password that must be handed to the user securely. The first login renders a
 mandatory password-change screen, and the user cannot access library routes
 until it succeeds. Quotas can be edited or cleared from the same panel.
 
+Both clients cancel stale library and Trash requests, debounce server-side
+searches, lazily decode thumbnails, and paginate at 120 objects. Timeline
+sections use browser content containment, while grid video cards avoid eager
+metadata reads; verified video bytes are requested only when the preview opens.
+The React client additionally memoizes stable cards so upload progress updates
+do not rerender the complete media grid. CI enforces raw bundle-size budgets
+through `bun run bundle:check`.
+
 Both dashboards expose a Trash screen. Object deletion is soft for 30 days:
 the item leaves the live library immediately, can be restored after verifying
 its chunks, and can be permanently purged individually or in bulk. Expired

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { ChangeEvent, DragEvent, FormEvent } from "react";
 import { AlertDialog, Badge, Button, Card, Dialog, Icon, Input } from "./components";
@@ -14,7 +14,16 @@ import { groupObjectsByTimeline, timelineTimestamp } from "../src/shared/timelin
 import "./styles.css";
 
 const CHUNK_SIZE = 4 * 1024 * 1024;
+const dateFormatter = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+});
 let csrfToken = "";
+
+function isAbortError(cause: unknown): boolean {
+  return cause instanceof DOMException && cause.name === "AbortError";
+}
 
 type LoginResponse = SessionUser & { expires_at_unix_ms?: number };
 type UploadItem = {
@@ -99,11 +108,7 @@ function formatBytes(value: number): string {
 }
 
 function formatDate(value: number): string {
-  return new Intl.DateTimeFormat(undefined, {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  }).format(value);
+  return dateFormatter.format(value);
 }
 
 function formatDuration(value?: number): string {
@@ -619,10 +624,12 @@ function UploadPanel({
 function UploadStatusBar({
   items,
   fading,
+  onDetails,
   onDismiss,
 }: {
   items: UploadItem[];
   fading: boolean;
+  onDetails: () => void;
   onDismiss: () => void;
 }) {
   if (!items.length) return null;
@@ -642,9 +649,9 @@ function UploadStatusBar({
       <div className="upload-status-heading">
         <span className={`upload-status-dot ${failed ? "danger" : active ? "active" : "complete"}`} aria-hidden="true" />
         <strong>{label}</strong>
-        <span className="upload-status-detail" title={detail}>{detail}</span>
+        <button className="upload-status-detail" type="button" title={detail} aria-label="Open upload details" onClick={onDetails}>{detail}</button>
         <span className="upload-status-percent">{Math.round(progress)}%</span>
-        <button className="upload-status-dismiss" type="button" onClick={onDismiss} aria-label="Dismiss upload status">×</button>
+        {!active && <button className="upload-status-dismiss" type="button" onClick={onDismiss} aria-label="Dismiss upload status">×</button>}
       </div>
       <div className="upload-status-track" aria-hidden="true"><span style={{ width: `${progress}%` }} /></div>
     </div>
@@ -684,9 +691,9 @@ function Preview({
     >
       <div className="preview-content">
         {row.kind === "photo" ? (
-          <img src={objectUrl(row.name)} alt={row.name} />
+          <img src={thumbnailUrl(row.name)} decoding="async" alt={row.name} />
         ) : row.kind === "video" ? (
-          <video src={objectUrl(row.name)} controls autoPlay />
+          <video src={objectUrl(row.name)} controls autoPlay playsInline preload="metadata" />
         ) : (
           <div className="generic-preview">
             <span>{kindIcon(row.kind)}</span>
@@ -1101,6 +1108,7 @@ function Library({
   const [adminOpen, setAdminOpen] = useState(false);
   const [uploadItems, setUploadItems] = useState<UploadItem[]>([]);
   const [uploadFading, setUploadFading] = useState(false);
+  const [uploadPanelOpen, setUploadPanelOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
@@ -1109,6 +1117,8 @@ function Library({
   const [deleteProgress, setDeleteProgress] = useState<DeleteProgressState | null>(null);
   const [cleanupResult, setCleanupResult] = useState<CleanupResult | null>(null);
   const loadId = useRef(0);
+  const loadAbort = useRef<AbortController | null>(null);
+  const trashAbort = useRef<AbortController | null>(null);
   const sectionLabel =
     section === "all"
       ? "Library"
@@ -1124,6 +1134,9 @@ function Library({
 
   async function loadPage(targetPage: number, after: string | null) {
     const id = ++loadId.current;
+    loadAbort.current?.abort();
+    const controller = new AbortController();
+    loadAbort.current = controller;
     setLoading(true);
     setError("");
     try {
@@ -1134,7 +1147,7 @@ function Library({
       if (minSize.trim()) params.set("min_size", minSize.trim());
       if (maxSize.trim()) params.set("max_size", maxSize.trim());
       if (after) params.set("after", after);
-      const result = await request<LibraryResponse>(`/v1/objects?${params}`);
+      const result = await request<LibraryResponse>(`/v1/objects?${params}`, { signal: controller.signal });
       if (id !== loadId.current) return;
       setRows(result.objects || []);
       const nextCursor = result.next_after || null;
@@ -1147,12 +1160,13 @@ function Library({
         });
       }
     } catch (cause) {
-      if (id === loadId.current)
+      if (!isAbortError(cause) && id === loadId.current)
         setError(
           cause instanceof Error ? cause.message : "Could not load library",
         );
     } finally {
-      if (id === loadId.current) {
+      if (loadAbort.current === controller) loadAbort.current = null;
+      if (!controller.signal.aborted && id === loadId.current) {
         setLoading(false);
         setScreenTransitioning(false);
       }
@@ -1162,6 +1176,7 @@ function Library({
   function navigate(nextSection: LibraryKind) {
     if (nextSection === section) return;
     loadId.current += 1;
+    loadAbort.current?.abort();
     setLoading(true);
     setScreenTransitioning(true);
     setSelected(null);
@@ -1174,20 +1189,27 @@ function Library({
   }
 
   async function loadTrash() {
+    trashAbort.current?.abort();
+    const controller = new AbortController();
+    trashAbort.current = controller;
     setTrashLoading(true);
     setTrashError("");
     try {
-      const result = await request<{ objects?: TrashObject[] }>("/v1/trash?limit=120");
-      setTrashRows(result.objects || []);
+      const result = await request<{ objects?: TrashObject[] }>("/v1/trash?limit=120", { signal: controller.signal });
+      if (!controller.signal.aborted) setTrashRows(result.objects || []);
     } catch (cause) {
-      setTrashError(cause instanceof Error ? cause.message : "Could not load trash");
+      if (!isAbortError(cause)) setTrashError(cause instanceof Error ? cause.message : "Could not load trash");
     } finally {
-      setTrashLoading(false);
+      if (trashAbort.current === controller) {
+        trashAbort.current = null;
+        setTrashLoading(false);
+      }
     }
   }
 
   useEffect(() => {
     if (trashOpen) void loadTrash();
+    else trashAbort.current?.abort();
   }, [trashOpen]);
 
   async function refreshAfterTrashChange() {
@@ -1286,11 +1308,19 @@ function Library({
   }
 
   useEffect(() => {
+    loadId.current += 1;
+    loadAbort.current?.abort();
     setPage(1);
     setPageCursors([null]);
-    const timer = window.setTimeout(() => void loadPage(1, null), search ? 220 : 0);
+    const hasActiveFilter = search.trim() || prefix.trim() || minSize.trim() || maxSize.trim();
+    const timer = window.setTimeout(() => void loadPage(1, null), hasActiveFilter ? 240 : 0);
     return () => window.clearTimeout(timer);
   }, [section, search, prefix, minSize, maxSize]);
+
+  useEffect(() => () => {
+    loadAbort.current?.abort();
+    trashAbort.current?.abort();
+  }, []);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -1388,6 +1418,7 @@ function Library({
   }
   async function uploadFiles(files: File[]) {
     setUploadFading(false);
+    setUploadPanelOpen(true);
     const queue = files.map((file) => ({
       file,
       id: `${file.name}-${crypto.randomUUID()}`,
@@ -1430,7 +1461,9 @@ function Library({
     if (files.length) void uploadFiles(files);
   }
   const visibleRows = rows;
-  const selectedSize = rows.filter((row) => selectedNames.includes(row.name)).reduce((total, row) => total + row.size, 0);
+  const selectedNameSet = useMemo(() => new Set(selectedNames), [selectedNames]);
+  const selectedSize = useMemo(() => rows.reduce((total, row) => total + (selectedNameSet.has(row.name) ? row.size : 0), 0), [rows, selectedNameSet]);
+  const loadedPhotoCount = useMemo(() => rows.reduce((count, row) => count + (row.kind === "photo" ? 1 : 0), 0), [rows]);
   return (
     <div
       className="desktop-shell"
@@ -1459,7 +1492,7 @@ function Library({
               <span>{label}</span>
               {key === "photo" && (
                 <small>
-                  {rows.filter((row) => row.kind === "photo").length || ""}
+                  {loadedPhotoCount || ""}
                 </small>
               )}
             </button>
@@ -1654,7 +1687,7 @@ function Library({
             refreshing={loading}
             onOpen={(row) => setSelected(row)}
             selecting={selectMode}
-            selectedNames={selectedNames}
+            selectedNames={selectedNameSet}
             onSelect={toggleSelection}
           />
         ) : (
@@ -1666,7 +1699,7 @@ function Library({
                 view={view}
                 onOpen={() => setSelected(row)}
                 selecting={selectMode}
-                selected={selectedNames.includes(row.name)}
+                selected={selectedNameSet.has(row.name)}
                 onSelect={toggleSelection}
               />
             ))}
@@ -1685,10 +1718,10 @@ function Library({
         )}
       </main>
       <MobileNav sections={sections} active={section} onNavigate={navigate} trashOpen={trashOpen} onTrash={() => setTrashOpen(true)} adminOpen={adminOpen} isAdmin={user.role === "admin"} onAdmin={() => setAdminOpen(true)} />
-      {uploadItems.length > 0 && (
-        <UploadPanel items={uploadItems} onClose={() => setUploadItems([])} />
+      {uploadItems.length > 0 && uploadPanelOpen && (
+        <UploadPanel items={uploadItems} onClose={() => setUploadPanelOpen(false)} />
       )}
-      <UploadStatusBar items={uploadItems} fading={uploadFading} onDismiss={() => { setUploadItems([]); setUploadFading(false); }} />
+      <UploadStatusBar items={uploadItems} fading={uploadFading} onDetails={() => setUploadPanelOpen(true)} onDismiss={() => { setUploadItems([]); setUploadFading(false); setUploadPanelOpen(false); }} />
       {commandOpen && <CommandPalette section={section} search={search} view={view} sections={sections} onSearch={setSearch} onSection={navigate} onFilters={() => setFiltersOpen(true)} onToggleView={() => setView((current) => current === "grid" ? "list" : "grid")} onClose={() => setCommandOpen(false)} />}
       {selected && <Preview row={selected} onClose={() => setSelected(null)} onDeleted={(result) => { setSelected(null); setCleanupResult(result); setPage(1); setPageCursors([null]); void loadPage(1, null); void onUserRefresh(); if (trashOpen) void loadTrash(); }} />}
       {trashOpen && <TrashScreen rows={trashRows} loading={trashLoading} error={trashError} onClose={() => setTrashOpen(false)} onRestore={(row) => void restoreTrash(row)} onPurge={(row) => void purgeTrash(row)} onRestoreAll={() => void restoreAllTrash()} onPurgeAll={() => void purgeTrash()} />}
@@ -1728,10 +1761,10 @@ function TimelineGrid({
   refreshing: boolean;
   onOpen: (row: LibraryObject) => void;
   selecting: boolean;
-  selectedNames: string[];
+  selectedNames: ReadonlySet<string>;
   onSelect: (name: string) => void;
 }) {
-  const buckets = groupObjectsByTimeline(rows);
+  const buckets = useMemo(() => groupObjectsByTimeline(rows), [rows]);
   return (
     <div className={`timeline-library ${refreshing ? "is-refreshing" : ""}`} aria-busy={refreshing}>
       {buckets.map((bucket, index) => {
@@ -1754,7 +1787,7 @@ function TimelineGrid({
                   view="grid"
                   onOpen={() => onOpen(row)}
                   selecting={selecting}
-                  selected={selectedNames.includes(row.name)}
+                  selected={selectedNames.has(row.name)}
                   onSelect={onSelect}
                 />
               ))}
@@ -1799,21 +1832,23 @@ function Pagination({
   );
 }
 
-function ObjectCard({
-  row,
-  view,
-  onOpen,
-  selecting,
-  selected,
-  onSelect,
-}: {
+type ObjectCardProps = {
   row: LibraryObject;
   view: "grid" | "list";
   onOpen: () => void;
   selecting: boolean;
   selected: boolean;
   onSelect: (name: string) => void;
-}) {
+};
+
+const ObjectCard = memo(function ObjectCard({
+  row,
+  view,
+  onOpen,
+  selecting,
+  selected,
+  onSelect,
+}: ObjectCardProps) {
   const activate = () => selecting ? onSelect(row.name) : onOpen();
   const state = `${selecting ? " is-selecting" : ""}${selected ? " is-selected" : ""}`;
   if (view === "list")
@@ -1838,10 +1873,9 @@ function ObjectCard({
     <button className={`object-card${state}`} aria-pressed={selecting ? selected : undefined} aria-label={selecting ? `${selected ? "Deselect" : "Select"} ${row.name}` : `Open ${row.name}`} onClick={activate}>
       {selecting && <span className="selection-check selection-check-card" aria-hidden="true">{selected ? "✓" : ""}</span>}
       {row.kind === "photo" ? (
-        <img src={thumbnailUrl(row.name)} loading="lazy" alt={row.name} />
+        <img src={thumbnailUrl(row.name)} loading="lazy" decoding="async" draggable={false} alt={row.name} />
       ) : row.kind === "video" ? (
-        <div className="video-tile">
-          <video src={objectUrl(row.name)} preload="metadata" muted />
+        <div className="video-tile video-placeholder" aria-hidden="true">
           <span className="play-mark">▶</span>
         </div>
       ) : (
@@ -1858,7 +1892,10 @@ function ObjectCard({
       </div>
     </button>
   );
-}
+}, (previous, next) => previous.row === next.row
+  && previous.view === next.view
+  && previous.selecting === next.selecting
+  && previous.selected === next.selected);
 
 function App() {
   const [user, setUser] = useState<SessionUser | null>(null);

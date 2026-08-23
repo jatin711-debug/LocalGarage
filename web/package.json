@@ -2,6 +2,7 @@
   "name": "localgarage-web",
   "private": true,
   "type": "module",
+  "packageManager": "bun@1.4.0",
   "scripts": {
     "dev": "bun --watch dev.ts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.desktop.json --noEmit",
@@ -9,7 +10,8 @@
     "desktop:typecheck": "tsc -p tsconfig.desktop.json --noEmit",
     "desktop:dev": "vite --config vite.config.ts",
     "desktop:build": "vite build --config vite.config.ts",
-    "desktop:serve": "bun desktop-server.ts"
+    "desktop:serve": "bun desktop-server.ts",
+    "bundle:check": "bun scripts/check-bundle-size.ts"
   },
   "dependencies": {
     "preact": "^10.27.2",

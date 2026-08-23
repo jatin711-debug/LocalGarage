@@ -1,5 +1,12 @@
 import type { LibraryObject } from "./types";
 
+const monthFormatter = new Intl.DateTimeFormat(undefined, { month: "long" });
+const dayFormatter = new Intl.DateTimeFormat(undefined, {
+  weekday: "short",
+  month: "short",
+  day: "numeric",
+});
+
 export type TimelineBucket = {
   yearKey: string;
   yearLabel: string;
@@ -17,12 +24,6 @@ export function timelineTimestamp(row: LibraryObject): number {
 
 /** Group the currently loaded page into a Google Photos-style chronological timeline. */
 export function groupObjectsByTimeline(rows: LibraryObject[]): TimelineBucket[] {
-  const monthFormatter = new Intl.DateTimeFormat(undefined, { month: "long" });
-  const dayFormatter = new Intl.DateTimeFormat(undefined, {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-  });
   const sorted = [...rows].sort((left, right) => {
     const timestampDifference = timelineTimestamp(right) - timelineTimestamp(left);
     return timestampDifference || left.name.localeCompare(right.name);

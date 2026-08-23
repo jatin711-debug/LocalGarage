@@ -1,5 +1,5 @@
 import { render } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { AlertDialog, Badge, Button, Card, Input } from "./components/ui";
 import type { AdminUser, LibraryObject, SessionUser, TrashObject } from "./shared/types";
 import { groupObjectsByTimeline, timelineTimestamp } from "./shared/timeline";
@@ -46,6 +46,15 @@ type DeleteProgressState = {
 };
 
 let csrfToken = "";
+const dateFormatter = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+});
+
+function isAbortError(cause: unknown): boolean {
+  return cause instanceof DOMException && cause.name === "AbortError";
+}
 
 async function request(path: string, init?: RequestInit): Promise<any> {
   const method = (init?.method || "GET").toUpperCase();
@@ -90,11 +99,7 @@ function usagePercent(usage: number, quota: number | null | undefined): number {
 
 function formatDate(timestamp: number): string {
   if (!timestamp) return "Unknown date";
-  return new Date(timestamp).toLocaleDateString(undefined, {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  });
+  return dateFormatter.format(new Date(timestamp));
 }
 
 function kindIcon(kind: string): string {
@@ -435,8 +440,8 @@ function Preview(props: { row: Row; close: () => void; deleted: (result: Cleanup
     <div class="modal-backdrop" onClick={props.close}>
       <section class="preview-modal" onClick={(e) => e.stopPropagation()}>
         <Button class="close-button" variant="ghost" onClick={props.close} aria-label="Close preview">×</Button>
-        {props.row.kind === "photo" && <img class="preview-image" src={`/v1/thumbnails/${encodeURIComponent(props.row.name)}`} alt={props.row.name} />}
-        {props.row.kind === "video" && <video class="preview-video" src={url} controls autoPlay />}
+        {props.row.kind === "photo" && <img class="preview-image" src={`/v1/thumbnails/${encodeURIComponent(props.row.name)}`} decoding="async" alt={props.row.name} />}
+        {props.row.kind === "video" && <video class="preview-video" src={url} controls autoPlay playsInline preload="metadata" />}
         {props.row.kind !== "photo" && props.row.kind !== "video" && <div class="file-preview"><div class="empty-icon">▤</div><h2>{props.row.name}</h2><p>{bytes(props.row.size)} · {props.row.kind}</p></div>}
         {error && <div class="error-banner">{error}</div>}
         <footer class="preview-footer"><strong>{props.row.name}</strong><div class="preview-actions"><a class="ui-button ui-button-default ui-button-sm" href={url} download>Download</a><Button size="sm" variant="destructive" disabled={busy} onClick={() => setConfirmOpen(true)}>{busy ? "Moving…" : "Delete"}</Button></div></footer>
@@ -588,8 +593,9 @@ function Admin(props: { close: () => void; currentUser: User }) {
   );
 }
 
-function LibraryItem(props: { row: Row; view: "grid" | "list"; open: () => void; selecting: boolean; selected: boolean; onSelect: (name: string) => void }) {
-  const objectUrl = "/v1/objects/" + encodeURIComponent(props.row.name);
+type LibraryItemProps = { row: Row; view: "grid" | "list"; open: () => void; selecting: boolean; selected: boolean; onSelect: (name: string) => void };
+
+function LibraryItem(props: LibraryItemProps) {
   const activate = () => props.selecting ? props.onSelect(props.row.name) : props.open();
   const state = `${props.selecting ? " is-selecting" : ""}${props.selected ? " is-selected" : ""}`;
   if (props.view === "list") {
@@ -604,15 +610,15 @@ function LibraryItem(props: { row: Row; view: "grid" | "list"; open: () => void;
   }
   return <button class={`library-card${state}`} aria-pressed={props.selecting ? props.selected : undefined} aria-label={props.selecting ? `${props.selected ? "Deselect" : "Select"} ${props.row.name}` : `Open ${props.row.name}`} onClick={activate}>
     {props.selecting && <span class="selection-check selection-check-card" aria-hidden="true">{props.selected ? "✓" : ""}</span>}
-    {props.row.kind === "photo" ? <img src={`/v1/thumbnails/${encodeURIComponent(props.row.name)}`} loading="lazy" alt={props.row.name} /> :
-      props.row.kind === "video" ? <div class="library-card-media"><video src={objectUrl} preload="metadata" muted /><span class="play-mark">▶</span></div> :
+    {props.row.kind === "photo" ? <img src={`/v1/thumbnails/${encodeURIComponent(props.row.name)}`} loading="lazy" decoding="async" draggable={false} alt={props.row.name} /> :
+      props.row.kind === "video" ? <div class="library-card-media video-placeholder" aria-hidden="true"><span class="play-mark">▶</span></div> :
       <div class={`library-card-file kind-${props.row.kind}`}><span>{kindIcon(props.row.kind)}</span><small>{props.row.kind}</small></div>}
     <span class="library-card-footer"><strong title={props.row.name}>{props.row.name}</strong><small>{bytes(props.row.size)} · {formatDate(timelineTimestamp(props.row))}</small></span>
   </button>;
 }
 
-function TimelineGrid(props: { rows: Row[]; refreshing: boolean; open: (row: Row) => void; selecting: boolean; selectedNames: string[]; onSelect: (name: string) => void }) {
-  const buckets = groupObjectsByTimeline(props.rows);
+function TimelineGrid(props: { rows: Row[]; refreshing: boolean; open: (row: Row) => void; selecting: boolean; selectedNames: ReadonlySet<string>; onSelect: (name: string) => void }) {
+  const buckets = useMemo(() => groupObjectsByTimeline(props.rows), [props.rows]);
   return <div class={`timeline-library ${props.refreshing ? "is-refreshing" : ""}`} aria-busy={props.refreshing}>
     {buckets.map((bucket, index) => {
       const previous = buckets[index - 1];
@@ -622,7 +628,7 @@ function TimelineGrid(props: { rows: Row[]; refreshing: boolean; open: (row: Row
         {showYear && <h2 class="timeline-year">{bucket.yearLabel}</h2>}
         {showMonth && <h3 class="timeline-month">{bucket.monthLabel}</h3>}
         <div class="timeline-day-heading"><strong>{bucket.dayLabel}</strong><small>{bucket.rows.length} item{bucket.rows.length === 1 ? "" : "s"}</small></div>
-        <div class="library-grid timeline-grid">{bucket.rows.map((row) => <LibraryItem key={`${row.name}-${row.version}`} row={row} view="grid" selecting={props.selecting} selected={props.selectedNames.includes(row.name)} onSelect={props.onSelect} open={() => props.open(row)} />)}</div>
+        <div class="library-grid timeline-grid">{bucket.rows.map((row) => <LibraryItem key={`${row.name}-${row.version}`} row={row} view="grid" selecting={props.selecting} selected={props.selectedNames.has(row.name)} onSelect={props.onSelect} open={() => props.open(row)} />)}</div>
       </section>;
     })}
   </div>;
@@ -647,7 +653,7 @@ function UploadStatusBar(props: { items: UploadItem[]; fading: boolean; onDismis
       <strong>{label}</strong>
       <span class="upload-status-detail" title={detail}>{detail}</span>
       <span class="upload-status-percent">{Math.round(progress)}%</span>
-      <button class="upload-status-dismiss" type="button" onClick={props.onDismiss} aria-label="Dismiss upload status">×</button>
+      {!active && <button class="upload-status-dismiss" type="button" onClick={props.onDismiss} aria-label="Dismiss upload status">×</button>}
     </div>
     <div class="upload-status-track" aria-hidden="true"><span style={{ width: `${progress}%` }} /></div>
   </div>;
@@ -687,19 +693,25 @@ function Library(props: { user: User; logout: () => void }) {
     nodeLogicalUsage: props.user.node_logical_usage_bytes,
   });
   const loadId = useRef(0);
+  const loadAbort = useRef<AbortController | null>(null);
+  const trashAbort = useRef<AbortController | null>(null);
   const sections: Array<[Kind, string, string]> = [
     ["all", "Library", "⌂"], ["photo", "Photos", "◉"], ["video", "Videos", "▶"],
     ["document", "Documents", "▤"], ["audio", "Audio", "◌"], ["archive", "Archives", "▧"],
   ];
   async function loadPage(targetPage: number, after: string | null) {
     const id = ++loadId.current;
+    loadAbort.current?.abort();
+    const controller = new AbortController();
+    loadAbort.current = controller;
     setLoading(true);
+    setError("");
     try {
       const params = new URLSearchParams({ limit: "120" });
       if (kind !== "all") params.set("kind", kind);
       if (search.trim()) params.set("q", search.trim());
       if (after) params.set("after", after);
-      const result = await request("/v1/objects?" + params.toString());
+      const result = await request("/v1/objects?" + params.toString(), { signal: controller.signal });
       if (id !== loadId.current) return;
       setRows(result.objects || []);
       setNextAfter(result.next_after || null);
@@ -712,9 +724,10 @@ function Library(props: { user: User; logout: () => void }) {
       }
       setError("");
     } catch (cause) {
-      if (id === loadId.current) setError(cause instanceof Error ? cause.message : "Could not load library");
+      if (!isAbortError(cause) && id === loadId.current) setError(cause instanceof Error ? cause.message : "Could not load library");
     } finally {
-      if (id === loadId.current) {
+      if (loadAbort.current === controller) loadAbort.current = null;
+      if (!controller.signal.aborted && id === loadId.current) {
         setLoading(false);
         setScreenTransitioning(false);
       }
@@ -724,6 +737,7 @@ function Library(props: { user: User; logout: () => void }) {
   function navigate(nextKind: Kind) {
     if (nextKind === kind) return;
     loadId.current += 1;
+    loadAbort.current?.abort();
     setLoading(true);
     setScreenTransitioning(true);
     setSelected(null);
@@ -737,20 +751,27 @@ function Library(props: { user: User; logout: () => void }) {
   }
 
   async function loadTrash() {
+    trashAbort.current?.abort();
+    const controller = new AbortController();
+    trashAbort.current = controller;
     setTrashLoading(true);
     setTrashError("");
     try {
-      const result = await request("/v1/trash?limit=120");
-      setTrashRows(result.objects || []);
+      const result = await request("/v1/trash?limit=120", { signal: controller.signal });
+      if (!controller.signal.aborted) setTrashRows(result.objects || []);
     } catch (cause) {
-      setTrashError(cause instanceof Error ? cause.message : "Could not load trash");
+      if (!isAbortError(cause)) setTrashError(cause instanceof Error ? cause.message : "Could not load trash");
     } finally {
-      setTrashLoading(false);
+      if (trashAbort.current === controller) {
+        trashAbort.current = null;
+        setTrashLoading(false);
+      }
     }
   }
 
   useEffect(() => {
     if (trashOpen) void loadTrash();
+    else trashAbort.current?.abort();
   }, [trashOpen]);
 
   async function refreshAfterTrashChange() {
@@ -886,11 +907,18 @@ function Library(props: { user: User; logout: () => void }) {
   }, []);
 
   useEffect(() => {
+    loadId.current += 1;
+    loadAbort.current?.abort();
     setPage(1);
     setPageCursors([null]);
-    const timer = window.setTimeout(() => void loadPage(1, null), 180);
+    const timer = window.setTimeout(() => void loadPage(1, null), 240);
     return () => window.clearTimeout(timer);
   }, [kind, search]);
+
+  useEffect(() => () => {
+    loadAbort.current?.abort();
+    trashAbort.current?.abort();
+  }, []);
 
   useEffect(() => {
     if (!uploadItems.length) return;
@@ -936,14 +964,16 @@ function Library(props: { user: User; logout: () => void }) {
         const session = await request("/v1/uploads/sessions", { method: "POST", body: JSON.stringify({ name: file.name }) });
         sessionId = session.session_id;
         const chunkSize = 4 * 1024 * 1024;
+        const chunkCount = Math.max(1, Math.ceil(file.size / chunkSize));
         let sequence = 0;
-        for (let offset = 0; offset < file.size; offset += chunkSize) {
+        for (let offset = 0; offset < file.size || (file.size === 0 && sequence === 0); offset += chunkSize) {
           const chunk = file.slice(offset, Math.min(offset + chunkSize, file.size));
           await request(`/v1/uploads/sessions/${encodeURIComponent(session.session_id)}/chunks/${sequence}`, {
             method: "PUT", headers: { "Content-Type": file.type || "application/octet-stream" }, body: chunk,
           });
           sequence++;
-          updateUpload(item.id, { progress: Math.min(95, ((offset + chunk.size) / Math.max(file.size, 1)) * 95) });
+          updateUpload(item.id, { progress: Math.min(95, (sequence / chunkCount) * 95) });
+          if (file.size === 0) break;
         }
         await request(`/v1/uploads/sessions/${encodeURIComponent(session.session_id)}/commit`, { method: "POST" });
         updateUpload(item.id, { progress: 100, state: "done" });
@@ -972,7 +1002,8 @@ function Library(props: { user: User; logout: () => void }) {
     } catch (_) {}
   }
   const title = sections.find((section) => section[0] === kind)?.[1] || "Library";
-  const selectedSize = rows.filter((row) => selectedNames.includes(row.name)).reduce((total, row) => total + row.size, 0);
+  const selectedNameSet = useMemo(() => new Set(selectedNames), [selectedNames]);
+  const selectedSize = useMemo(() => rows.reduce((total, row) => total + (selectedNameSet.has(row.name) ? row.size : 0), 0), [rows, selectedNameSet]);
   return <div class="app-shell">
     <aside class="sidebar">
       <div class="brand"><span class="brand-mark small">LG</span><span>LocalGarage</span></div>
@@ -989,8 +1020,8 @@ function Library(props: { user: User; logout: () => void }) {
        {loading && rows.length > 0 && <div class="refresh-strip" role="status"><span class="mini-spinner" />Refreshing {title.toLowerCase()}…</div>}
        {error && <div class="error-banner">{error}</div>}
        {loading && rows.length === 0 ? <div class="loading-grid">{Array.from({ length: 8 }, (_, index) => <div class="skeleton" key={index} />)}</div> : rows.length === 0 ? <div class="empty-state"><div class="empty-icon">⌁</div><h2>Nothing here yet</h2><p>Upload something to start building your private library.</p></div> : view === "grid" ?
-          <TimelineGrid rows={rows} refreshing={loading} open={setSelected} selecting={selectMode} selectedNames={selectedNames} onSelect={toggleSelection} /> :
-          <div class={`library-list ${loading ? "is-refreshing" : ""}`} aria-busy={loading}>{rows.map((row) => <LibraryItem key={`${row.name}-${row.version}`} row={row} view={view} selecting={selectMode} selected={selectedNames.includes(row.name)} onSelect={toggleSelection} open={() => setSelected(row)} />)}</div>}
+          <TimelineGrid rows={rows} refreshing={loading} open={setSelected} selecting={selectMode} selectedNames={selectedNameSet} onSelect={toggleSelection} /> :
+          <div class={`library-list ${loading ? "is-refreshing" : ""}`} aria-busy={loading}>{rows.map((row) => <LibraryItem key={`${row.name}-${row.version}`} row={row} view={view} selecting={selectMode} selected={selectedNameSet.has(row.name)} onSelect={toggleSelection} open={() => setSelected(row)} />)}</div>}
        {rows.length > 0 && <Pagination page={page} pageSize={120} hasPrevious={page > 1} hasNext={Boolean(nextAfter)} loading={loading} onPrevious={goPrevious} onNext={goNext} />}
     </main>
     <MobileNav sections={sections} active={kind} onNavigate={navigate} trashOpen={trashOpen} onTrash={() => setTrashOpen(true)} adminOpen={admin} isAdmin={props.user.role === "admin"} onAdmin={() => setAdmin(true)} />
