@@ -42,3 +42,68 @@ jobs:
 
       - name: Run Crash-Injection Testkit
         run: cargo test -p lg-testkit --release
+
+  clients:
+    name: Frontends and SDKs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build daemon fixture
+        run: cargo build --release -p lg-cli
+
+      - name: Install web dependencies
+        working-directory: web
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck web clients
+        working-directory: web
+        run: bun run typecheck
+
+      - name: Build embedded web client
+        working-directory: web
+        run: bun run build
+
+      - name: Verify embedded assets are current
+        run: git diff --exit-code -- crates/lg-daemon/src/web-dist
+
+      - name: Build desktop web client
+        working-directory: web
+        run: bun run desktop:build
+
+      - name: Enforce frontend bundle budgets
+        working-directory: web
+        run: bun run bundle:check
+
+      - name: Install TypeScript SDK dependencies
+        working-directory: sdk/typescript
+        run: bun install --frozen-lockfile
+
+      - name: Build TypeScript SDK
+        working-directory: sdk/typescript
+        run: bun run build
+
+      - name: Test TypeScript SDK
+        working-directory: sdk/typescript
+        run: bun test
+
+      - name: Test Python SDK
+        run: python -m unittest discover -s sdk/python/tests -v

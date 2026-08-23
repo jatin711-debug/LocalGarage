@@ -3,6 +3,9 @@ name = "lg-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Command-line client, server launcher, and recovery tools for LocalGarage"
 
 [[bin]]
 name = "lg"

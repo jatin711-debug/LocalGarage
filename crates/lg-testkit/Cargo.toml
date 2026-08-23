@@ -3,6 +3,9 @@ name = "lg-testkit"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Crash-injection and invariant verification harness for LocalGarage"
 publish = false
 
 [dependencies]

@@ -2,6 +2,9 @@
 name = "lg-tui"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Interactive Ratatui terminal dashboard and assistant for LocalGarage"
 authors = ["Antigravity <localgarage@antigravity.dev>"]
 

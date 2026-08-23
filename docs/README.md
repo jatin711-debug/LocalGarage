@@ -14,6 +14,8 @@ LocalGarage is easiest to understand as a small storage operating system:
   failure behavior, and deployment model.
 - [Locked design](../DESIGN.md) — the normative architecture and decisions.
 - [Agent guide](../AGENTS.md) — repository invariants and contribution rules.
+- [Production hardening plan](PRODUCTION_HARDENING_PLAN.md) — phased release
+  blockers, scalability work, SDK/frontend quality, and release gates.
 - [Web clients](../web/README.md) — embedded Preact and PC React/Vite/Bun
   workflows.
 - [`lg-tui`](../crates/lg-tui/README.md) — operator console behavior and secure

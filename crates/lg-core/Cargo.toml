@@ -3,6 +3,9 @@ name = "lg-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Durable journal, content-addressed blob store, and derived index for LocalGarage"
 
 [features]
 # Off by default: the shipping binary carries no failpoint cost or risk.
