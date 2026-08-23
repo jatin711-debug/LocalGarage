@@ -25,9 +25,10 @@ The client includes:
   `Retry-After` information.
 
 `verify_tls=True` is the default. Use `ca_file` for a private CA. Disabling TLS
-verification is only suitable for local development. For P2P certificate
-fingerprint pinning, use the Rust client or the daemon's replication worker,
-which use the repository's Rustls/ring verifier.
+verification is only suitable for local development. The client rejects
+`lg://` URIs carrying `fp=` because `urllib` cannot enforce that pin; use an
+HTTPS endpoint with `ca_file`, the pinned Rust SDK, or the daemon's replication
+worker instead.
 
 The Python transport returns complete payloads as `bytes` by default. Use
 `get_response(name, start=..., end=...)` when a caller needs a constant-memory

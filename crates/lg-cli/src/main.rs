@@ -51,7 +51,7 @@ enum Commands {
         /// Enable TLS / HTTPS serving with local self-signed certificate.
         #[arg(long)]
         tls: bool,
-        /// Enable Zero-Config Remote Access (UPnP router port mapping + STUN public IP discovery).
+        /// Inspect UPnP/STUN connectivity and print a safe LAN connection URI.
         #[arg(long)]
         auto_remote: bool,
         /// Primary endpoint URL to replicate from (Follower mode).
@@ -537,9 +537,19 @@ fn create_client(
     let token = token.or_else(|| std::env::var("LG_TOKEN").ok());
     if let Some(ca) = ca_cert {
         let pem = std::fs::read(ca)?;
-        let (base_url, uri_token, _) = lg_sdk::parse_lg_uri(endpoint)?;
-        let final_token = token.or(uri_token);
-        Ok(Client::with_root_certificate(base_url, final_token, &pem)?)
+        let parsed = lg_sdk::parse_connection_uri(endpoint)?;
+        if parsed.fingerprint.is_some() {
+            return Err(
+                "--ca-cert cannot be combined with an lg:// certificate fingerprint; use the pinned URI alone or a plain HTTPS URL with --ca-cert"
+                    .into(),
+            );
+        }
+        let final_token = token.or(parsed.token);
+        Ok(Client::with_root_certificate(
+            parsed.endpoint,
+            final_token,
+            &pem,
+        )?)
     } else {
         Ok(Client::from_uri(endpoint, token, insecure)?)
     }
@@ -679,7 +689,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
 
             if auto_remote {
-                println!("Configuring Zero-Config Remote Access (UPnP / STUN)...");
+                println!("Inspecting remote connectivity (UPnP / STUN)...");
                 let remote_info = lg_daemon::nat::setup_auto_remote(
                     bind.port(),
                     &engine.node_id().to_string(),
@@ -690,7 +700,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "\n========================================================================"
                 );
-                println!("🌐 ZERO-CONFIG REMOTE ACCESS ACTIVE");
+                println!("🌐 REMOTE CONNECTIVITY DIAGNOSTICS");
                 println!(
                     "------------------------------------------------------------------------"
                 );
@@ -700,15 +710,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "Router UPnP:       {}",
                     if remote_info.upnp_mapped {
-                        "Port mapping active (Port forwarded automatically)"
+                        "TCP port mapping verified"
                     } else {
-                        "No UPnP router response (Direct STUN translation ready)"
+                        "Not mapped; use a tunnel or configure forwarding explicitly"
                     }
                 );
                 if let Some(pub_url) = &remote_info.public_url {
                     println!("Direct Remote URL: {pub_url}");
                 }
-                println!("Magic Share URI:   {}", remote_info.magic_uri);
+                println!("LAN Connection URI: {}", remote_info.magic_uri);
                 println!(
                     "========================================================================\n"
                 );

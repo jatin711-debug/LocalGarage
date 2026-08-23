@@ -242,7 +242,7 @@ Start the LocalGarage storage daemon (HTTP/HTTPS REST engine and background work
 * `--bind <SOCKET_ADDR>`: Address to bind the HTTP server to (Default: `127.0.0.1:7700`).
 * `--allow-anonymous`: Allow unauthenticated requests without bearer tokens (for testing/setup).
 * `--tls`: Enable TLS / HTTPS serving with auto-generated self-signed certificate.
-* `--auto-remote`: Enable Zero-Config Remote Access (UPnP router port mapping + STUN public IP discovery).
+* `--auto-remote`: Inspect UPnP/STUN connectivity and print a LAN connection URI. Automatic WAN port mapping is not yet enabled; use an explicit router rule or the documented Cloudflare Tunnel profile.
 * **Continuous Follower Mode**:
   * `--follow <URL>`: Primary endpoint URL to replicate from.
   * `--follow-token <TOKEN>`: Bearer authentication token for replication from primary.
@@ -524,10 +524,10 @@ All requests accept `Authorization: Bearer <TOKEN>` header unless `--allow-anony
 * `GET /v1/system/diagnostics` — Admin-only sanitized journal/index, payload, quota, capacity, session, replication, and durability snapshot.
 * `POST /v1/system/backups` / `GET /v1/system/backups/{job_id}` — Admin-only asynchronous verified backup job and status.
 * `GET /v1/admin/audit?after=&limit=` — Admin-only keyset security-event history, capped at 200 entries.
-* `POST /v1/system/pack` — Authenticated packfile maintenance on a writable node.
-* `POST /v1/system/scrub` — Authenticated read-only CRC/BLAKE3 verification for loose and packed blobs.
-* `POST /v1/system/gc` — Authenticated tombstone and pack-entry reclamation on a writable node.
-* `POST /v1/system/compact` — Authenticated journal copy-forward compaction on a writable node.
+* `POST /v1/system/pack` — Administrator-only packfile maintenance on a writable node.
+* `POST /v1/system/scrub` — Administrator-only read-only CRC/BLAKE3 verification for loose and packed blobs.
+* `POST /v1/system/gc` — Administrator-only tombstone and pack-entry reclamation on a writable node.
+* `POST /v1/system/compact` — Administrator-only journal copy-forward compaction on a writable node.
 
 Verified backup and recovery commands:
 

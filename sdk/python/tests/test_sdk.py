@@ -19,11 +19,18 @@ class TestLocalGaragePythonSDK(unittest.TestCase):
         cls.port = 7788
         cls.endpoint = f"http://127.0.0.1:{cls.port}"
 
-        # Find lg executable
+        # Find lg executable on every supported host. CI may provide an
+        # explicit path so SDK tests do not depend on a particular Cargo profile.
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
-        lg_bin = os.path.join(repo_root, "target", "release", "lg.exe")
-        if not os.path.exists(lg_bin):
-            lg_bin = os.path.join(repo_root, "target", "debug", "lg.exe")
+        executable = "lg.exe" if os.name == "nt" else "lg"
+        candidates = [
+            os.environ.get("LG_BIN"),
+            os.path.join(repo_root, "target", "release", executable),
+            os.path.join(repo_root, "target", "debug", executable),
+        ]
+        lg_bin = next((path for path in candidates if path and os.path.isfile(path)), None)
+        if lg_bin is None:
+            raise RuntimeError("lg executable not found; build lg-cli or set LG_BIN")
 
         # 1. Initialize data directory
         subprocess.run(
@@ -159,6 +166,11 @@ class TestLocalGaragePythonSDK(unittest.TestCase):
             stream.write(b"file-resumable" * 1000)
         file_meta = self.client.upload_file_resumable("streamed.bin", file_path, chunk_size=4096)
         self.assertEqual(file_meta.size, os.path.getsize(file_path))
+
+    def test_08_rejects_unsupported_certificate_pin(self):
+        fingerprint = "ab" * 32
+        with self.assertRaisesRegex(ValueError, "cannot enforce"):
+            LocalGarageClient(f"lg://node@localhost:7700?fp={fingerprint}")
 
 
 if __name__ == "__main__":

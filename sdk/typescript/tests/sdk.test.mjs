@@ -4,6 +4,7 @@ import os from "os";
 import path from "path";
 import assert from "assert";
 import { fileURLToPath } from "url";
+import { test } from "bun:test";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");
@@ -19,7 +20,9 @@ async function runTests() {
   const port = 7799;
   const endpoint = `http://127.0.0.1:${port}`;
 
-  const lgBin = path.join(repoRoot, "target", "release", "lg.exe");
+  const executable = process.platform === "win32" ? "lg.exe" : "lg";
+  const lgBin = process.env.LG_BIN ?? path.join(repoRoot, "target", "release", executable);
+  assert.ok(fs.existsSync(lgBin), "lg executable not found; build lg-cli or set LG_BIN");
 
   // 1. Initialize data directory
   const initRes = spawnSync(lgBin, ["init", storagePath, "--admin-username", "admin", "--admin-password-stdin"], {
@@ -146,7 +149,14 @@ async function runTests() {
   }
 }
 
-runTests().catch((err) => {
-  console.error("\n❌ TYPESCRIPT SDK TEST FAILED:", err);
-  process.exit(1);
+test("rejects certificate pins that Fetch cannot enforce", () => {
+  const fingerprint = "ab".repeat(32);
+  assert.throws(
+    () => new LocalGarageClient({ endpoint: `lg://node@localhost:7700?fp=${fingerprint}` }),
+    /cannot enforce/,
+  );
 });
+
+test("TypeScript SDK integration", async () => {
+  await runTests();
+}, 30_000);

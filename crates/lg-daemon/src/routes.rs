@@ -284,6 +284,18 @@ pub struct ResetPasswordRequest {
     pub password: String,
 }
 
+fn require_scope(principal: Principal, scope: &str) -> ApiResult<Principal> {
+    if principal.can(scope) {
+        Ok(principal)
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "scope_required",
+            format!("the {scope} scope is required"),
+        ))
+    }
+}
+
 fn require_admin(principal: Principal) -> ApiResult<Principal> {
     if principal.is_admin() {
         Ok(principal)
@@ -719,7 +731,7 @@ pub async fn list_objects(
     headers: HeaderMap,
     Query(query): Query<ListQuery>,
 ) -> ApiResult<Response> {
-    let principal = authenticate(&state, &headers)?;
+    let principal = authenticate_scoped(&state, &headers, "objects:read")?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let limit = query.limit.unwrap_or(1000).clamp(1, 10_000);
@@ -844,7 +856,7 @@ pub async fn list_trash(
     headers: HeaderMap,
     Query(query): Query<ListQuery>,
 ) -> ApiResult<Response> {
-    let principal = authenticate(&state, &headers)?;
+    let principal = authenticate_scoped(&state, &headers, "objects:read")?;
     let limit = query.limit.unwrap_or(120).clamp(1, 10_000);
     let internal_prefix = scoped_prefix(&principal, &query.prefix)?;
     let internal_after = query
@@ -1056,7 +1068,7 @@ pub async fn get_object(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let principal = authenticate(&state, &headers)?;
+    let principal = authenticate_scoped(&state, &headers, "objects:read")?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let reader = state.reader();
@@ -1153,7 +1165,7 @@ pub async fn head_object(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let principal = authenticate(&state, &headers)?;
+    let principal = authenticate_scoped(&state, &headers, "objects:read")?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let internal_name = scoped_name(&principal, &name)?;
@@ -1175,7 +1187,7 @@ pub async fn thumbnail(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let principal = authenticate(&state, &headers)?;
+    let principal = authenticate_scoped(&state, &headers, "objects:read")?;
     let internal_name = scoped_name(&principal, &name)?;
     let reader = state.reader();
     let durability = state.durability();
@@ -1447,7 +1459,7 @@ pub async fn get_session(
     Path(session_id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let principal = authenticate(&state, &headers)?;
+    let principal = authenticate_scoped(&state, &headers, "objects:write")?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     ensure_session_owner(&state, &session_id, &principal).await?;
@@ -1662,12 +1674,12 @@ fn authenticate_password_reset(state: &AppState, headers: &HeaderMap) -> ApiResu
     Ok(principal)
 }
 
-fn authorize(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
-    authenticate_mutating(state, headers).map(|_| ())
+fn authenticate_scoped(state: &AppState, headers: &HeaderMap, scope: &str) -> ApiResult<Principal> {
+    require_scope(authenticate(state, headers)?, scope)
 }
 
 fn authenticate_mutating(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal> {
-    let principal = authenticate(state, headers)?;
+    let principal = authenticate_scoped(state, headers, "objects:write")?;
     // The explicit anonymous mode is used only for local development and the
     // in-process test harness. It has no browser session to carry a CSRF token.
     if state.config().allow_anonymous {
@@ -2367,7 +2379,7 @@ pub async fn compact(
     headers: HeaderMap,
     Json(req): Json<Option<CompactRequest>>,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    require_admin_mutating(&state, &headers)?;
     check_writable(&state)?;
     check_backup_idle(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
@@ -2403,7 +2415,7 @@ pub struct PromoteResponse {
 }
 
 pub async fn promote(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    require_admin_mutating(&state, &headers)?;
     check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
@@ -2443,7 +2455,7 @@ pub async fn pack_blobs(
     headers: HeaderMap,
     req: Option<Json<PackRequest>>,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    require_admin_mutating(&state, &headers)?;
     check_writable(&state)?;
     check_backup_idle(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
@@ -2481,7 +2493,7 @@ pub struct ScrubResponse {
 
 /// Run a read-only integrity scrub, including loose and packed payloads.
 pub async fn scrub(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    require_admin(authenticate(&state, &headers)?)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let engine = state.engine();
@@ -2534,7 +2546,7 @@ pub async fn gc(
     headers: HeaderMap,
     req: Option<Json<GcRequest>>,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    require_admin_mutating(&state, &headers)?;
     check_writable(&state)?;
     check_backup_idle(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
@@ -2891,13 +2903,13 @@ pub async fn drop_upload(
         .into_response())
 }
 
-/// POST /v1/drop-tokens - Mint a new drop token (Authenticated).
+/// POST /v1/drop-tokens - Mint a new drop token (Administrator only).
 pub async fn create_drop_token(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<CreateDropTokenRequest>,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    require_admin_mutating(&state, &headers)?;
     check_writable(&state)?;
 
     let engine = state.engine();
@@ -2919,12 +2931,12 @@ pub async fn create_drop_token(
     Ok((StatusCode::CREATED, Json(token)).into_response())
 }
 
-/// GET /v1/drop-tokens - List all drop tokens (Authenticated).
+/// GET /v1/drop-tokens - List all drop tokens (Administrator only).
 pub async fn list_drop_tokens(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    require_admin(authenticate(&state, &headers)?)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let tokens = state.tokens().read().list_drop_tokens().to_vec();

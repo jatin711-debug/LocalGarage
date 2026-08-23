@@ -24,6 +24,7 @@ use bytes::Bytes;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RANGE};
 use reqwest::{Client as HttpClient, StatusCode};
 use serde_json::json;
+use std::sync::Arc;
 
 /// Client for communicating with a LocalGarage daemon endpoint.
 #[derive(Clone, Debug)]
@@ -88,7 +89,11 @@ impl Client {
         })
     }
 
-    /// Create a client that accepts self-signed certificates.
+    /// Create a client that accepts invalid TLS certificates.
+    ///
+    /// This disables server identity verification and is intended only for
+    /// explicit local development. Prefer a trusted root or an `lg://` URI with
+    /// a SHA-256 certificate fingerprint.
     pub fn danger_insecure_tls(endpoint: impl Into<String>, token: Option<String>) -> Result<Self> {
         let endpoint = endpoint.into().trim_end_matches('/').to_string();
         let http = HttpClient::builder()
@@ -101,17 +106,67 @@ impl Client {
         })
     }
 
-    /// Parse a connection URI, supporting either standard `http(s)://` or `lg://<node_id>@<host>:<port>?token=...&fp=...`.
-    pub fn from_uri(uri: &str, override_token: Option<String>, insecure: bool) -> Result<Self> {
-        let (endpoint, token, is_tls) = parse_lg_uri(uri)?;
-        let final_token = override_token.or(token);
+    /// Create an HTTPS client that accepts only the certificate with the given
+    /// SHA-256 fingerprint.
+    ///
+    /// A fingerprint is an explicit server-identity trust decision. The TLS
+    /// handshake signatures are still verified, while CA and hostname checks
+    /// are replaced by exact leaf-certificate pinning.
+    pub fn with_pinned_certificate(
+        endpoint: impl Into<String>,
+        token: Option<String>,
+        fingerprint: &str,
+    ) -> Result<Self> {
+        let endpoint = endpoint.into().trim_end_matches('/').to_string();
+        if !endpoint.starts_with("https://") {
+            return Err(Error::Configuration(
+                "certificate pinning requires an HTTPS endpoint".to_string(),
+            ));
+        }
 
-        if is_tls || insecure || endpoint.starts_with("https://") {
-            Self::danger_insecure_tls(endpoint, final_token)
-        } else if let Some(tok) = final_token {
-            Self::with_token(endpoint, tok)
+        let expected = parse_fingerprint(fingerprint)?;
+        let provider = rustls::crypto::ring::default_provider();
+        let verifier = FingerprintVerifier {
+            expected,
+            algorithms: provider.signature_verification_algorithms,
+        };
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| Error::Configuration(error.to_string()))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+        let http = HttpClient::builder().use_preconfigured_tls(tls).build()?;
+        Ok(Client {
+            endpoint,
+            token,
+            http,
+        })
+    }
+
+    /// Parse a connection URI while preserving secure TLS defaults.
+    ///
+    /// Standard HTTPS endpoints use platform/WebPKI certificate validation.
+    /// An `lg://` URI carrying `fp=` pins that exact leaf certificate. TLS
+    /// validation is disabled only when `insecure` is explicitly true.
+    pub fn from_uri(uri: &str, override_token: Option<String>, insecure: bool) -> Result<Self> {
+        let parsed = parse_connection_uri(uri)?;
+        let final_token = override_token.or(parsed.token);
+
+        if parsed.endpoint.starts_with("https://") {
+            if insecure {
+                Self::danger_insecure_tls(parsed.endpoint, final_token)
+            } else if let Some(fingerprint) = parsed.fingerprint {
+                Self::with_pinned_certificate(parsed.endpoint, final_token, &fingerprint)
+            } else if let Some(token) = final_token {
+                Self::with_token(parsed.endpoint, token)
+            } else {
+                Self::new(parsed.endpoint)
+            }
+        } else if let Some(token) = final_token {
+            Self::with_token(parsed.endpoint, token)
         } else {
-            Self::new(endpoint)
+            Self::new(parsed.endpoint)
         }
     }
 
@@ -1044,50 +1099,153 @@ async fn handle_error(
     })
 }
 
-/// Parse an endpoint URI into (base_url, token, is_tls).
-pub fn parse_lg_uri(uri: &str) -> Result<(String, Option<String>, bool)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionUri {
+    pub endpoint: String,
+    pub token: Option<String>,
+    pub is_tls: bool,
+    pub fingerprint: Option<String>,
+}
+
+#[derive(Debug)]
+struct FingerprintVerifier {
+    expected: [u8; 32],
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for FingerprintVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let actual = ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref());
+        if actual.as_ref() != self.expected {
+            return Err(rustls::Error::General(
+                "certificate fingerprint does not match the connection URI".to_string(),
+            ));
+        }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+fn parse_fingerprint(value: &str) -> Result<[u8; 32]> {
+    let clean = value
+        .strip_prefix("SHA256:")
+        .unwrap_or(value)
+        .replace([':', ' '], "")
+        .to_ascii_lowercase();
+    if clean.len() != 64 {
+        return Err(Error::Configuration(
+            "certificate fingerprint must contain 32 SHA-256 bytes".to_string(),
+        ));
+    }
+    let mut out = [0u8; 32];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&clean[index * 2..index * 2 + 2], 16).map_err(|_| {
+            Error::Configuration(
+                "certificate fingerprint must contain only hexadecimal bytes".to_string(),
+            )
+        })?;
+    }
+    Ok(out)
+}
+
+/// Parse a standard or LocalGarage connection URI, retaining any TLS pin.
+pub fn parse_connection_uri(uri: &str) -> Result<ConnectionUri> {
     let trimmed = uri.trim();
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let is_tls = trimmed.starts_with("https://");
-        return Ok((trimmed.trim_end_matches('/').to_string(), None, is_tls));
+        return Ok(ConnectionUri {
+            endpoint: trimmed.trim_end_matches('/').to_string(),
+            token: None,
+            is_tls: trimmed.starts_with("https://"),
+            fingerprint: None,
+        });
     }
 
     if let Some(rest) = trimmed.strip_prefix("lg://") {
         let (main_part, query_part) = match rest.split_once('?') {
-            Some((m, q)) => (m, Some(q)),
+            Some((main, query)) => (main, Some(query)),
             None => (rest, None),
         };
-
         let host_port = match main_part.split_once('@') {
-            Some((_node_id, hp)) => hp,
+            Some((_node_id, value)) => value,
             None => main_part,
         };
+        if host_port.is_empty() {
+            return Err(Error::Configuration(
+                "connection URI must contain a host".to_string(),
+            ));
+        }
 
         let mut token = None;
         let mut is_tls = false;
-
+        let mut fingerprint = None;
         if let Some(query) = query_part {
             for pair in query.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    match k {
-                        "token" => token = Some(v.to_string()),
-                        "fp" | "tls" => is_tls = true,
+                if let Some((key, value)) = pair.split_once('=') {
+                    match key {
+                        "token" => token = Some(value.to_string()),
+                        "fp" => {
+                            parse_fingerprint(value)?;
+                            fingerprint = Some(value.to_string());
+                            is_tls = true;
+                        }
+                        "tls" => is_tls = true,
                         _ => {}
                     }
                 }
             }
         }
 
-        let proto = if is_tls { "https" } else { "http" };
-        let base_url = format!("{proto}://{host_port}");
-        return Ok((base_url, token, is_tls));
+        return Ok(ConnectionUri {
+            endpoint: format!("{}://{host_port}", if is_tls { "https" } else { "http" }),
+            token,
+            is_tls,
+            fingerprint,
+        });
     }
 
-    Ok((
-        format!("http://{}", trimmed.trim_end_matches('/')),
-        None,
-        false,
-    ))
+    Ok(ConnectionUri {
+        endpoint: format!("http://{}", trimmed.trim_end_matches('/')),
+        token: None,
+        is_tls: false,
+        fingerprint: None,
+    })
+}
+
+/// Parse an endpoint URI into `(base_url, token, is_tls)`.
+///
+/// This compatibility helper validates a supplied fingerprint. New code that
+/// needs to enforce the pin should use [`parse_connection_uri`].
+pub fn parse_lg_uri(uri: &str) -> Result<(String, Option<String>, bool)> {
+    let parsed = parse_connection_uri(uri)?;
+    Ok((parsed.endpoint, parsed.token, parsed.is_tls))
 }
 
 #[cfg(test)]
@@ -1109,15 +1267,20 @@ mod tests {
 
     #[test]
     fn test_parse_magic_lg_uris() {
-        let (url, tok, tls) =
-            parse_lg_uri("lg://018f3a5b@198.51.100.24:7700?token=mysecret&fp=SHA256:abc").unwrap();
-        assert_eq!(url, "https://198.51.100.24:7700");
-        assert_eq!(tok, Some("mysecret".to_string()));
-        assert!(tls);
+        let fingerprint = "ab".repeat(32);
+        let uri =
+            format!("lg://018f3a5b@198.51.100.24:7700?token=mysecret&fp=SHA256:{fingerprint}");
+        let parsed = parse_connection_uri(&uri).unwrap();
+        assert_eq!(parsed.endpoint, "https://198.51.100.24:7700");
+        assert_eq!(parsed.token, Some("mysecret".to_string()));
+        assert!(parsed.is_tls);
+        assert_eq!(parsed.fingerprint, Some(format!("SHA256:{fingerprint}")));
 
         let (url, tok, tls) = parse_lg_uri("lg://192.168.1.50:7700").unwrap();
         assert_eq!(url, "http://192.168.1.50:7700");
         assert_eq!(tok, None);
         assert!(!tls);
+
+        assert!(parse_connection_uri("lg://host:7700?fp=not-a-fingerprint").is_err());
     }
 }

@@ -352,7 +352,9 @@ fn copy_file_limited(
         .open(destination)
         .map_err(|e| Error::io(destination, e))?;
     let mut hasher = Blake3Hasher::new();
-    let mut buffer = [0u8; 1024 * 1024];
+    // Keep the copy buffer on the heap. A 1 MiB stack allocation overflows the
+    // default main-thread stack on Windows before backup failpoints can run.
+    let mut buffer = vec![0u8; 1024 * 1024];
     let mut bytes = 0u64;
     let mut remaining = limit;
     loop {
@@ -391,7 +393,7 @@ fn copy_file_limited(
 fn hash_file(path: &Path) -> Result<(u64, String)> {
     let mut file = File::open(path).map_err(|e| Error::io(path, e))?;
     let mut hasher = Blake3Hasher::new();
-    let mut buffer = [0u8; 1024 * 1024];
+    let mut buffer = vec![0u8; 1024 * 1024];
     let mut bytes = 0u64;
     loop {
         let read = file.read(&mut buffer).map_err(|e| Error::io(path, e))?;

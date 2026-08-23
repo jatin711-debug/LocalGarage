@@ -1,6 +1,6 @@
 use lg_core::durability::PlatformDurability;
 use lg_core::engine::{init, Engine, EngineConfig};
-use lg_daemon::auth::TokenStore;
+use lg_daemon::auth::{create_account, mint_user_token, TokenStore};
 use lg_daemon::{router, AppState, DaemonConfig};
 use std::net::SocketAddr;
 use tempfile::tempdir;
@@ -31,6 +31,138 @@ async fn spawn_test_server(allow_anonymous: bool) -> (String, AppState, tempfile
     });
 
     (format!("http://{addr}"), state, dir)
+}
+
+async fn spawn_scoped_server() -> (String, tempfile::TempDir, String, String, String) {
+    let dir = tempdir().unwrap();
+    init(dir.path()).unwrap();
+    let (mut engine, _) =
+        Engine::open(dir.path(), PlatformDurability, EngineConfig::default()).unwrap();
+    let admin = create_account(&mut engine, "admin", "admin-password-123", "admin", None).unwrap();
+    let member =
+        create_account(&mut engine, "member", "member-password-123", "member", None).unwrap();
+    let admin_token = mint_user_token(&mut engine, &admin, "admin", vec![])
+        .unwrap()
+        .secret;
+    let read_token = mint_user_token(
+        &mut engine,
+        &member,
+        "read-only",
+        vec!["objects:read".to_string()],
+    )
+    .unwrap()
+    .secret;
+    let write_token = mint_user_token(
+        &mut engine,
+        &member,
+        "write-only",
+        vec!["objects:write".to_string()],
+    )
+    .unwrap()
+    .secret;
+    let tokens = TokenStore::load(&engine).unwrap();
+    let state = AppState::new(engine, tokens, DaemonConfig::default());
+    let app = router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    (
+        format!("http://{addr}"),
+        dir,
+        admin_token,
+        read_token,
+        write_token,
+    )
+}
+
+#[tokio::test]
+async fn token_scopes_and_drop_management_are_enforced() {
+    let (url, _dir, admin_token, read_token, write_token) = spawn_scoped_server().await;
+    let client = reqwest::Client::new();
+
+    let member_drop = client
+        .post(format!("{url}/v1/drop-tokens"))
+        .bearer_auth(&write_token)
+        .json(&serde_json::json!({
+            "label": "unauthorized",
+            "prefix": "users/someone-else",
+            "expires_in_secs": 3600,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(member_drop.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let member_list = client
+        .get(format!("{url}/v1/drop-tokens"))
+        .bearer_auth(&read_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(member_list.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let member_maintenance = client
+        .post(format!("{url}/v1/system/gc"))
+        .bearer_auth(&write_token)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(member_maintenance.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let admin_drop = client
+        .post(format!("{url}/v1/drop-tokens"))
+        .bearer_auth(&admin_token)
+        .json(&serde_json::json!({
+            "label": "admin drop",
+            "prefix": "drops/admin",
+            "expires_in_secs": 3600,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_drop.status(), reqwest::StatusCode::CREATED);
+
+    let read_only_write = client
+        .put(format!("{url}/v1/objects/forbidden.txt"))
+        .bearer_auth(&read_token)
+        .body("not allowed")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read_only_write.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let write_only_write = client
+        .put(format!("{url}/v1/objects/allowed.txt"))
+        .bearer_auth(&write_token)
+        .body("allowed")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(write_only_write.status(), reqwest::StatusCode::CREATED);
+
+    let write_only_read = client
+        .get(format!("{url}/v1/objects"))
+        .bearer_auth(&write_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(write_only_read.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let read_only_read = client
+        .get(format!("{url}/v1/objects"))
+        .bearer_auth(&read_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read_only_read.status(), reqwest::StatusCode::OK);
 }
 
 #[tokio::test]

@@ -237,6 +237,29 @@ fn every_replica_failpoint_survives_being_killed_and_resyncs_cleanly() {
 }
 
 #[test]
+fn backup_child_completes_without_a_failpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    let backup_root = tmp.path().join("backups");
+    init(&root).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+        .arg("--backup")
+        .arg(&root)
+        .arg(&backup_root)
+        .env_remove("LG_FAILPOINTS")
+        .output()
+        .expect("backup victim should spawn");
+    assert!(
+        output.status.success(),
+        "backup victim failed without a failpoint: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let manifest = lg_core::backup::verify_bundle(&backup_root.join("snapshot")).unwrap();
+    assert!(manifest.complete);
+}
+
+#[test]
 fn backup_failpoints_leave_only_verified_bundles() {
     for point in BACKUP_FAILPOINTS {
         // Every backup boundary is reached once per child invocation.
@@ -246,12 +269,12 @@ fn backup_failpoints_leave_only_verified_bundles() {
             let root = tmp.path().join("data");
             let backup_root = tmp.path().join("backups");
             init(&root).unwrap();
-            let status = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+            let output = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
                 .arg("--backup")
                 .arg(&root)
                 .arg(&backup_root)
                 .env("LG_FAILPOINTS", format!("{point}=abort:{nth}"))
-                .status()
+                .output()
                 .expect("backup victim should spawn");
 
             {
@@ -270,7 +293,15 @@ fn backup_failpoints_leave_only_verified_bundles() {
                     "{point}:{nth}: incomplete published bundle"
                 );
             }
-            assert!(!status.success(), "{point}:{nth}: failpoint did not fire");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success(),
+                "{point}:{nth}: failpoint did not fire"
+            );
+            assert!(
+                stderr.contains(&format!("failpoint {point}: aborting")),
+                "{point}:{nth}: child failed for the wrong reason: {stderr}"
+            );
 
             let _ = std::fs::remove_file(root.join("index.db"));
             let _ = std::fs::remove_file(root.join("index.db-wal"));

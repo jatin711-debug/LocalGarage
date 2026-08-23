@@ -225,7 +225,12 @@ class LocalGarageClient:
         main, _, query_text = endpoint[5:].partition("?")
         host = main.rsplit("@", 1)[-1]
         query = urllib.parse.parse_qs(query_text)
-        is_tls = "tls" in query or "fp" in query
+        if "fp" in query:
+            raise ValueError(
+                "the Python transport cannot enforce lg:// certificate fingerprints; "
+                "use an HTTPS endpoint with ca_file or the pinned Rust SDK"
+            )
+        is_tls = "tls" in query
         token_values = query.get("token", [])
         return (
             f"{'https' if is_tls else 'http'}://{host}",

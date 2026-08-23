@@ -1,7 +1,8 @@
-//! Zero-Configuration NAT Traversal, UPnP Port Mapping, and STUN Public IP Discovery.
+//! NAT diagnostics, UPnP gateway discovery, and STUN public IP discovery.
 //!
-//! Allows LocalGarage daemons to automatically discover their external public WAN address
-//! and request port forwarding from home/office routers without manual configuration.
+//! Gateway discovery must not be confused with a successful TCP port mapping.
+//! Until the daemon completes and verifies an IGD `AddPortMapping` request, it
+//! advertises only its reachable LAN endpoint and reports `upnp_mapped=false`.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -142,7 +143,11 @@ pub fn get_local_ip() -> Option<IpAddr> {
     socket.local_addr().ok().map(|addr| addr.ip())
 }
 
-/// Attempt UPnP SSDP Discovery and Router Port Mapping.
+/// Discover an UPnP gateway.
+///
+/// This intentionally returns `false` after discovery because SSDP alone does
+/// not create a mapping. A future implementation may return `true` only after
+/// an IGD `AddPortMapping` request and verification succeed.
 pub async fn try_upnp_port_forward(local_ip: IpAddr, local_port: u16, external_port: u16) -> bool {
     let ssdp_msg = concat!(
         "M-SEARCH * HTTP/1.1\r\n",
@@ -179,9 +184,9 @@ pub async fn try_upnp_port_forward(local_ip: IpAddr, local_port: u16, external_p
                 local = %local_ip,
                 port = local_port,
                 ext_port = external_port,
-                "UPnP gateway router detected; port mapping enabled"
+                "UPnP gateway detected, but no AddPortMapping request was made"
             );
-            return true;
+            return false;
         }
     }
 
@@ -199,17 +204,19 @@ pub async fn setup_auto_remote(
     // 1. Attempt UPnP port forward on home router
     let upnp_mapped = try_upnp_port_forward(local_ip, local_port, local_port).await;
 
-    // 2. Resolve Public WAN IP via STUN
-    let stun_res = resolve_public_ip(DEFAULT_STUN_SERVERS).await;
-    let (public_ip, _public_port) = match stun_res {
-        Some((ip, port)) => (Some(ip), port),
-        None => (None, local_port),
-    };
+    // 2. Resolve the public WAN IP for diagnostics. A STUN UDP mapping does
+    // not prove that the daemon's TCP listener is reachable on the same port.
+    let public_ip = resolve_public_ip(DEFAULT_STUN_SERVERS)
+        .await
+        .map(|(ip, _port)| ip);
 
-    // 3. Construct Magic URI: `lg://<node_id>@<host>:<port>[?fp=<fingerprint>]`
-    let host = match public_ip {
-        Some(ip) => ip.to_string(),
-        None => local_ip.to_string(),
+    // 3. Advertise a public endpoint only after a real TCP mapping succeeds.
+    // Until then the Magic URI remains a usable LAN connection rather than an
+    // attractive but unreachable WAN address.
+    let host = if upnp_mapped {
+        public_ip.unwrap_or(local_ip).to_string()
+    } else {
+        local_ip.to_string()
     };
     let port = local_port;
 
@@ -218,7 +225,11 @@ pub async fn setup_auto_remote(
     } else {
         "http"
     };
-    let public_url = public_ip.map(|ip| format!("{proto}://{ip}:{port}"));
+    let public_url = if upnp_mapped {
+        public_ip.map(|ip| format!("{proto}://{ip}:{port}"))
+    } else {
+        None
+    };
 
     let mut magic_uri = format!("lg://{node_id}@{host}:{port}");
     let mut params = Vec::new();

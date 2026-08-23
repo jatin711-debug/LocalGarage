@@ -48,9 +48,25 @@ async fn daemon_serves_https_and_sdk_connects_with_root_cert() {
 
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    // Connect with SDK using root cert PEM
-    let cert_pem = std::fs::read(&cert_path).unwrap();
     let endpoint = format!("https://localhost:{}", addr.port());
+
+    // A self-signed endpoint must not be silently trusted by the normal URI
+    // constructor. Only an explicit CA, exact fingerprint, or insecure opt-out
+    // may establish trust.
+    let default_client = Client::from_uri(&endpoint, Some(secret.clone()), false).unwrap();
+    assert!(default_client.health().await.is_err());
+
+    let pinned_uri = format!("lg://node@localhost:{}?fp={fp}", addr.port());
+    let pinned_client = Client::from_uri(&pinned_uri, Some(secret.clone()), false).unwrap();
+    assert_eq!(pinned_client.health().await.unwrap().status, "ok");
+
+    let wrong_pin = "00".repeat(32);
+    let wrong_uri = format!("lg://node@localhost:{}?fp={wrong_pin}", addr.port());
+    let wrong_client = Client::from_uri(&wrong_uri, Some(secret.clone()), false).unwrap();
+    assert!(wrong_client.health().await.is_err());
+
+    // Connect with SDK using root cert PEM.
+    let cert_pem = std::fs::read(&cert_path).unwrap();
     let client = Client::with_root_certificate(&endpoint, Some(secret.clone()), &cert_pem).unwrap();
 
     // 1. Health check over HTTPS

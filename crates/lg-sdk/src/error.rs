@@ -7,6 +7,9 @@ pub enum Error {
     #[error("http client error: {0}")]
     Http(#[from] reqwest::Error),
 
+    #[error("invalid client configuration: {0}")]
+    Configuration(String),
+
     #[error("server returned error ({status}): {message}")]
     Api {
         status: reqwest::StatusCode,

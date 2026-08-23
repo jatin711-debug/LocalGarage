@@ -221,7 +221,7 @@ Its production contract is:
   memory and rebuild it only when source data or the filter changes. Rendering
   performs no network or blocking filesystem work and is skipped when state
   is unchanged.
-- Maintenance actions call authenticated daemon endpoints (`/v1/system/pack`,
+- Maintenance actions call administrator-authenticated daemon endpoints (`/v1/system/pack`,
   `/v1/system/scrub`, `/v1/system/gc`, and `/v1/system/compact`). The daemon
   remains responsible for authorization, follower read-only policy, and all
   durability boundaries.
@@ -238,7 +238,7 @@ The daemon's journal fsync remains the only write commit point.
 
 ### Operator maintenance API
 
-The authenticated maintenance routes are explicit control-plane operations:
+The administrator-only maintenance routes are explicit control-plane operations:
 
 | Route | Effect | Follower policy |
 |---|---|---|
@@ -696,7 +696,9 @@ either node, writes to primary, manual failover.
 - Synchronous 2-node replication before ACK (`--sync-replication-to`).
 - Small blob packing (`.pack` files) to eliminate inode exhaustion.
 - P2P WAN replication with portable tickets (`lg p2p ticket` & `lg-ticket://`).
-- Zero-config WAN Remote Access (UPnP IGD port mapping + STUN NAT traversal).
+- WAN connectivity diagnostics via UPnP discovery and STUN. Automatic IGD
+  port mapping remains planned and must not report success until an
+  `AddPortMapping` request has completed and the TCP endpoint is verified.
 - Rich interactive Terminal UI dashboard (`lg-tui`).
 - Zero-Knowledge At-Rest Encryption (ChaCha20-Poly1305 AEAD + Argon2id KDF).
 

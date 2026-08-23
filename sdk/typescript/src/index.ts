@@ -260,7 +260,12 @@ export class LocalGarageClient {
       const [main, queryText = ""] = endpoint.slice(5).split("?", 2);
       const host = main.slice(main.lastIndexOf("@") + 1);
       const query = new URLSearchParams(queryText);
-      const isTls = query.has("tls") || query.has("fp");
+      if (query.has("fp")) {
+        throw new Error(
+          "the Fetch transport cannot enforce lg:// certificate fingerprints; use a trusted HTTPS endpoint or the pinned Rust SDK",
+        );
+      }
+      const isTls = query.has("tls");
       if (!token) token = query.get("token") ?? undefined;
       endpoint = `${isTls ? "https" : "http"}://${host}`;
     }

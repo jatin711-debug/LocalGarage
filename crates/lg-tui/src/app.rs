@@ -738,7 +738,7 @@ pub const CLI_DOCS: &[CliDocItem] = &[
             ("--bind <ADDR>", "Socket address to listen on (default: 127.0.0.1:7700)"),
             ("--allow-anonymous", "Permit unauthenticated read/write requests without bearer tokens"),
             ("--tls", "Enable HTTPS encryption with automatic self-signed certificates"),
-            ("--auto-remote", "Enable zero-config WAN remote access using UPnP & STUN"),
+            ("--auto-remote", "Inspect UPnP/STUN connectivity and print a safe LAN URI"),
             ("--passphrase <PASS>", "Passphrase for zero-knowledge ChaCha20-Poly1305 at-rest encryption"),
             ("--key-file <PATH>", "Path to 32-byte raw/hex key file for at-rest encryption"),
             ("--sync-replication-to <URL>", "Target replica URL for zero-RPO synchronous 2-node replication"),

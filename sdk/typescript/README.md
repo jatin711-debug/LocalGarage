@@ -26,8 +26,9 @@ Errors are thrown as `LocalGarageError`. Branch on `error.kind` and
 For browser sessions, use the default `credentials: "include"` behavior and
 keep the daemon's CSRF token handling enabled. Bearer tokens remain the
 recommended option for scripts and service clients. The SDK uses the platform
-TLS trust store; P2P certificate fingerprint pinning remains in the Rust
-replication client.
+TLS trust store and rejects `lg://` URIs carrying `fp=` because the Fetch API
+cannot enforce that pin. Use a trusted HTTPS endpoint or the pinned Rust SDK
+for fingerprint-based trust.
 
 Build with:
 

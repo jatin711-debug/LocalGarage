@@ -3,6 +3,9 @@ name = "lg-sdk"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Official asynchronous Rust client SDK for LocalGarage"
 
 [dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "json"] }
@@ -14,6 +17,9 @@ thiserror = { workspace = true }
 tokio = { version = "1", features = ["sync", "net", "rt"] }
 axum = "0.8.9"
 getrandom = "0.4.3"
+ring = "0.17"
+rustls = { version = "0.23", features = ["ring"] }
+rustls-pki-types = "1"
 
 [dev-dependencies]
 axum = "0.8.9"
