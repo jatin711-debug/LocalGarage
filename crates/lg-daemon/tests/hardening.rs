@@ -1,0 +1,745 @@
+//! Regression coverage for quota admission and interrupted upload boundaries.
+
+use axum::body::{Body, Bytes};
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use lg_core::durability::PlatformDurability;
+use lg_core::engine::{init, Engine, EngineConfig};
+use lg_daemon::auth::{create_account, mint_drop_token, mint_user_token, TokenStore};
+use lg_daemon::{router, AppState, DaemonConfig};
+use serde_json::{json, Value};
+use std::io;
+use std::time::Duration;
+use tower::ServiceExt;
+
+struct Harness {
+    _tmp: tempfile::TempDir,
+    state: AppState,
+    app: axum::Router,
+    alice: String,
+    bob: String,
+    drop_id: String,
+}
+
+fn harness(quota: Option<u64>, max_object: usize, encrypted: bool) -> Harness {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    let key = encrypted.then(|| lg_core::crypto::MasterKey::from_raw([17; 32]));
+    let engine_config = EngineConfig {
+        free_bytes_floor: 0,
+        free_fraction_floor: 0.0,
+        ..EngineConfig::default()
+    };
+    let (mut engine, _) = Engine::open(tmp.path(), PlatformDurability, engine_config).unwrap();
+    let alice =
+        create_account(&mut engine, "alice", "test-password-alice", "member", quota).unwrap();
+    let bob = create_account(&mut engine, "bob", "test-password-bob", "member", quota).unwrap();
+    let scopes = vec!["objects:read".to_string(), "objects:write".to_string()];
+    let alice_token = mint_user_token(&mut engine, &alice, "alice", scopes.clone())
+        .unwrap()
+        .secret;
+    let bob_token = mint_user_token(&mut engine, &bob, "bob", scopes)
+        .unwrap()
+        .secret;
+    let drop = mint_drop_token(&mut engine, "test", "drops/test", 3600, Some(100)).unwrap();
+    let tokens = TokenStore::load(&engine).unwrap();
+    let state = AppState::new(
+        engine,
+        tokens,
+        DaemonConfig {
+            max_object_bytes: max_object,
+            encryption_key: key,
+            ..DaemonConfig::default()
+        },
+    );
+    Harness {
+        _tmp: tmp,
+        app: router(state.clone()),
+        state,
+        alice: alice_token,
+        bob: bob_token,
+        drop_id: drop.id,
+    }
+}
+
+fn request(
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Body,
+    length: Option<u64>,
+    key: Option<&str>,
+) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json");
+    if !token.is_empty() {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    if let Some(length) = length {
+        builder = builder.header("content-length", length);
+    }
+    if let Some(key) = key {
+        builder = builder.header("x-lg-idempotency-key", key);
+    }
+    builder.body(body).unwrap()
+}
+
+async fn send(app: &axum::Router, request: Request<Body>) -> (StatusCode, Value) {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn put(
+    h: &Harness,
+    token: &str,
+    name: &str,
+    size: usize,
+    key: Option<&str>,
+) -> (StatusCode, Value) {
+    send(
+        &h.app,
+        request(
+            token,
+            "PUT",
+            &format!("/v1/objects/{name}"),
+            Body::from(vec![42; size]),
+            Some(size as u64),
+            key,
+        ),
+    )
+    .await
+}
+
+fn usage(h: &Harness) -> u64 {
+    h.state
+        .reader()
+        .list_details("users/", None, 100)
+        .unwrap()
+        .iter()
+        .map(|head| head.size)
+        .sum()
+}
+
+#[tokio::test]
+async fn replacement_and_retries_fit_a_full_quota_but_restores_cannot_exceed_it() {
+    let h = harness(Some(100), 1_000_000, false);
+    assert_eq!(
+        put(&h, &h.alice, "same", 100, Some("retry")).await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put(&h, &h.alice, "same", 100, Some("retry")).await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put(&h, &h.alice, "same", 60, None).await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(usage(&h), 60);
+    assert_eq!(
+        send(
+            &h.app,
+            request(
+                &h.alice,
+                "DELETE",
+                "/v1/objects/same",
+                Body::empty(),
+                None,
+                None
+            )
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put(&h, &h.alice, "other", 60, None).await.0,
+        StatusCode::CREATED
+    );
+    for (path, body) in [
+        ("/v1/trash/restore", json!({"name":"same"})),
+        ("/v1/trash/restore-all", json!({})),
+    ] {
+        assert_eq!(
+            send(
+                &h.app,
+                request(
+                    &h.alice,
+                    "POST",
+                    path,
+                    Body::from(body.to_string()),
+                    None,
+                    None
+                )
+            )
+            .await
+            .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(usage(&h), 60);
+    }
+    assert_eq!(
+        put(&h, &h.alice, "other", 40, None).await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        send(
+            &h.app,
+            request(
+                &h.alice,
+                "POST",
+                "/v1/trash/restore",
+                Body::from(json!({"name":"same"}).to_string()),
+                None,
+                None
+            )
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(usage(&h), 100);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_uploads_share_one_atomic_quota_admission() {
+    let h = harness(Some(100), 1_000_000, false);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(1);
+    let first_request = request(
+        &h.alice,
+        "PUT",
+        "/v1/objects/first",
+        Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
+        Some(60),
+        None,
+    );
+    let app = h.app.clone();
+    let first = tokio::spawn(async move { send(&app, first_request).await });
+    let engine = h.state.engine();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.try_lock().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let second_request = request(
+        &h.alice,
+        "PUT",
+        "/v1/objects/second",
+        Body::from(vec![5; 60]),
+        Some(60),
+        None,
+    );
+    let app = h.app.clone();
+    let second = tokio::spawn(async move { send(&app, second_request).await });
+    tx.send(Ok(Bytes::from(vec![4; 60]))).await.unwrap();
+    drop(tx);
+    assert_eq!(first.await.unwrap().0, StatusCode::CREATED);
+    assert_eq!(second.await.unwrap().0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(usage(&h), 60);
+}
+
+#[tokio::test]
+async fn bulk_restore_admits_the_whole_result_or_restores_nothing() {
+    let h = harness(Some(100), 1_000_000, false);
+    for (name, size) in [("a", 60), ("b", 40)] {
+        assert_eq!(
+            put(&h, &h.alice, name, size, None).await.0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            send(
+                &h.app,
+                request(
+                    &h.alice,
+                    "DELETE",
+                    &format!("/v1/objects/{name}"),
+                    Body::empty(),
+                    None,
+                    None
+                )
+            )
+            .await
+            .0,
+            StatusCode::NO_CONTENT
+        );
+    }
+    assert_eq!(
+        put(&h, &h.alice, "current", 40, None).await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        send(
+            &h.app,
+            request(
+                &h.alice,
+                "POST",
+                "/v1/trash/restore-all",
+                Body::empty(),
+                None,
+                None
+            )
+        )
+        .await
+        .0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    for name in ["a", "b"] {
+        assert_eq!(
+            send(
+                &h.app,
+                request(
+                    &h.alice,
+                    "HEAD",
+                    &format!("/v1/objects/{name}"),
+                    Body::empty(),
+                    None,
+                    None
+                )
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(usage(&h), 40);
+}
+
+#[tokio::test]
+async fn rejected_admission_and_completed_retries_do_not_wait_for_body_bytes() {
+    let h = harness(Some(100), 1_000_000, false);
+    assert_eq!(
+        put(&h, &h.alice, "retry", 60, Some("key")).await.0,
+        StatusCode::CREATED
+    );
+    for (name, length, key, expected) in [
+        ("over", Some(50), None, StatusCode::PAYLOAD_TOO_LARGE),
+        ("unknown", None, None, StatusCode::BAD_REQUEST),
+        ("retry", Some(60), Some("key"), StatusCode::CREATED),
+    ] {
+        let (_tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(1);
+        let pending_body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            send(
+                &h.app,
+                request(
+                    &h.alice,
+                    "PUT",
+                    &format!("/v1/objects/{name}"),
+                    pending_body,
+                    length,
+                    key,
+                ),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.0, expected);
+    }
+    assert_eq!(usage(&h), 60);
+}
+
+#[tokio::test]
+async fn idempotency_keys_are_scoped_to_the_owner_and_object_name() {
+    let h = harness(None, 1_000_000, false);
+    let alice = put(&h, &h.alice, "file", 60, Some("shared-key")).await;
+    let bob = put(&h, &h.bob, "file", 30, Some("shared-key")).await;
+    let other = put(&h, &h.alice, "other", 20, Some("shared-key")).await;
+    assert_eq!(bob.0, StatusCode::CREATED);
+    assert_eq!(bob.1["size"], 30);
+    assert_ne!(alice.1["object_id"], bob.1["object_id"]);
+    assert_ne!(alice.1["object_id"], other.1["object_id"]);
+    assert_eq!(
+        put(&h, &h.bob, "file", 70, Some("shared-key")).await.1["object_id"],
+        bob.1["object_id"]
+    );
+    assert_eq!(
+        send(
+            &h.app,
+            request(&h.bob, "GET", "/v1/objects/file", Body::empty(), None, None)
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn failed_drop_frames_release_only_their_own_reservations() {
+    let h = harness(None, 1_000_000, false);
+    let path = format!("/drop/{}/upload", h.drop_id);
+    assert_eq!(
+        send(
+            &h.app,
+            request(
+                "",
+                "POST",
+                &(path.clone() + "?name=first"),
+                Body::from(vec![1; 80]),
+                Some(80),
+                None
+            )
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    for chunks in [vec![30], vec![10, 20]] {
+        let stream = tokio_stream::iter(
+            chunks
+                .into_iter()
+                .map(|size| Ok::<Bytes, io::Error>(Bytes::from(vec![2; size]))),
+        );
+        assert_eq!(
+            send(
+                &h.app,
+                request(
+                    "",
+                    "POST",
+                    &(path.clone() + "?name=rejected"),
+                    Body::from_stream(stream),
+                    None,
+                    None
+                )
+            )
+            .await
+            .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            h.state
+                .tokens()
+                .read()
+                .get_drop_token(&h.drop_id)
+                .unwrap()
+                .bytes_uploaded,
+            80
+        );
+    }
+    assert_eq!(
+        send(
+            &h.app,
+            request(
+                "",
+                "POST",
+                &(path.clone() + "?name=over"),
+                Body::from(vec![3; 40]),
+                Some(40),
+                None
+            )
+        )
+        .await
+        .0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(
+        send(
+            &h.app,
+            request(
+                "",
+                "POST",
+                &(path + "?name=last"),
+                Body::from(vec![3; 20]),
+                Some(20),
+                None
+            )
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        h.state.engine().lock().quota_usage(&h.drop_id).unwrap(),
+        100
+    );
+}
+
+#[tokio::test]
+async fn resumable_uploads_enforce_total_size_during_staging_and_commit() {
+    let h = harness(None, 64, false);
+    let created = send(
+        &h.app,
+        request(
+            &h.alice,
+            "POST",
+            "/v1/uploads/sessions",
+            Body::from(r#"{"name":"large"}"#),
+            None,
+            None,
+        ),
+    )
+    .await;
+    let id = created.1["session_id"].as_str().unwrap();
+    let chunk_path = format!("/v1/uploads/sessions/{id}/chunks/");
+    assert_eq!(
+        send(
+            &h.app,
+            request(
+                &h.alice,
+                "PUT",
+                &(chunk_path.clone() + "0"),
+                Body::from(vec![6; 40]),
+                Some(40),
+                None
+            )
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &h.app,
+            request(
+                &h.alice,
+                "PUT",
+                &(chunk_path + "1"),
+                Body::from(vec![6; 40]),
+                Some(40),
+                None
+            )
+        )
+        .await
+        .0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    // A pre-existing session may have been staged before lowering the limit.
+    h.state
+        .engine()
+        .lock()
+        .stage_upload_chunk(id, 1, &vec![6; 40][..])
+        .unwrap();
+    assert_eq!(
+        send(
+            &h.app,
+            request(
+                &h.alice,
+                "POST",
+                &format!("/v1/uploads/sessions/{id}/commit"),
+                Body::empty(),
+                None,
+                None
+            )
+        )
+        .await
+        .0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(usage(&h), 0);
+}
+
+#[tokio::test]
+async fn encrypted_sessions_use_plaintext_quota_and_allow_chunk_replacement() {
+    let h = harness(Some(40), 100_000, true);
+    let created = send(
+        &h.app,
+        request(
+            &h.alice,
+            "POST",
+            "/v1/uploads/sessions",
+            Body::from(r#"{"name":"encrypted"}"#),
+            None,
+            None,
+        ),
+    )
+    .await;
+    let id = created.1["session_id"].as_str().unwrap();
+    for size in [30, 40] {
+        assert_eq!(
+            send(
+                &h.app,
+                request(
+                    &h.alice,
+                    "PUT",
+                    &format!("/v1/uploads/sessions/{id}/chunks/0"),
+                    Body::from(vec![7; size]),
+                    Some(size as u64),
+                    None
+                )
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(h.state.engine().lock().upload_session_size(id).unwrap(), 40);
+    let committed = send(
+        &h.app,
+        request(
+            &h.alice,
+            "POST",
+            &format!("/v1/uploads/sessions/{id}/commit"),
+            Body::empty(),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(committed.0, StatusCode::CREATED);
+    assert_eq!(committed.1["size"], 40);
+}
+
+#[tokio::test]
+async fn incomplete_or_misdeclared_bodies_never_commit() {
+    let h = harness(Some(100), 1_000_000, false);
+    for actual in [10, 30] {
+        assert_ne!(
+            send(
+                &h.app,
+                request(
+                    &h.alice,
+                    "PUT",
+                    "/v1/objects/incomplete",
+                    Body::from(vec![9; actual]),
+                    Some(20),
+                    None
+                )
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(usage(&h), 0);
+    }
+    let broken = Body::from_stream(tokio_stream::iter([
+        Ok(Bytes::from(vec![8; 10])),
+        Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "disconnected",
+        )),
+    ]));
+    assert_ne!(
+        send(
+            &h.app,
+            request(
+                &h.alice,
+                "PUT",
+                "/v1/objects/incomplete",
+                broken,
+                Some(20),
+                None
+            )
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(usage(&h), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_handler_cannot_commit_a_partial_upload() {
+    let h = harness(None, 1_000_000, false);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(1);
+    let upload = request(
+        &h.alice,
+        "PUT",
+        "/v1/objects/cancelled",
+        Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
+        None,
+        None,
+    );
+    let app = h.app.clone();
+    let task = tokio::spawn(async move { send(&app, upload).await });
+    let engine = h.state.engine();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.try_lock().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tx.send(Ok(Bytes::from(vec![11; 7000]))).await.unwrap();
+    // The producer cannot finish while the stream sender remains alive.
+    tokio::task::yield_now().await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.try_lock().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(usage(&h), 0);
+    assert_eq!(
+        send(
+            &h.app,
+            request(
+                &h.alice,
+                "HEAD",
+                "/v1/objects/cancelled",
+                Body::empty(),
+                None,
+                None
+            )
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_drop_upload_releases_its_reservation() {
+    let h = harness(None, 1_000_000, false);
+    let path = format!("/drop/{}/upload", h.drop_id);
+    let (_tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(1);
+    let upload = request(
+        "",
+        "POST",
+        &(path.clone() + "?name=cancelled"),
+        Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
+        Some(80),
+        None,
+    );
+    let app = h.app.clone();
+    let task = tokio::spawn(async move { send(&app, upload).await });
+    let engine = h.state.engine();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.try_lock().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.try_lock().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(engine
+        .lock()
+        .head("drops/test/cancelled")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        send(
+            &h.app,
+            request(
+                "",
+                "POST",
+                &(path + "?name=complete"),
+                Body::from(vec![3; 100]),
+                Some(100),
+                None
+            )
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+}

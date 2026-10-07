@@ -113,6 +113,19 @@ content-addressed chunks are therefore never unlinked merely because one
 user’s trash entry was purged. A rebuild reconstructs the exact live/trash
 state by replaying object commit, delete, restore, and purge records.
 
+GC excludes chunks referenced by retained manifests or active upload sessions,
+regardless of the configured grace period. Loose and packed blobs left by
+aborted uploads or crashes are discovered from disk only after their payload
+file's last modification is older than the grace cutoff. Candidates remain
+transient and are rechecked against all references inside the GC transaction;
+no orphan timestamps or reference rows are persisted in the derived index.
+An unavailable timestamp conservatively keeps the payload. Collection is
+refused when the index is behind the journal. Rebuild reconstructs logical
+references from the journal before physical candidates can be reclaimed.
+The daemon also refuses writer-backed operations against a stale index until
+restart replays the durable history. This pre-admission error is distinct from
+an index failure after a successful journal commit.
+
 ---
 
 ## Architecture
@@ -341,6 +354,20 @@ used, and available bytes) plus aggregate live logical usage across all owner
 libraries. This keeps “unlimited” precise: it removes the user's logical cap,
 but never promises more physical space than the device has. Member responses
 remain owner-scoped and do not expose node-wide capacity or usage telemetry.
+
+Quota admission and the resulting write share the daemon's writer lock.
+Replacing a live name credits its current plaintext size; single and bulk
+Trash restores check their resulting live usage before journaling. Resumable
+uploads count plaintext bytes across all staged chunks, including replacement
+of a sequence, and recheck quota and object limits at commit. Commit verifies
+staged chunks through the same loose/packed reader used for raw chunk reads.
+Direct uploads to bounded accounts require Content-Length and verify that the received body
+matches it. A dropped body producer is an error unless it sent an explicit
+completion marker, so cancellation cannot commit an incomplete stream.
+
+Idempotency keys are hashed together with the exact owner-scoped object name
+in the existing journal metadata field. Rebuild retains that scope. Legacy
+unscoped keys resolve only when their recorded object name matches the request.
 
 The web layer has two explicitly selectable clients over the same API. The
 embedded `/app` client is local Preact with shadcn-inspired CSS primitives; it
@@ -771,7 +798,7 @@ heterogeneous links this project targets.
 ### 5. Ephemeral Drop Tokens & Upload Confinement
 - **Scoped Drop Tokens**: Mobile browser uploads authenticate via ephemeral capability tokens (`drp_<16 hex bytes>`).
 - **Path Confinement**: Uploads are strictly confined to the token's configured prefix; all names undergo path traversal validation (`..`, control characters, backslashes, absolute paths).
-- **Atomic Quota Reservation**: Upload sessions atomically reserve quota in `TokenStore` before accepting payloads. If the upload aborts or exceeds quota, reserved capacity is atomically released.
+- **Atomic Quota Reservation**: Active Drop requests reserve capacity separately from committed journal usage in `TokenStore`. Failure or cancellation releases only the capacity that request reserved. The engine also checks cumulative durable usage under the writer lock before the object/quota journal commit; completion reconciliation never lowers committed usage.
 - **Time Bounds**: Expired drop tokens are rejected at the edge before allocating any storage resources.
 
 ### 6. P2P Replication & Capability Ticket Security

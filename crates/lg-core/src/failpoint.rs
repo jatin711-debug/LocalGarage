@@ -34,6 +34,10 @@ pub const ALL: &[&str] = &[
     // Index materialization.
     "index.before_apply",
     "index.after_apply",
+    // Physical orphan discovery and reclamation, with an index claim held.
+    "gc.after_orphan_discovery",
+    "gc.before_unlink",
+    "gc.after_unlink",
     // Replication & Peer Repair boundaries.
     "replication.before_chunk_link",
     "replication.after_chunk_link",

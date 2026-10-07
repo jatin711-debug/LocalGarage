@@ -140,6 +140,114 @@ pub fn run(root: &Path, ack_path: &Path, objects: u32) -> Result<()> {
     Ok(())
 }
 
+/// The hardening workload exercises name-scoped retries, capped Drop writes,
+/// resumable commits and orphan collection with retained Trash and sessions.
+/// Every acknowledged logical operation has an independent durable oracle.
+pub fn run_hardening(root: &Path, ack_path: &Path, packed: bool) -> Result<()> {
+    let mut engine = open(root)?;
+    let mut log = AckLog::create(ack_path).map_err(|e| lg_core::Error::io(ack_path, e))?;
+    let io_err = |e| lg_core::Error::io(ack_path, e);
+
+    for (name, seed) in [("users/alice/file", 6), ("users/bob/file", 7)] {
+        let data = content(seed);
+        let id = log
+            .begin(&Op::Put {
+                name: name.to_string(),
+                size: data.len() as u64,
+                hash: lg_core::Blake3::of(&data),
+            })
+            .map_err(io_err)?;
+        engine.put_idempotent(name, "shared-key", &data[..])?;
+        log.end(id).map_err(io_err)?;
+    }
+
+    let data = content(8);
+    let id = log
+        .begin(&Op::Put {
+            name: "drop".to_string(),
+            size: data.len() as u64,
+            hash: lg_core::Blake3::of(&data),
+        })
+        .map_err(io_err)?;
+    engine.put_with_quota_limit("drop", &data[..], "drop-cap", Some(data.len() as u64))?;
+    log.end(id).map_err(io_err)?;
+    if !matches!(
+        engine.put_with_quota_limit(
+            "over-cap",
+            &content(9)[..],
+            "drop-cap",
+            Some(data.len() as u64)
+        ),
+        Err(lg_core::Error::ObjectTooLarge { .. })
+    ) {
+        return Err(lg_core::Error::Encode(
+            "Drop cap failed before commit".to_string(),
+        ));
+    }
+
+    let session = engine.create_upload_session("resumable")?;
+    let data = content(9);
+    engine.stage_upload_chunk_limited(&session, 0, &data[..], data.len() as u64)?;
+    let id = log
+        .begin(&Op::Put {
+            name: "resumable".to_string(),
+            size: data.len() as u64,
+            hash: lg_core::Blake3::of(&data),
+        })
+        .map_err(io_err)?;
+    engine.commit_upload_session(&session, Vec::new())?;
+    log.end(id).map_err(io_err)?;
+
+    let data = content(16);
+    let id = log
+        .begin(&Op::Put {
+            name: "trash".to_string(),
+            size: data.len() as u64,
+            hash: lg_core::Blake3::of(&data),
+        })
+        .map_err(io_err)?;
+    engine.put("trash", &data[..])?;
+    log.end(id).map_err(io_err)?;
+    let id = log
+        .begin(&Op::Delete {
+            name: "trash".to_string(),
+        })
+        .map_err(io_err)?;
+    engine.delete("trash")?;
+    log.end(id).map_err(io_err)?;
+
+    let orphan = engine.create_upload_session("orphan")?;
+    engine.stage_upload_chunk(&orphan, 0, &content(26)[..])?;
+    engine.abort_upload_session(&orphan)?;
+    let active = engine.create_upload_session("active")?;
+    let active_data = content(27);
+    engine.stage_upload_chunk(&active, 0, &active_data[..])?;
+    if packed {
+        engine.pack_small_blobs((CHUNK_SIZE * 3) as u64)?;
+    }
+    engine.collect_garbage(u64::MAX)?;
+
+    let id = log
+        .begin(&Op::Put {
+            name: "active".to_string(),
+            size: active_data.len() as u64,
+            hash: lg_core::Blake3::of(&active_data),
+        })
+        .map_err(io_err)?;
+    engine.commit_upload_session(&active, Vec::new())?;
+    log.end(id).map_err(io_err)?;
+    let id = log
+        .begin(&Op::Put {
+            name: "trash".to_string(),
+            size: data.len() as u64,
+            hash: lg_core::Blake3::of(&data),
+        })
+        .map_err(io_err)?;
+    engine.restore_with_lsn("trash")?;
+    log.end(id).map_err(io_err)?;
+    Ok(())
+}
+
 /// Replicate records from primary to replica engine.
 ///
 /// Log-ships chunks (via repair_blob) and journal records (via apply_replicated_record).

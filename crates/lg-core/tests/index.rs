@@ -262,6 +262,16 @@ fn collection_claims_only_chunks_past_their_grace_period() {
     let c = chunk(5, 16);
     idx.apply(0, &commit("gone", 1, 1, &[c])).unwrap();
     idx.apply(1, &delete("gone", 1, Some(1), 5_000)).unwrap();
+    idx.apply(
+        2,
+        &Record::ObjectPurge(ObjectPurge {
+            object_id: ObjectId([1; 16]),
+            name: "gone".to_string(),
+            version: 1,
+            purged_at_unix_ms: 5_001,
+        }),
+    )
+    .unwrap();
 
     let early = idx.begin_collection(4_999).unwrap();
     assert!(early.is_empty(), "still inside the grace period");
@@ -278,6 +288,16 @@ fn an_aborted_collection_leaves_the_chunks_claimable() {
     let c = chunk(5, 16);
     idx.apply(0, &commit("gone", 1, 1, &[c])).unwrap();
     idx.apply(1, &delete("gone", 1, Some(1), 5_000)).unwrap();
+    idx.apply(
+        2,
+        &Record::ObjectPurge(ObjectPurge {
+            object_id: ObjectId([1; 16]),
+            name: "gone".to_string(),
+            version: 1,
+            purged_at_unix_ms: 5_001,
+        }),
+    )
+    .unwrap();
 
     idx.begin_collection(u64::MAX).unwrap().abort().unwrap();
 
@@ -294,6 +314,16 @@ fn a_committed_collection_forgets_the_chunks() {
     let c = chunk(5, 16);
     idx.apply(0, &commit("gone", 1, 1, &[c])).unwrap();
     idx.apply(1, &delete("gone", 1, Some(1), 5_000)).unwrap();
+    idx.apply(
+        2,
+        &Record::ObjectPurge(ObjectPurge {
+            object_id: ObjectId([1; 16]),
+            name: "gone".to_string(),
+            version: 1,
+            purged_at_unix_ms: 5_001,
+        }),
+    )
+    .unwrap();
 
     let collection = idx.begin_collection(u64::MAX).unwrap();
     assert_eq!(collection.hashes().len(), 1);

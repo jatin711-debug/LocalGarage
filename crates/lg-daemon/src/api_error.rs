@@ -98,6 +98,7 @@ impl From<Error> for ApiError {
         let (status, kind) = match &error {
             // The write landed. Saying otherwise would be a lie about durability.
             Error::IndexBehind { .. } => (S::SERVICE_UNAVAILABLE, "index_behind"),
+            Error::IndexStale { .. } => (S::SERVICE_UNAVAILABLE, "index_stale"),
 
             // Damage the caller cannot do anything about, but must not be told
             // is merely "not found".
@@ -111,6 +112,7 @@ impl From<Error> for ApiError {
             Error::HistoryUnavailable { .. } => (S::CONFLICT, "replication_resync_required"),
             Error::LsnGap { .. } => (S::CONFLICT, "replication_lsn_gap"),
             Error::SessionChunkTooLarge { .. } => (S::PAYLOAD_TOO_LARGE, "too_large"),
+            Error::ObjectTooLarge { .. } => (S::PAYLOAD_TOO_LARGE, "too_large"),
 
             Error::ReservedMetaKey { .. } => (S::BAD_REQUEST, "reserved_meta_key"),
             Error::InlineTooLarge { .. } | Error::RecordTooLarge { .. } => {

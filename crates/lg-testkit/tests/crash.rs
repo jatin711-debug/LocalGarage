@@ -116,6 +116,101 @@ const BACKUP_FAILPOINTS: &[&str] = &[
     "backup.before_publish",
 ];
 
+const GC_FAILPOINTS: &[&str] = &[
+    "gc.after_orphan_discovery",
+    "gc.before_unlink",
+    "gc.after_unlink",
+];
+
+fn run_hardening_workload(failpoints: &str) -> Case {
+    run_hardening_mode(failpoints, false)
+}
+
+fn run_hardening_mode(failpoints: &str, packed: bool) -> Case {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    let ack = tmp.path().join("acks.log");
+    init(&root).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+        .arg(if packed {
+            "--hardening-packed"
+        } else {
+            "--hardening"
+        })
+        .arg(&root)
+        .arg(&ack)
+        .env("LG_FAILPOINTS", failpoints)
+        .status()
+        .unwrap();
+    Case {
+        _tmp: tmp,
+        root,
+        ack,
+        child_exited_cleanly: status.success(),
+    }
+}
+
+#[test]
+fn hardened_upload_and_gc_boundaries_survive_process_crashes() {
+    let clean = run_hardening_workload("");
+    assert!(clean.child_exited_cleanly);
+    let verdict = check(&clean, "hardening clean run");
+    assert_eq!(verdict.attempts, verdict.completed);
+
+    for point in GC_FAILPOINTS {
+        let spec = format!("{point}=abort:1");
+        let case = run_hardening_workload(&spec);
+        assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
+        check(&case, &spec);
+        // GC must preserve deleted manifests, independently of live-object
+        // oracle verification, even when the grace window is zero.
+        let mut engine = lg_testkit::workload::open(&case.root).unwrap();
+        assert!(engine.restore_with_lsn("trash").unwrap().is_some());
+        let mut restored = Vec::new();
+        engine.get("trash", &mut restored).unwrap().unwrap();
+        assert_eq!(restored, lg_testkit::workload::content(16));
+        engine.collect_garbage(u64::MAX).unwrap();
+    }
+    for point in [
+        "blob.after_link",
+        "journal.after_sync",
+        "engine.after_commit_point",
+        "index.before_apply",
+        "index.after_apply",
+    ] {
+        for nth in [1, 3, 5] {
+            let spec = format!("{point}=abort:{nth}");
+            let case = run_hardening_workload(&spec);
+            assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
+            check(&case, &spec);
+        }
+    }
+}
+
+#[test]
+fn packed_orphan_collection_survives_crashes_and_index_rebuilds() {
+    let clean = run_hardening_mode("", true);
+    assert!(clean.child_exited_cleanly);
+    check(&clean, "packed hardening clean run");
+    for point in [
+        "gc.after_orphan_discovery",
+        "pack.compact.after_write",
+        "pack.compact.after_index_insert",
+        "pack.compact.before_old_remove",
+    ] {
+        let spec = format!("{point}=abort:1");
+        let case = run_hardening_mode(&spec, true);
+        assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
+        check(&case, &spec);
+        let mut engine = lg_testkit::workload::open(&case.root).unwrap();
+        engine.collect_garbage(u64::MAX).unwrap();
+        assert!(engine.restore_with_lsn("trash").unwrap().is_some());
+        let mut bytes = Vec::new();
+        engine.get("trash", &mut bytes).unwrap().unwrap();
+        assert_eq!(bytes, lg_testkit::workload::content(16));
+    }
+}
+
 struct ReplicaCase {
     _tmp: tempfile::TempDir,
     primary_root: PathBuf,
@@ -159,7 +254,10 @@ fn every_failpoint_survives_being_killed() {
     let mut checked = 0;
 
     for point in lg_core::failpoint::ALL {
-        if REPLICA_FAILPOINTS.contains(point) || BACKUP_FAILPOINTS.contains(point) {
+        if REPLICA_FAILPOINTS.contains(point)
+            || BACKUP_FAILPOINTS.contains(point)
+            || GC_FAILPOINTS.contains(point)
+        {
             continue;
         }
         for nth in [1u32, 4, 17] {
@@ -461,6 +559,9 @@ fn the_harness_declares_a_failpoint_for_every_durability_boundary() {
         "engine.before_session_cleanup",
         "index.before_apply",
         "index.after_apply",
+        "gc.after_orphan_discovery",
+        "gc.before_unlink",
+        "gc.after_unlink",
         "replication.before_chunk_link",
         "replication.after_chunk_link",
         "replication.after_journal_sync",

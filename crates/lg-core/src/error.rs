@@ -70,6 +70,9 @@ pub enum Error {
     #[error("upload session {session_id} chunk exceeds {max} bytes")]
     SessionChunkTooLarge { session_id: String, max: usize },
 
+    #[error("object size {size} exceeds the {max} byte upload limit")]
+    ObjectTooLarge { size: u64, max: u64 },
+
     #[error("error on the object stream: {0}")]
     Stream(#[source] std::io::Error),
 
@@ -126,6 +129,9 @@ pub enum Error {
         #[source]
         source: Box<Error>,
     },
+
+    #[error("index cursor {index_next} differs from journal cursor {journal_next}; reopen before using the writer. This operation was not committed")]
+    IndexStale { index_next: u64, journal_next: u64 },
 
     #[error("could not obtain randomness: {detail}")]
     Entropy { detail: String },

@@ -25,6 +25,18 @@ fn main() -> ExitCode {
                 ExitCode::from(70)
             }
         }
+    } else if args.len() == 4 && (args[1] == "--hardening" || args[1] == "--hardening-packed") {
+        match lg_testkit::workload::run_hardening(
+            Path::new(&args[2]),
+            Path::new(&args[3]),
+            args[1] == "--hardening-packed",
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("hardening victim failed: {e}");
+                ExitCode::from(70)
+            }
+        }
     } else if args.len() == 4 {
         let objects: u32 = match args[3].parse() {
             Ok(n) => n,
@@ -45,6 +57,7 @@ fn main() -> ExitCode {
         eprintln!("usage: lg-crash-victim <data-dir> <ack-log> <object-count>");
         eprintln!("   or: lg-crash-victim --replica <primary-dir> <replica-dir>");
         eprintln!("   or: lg-crash-victim --backup <data-dir> <backup-root>");
+        eprintln!("   or: lg-crash-victim --hardening <data-dir> <ack-log>");
         ExitCode::from(64)
     }
 }

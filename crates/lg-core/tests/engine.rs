@@ -378,6 +378,207 @@ fn a_caller_may_not_set_the_reserved_meta_key() {
 // ---- maintenance ----
 
 #[test]
+fn orphan_discovery_observes_grace_and_protects_active_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    let mut cfg = config();
+    cfg.gc_grace = Duration::from_millis(100);
+    let (mut engine, _) = Engine::open(tmp.path(), PlatformDurability, cfg).unwrap();
+    let session = engine.create_upload_session("in-flight").unwrap();
+    let data = big(31);
+    let (hash, _) = engine.stage_upload_chunk(&session, 0, &data[..]).unwrap();
+    assert_eq!(engine.collect_garbage(1000).unwrap().chunks_claimed, 0);
+    assert_eq!(engine.collect_garbage(u64::MAX).unwrap().chunks_claimed, 0);
+    engine.commit_upload_session(&session, Vec::new()).unwrap();
+    assert_eq!(read(&engine, "in-flight").as_deref(), Some(&data[..]));
+    assert!(engine.verify_blob(&hash).unwrap());
+
+    let aborted = engine.create_upload_session("aborted").unwrap();
+    let (orphan, _) = engine
+        .stage_upload_chunk(&aborted, 0, &big(32)[..])
+        .unwrap();
+    engine.abort_upload_session(&aborted).unwrap();
+    let blobs = lg_core::blob::BlobStore::open(
+        &tmp.path().join("blobs"),
+        &tmp.path().join("staging"),
+        PlatformDurability,
+    )
+    .unwrap();
+    let path = blobs.path_for(&orphan);
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_times(
+        std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_millis(3000)),
+    )
+    .unwrap();
+    drop(file);
+    let modified = std::fs::metadata(&path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert_eq!(engine.collect_garbage(modified).unwrap().blobs_removed, 0);
+    assert_eq!(
+        engine.collect_garbage(modified + 99).unwrap().blobs_removed,
+        0
+    );
+    assert!(engine.verify_blob(&orphan).unwrap());
+    assert!(
+        engine.index().chunk_state(&orphan).unwrap().is_none(),
+        "orphan discovery must not invent journal-derived rows"
+    );
+    assert_eq!(
+        engine
+            .collect_garbage(modified + 100)
+            .unwrap()
+            .blobs_removed,
+        1
+    );
+    assert!(!engine.verify_blob(&orphan).unwrap());
+    assert_eq!(read(&engine, "in-flight").as_deref(), Some(&data[..]));
+}
+
+#[test]
+fn retained_trash_is_recoverable_even_after_gc_grace_expires() {
+    let (_tmp, mut engine) = fresh();
+    let data = big(33);
+    engine.put("recoverable", &data[..]).unwrap();
+    engine.delete("recoverable").unwrap();
+    assert_eq!(engine.collect_garbage(u64::MAX).unwrap().chunks_claimed, 0);
+    assert!(engine.restore_with_lsn("recoverable").unwrap().is_some());
+    assert_eq!(read(&engine, "recoverable").as_deref(), Some(&data[..]));
+    engine.delete("recoverable").unwrap();
+    engine.purge_with_lsn("recoverable").unwrap();
+    assert_eq!(engine.collect_garbage(u64::MAX).unwrap().blobs_removed, 1);
+}
+
+#[test]
+fn abandoned_blobs_are_reclaimed_after_index_and_staging_are_deleted() {
+    let (tmp, mut engine) = fresh();
+    let data = big(34);
+    engine.put("acknowledged", &data[..]).unwrap();
+    let session = engine.create_upload_session("abandoned").unwrap();
+    let (orphan, _) = engine
+        .stage_upload_chunk(&session, 0, &big(35)[..])
+        .unwrap();
+    drop(engine);
+    wipe_index(tmp.path());
+    std::fs::remove_dir_all(tmp.path().join("staging")).unwrap();
+    let mut engine = open(tmp.path());
+    assert_eq!(engine.collect_garbage(u64::MAX).unwrap().blobs_removed, 1);
+    assert!(!engine.verify_blob(&orphan).unwrap());
+    assert_eq!(read(&engine, "acknowledged").as_deref(), Some(&data[..]));
+}
+
+#[test]
+fn collection_refuses_an_index_behind_durable_journal_history() {
+    let (tmp, mut engine) = fresh();
+    let data = big(40);
+    engine.put("acknowledged", &data[..]).unwrap();
+    // Model a missing application after the durable journal commit. Without
+    // the cursor guard, discovery could mistake acknowledged bytes for orphans.
+    let conn = rusqlite::Connection::open(tmp.path().join("index.db")).unwrap();
+    conn.execute_batch("DELETE FROM chunk_refs; DELETE FROM meta WHERE key = 'last_applied_lsn';")
+        .unwrap();
+    drop(conn);
+    assert!(matches!(
+        engine.collect_garbage(u64::MAX),
+        Err(Error::IndexStale { .. })
+    ));
+    drop(engine);
+    wipe_index(tmp.path());
+    assert_eq!(
+        read(&open(tmp.path()), "acknowledged").as_deref(),
+        Some(&data[..])
+    );
+}
+
+#[test]
+fn drop_quota_cap_is_authoritative_before_the_commit_point() {
+    let (tmp, mut engine) = fresh();
+    engine
+        .put_with_quota_limit("accepted", &big(36)[..], "drop", Some(8192))
+        .unwrap();
+    assert!(matches!(
+        engine.put_with_quota_limit("rejected", &big(37)[..], "drop", Some(8192)),
+        Err(Error::ObjectTooLarge { .. })
+    ));
+    assert!(engine.head("rejected").unwrap().is_none());
+    let next_lsn = engine.next_lsn();
+    let conn = rusqlite::Connection::open(tmp.path().join("index.db")).unwrap();
+    conn.execute("DELETE FROM meta WHERE key = 'last_applied_lsn'", [])
+        .unwrap();
+    drop(conn);
+    assert!(matches!(
+        engine.put_with_quota_limit("stale", &b"x"[..], "drop", Some(8192)),
+        Err(Error::IndexStale { .. })
+    ));
+    assert_eq!(
+        engine.next_lsn(),
+        next_lsn,
+        "stale quota admission must not append a record"
+    );
+    drop(engine);
+    wipe_index(tmp.path());
+    let engine = open(tmp.path());
+    assert_eq!(engine.quota_usage("drop").unwrap(), big(36).len() as u64);
+    assert!(engine.head("rejected").unwrap().is_none());
+    assert!(engine.head("stale").unwrap().is_none());
+}
+
+#[test]
+fn scoped_idempotency_survives_rebuild_and_legacy_keys_stay_name_bound() {
+    let (tmp, mut engine) = fresh();
+    let first = engine
+        .put_idempotent("users/alice/doc", "same", &big(38)[..])
+        .unwrap();
+    let second = engine
+        .put_idempotent("users/bob/doc", "same", &big(39)[..])
+        .unwrap();
+    assert_ne!(first.object_id, second.object_id);
+    // Simulate an older journal record carrying an unscoped retry key.
+    let (_, record) = engine.read_records_from(first.lsn, 1).unwrap().remove(0);
+    let journal::Record::ObjectCommit(mut commit) = record else {
+        panic!("expected object commit")
+    };
+    commit.name = "legacy".to_string();
+    commit.object_id = journal::ObjectId([88; 16]);
+    commit.user_meta = vec![("lg:idempotency-key".to_string(), "legacy-key".to_string())];
+    let lsn = engine
+        .commit_batch(&[journal::Record::ObjectCommit(commit)])
+        .unwrap()[0];
+    drop(engine);
+    wipe_index(tmp.path());
+    let mut engine = open(tmp.path());
+    assert_eq!(
+        engine
+            .put_idempotent("users/alice/doc", "same", &b"ignored"[..])
+            .unwrap()
+            .lsn,
+        first.lsn
+    );
+    assert_eq!(
+        engine
+            .put_idempotent("users/bob/doc", "same", &b"ignored"[..])
+            .unwrap()
+            .lsn,
+        second.lsn
+    );
+    assert_eq!(
+        engine
+            .put_idempotent("legacy", "legacy-key", &b"ignored"[..])
+            .unwrap()
+            .lsn,
+        lsn
+    );
+    assert!(engine
+        .idempotent_commit("other", "legacy-key")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn collection_reclaims_chunks_once_nothing_references_them() {
     let (tmp, mut engine) = fresh();
     engine.put("doomed", &big(9)[..]).unwrap();
@@ -391,6 +592,7 @@ fn collection_reclaims_chunks_once_nothing_references_them() {
     assert_eq!(idle.chunks_claimed, 0);
 
     engine.delete("doomed").unwrap();
+    engine.purge_with_lsn("doomed").unwrap();
     let stats = engine.collect_garbage(u64::MAX).unwrap();
 
     assert_eq!(stats.chunks_claimed, 1);
@@ -408,6 +610,7 @@ fn collection_never_removes_a_chunk_that_was_referenced_again() {
 
     engine.put("first", &data[..]).unwrap();
     engine.delete("first").unwrap();
+    engine.purge_with_lsn("first").unwrap();
 
     // Same bytes arrive under a new name while the chunk is tombstoned.
     let revived = engine.put("second", &data[..]).unwrap();

@@ -112,9 +112,9 @@ pub struct EngineConfig {
     /// Upload sessions untouched for longer than this are swept at open.
     pub session_ttl: Duration,
     /// How long a released chunk sits tombstoned before it may be collected.
-    /// The default equals the 30-day trash retention window; shorter custom
-    /// values are suitable only for test configurations that do not expose
-    /// recoverable trash.
+    /// The default equals the 30-day trash retention window. Retained Trash
+    /// manifests and active sessions protect their chunks even after this
+    /// grace period expires.
     pub gc_grace: Duration,
     /// Absolute free-space floor. Writes are refused below it.
     pub free_bytes_floor: u64,
@@ -444,6 +444,21 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         self.journal.next_lsn()
     }
 
+    /// Refuse admission or collection using an index that has not materialized
+    /// all durable journal records. This check never commits an operation;
+    /// reopening replays the journal before the writer can be used again.
+    pub fn require_current_index(&self) -> Result<()> {
+        let index_next = self.index.resume_from()?;
+        let journal_next = self.journal.next_lsn();
+        if index_next != journal_next {
+            return Err(Error::IndexStale {
+                index_next,
+                journal_next,
+            });
+        }
+        Ok(())
+    }
+
     // ---- write path ----
 
     /// Stream an object in and commit it.
@@ -462,20 +477,34 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         token: &str,
         reader: R,
     ) -> Result<Committed> {
-        if let Some((object_id, version)) = self.index.idempotent_result(token)? {
-            if let Some(existing) = self.index.version(&object_id, version)? {
-                return Ok(Committed {
-                    object_id: existing.object_id,
-                    name: existing.name,
-                    version: existing.version,
-                    size: existing.size,
-                    content_hash: existing.content_hash,
-                    lsn: existing.lsn,
-                    deduplicated: true,
-                });
-            }
+        if let Some(committed) = self.idempotent_commit(name, token)? {
+            return Ok(committed);
         }
         self.put_with(name, reader, Vec::new(), Some(token))
+    }
+
+    /// Resolve a durable retry for this exact logical name, including its owner
+    /// prefix. Legacy unscoped journal keys are accepted only for the same name.
+    pub fn idempotent_commit(&self, name: &str, token: &str) -> Result<Option<Committed>> {
+        for key in [scoped_idempotency_key(name, token), token.to_string()] {
+            if let Some((object_id, version)) = self.index.idempotent_result(&key)? {
+                if let Some(existing) = self.index.version(&object_id, version)? {
+                    if existing.name != name {
+                        continue;
+                    }
+                    return Ok(Some(Committed {
+                        object_id: existing.object_id,
+                        name: existing.name,
+                        version: existing.version,
+                        size: existing.size,
+                        content_hash: existing.content_hash,
+                        lsn: existing.lsn,
+                        deduplicated: true,
+                    }));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Stream an object in with caller metadata attached.
@@ -486,7 +515,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         user_meta: Vec<(String, String)>,
         idempotency_token: Option<&str>,
     ) -> Result<Committed> {
-        self.put_with_quota_internal(name, reader, user_meta, idempotency_token, None)
+        self.put_with_quota_internal(name, reader, user_meta, idempotency_token, None, None)
     }
 
     /// Stream and commit an object together with a durable quota delta.
@@ -503,7 +532,23 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         if scope_id.is_empty() {
             return Err(Error::Encode("quota scope id may not be empty".to_string()));
         }
-        self.put_with_quota_internal(name, reader, Vec::new(), None, Some(scope_id))
+        self.put_with_quota_internal(name, reader, Vec::new(), None, Some(scope_id), None)
+    }
+
+    /// Commit a Drop upload only if the durable cumulative scope usage fits
+    /// its cap. Admission happens before the journal commit while serialized
+    /// with all other writes; process-local reservations are not authority.
+    pub fn put_with_quota_limit<R: Read>(
+        &mut self,
+        name: &str,
+        reader: R,
+        scope_id: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<Committed> {
+        if scope_id.is_empty() {
+            return Err(Error::Encode("quota scope id may not be empty".to_string()));
+        }
+        self.put_with_quota_internal(name, reader, Vec::new(), None, Some(scope_id), max_bytes)
     }
 
     fn put_with_quota_internal<R: Read>(
@@ -513,7 +558,9 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         mut user_meta: Vec<(String, String)>,
         idempotency_token: Option<&str>,
         quota_scope: Option<&str>,
+        quota_max: Option<u64>,
     ) -> Result<Committed> {
+        self.require_current_index()?;
         if user_meta.iter().any(|(key, _)| key == IDEMPOTENCY_META_KEY) {
             return Err(Error::ReservedMetaKey {
                 key: IDEMPOTENCY_META_KEY.to_string(),
@@ -540,9 +587,20 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             }
         };
 
+        if let (Some(scope), Some(max)) = (quota_scope, quota_max) {
+            let size = self.index.quota_usage(scope)?.saturating_add(outcome.size);
+            if size > max {
+                self.discard_session(&session_id);
+                return Err(Error::ObjectTooLarge { size, max });
+            }
+        }
+
         let (object_id, version) = self.next_identity(name)?;
         if let Some(token) = idempotency_token {
-            user_meta.push((IDEMPOTENCY_META_KEY.to_string(), token.to_string()));
+            user_meta.push((
+                IDEMPOTENCY_META_KEY.to_string(),
+                scoped_idempotency_key(name, token),
+            ));
         }
 
         let deduplicated = matches!(outcome.body, Body::Chunked(_)) && outcome.new_chunks == 0;
@@ -1643,6 +1701,19 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         seq: u32,
         reader: R,
     ) -> Result<(Blake3, u32)> {
+        self.stage_upload_chunk_limited(session_id, seq, reader, u64::MAX)
+    }
+
+    /// Stage a bounded chunk only when the resulting session plaintext size
+    /// fits the supplied budget. No logical write is committed by staging.
+    pub fn stage_upload_chunk_limited<R: Read>(
+        &mut self,
+        session_id: &str,
+        seq: u32,
+        reader: R,
+        max_size: u64,
+    ) -> Result<(Blake3, u32)> {
+        self.ensure_free_space()?;
         let _session = self
             .index
             .session(session_id)?
@@ -1659,6 +1730,26 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             return Err(Error::SessionChunkTooLarge {
                 session_id: session_id.to_string(),
                 max,
+            });
+        }
+
+        let scheme = self.index.session_crypto_scheme(session_id)?.unwrap_or(0);
+        let overhead = crypto_overhead(scheme)?;
+        let chunks = self.index.session_chunks(session_id)?;
+        let previous = match chunks.iter().find(|(sequence, _, _)| *sequence == seq) {
+            Some((_, _, len)) => u64::from(*len).checked_sub(overhead).ok_or_else(|| {
+                Error::Encode("session chunk is shorter than encryption overhead".to_string())
+            })?,
+            None => 0,
+        };
+        let size = self
+            .upload_session_size(session_id)?
+            .saturating_sub(previous)
+            .saturating_add(plain.len() as u64);
+        if size > max_size {
+            return Err(Error::ObjectTooLarge {
+                size,
+                max: max_size,
             });
         }
 
@@ -1679,12 +1770,36 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         Ok((hash, len))
     }
 
+    /// Plaintext bytes currently staged in a disposable session. Encryption
+    /// overhead is excluded so logical quota admission agrees with manifests.
+    pub fn upload_session_size(&self, session_id: &str) -> Result<u64> {
+        let scheme = self
+            .index
+            .session_crypto_scheme(session_id)?
+            .ok_or_else(|| Error::SessionNotFound {
+                session_id: session_id.to_string(),
+            })?;
+        let overhead = crypto_overhead(scheme)?;
+        self.index
+            .session_chunks(session_id)?
+            .iter()
+            .try_fold(0u64, |total, (_, _, len)| {
+                let plain = u64::from(*len).checked_sub(overhead).ok_or_else(|| {
+                    Error::Encode("session chunk is shorter than encryption overhead".to_string())
+                })?;
+                total
+                    .checked_add(plain)
+                    .ok_or_else(|| Error::Encode("session size overflow".to_string()))
+            })
+    }
+
     /// Commit a staged upload session into an object version.
     pub fn commit_upload_session(
         &mut self,
         session_id: &str,
         user_meta: Vec<(String, String)>,
     ) -> Result<Committed> {
+        self.require_current_index()?;
         if user_meta.iter().any(|(key, _)| key == IDEMPOTENCY_META_KEY) {
             return Err(Error::ReservedMetaKey {
                 key: IDEMPOTENCY_META_KEY.to_string(),
@@ -1733,7 +1848,12 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         let mut body_chunks = Vec::with_capacity(chunks.len());
         let mut total_size = 0u64;
         for (_, hash, len) in &chunks {
-            let chunk_bytes = self.blobs.get(hash)?;
+            let mut chunk_bytes = Vec::new();
+            if self.read_blob(hash, &mut chunk_bytes)?.is_none() {
+                return Err(Error::BlobMissing {
+                    hash: hash.to_hex(),
+                });
+            }
             let plain_bytes = if let Some(crypto) = &self.crypto {
                 crypto.decrypt_chunk(&chunk_bytes)?
             } else {
@@ -1813,10 +1933,36 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// reference on a chunk being collected. If this fails partway the claim
     /// rolls back and the chunks stay collectable.
     pub fn collect_garbage(&mut self, now_ms: u64) -> Result<GcStats> {
+        self.require_current_index()?;
         let grace_ms = self.config.gc_grace.as_millis().min(u128::from(u64::MAX)) as u64;
         let cutoff = now_ms.saturating_sub(grace_ms);
+        // Disk candidates stay transient: index.db must not acquire reference
+        // rows or timestamps that the journal cannot reconstruct. File age is
+        // only an orphan eligibility gate, never authority for a logical object.
+        let index = &self.index;
+        let mut orphans = std::collections::HashSet::new();
+        self.blobs.for_each_blob(|hash, _| {
+            if index.chunk_state(&hash)?.is_none()
+                && physical_blob_expired(&self.blobs.path_for(&hash), cutoff)?
+            {
+                orphans.insert(hash);
+            }
+            Ok(())
+        })?;
+        for pack_id in index.list_pack_ids()? {
+            let path = self.layout.packs().join(format!("{pack_id}.pack"));
+            if !physical_blob_expired(&path, cutoff)? {
+                continue;
+            }
+            for (hash, _, _) in index.pack_entries_for_pack(&pack_id)? {
+                if index.chunk_state(&hash)?.is_none() {
+                    orphans.insert(hash);
+                }
+            }
+        }
+        crate::failpoint!("gc.after_orphan_discovery");
 
-        let mut collection = self.index.begin_collection(cutoff)?;
+        let mut collection = self.index.begin_collection_with_orphans(cutoff, &orphans)?;
         let mut stats = GcStats {
             chunks_claimed: collection.hashes().len() as u64,
             ..GcStats::default()
@@ -1827,6 +1973,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 collection.remove_pack_entry(&hash)?;
                 stats.packed_blobs_removed += 1;
             } else {
+                crate::failpoint!("gc.before_unlink");
                 match self.blobs.remove(&hash) {
                     Ok(true) => stats.blobs_removed += 1,
                     Ok(false) => stats.blobs_absent += 1,
@@ -1835,6 +1982,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                         return Err(e);
                     }
                 }
+                crate::failpoint!("gc.after_unlink");
             }
         }
 
@@ -2229,6 +2377,40 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     fn discard_session(&mut self, session_id: &str) {
         let _ = self.blobs.drop_session_staging(session_id);
         let _ = self.index.drop_session(session_id);
+    }
+}
+
+fn physical_blob_expired(path: &Path, cutoff_ms: u64) -> Result<bool> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(Error::io(path, error)),
+    };
+    // An unavailable or unrepresentable timestamp cannot prove that a payload
+    // has aged through the grace window. Keep it conservatively.
+    Ok(metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|modified| modified.as_millis() <= u128::from(cutoff_ms)))
+}
+
+fn scoped_idempotency_key(name: &str, token: &str) -> String {
+    let mut hasher = crate::hash::Blake3Hasher::new();
+    hasher.update(b"localgarage:idempotency:v1\0");
+    hasher.update(&(name.len() as u64).to_le_bytes());
+    hasher.update(name.as_bytes());
+    hasher.update(token.as_bytes());
+    format!("scoped:{}", hasher.finish().to_hex())
+}
+
+fn crypto_overhead(scheme: u8) -> Result<u64> {
+    match scheme {
+        0 => Ok(0),
+        1 => Ok(crate::crypto::CRYPTO_OVERHEAD as u64),
+        _ => Err(Error::Encode(format!(
+            "unknown session crypto scheme {scheme}"
+        ))),
     }
 }
 

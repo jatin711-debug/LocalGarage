@@ -17,23 +17,35 @@ use tokio::sync::mpsc::Receiver;
 /// How many body chunks may sit between the network and the disk.
 pub const CHANNEL_DEPTH: usize = 8;
 
+/// An explicit completion marker distinguishes EOF from a cancelled producer.
+pub enum UploadMessage {
+    Data(Bytes),
+    Error(io::Error),
+    Complete,
+}
+
 /// A blocking reader fed by an async producer.
 pub struct ChannelReader {
-    rx: Receiver<io::Result<Bytes>>,
+    rx: Receiver<UploadMessage>,
     current: Bytes,
+    complete: bool,
 }
 
 impl ChannelReader {
-    pub fn new(rx: Receiver<io::Result<Bytes>>) -> Self {
+    pub fn new(rx: Receiver<UploadMessage>) -> Self {
         ChannelReader {
             rx,
             current: Bytes::new(),
+            complete: false,
         }
     }
 }
 
 impl Read for ChannelReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.complete {
+            return Ok(0);
+        }
         loop {
             if !self.current.is_empty() {
                 let n = self.current.len().min(buf.len());
@@ -43,12 +55,20 @@ impl Read for ChannelReader {
             }
 
             match self.rx.blocking_recv() {
-                Some(Ok(chunk)) => self.current = chunk,
+                Some(UploadMessage::Data(chunk)) => self.current = chunk,
                 // A transport failure mid-upload. The engine will abandon the
                 // session; nothing was acknowledged.
-                Some(Err(e)) => return Err(e),
-                // Sender dropped: the body is complete.
-                None => return Ok(0),
+                Some(UploadMessage::Error(e)) => return Err(e),
+                Some(UploadMessage::Complete) => {
+                    self.complete = true;
+                    return Ok(0);
+                }
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "upload producer ended before completing the body",
+                    ))
+                }
             }
         }
     }

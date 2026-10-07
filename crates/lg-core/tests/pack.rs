@@ -59,6 +59,36 @@ fn small_blob_packing_and_verified_reading() {
 }
 
 #[test]
+fn packed_orphans_are_collected_without_harming_sessions_or_trash() {
+    let (_tmp, mut engine) = fresh();
+    let trash = vec![21; 50_000];
+    engine.put("trash", &trash[..]).unwrap();
+    engine.delete("trash").unwrap();
+    let active = engine.create_upload_session("active").unwrap();
+    let active_data = vec![22; 70_000];
+    engine
+        .stage_upload_chunk(&active, 0, &active_data[..])
+        .unwrap();
+    let aborted = engine.create_upload_session("aborted").unwrap();
+    let (orphan, _) = engine
+        .stage_upload_chunk(&aborted, 0, &vec![23; 80_000][..])
+        .unwrap();
+    engine.abort_upload_session(&aborted).unwrap();
+    assert_eq!(engine.pack_small_blobs(100_000).unwrap().blobs_packed, 3);
+    assert_eq!(engine.collect_garbage(0).unwrap().chunks_claimed, 0);
+    let stats = engine.collect_garbage(u64::MAX).unwrap();
+    assert_eq!(stats.packed_blobs_removed, 1);
+    assert!(!engine.verify_blob(&orphan).unwrap());
+    engine.commit_upload_session(&active, Vec::new()).unwrap();
+    assert!(engine.restore_with_lsn("trash").unwrap().is_some());
+    for (name, expected) in [("trash", trash), ("active", active_data)] {
+        let mut bytes = Vec::new();
+        engine.get(name, &mut bytes).unwrap().unwrap();
+        assert_eq!(bytes, expected);
+    }
+}
+
+#[test]
 fn packed_blobs_survive_the_delete_test() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("data");
@@ -106,6 +136,7 @@ fn pack_gc_and_compaction_reclaims_dead_bytes() {
 
     // Delete doc1
     e.delete("doc1").unwrap();
+    e.purge_with_lsn("doc1").unwrap();
 
     // Run GC past the grace cutoff - collect_garbage automatically compacts fragmented packs
     let stats = e.collect_garbage(u64::MAX).unwrap();

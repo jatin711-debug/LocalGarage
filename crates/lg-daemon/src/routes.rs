@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 
 use crate::api_error::{ApiError, ApiResult};
 use crate::auth::Principal;
-use crate::body::{ChannelReader, CHANNEL_DEPTH};
+use crate::body::{ChannelReader, UploadMessage, CHANNEL_DEPTH};
 use crate::metrics::Metrics;
 use crate::{AppState, DaemonEngine};
 
@@ -892,6 +892,7 @@ pub async fn restore_trash(
     let engine = state.engine();
     let last_lsn = blocking(move || {
         let mut guard = engine_lock(&engine)?;
+        enforce_restore_quota(&guard, &principal, std::slice::from_ref(&name))?;
         guard
             .restore_with_lsn(&name)?
             .ok_or_else(|| ApiError::not_found("no recoverable object by that name"))
@@ -913,6 +914,13 @@ pub async fn restore_all_trash(
     let engine = state.engine();
     let last_lsn = blocking(move || {
         let mut guard = engine_lock(&engine)?;
+        let names = guard
+            .index()
+            .list_trash(&prefix, None, usize::MAX)?
+            .into_iter()
+            .map(|version| version.name)
+            .collect::<Vec<_>>();
+        enforce_restore_quota(&guard, &principal, &names)?;
         guard
             .restore_all_with_lsn(&prefix)?
             .ok_or_else(|| ApiError::not_found("trash is empty"))
@@ -1012,15 +1020,28 @@ pub async fn put_object(
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    enforce_quota(&state, &principal, declared_len).await?;
-    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
+    let (tx, rx) = mpsc::channel::<UploadMessage>(CHANNEL_DEPTH);
     let engine = state.engine();
     let task_name = internal_name;
+    let max_object_bytes = state.config().max_object_bytes as u64;
 
     // Start the consumer first: the channel is bounded, so the producer below
     // needs somebody draining it.
     let commit = tokio::task::spawn_blocking(move || -> Result<Committed, ApiError> {
         let mut guard = engine_lock(&engine)?;
+        if let Some(key) = token.as_deref() {
+            if let Some(committed) = guard.idempotent_commit(&task_name, key)? {
+                return Ok(committed);
+            }
+        }
+        let budget = object_write_budget(&guard, &principal, &task_name, max_object_bytes)?;
+        if let Some(size) = declared_len {
+            check_upload_budget(size, budget)?;
+        } else if account_quota(&guard, &principal)?.is_some() {
+            return Err(ApiError::bad_request(
+                "Content-Length is required for uploads to a bounded account",
+            ));
+        }
         let reader = ChannelReader::new(rx);
         let committed = match token {
             Some(token) => guard.put_idempotent(&task_name, &token, reader)?,
@@ -1029,27 +1050,7 @@ pub async fn put_object(
         Ok(committed)
     });
 
-    let mut body = body;
-    let mut bytes_in = 0u64;
-    while let Some(frame) = body.frame().await {
-        match frame {
-            Ok(frame) => {
-                if let Ok(data) = frame.into_data() {
-                    bytes_in += data.len() as u64;
-                    if tx.send(Ok(data)).await.is_err() {
-                        // The engine stopped reading, which means it failed.
-                        // Its error is the one worth reporting.
-                        break;
-                    }
-                }
-            }
-            Err(e) => {
-                let _ = tx.send(Err(io::Error::other(e.to_string()))).await;
-                break;
-            }
-        }
-    }
-    drop(tx);
+    let bytes_in = forward_upload(body, tx, declared_len).await;
 
     let committed = commit.await.map_err(|_| ApiError::engine_unusable())??;
 
@@ -1415,33 +1416,26 @@ pub async fn stage_chunk(
 
     ensure_session_owner(&state, &session_id, &principal).await?;
 
-    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
+    let (tx, rx) = mpsc::channel::<UploadMessage>(CHANNEL_DEPTH);
     let engine = state.engine();
     let id = session_id.clone();
+    let max_object_bytes = state.config().max_object_bytes as u64;
+    let declared_len = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
 
     let stage = tokio::task::spawn_blocking(move || -> Result<(lg_core::Blake3, u32), ApiError> {
         let mut guard = engine_lock(&engine)?;
+        let session = guard
+            .session(&id)?
+            .ok_or_else(|| ApiError::not_found("upload session not found"))?;
+        let budget = object_write_budget(&guard, &principal, &session.name, max_object_bytes)?;
         let reader = ChannelReader::new(rx);
-        Ok(guard.stage_upload_chunk(&id, seq, reader)?)
+        Ok(guard.stage_upload_chunk_limited(&id, seq, reader, budget)?)
     });
 
-    let mut body = body;
-    while let Some(frame) = body.frame().await {
-        match frame {
-            Ok(frame) => {
-                if let Ok(data) = frame.into_data() {
-                    if tx.send(Ok(data)).await.is_err() {
-                        break;
-                    }
-                }
-            }
-            Err(e) => {
-                let _ = tx.send(Err(io::Error::other(e.to_string()))).await;
-                break;
-            }
-        }
-    }
-    drop(tx);
+    forward_upload(body, tx, declared_len).await;
 
     let (hash, len) = stage.await.map_err(|_| ApiError::engine_unusable())??;
 
@@ -1502,21 +1496,15 @@ pub async fn commit_session(
 
     let engine = state.engine();
     let id = session_id.clone();
-    let session_bytes = blocking({
-        let engine = state.engine();
-        let id = session_id.clone();
-        move || {
-            let guard = engine_lock(&engine)?;
-            Ok(guard
-                .session(&id)?
-                .map(|session| session.bytes)
-                .unwrap_or(0))
-        }
-    })
-    .await?;
-    enforce_quota(&state, &principal, Some(session_bytes)).await?;
+    let max_object_bytes = state.config().max_object_bytes as u64;
+    let task_principal = principal.clone();
     let committed = blocking(move || {
         let mut guard = engine_lock(&engine)?;
+        let session = guard
+            .session(&id)?
+            .ok_or_else(|| ApiError::not_found("upload session not found"))?;
+        let budget = object_write_budget(&guard, &task_principal, &session.name, max_object_bytes)?;
+        check_upload_budget(guard.upload_session_size(&id)?, budget)?;
         Ok(guard.commit_upload_session(&id, Vec::new())?)
     })
     .await?;
@@ -1773,38 +1761,65 @@ async fn ensure_session_owner(
     .await
 }
 
-async fn enforce_quota(
-    state: &AppState,
-    principal: &Principal,
-    incoming: Option<u64>,
-) -> ApiResult<()> {
+fn account_quota(engine: &DaemonEngine, principal: &Principal) -> ApiResult<Option<(String, u64)>> {
     let Some(account_id) = &principal.account_id else {
-        return Ok(());
+        return Ok(None);
     };
-    let quota = state
-        .tokens()
-        .read()
-        .accounts()
-        .iter()
-        .find(|account| &account.id == account_id)
-        .and_then(|account| account.quota_bytes);
-    let Some(quota) = quota else {
-        return Ok(());
-    };
-    let Some(incoming) = incoming else {
-        return Err(ApiError::bad_request(
-            "Content-Length is required for uploads to a bounded account",
-        ));
-    };
-    let prefix = format!("users/{account_id}/");
-    let reader = state.reader();
-    let current = blocking(move || Ok(reader.logical_usage(&prefix)?)).await?;
-    if current.saturating_add(incoming) > quota {
-        return Err(ApiError::payload_too_large(format!(
-            "account quota exceeded: {} of {} bytes used",
-            current, quota
-        )));
+    let stored = engine
+        .config(&format!("{}{account_id}", crate::auth::ACCOUNT_PREFIX))?
+        .ok_or_else(|| ApiError::unauthorized("account is no longer available"))?;
+    let account: crate::auth::Account =
+        serde_json::from_str(&stored).map_err(|_| ApiError::engine_unusable())?;
+    if !account.enabled || account.must_change_password {
+        return Err(ApiError::unauthorized("account is not permitted to write"));
     }
+    Ok(account
+        .quota_bytes
+        .map(|quota| (format!("users/{account_id}/"), quota)))
+}
+
+// Call only with the writer lock held, and retain it through the commit.
+fn object_write_budget(
+    engine: &DaemonEngine,
+    principal: &Principal,
+    name: &str,
+    maximum: u64,
+) -> ApiResult<u64> {
+    let Some((prefix, quota)) = account_quota(engine, principal)? else {
+        return Ok(maximum);
+    };
+    let current = engine.index().logical_usage(&prefix)?;
+    let replaced = engine.head(name)?.map(|version| version.size).unwrap_or(0);
+    Ok(maximum.min(quota.saturating_sub(current.saturating_sub(replaced))))
+}
+
+fn check_upload_budget(size: u64, maximum: u64) -> ApiResult<()> {
+    if size > maximum {
+        return Err(lg_core::Error::ObjectTooLarge { size, max: maximum }.into());
+    }
+    Ok(())
+}
+
+fn enforce_restore_quota(
+    engine: &DaemonEngine,
+    principal: &Principal,
+    names: &[String],
+) -> ApiResult<()> {
+    let Some((prefix, quota)) = account_quota(engine, principal)? else {
+        return Ok(());
+    };
+    let mut total = engine.index().logical_usage(&prefix)?;
+    for name in names {
+        if let Some(restored) = engine
+            .versions(name)?
+            .into_iter()
+            .max_by_key(|version| version.lsn)
+        {
+            let previous = engine.head(name)?.map(|version| version.size).unwrap_or(0);
+            total = total.saturating_sub(previous).saturating_add(restored.size);
+        }
+    }
+    check_upload_budget(total, quota)?;
     Ok(())
 }
 
@@ -1943,11 +1958,65 @@ where
         .map_err(|_| ApiError::engine_unusable())?
 }
 
+/// Forward complete bodies explicitly. Dropping this future closes the channel
+/// without Complete, so the blocking consumer aborts rather than committing EOF.
+async fn forward_upload(
+    mut body: Body,
+    tx: mpsc::Sender<UploadMessage>,
+    expected: Option<u64>,
+) -> u64 {
+    let mut bytes = 0u64;
+    loop {
+        let frame = tokio::select! {
+            _ = tx.closed() => return bytes,
+            frame = body.frame() => frame,
+        };
+        let Some(frame) = frame else { break };
+        match frame {
+            Ok(frame) => {
+                if let Ok(data) = frame.into_data() {
+                    bytes = bytes.saturating_add(data.len() as u64);
+                    if expected.is_some_and(|size| bytes > size) {
+                        let _ = tx
+                            .send(UploadMessage::Error(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "body exceeds Content-Length",
+                            )))
+                            .await;
+                        return bytes;
+                    }
+                    if tx.send(UploadMessage::Data(data)).await.is_err() {
+                        return bytes;
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = tx
+                    .send(UploadMessage::Error(io::Error::other(error.to_string())))
+                    .await;
+                return bytes;
+            }
+        }
+    }
+    let message = if expected.is_some_and(|size| size != bytes) {
+        UploadMessage::Error(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "body does not match Content-Length",
+        ))
+    } else {
+        UploadMessage::Complete
+    };
+    let _ = tx.send(message).await;
+    bytes
+}
+
 /// Take the engine lock.
 fn engine_lock(
     engine: &Arc<Mutex<DaemonEngine>>,
 ) -> ApiResult<parking_lot::MutexGuard<'_, DaemonEngine>> {
-    Ok(engine.lock())
+    let guard = engine.lock();
+    guard.require_current_index()?;
+    Ok(guard)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2718,6 +2787,36 @@ pub async fn drop_page(State(state): State<AppState>, Path(token_id): Path<Strin
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
 }
 
+struct DropReservation {
+    tokens: Arc<parking_lot::RwLock<crate::auth::TokenStore>>,
+    id: String,
+    bytes: u64,
+}
+
+impl DropReservation {
+    fn reserve(&mut self, bytes: u64) -> ApiResult<()> {
+        self.tokens
+            .write()
+            .try_reserve_quota(&self.id, bytes)
+            .map_err(ApiError::payload_too_large)?;
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    fn committed(&mut self, durable_bytes: u64) {
+        let mut tokens = self.tokens.write();
+        tokens.reconcile_quota(&self.id, durable_bytes);
+        tokens.release_quota(&self.id, self.bytes);
+        self.bytes = 0;
+    }
+}
+
+impl Drop for DropReservation {
+    fn drop(&mut self) {
+        self.tokens.write().release_quota(&self.id, self.bytes);
+    }
+}
+
 /// POST /drop/{token_id}/upload - Streams incoming file directly to engine.
 pub async fn drop_upload(
     State(state): State<AppState>,
@@ -2780,25 +2879,25 @@ pub async fn drop_upload(
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
+    let mut reservation = DropReservation {
+        tokens: state.tokens().clone(),
+        id: token_id.clone(),
+        bytes: 0,
+    };
     if let Some(len) = upfront_len {
-        let reserve_res = {
-            let mut tokens = state.tokens().write();
-            tokens.try_reserve_quota(&token_id, len)
-        };
-        if let Err(reason) = reserve_res {
-            return Err(ApiError::payload_too_large(reason));
-        }
+        reservation.reserve(len)?;
     }
 
-    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
+    let (tx, rx) = mpsc::channel::<UploadMessage>(CHANNEL_DEPTH);
     let engine = state.engine();
     let task_name = full_name.clone();
 
     let quota_scope = token_id.clone();
+    let quota_max = token.max_bytes;
     let commit = tokio::task::spawn_blocking(move || -> Result<(Committed, u64), ApiError> {
         let mut guard = engine_lock(&engine)?;
         let reader = ChannelReader::new(rx);
-        let committed = guard.put_with_quota(&task_name, reader, &quota_scope)?;
+        let committed = guard.put_with_quota_limit(&task_name, reader, &quota_scope, quota_max)?;
         let durable_bytes = guard.quota_usage(&quota_scope)?;
         Ok((committed, durable_bytes))
     });
@@ -2806,8 +2905,17 @@ pub async fn drop_upload(
     let mut body = body;
     let mut streamed_bytes = 0u64;
     let mut quota_exceeded = false;
+    let mut body_failed = false;
 
-    while let Some(frame) = body.frame().await {
+    loop {
+        let frame = tokio::select! {
+            _ = tx.closed() => {
+                body_failed = true;
+                break;
+            }
+            frame = body.frame() => frame,
+        };
+        let Some(frame) = frame else { break };
         match frame {
             Ok(frame) => {
                 if let Ok(data) = frame.into_data() {
@@ -2815,50 +2923,56 @@ pub async fn drop_upload(
                     streamed_bytes = streamed_bytes.saturating_add(chunk_len);
 
                     if upfront_len.is_none() {
-                        let reserve_res = {
-                            let mut tokens = state.tokens().write();
-                            tokens.try_reserve_quota(&token_id, chunk_len)
-                        };
-                        if let Err(reason) = reserve_res {
+                        if reservation.reserve(chunk_len).is_err() {
                             quota_exceeded = true;
                             let _ = tx
-                                .send(Err(io::Error::new(io::ErrorKind::PermissionDenied, reason)))
+                                .send(UploadMessage::Error(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "magic drop upload quota exceeded",
+                                )))
                                 .await;
                             break;
                         }
-                    } else if !token.has_quota(streamed_bytes) {
-                        quota_exceeded = true;
+                    } else if upfront_len.is_some_and(|length| streamed_bytes > length) {
+                        body_failed = true;
                         let _ = tx
-                            .send(Err(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                "magic drop upload quota exceeded",
+                            .send(UploadMessage::Error(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "body exceeds Content-Length",
                             )))
                             .await;
                         break;
                     }
-                    if tx.send(Ok(data)).await.is_err() {
+                    if tx.send(UploadMessage::Data(data)).await.is_err() {
+                        body_failed = true;
                         break;
                     }
                 }
             }
             Err(e) => {
-                let _ = tx.send(Err(io::Error::other(e.to_string()))).await;
+                body_failed = true;
+                let _ = tx
+                    .send(UploadMessage::Error(io::Error::other(e.to_string())))
+                    .await;
                 break;
             }
         }
+    }
+    if !quota_exceeded && !body_failed {
+        let message = if upfront_len.is_some_and(|length| length != streamed_bytes) {
+            UploadMessage::Error(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "body does not match Content-Length",
+            ))
+        } else {
+            UploadMessage::Complete
+        };
+        let _ = tx.send(message).await;
     }
     drop(tx);
 
     let commit_res = commit.await.map_err(|_| ApiError::engine_unusable());
     if quota_exceeded {
-        {
-            let mut tokens = state.tokens().write();
-            if let Some(len) = upfront_len {
-                tokens.release_quota(&token_id, len);
-            } else {
-                tokens.release_quota(&token_id, streamed_bytes);
-            }
-        }
         return Err(ApiError::payload_too_large(
             "magic drop upload quota exceeded",
         ));
@@ -2867,22 +2981,16 @@ pub async fn drop_upload(
     let (committed, durable_bytes) = match commit_res? {
         Ok(c) => c,
         Err(e) => {
-            if e.kind != "index_behind" {
-                let mut tokens = state.tokens().write();
-                if let Some(len) = upfront_len {
-                    tokens.release_quota(&token_id, len);
-                } else {
-                    tokens.release_quota(&token_id, streamed_bytes);
-                }
+            if e.kind == "index_behind" {
+                // Retain the conservative charge until restart replays the
+                // durable quota record. It must not become free capacity.
+                reservation.bytes = 0;
             }
             return Err(e);
         }
     };
 
-    {
-        let mut tokens = state.tokens().write();
-        tokens.reconcile_quota(&token_id, durable_bytes);
-    }
+    reservation.committed(durable_bytes);
     // The quota record is the second record in the shared commit boundary.
     // Wait for that record too, otherwise the Drop response could claim a
     // durable quota that the follower has not reached.

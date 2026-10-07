@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS session_chunks (
     len        INTEGER NOT NULL,
     PRIMARY KEY (session_id, seq)
 );
+CREATE INDEX IF NOT EXISTS idx_session_chunks_hash ON session_chunks(hash);
 
 CREATE TABLE IF NOT EXISTS pack_entries (
     hash    BLOB PRIMARY KEY,
@@ -639,12 +640,25 @@ impl Index {
     /// stay claimable, and any blob that was already unlinked shows up as a
     /// tombstoned chunk with no blob, which is harmless and nothing references.
     pub fn begin_collection(&mut self, tombstoned_before_ms: u64) -> Result<Collection<'_>> {
+        self.begin_collection_with_orphans(tombstoned_before_ms, &std::collections::HashSet::new())
+    }
+
+    /// Include distinct disk candidates whose payload files have exceeded the
+    /// grace period. Recheck every reference under the claim transaction, without
+    /// persisting orphan timestamps or inventing journal-derived reference rows.
+    pub(crate) fn begin_collection_with_orphans(
+        &mut self,
+        tombstoned_before_ms: u64,
+        orphans: &std::collections::HashSet<Blake3>,
+    ) -> Result<Collection<'_>> {
         let tx = self.conn.transaction()?;
 
-        let hashes = {
+        let mut hashes = {
             let mut stmt = tx.prepare(
                 "SELECT hash FROM chunk_refs
-                 WHERE refcount <= 0 AND tombstoned_at IS NOT NULL AND tombstoned_at <= ?1",
+                 WHERE refcount <= 0 AND tombstoned_at IS NOT NULL AND tombstoned_at <= ?1
+                   AND NOT EXISTS (SELECT 1 FROM session_chunks s WHERE s.hash = chunk_refs.hash)
+                   AND NOT EXISTS (SELECT 1 FROM version_chunks v WHERE v.hash = chunk_refs.hash)",
             )?;
             let rows = stmt.query_map(params![i64_of(tombstoned_before_ms)], |row| {
                 row.get::<_, Vec<u8>>(0)
@@ -655,6 +669,21 @@ impl Index {
             }
             out
         };
+
+        {
+            let mut referenced = tx.prepare(
+                "SELECT EXISTS (SELECT 1 FROM chunk_refs WHERE hash = ?1)
+                     OR EXISTS (SELECT 1 FROM version_chunks WHERE hash = ?1)
+                     OR EXISTS (SELECT 1 FROM session_chunks WHERE hash = ?1)",
+            )?;
+            for hash in orphans {
+                let retained: bool =
+                    referenced.query_row(params![&hash.as_bytes()[..]], |row| row.get(0))?;
+                if !retained {
+                    hashes.push(*hash);
+                }
+            }
+        }
 
         for hash in &hashes {
             tx.execute(

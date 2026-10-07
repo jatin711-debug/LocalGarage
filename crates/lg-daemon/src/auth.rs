@@ -13,6 +13,7 @@ use lg_core::engine::Engine;
 use lg_core::journal::SecurityEvent;
 use lg_core::{Blake3, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Config key prefix under which token hashes are stored.
@@ -188,6 +189,8 @@ pub struct TokenStore {
     sessions: Vec<Session>,
     /// Active drop tokens
     drop_tokens: Vec<DropToken>,
+    /// Bytes admitted by live requests, separate from committed journal usage.
+    drop_reservations: HashMap<String, u64>,
 }
 
 impl TokenStore {
@@ -243,6 +246,7 @@ impl TokenStore {
             user_tokens,
             sessions: Vec::new(),
             drop_tokens,
+            drop_reservations: HashMap::new(),
         })
     }
 
@@ -441,10 +445,11 @@ impl TokenStore {
         found
     }
 
-    /// Reconcile a temporary reservation with the durable journal total.
+    /// Advance committed usage to a journal total. Out-of-order request
+    /// completions must never lower the cumulative durable charge.
     pub fn reconcile_quota(&mut self, id: &str, durable_bytes: u64) {
         if let Some(token) = self.drop_tokens.iter_mut().find(|t| t.id == id) {
-            token.bytes_uploaded = durable_bytes;
+            token.bytes_uploaded = token.bytes_uploaded.max(durable_bytes);
         }
     }
 
@@ -481,18 +486,28 @@ impl TokenStore {
             return Err("drop token has expired");
         }
         if let Some(max) = token.max_bytes {
-            if token.bytes_uploaded.saturating_add(incoming_bytes) > max {
+            let reserved = self.drop_reservations.get(id).copied().unwrap_or(0);
+            if token
+                .bytes_uploaded
+                .saturating_add(reserved)
+                .saturating_add(incoming_bytes)
+                > max
+            {
                 return Err("drop token storage quota exceeded");
             }
         }
-        token.bytes_uploaded = token.bytes_uploaded.saturating_add(incoming_bytes);
+        let reserved = self.drop_reservations.entry(id.to_string()).or_default();
+        *reserved = reserved.saturating_add(incoming_bytes);
         Ok(())
     }
 
     /// Release previously reserved quota if an upload fails or aborts.
     pub fn release_quota(&mut self, id: &str, bytes: u64) {
-        if let Some(token) = self.drop_tokens.iter_mut().find(|t| t.id == id) {
-            token.bytes_uploaded = token.bytes_uploaded.saturating_sub(bytes);
+        if let Some(reserved) = self.drop_reservations.get_mut(id) {
+            *reserved = reserved.saturating_sub(bytes);
+            if *reserved == 0 {
+                self.drop_reservations.remove(id);
+            }
         }
     }
 
@@ -1344,6 +1359,7 @@ mod tests {
             user_tokens: Vec::new(),
             sessions: Vec::new(),
             drop_tokens: Vec::new(),
+            drop_reservations: HashMap::new(),
         };
         assert!(store.is_empty());
         assert_eq!(store.verify("anything"), None);
@@ -1358,9 +1374,42 @@ mod tests {
             user_tokens: Vec::new(),
             sessions: Vec::new(),
             drop_tokens: Vec::new(),
+            drop_reservations: HashMap::new(),
         };
         assert_eq!(store.verify("s3cret"), Some("primary"));
         assert_eq!(store.verify("s3cre"), None);
         assert_eq!(store.verify(""), None);
+    }
+
+    #[test]
+    fn drop_reservations_do_not_lower_committed_usage_or_lose_other_requests() {
+        let mut store = TokenStore {
+            tokens: Vec::new(),
+            replication_tokens: Vec::new(),
+            accounts: Vec::new(),
+            user_tokens: Vec::new(),
+            sessions: Vec::new(),
+            drop_reservations: HashMap::new(),
+            drop_tokens: vec![DropToken {
+                id: "drop".to_string(),
+                label: "test".to_string(),
+                prefix: String::new(),
+                created_at_unix_ms: 0,
+                expires_at_unix_ms: u64::MAX,
+                max_bytes: Some(100),
+                bytes_uploaded: 40,
+            }],
+        };
+        store.try_reserve_quota("drop", 20).unwrap();
+        store.try_reserve_quota("drop", 30).unwrap();
+        assert!(store.try_reserve_quota("drop", 11).is_err());
+        assert_eq!(store.get_drop_token("drop").unwrap().bytes_uploaded, 40);
+        store.release_quota("drop", 30);
+        store.reconcile_quota("drop", 60);
+        store.release_quota("drop", 20);
+        store.reconcile_quota("drop", 40); // An older request completes later.
+        assert_eq!(store.get_drop_token("drop").unwrap().bytes_uploaded, 60);
+        assert!(store.try_reserve_quota("drop", 41).is_err());
+        store.try_reserve_quota("drop", 40).unwrap();
     }
 }
