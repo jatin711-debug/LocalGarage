@@ -932,6 +932,78 @@ fn compaction_copies_live_records_and_reclaims_segments() {
     assert_eq!(read(&reopened, "obj3.txt"), Some(b"third object".to_vec()));
 }
 
+/// Make every future index materialization of an object version fail, from
+/// outside the engine, so the journal fsync succeeds and the index apply
+/// behind it does not.
+fn break_index_version_inserts(root: &Path) {
+    let conn = rusqlite::Connection::open(root.join("index.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER lg_test_fail_version_insert BEFORE INSERT ON object_versions
+         BEGIN SELECT RAISE(ABORT, 'injected index failure'); END;",
+    )
+    .unwrap();
+}
+
+fn repair_index_version_inserts(root: &Path) {
+    let conn = rusqlite::Connection::open(root.join("index.db")).unwrap();
+    conn.execute_batch("DROP TRIGGER lg_test_fail_version_insert;")
+        .unwrap();
+}
+
+#[test]
+fn compaction_refuses_a_stale_index_and_keeps_the_durable_commit() {
+    let (tmp, mut engine) = fresh();
+    engine.put("before.txt", &b"indexed normally"[..]).unwrap();
+
+    // The commit point passes, then materialization fails. The object is
+    // committed even though this call reports an error.
+    break_index_version_inserts(tmp.path());
+    let err = engine
+        .put("durable.txt", &b"journaled but not indexed"[..])
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::IndexBehind { .. }),
+        "unexpected error: {err:?}"
+    );
+    repair_index_version_inserts(tmp.path());
+
+    // Put the unindexed commit in a closed segment so compaction would
+    // otherwise consider it, then compact everything it is allowed to.
+    engine.roll_journal().unwrap();
+    let err = engine.compact(0).unwrap_err();
+    assert!(
+        matches!(err, Error::IndexStale { .. }),
+        "compaction must refuse a stale index, got: {err:?}"
+    );
+    let err = engine.compact_with_retention(0, None).unwrap_err();
+    assert!(matches!(err, Error::IndexStale { .. }));
+
+    // Delete test: nothing but the index is lost, so the commit survives a
+    // rebuild from the journal alone.
+    drop(engine);
+    wipe_index(tmp.path());
+    let mut engine = open(tmp.path());
+    assert_eq!(
+        read(&engine, "durable.txt"),
+        Some(b"journaled but not indexed".to_vec())
+    );
+
+    // Once the index is current, compaction proceeds and still keeps it.
+    let stats = engine.compact(0).unwrap();
+    assert!(stats.segments_compacted >= 1);
+    drop(engine);
+    wipe_index(tmp.path());
+    let engine = open(tmp.path());
+    assert_eq!(
+        read(&engine, "durable.txt"),
+        Some(b"journaled but not indexed".to_vec())
+    );
+    assert_eq!(
+        read(&engine, "before.txt"),
+        Some(b"indexed normally".to_vec())
+    );
+}
+
 #[test]
 fn replication_read_records_and_replay_to_follower() {
     let (_tmp_primary, mut primary) = fresh();

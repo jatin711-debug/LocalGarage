@@ -2158,11 +2158,20 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// Compact old journal segments with an explicit replication retention floor.
     ///
     /// Segments containing LSNs >= `retention_floor_lsn` are preserved for active replicas.
+    ///
+    /// Durability contract: compaction decides which records are live by
+    /// consulting the index, then removes the original segments. It therefore
+    /// refuses to run unless the index has materialized every durable journal
+    /// record. A commit whose index apply failed after the journal fsync is
+    /// still committed; judging liveness from that stale index would drop the
+    /// only copy of it. Reopening the engine replays the journal and clears
+    /// the condition.
     pub fn compact_with_retention(
         &mut self,
         older_than_ms: u64,
         retention_floor_lsn: Option<u64>,
     ) -> Result<CompactionStats> {
+        self.require_current_index()?;
         let all_segments = crate::journal::replay::list_segments(&self.layout.journal())?;
         let now = now_unix_ms();
         let cutoff = now.saturating_sub(older_than_ms);
