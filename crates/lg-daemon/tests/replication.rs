@@ -531,3 +531,126 @@ async fn synchronous_2node_replication_zero_rpo_guarantee() {
     assert_eq!(f_res2.status(), reqwest::StatusCode::OK);
     assert_eq!(f_res2.bytes().await.unwrap().as_ref(), &large_data[..]);
 }
+
+async fn spawn_sync_pair() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    String,
+    String,
+    AppState,
+    AppState,
+    [tokio::sync::broadcast::Sender<()>; 2],
+) {
+    let tmp_primary = tempfile::tempdir().unwrap();
+    let tmp_follower = tempfile::tempdir().unwrap();
+    let (follower_addr, shutdown_f, state_f) = spawn_test_server(tmp_follower.path(), None).await;
+    let follower_url = format!("http://{follower_addr}");
+    let sync_cfg = FollowConfig {
+        primary_url: follower_url.clone(),
+        token: None,
+        insecure: true,
+        ca_cert: None,
+    };
+    let (primary_addr, shutdown_p, state_p) =
+        spawn_sync_primary_server(tmp_primary.path(), sync_cfg).await;
+    (
+        tmp_primary,
+        tmp_follower,
+        format!("http://{primary_addr}"),
+        follower_url,
+        state_p,
+        state_f,
+        [shutdown_p, shutdown_f],
+    )
+}
+
+/// Full-size chunks exceed axum's 2 MiB extractor default, so before the
+/// route limits were raised every multi-megabyte upload committed locally and
+/// then failed replication with a follower 413.
+#[tokio::test]
+async fn synchronous_replication_carries_full_size_chunks() {
+    let (_p, _f, primary_url, follower_url, state_p, state_f, _shutdown) = spawn_sync_pair().await;
+    let client = reqwest::Client::new();
+
+    // Two full 4 MiB chunks and a partial one.
+    let data: Vec<u8> = (0..(9 * 1024 * 1024u32))
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let res = client
+        .put(format!("{primary_url}/v1/objects/big.bin"))
+        .body(data.clone())
+        .send()
+        .await
+        .unwrap();
+    let status = res.status();
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CREATED,
+        "{}",
+        res.text().await.unwrap_or_default()
+    );
+    assert_eq!(
+        state_p.engine().lock().next_lsn(),
+        state_f.engine().lock().next_lsn()
+    );
+
+    let got = client
+        .get(format!("{follower_url}/v1/objects/big.bin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(got.status(), reqwest::StatusCode::OK);
+    assert!(got.bytes().await.unwrap().as_ref() == &data[..]);
+}
+
+/// A follower whose journal has reached the same positions with different
+/// records must never acknowledge a write it does not hold.
+#[tokio::test]
+async fn synchronous_replication_refuses_a_follower_with_different_history() {
+    let (_p, _f, primary_url, follower_url, _state_p, state_f, _shutdown) = spawn_sync_pair().await;
+    let client = reqwest::Client::new();
+
+    // The follower's own history occupies LSN 0.
+    state_f
+        .engine()
+        .lock()
+        .put("follower-only.txt", &b"written on the follower"[..])
+        .unwrap();
+
+    // Primary LSN 0: the follower is already past it, with a different record.
+    let res = client
+        .put(format!("{primary_url}/v1/objects/first.txt"))
+        .body("first primary write")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["kind"], "sync_replication_history_diverged", "{body}");
+
+    // Primary LSN 1: the follower's next position, but its LSN 0 is not ours.
+    // Appending here would splice two histories together.
+    let res = client
+        .put(format!("{primary_url}/v1/objects/second.txt"))
+        .body("second primary write")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["kind"], "sync_replication_history_diverged", "{body}");
+
+    assert_eq!(
+        state_f.engine().lock().next_lsn(),
+        1,
+        "follower was appended to"
+    );
+    for name in ["first.txt", "second.txt"] {
+        let res = client
+            .get(format!("{follower_url}/v1/objects/{name}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND, "{name}");
+    }
+}

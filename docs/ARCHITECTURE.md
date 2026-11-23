@@ -483,7 +483,17 @@ sequenceDiagram
   local storage before its metadata record is applied.
 - A record application is all-or-nothing when any chunk transfer fails.
 - Synchronous replication succeeds only after the follower reaches the target
-  LSN requested by the leader.
+  LSN requested by the leader **and** holds the leader's record there. Before
+  trusting the follower's position, the leader compares one overlapping
+  record: the record at the target if the follower is already past it,
+  otherwise the follower's last record. A follower acknowledges a record at
+  an LSN it already holds only when it is identical to its own; a different
+  record is `replication_history_diverged` (409), and the leader reports
+  `sync_replication_history_diverged` instead of acknowledging the write.
+- The leader pushes one chunk at a time and reads the journal in bounded
+  pages, so catching a follower up does not hold every referenced chunk in
+  memory. Blob and sync-commit routes accept a full chunk and a full journal
+  record respectively.
 - Replication mutation endpoints require the dedicated replication scope.
   Ordinary user bearer tokens cannot invoke them.
 - Followers are read-only for non-replication routes. Account/object metadata

@@ -111,6 +111,7 @@ impl From<Error> for ApiError {
             Error::OutOfSpace { .. } => (S::INSUFFICIENT_STORAGE, "out_of_space"),
             Error::HistoryUnavailable { .. } => (S::CONFLICT, "replication_resync_required"),
             Error::LsnGap { .. } => (S::CONFLICT, "replication_lsn_gap"),
+            Error::ReplicationDiverged { .. } => (S::CONFLICT, "replication_history_diverged"),
             Error::SessionChunkTooLarge { .. } => (S::PAYLOAD_TOO_LARGE, "too_large"),
             Error::ObjectTooLarge { .. } => (S::PAYLOAD_TOO_LARGE, "too_large"),
 

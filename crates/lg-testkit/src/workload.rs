@@ -338,6 +338,15 @@ pub fn run_replication(primary_root: &Path, replica_root: &Path) -> Result<u64> 
     let mut replica = open(replica_root)?;
 
     let resume_lsn = replica.next_lsn();
+    // A primary that never saw its last push acknowledged sends it again, and
+    // a synchronous primary re-checks the follower's last record before
+    // trusting its position. Recovery from any kill must accept that record
+    // as identical, never as a divergence and never as a new append.
+    if let Some(last) = resume_lsn.checked_sub(1) {
+        if let Some(record) = primary.record_at(last)? {
+            replica.apply_replicated_record(last, &record)?;
+        }
+    }
     let records = primary.read_records_from(resume_lsn, 1000)?;
     let mut replicated = 0;
 

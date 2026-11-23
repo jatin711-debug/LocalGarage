@@ -1164,6 +1164,74 @@ fn repeated_compaction_keeps_live_index_and_rebuild_identical() {
 }
 
 #[test]
+fn a_replicated_record_below_the_cursor_must_match_local_history() {
+    let (_tmp_primary, mut primary) = fresh();
+    let (_tmp_follower, mut follower) = fresh();
+    primary.put("shared.txt", &b"same history"[..]).unwrap();
+    let records = primary.read_records_from(0, 10).unwrap();
+    for (lsn, record) in &records {
+        follower.apply_replicated_record(*lsn, record).unwrap();
+    }
+
+    // A genuine retry of a record already held is still idempotent.
+    let (lsn, record) = &records[0];
+    follower.apply_replicated_record(*lsn, record).unwrap();
+    assert_eq!(follower.next_lsn(), 1);
+
+    // A different record at the same position is not.
+    let (_tmp_other, mut other) = fresh();
+    other.put("shared.txt", &b"other history"[..]).unwrap();
+    let foreign = other.record_at(0).unwrap().unwrap();
+    let err = follower.apply_replicated_record(0, &foreign).unwrap_err();
+    assert!(
+        matches!(err, Error::ReplicationDiverged { lsn: 0, .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(follower.next_lsn(), 1);
+    assert_eq!(
+        read(&follower, "shared.txt"),
+        Some(b"same history".to_vec())
+    );
+}
+
+#[test]
+fn reading_records_from_the_middle_skips_earlier_segments_exactly() {
+    let (_tmp, mut engine) = fresh();
+    for i in 0..12u8 {
+        engine.put(&format!("doc-{i}"), &[i; 16][..]).unwrap();
+        if i % 3 == 2 {
+            engine.roll_journal().unwrap();
+        }
+    }
+    let all = engine.read_records_from(0, 100).unwrap();
+    assert_eq!(all.len(), 12);
+    for from in 0..13u64 {
+        let tail = engine.read_records_from(from, 100).unwrap();
+        assert_eq!(tail, all[from as usize..].to_vec(), "from lsn {from}");
+        let one = engine.read_records_from(from, 1).unwrap();
+        assert_eq!(
+            one,
+            all[from as usize..]
+                .iter()
+                .take(1)
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            engine.record_at(from).unwrap(),
+            all.get(from as usize).map(|(_, record)| record.clone())
+        );
+    }
+
+    // After compaction removes old segments, earlier LSNs are simply absent.
+    engine.compact(0).unwrap();
+    assert_eq!(engine.record_at(0).unwrap(), None);
+    let floor = engine.journal_history_floor().unwrap();
+    assert!(floor > 0);
+    assert_eq!(engine.read_records_from(0, 1).unwrap()[0].0, floor);
+}
+
+#[test]
 fn replication_read_records_and_replay_to_follower() {
     let (_tmp_primary, mut primary) = fresh();
     let (_tmp_follower, mut follower) = fresh();

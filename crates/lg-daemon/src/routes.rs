@@ -2145,203 +2145,114 @@ pub async fn receive_sync_commit(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// Largest body the replicated blob route accepts: one full chunk plus the
+/// AEAD overhead an encrypted chunk carries. Axum's 2 MiB extractor default
+/// would refuse every full-size chunk.
+pub const REPLICATED_BLOB_BODY_LIMIT: usize =
+    lg_core::chunk::CHUNK_SIZE + lg_core::crypto::CRYPTO_OVERHEAD;
+
+/// Largest body the sync-commit route accepts. The record payload travels as
+/// a JSON array of byte values, at most four characters per byte (`255,`),
+/// and a record may be as large as the journal frame limit.
+pub const SYNC_COMMIT_BODY_LIMIT: usize = 4 * lg_core::journal::MAX_RECORD_LEN + 64 * 1024;
+
+/// Records read from the local journal per batch while catching a synchronous
+/// follower up, so one write never loads a whole backlog into memory.
+const SYNC_PUSH_PAGE: usize = 64;
+
+fn sync_error(kind: &'static str, message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, kind, message)
+}
+
+/// Make the synchronous follower hold this node's journal through `target_lsn`.
+///
+/// Called after a local commit: the write is already durable here, so an error
+/// means "not replicated", never "not written". Success means the follower
+/// holds a record identical to ours at `target_lsn` and everything before it:
+///
+/// 1. Where the follower's history overlaps ours, one overlapping record is
+///    compared before its position is trusted: the record at `target_lsn` if
+///    the follower is already past it, otherwise the follower's last record.
+///    A follower with different history at the same positions is refused.
+/// 2. Missing records are pushed in order, each after the chunks it refers
+///    to, with one chunk in memory at a time.
+/// 3. The follower's position is read again and must be past `target_lsn`.
 pub async fn push_sync_replication(state: &AppState, target_lsn: u64) -> ApiResult<()> {
     let Some(follow_cfg) = &state.config().sync_follower else {
         return Ok(());
     };
+    let client = crate::replication::create_replication_client(follow_cfg)
+        .map_err(|e| sync_error("sync_replication_error", e.to_string()))?;
+    let base = follow_cfg.primary_url.trim_end_matches('/');
+    let token = follow_cfg.token.as_deref();
 
-    let client = crate::replication::create_replication_client(follow_cfg).map_err(|e| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "sync_replication_error",
-            e.to_string(),
-        )
-    })?;
+    let follower_next_lsn = sync_follower_next_lsn(&client, base, token).await?;
 
-    // 1. Query follower's current next_lsn via /v1/health
-    let health_url = format!("{}/v1/health", follow_cfg.primary_url.trim_end_matches('/'));
-    let mut health_req = client.get(&health_url);
-    if let Some(token) = &follow_cfg.token {
-        health_req = health_req.header("Authorization", format!("Bearer {token}"));
-    }
-    let follower_next_lsn = match health_req.send().await {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(v) = resp.json::<serde_json::Value>().await {
-                v.get("next_lsn").and_then(|n| n.as_u64()).unwrap_or(0)
-            } else {
-                0
-            }
-        }
-        Ok(resp) => {
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "sync_replication_error",
-                format!("follower health check failed with HTTP {}", resp.status()),
-            ));
-        }
-        Err(e) => {
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "sync_replication_timeout",
-                format!("follower unreachable: {e}"),
-            ));
-        }
+    let overlap = if follower_next_lsn > target_lsn {
+        Some(target_lsn)
+    } else {
+        follower_next_lsn.checked_sub(1)
     };
-
+    if let Some(lsn) = overlap {
+        let engine = state.engine();
+        let record = blocking(move || {
+            let guard = engine_lock(&engine)?;
+            guard.record_at(lsn)?.ok_or_else(|| {
+                sync_error(
+                    "sync_replication_history_gap",
+                    format!("record at lsn {lsn} is no longer retained here to compare"),
+                )
+            })
+        })
+        .await?;
+        push_sync_record(&client, base, token, lsn, &record).await?;
+    }
     if follower_next_lsn > target_lsn {
         return Ok(());
     }
 
-    let records_count = (target_lsn - follower_next_lsn + 1) as usize;
-    let engine = state.engine();
-    let records_to_replicate = blocking(move || {
-        let guard = engine_lock(&engine)?;
-        let records = guard.read_records_from(follower_next_lsn, records_count)?;
-        if records.len() != records_count {
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
+    let mut next = follower_next_lsn;
+    while next <= target_lsn {
+        let page = usize::try_from(target_lsn - next)
+            .map_or(SYNC_PUSH_PAGE, |remaining| remaining.saturating_add(1))
+            .min(SYNC_PUSH_PAGE);
+        let engine = state.engine();
+        let from = next;
+        let records = blocking(move || {
+            let guard = engine_lock(&engine)?;
+            Ok(guard.read_records_from(from, page)?)
+        })
+        .await?;
+        if records.is_empty() {
+            return Err(sync_error(
                 "sync_replication_history_gap",
-                format!(
-                    "primary returned {} of {} records starting at lsn {follower_next_lsn}",
-                    records.len(),
-                    records_count
-                ),
+                format!("no record at lsn {next} to send"),
             ));
         }
-
-        let mut items = Vec::new();
-        for (index, (lsn, record)) in records.into_iter().enumerate() {
-            let expected = follower_next_lsn + index as u64;
-            if lsn != expected {
-                return Err(ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
+        for (lsn, record) in records {
+            if lsn != next {
+                return Err(sync_error(
                     "sync_replication_lsn_gap",
-                    format!("expected lsn {expected}, got {lsn}"),
+                    format!("expected lsn {next}, got {lsn}"),
                 ));
             }
-            let mut chunks = Vec::new();
             if let Record::ObjectCommit(commit) = &record {
-                if let JournalBody::Chunked(ch) = &commit.body {
-                    for c in ch {
-                        let mut data = Vec::new();
-                        let Some(_) = guard.read_blob(&c.hash, &mut data)? else {
-                            return Err(ApiError::from(lg_core::Error::BlobMissing {
-                                hash: c.hash.to_hex(),
-                            }));
-                        };
-                        chunks.push((c.hash, data));
+                if let JournalBody::Chunked(chunks) = &commit.body {
+                    for chunk in chunks {
+                        push_sync_chunk(state, &client, base, token, chunk.hash).await?;
                     }
                 }
             }
-            items.push((lsn, record, chunks));
-        }
-        Ok(items)
-    })
-    .await?;
-
-    // 2. For each missing record, push referenced chunks then replicated record
-    for (rec_lsn, record, chunks) in records_to_replicate {
-        // Push any referenced chunk blobs first
-        for (hash, data) in chunks {
-            let blob_url = format!(
-                "{}/v1/blobs/{}",
-                follow_cfg.primary_url.trim_end_matches('/'),
-                hash.to_hex()
-            );
-            let mut req = client.put(&blob_url).body(data);
-            if let Some(token) = &follow_cfg.token {
-                req = req.header("Authorization", format!("Bearer {token}"));
-            }
-            let resp = req.send().await.map_err(|e| {
-                ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "sync_replication_timeout",
-                    e.to_string(),
-                )
-            })?;
-            if !resp.status().is_success() {
-                return Err(ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "sync_replication_error",
-                    format!("follower rejected blob: {}", resp.status()),
-                ));
-            }
-        }
-
-        // Push synchronous commit record
-        let kind = record.kind();
-        let payload = record
-            .encode()
-            .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        let commit_url = format!(
-            "{}/v1/replication/sync-commit",
-            follow_cfg.primary_url.trim_end_matches('/')
-        );
-        let mut req = client.post(&commit_url).json(&SyncCommitPayload {
-            lsn: rec_lsn,
-            kind,
-            payload,
-        });
-        if let Some(token) = &follow_cfg.token {
-            req = req.header("Authorization", format!("Bearer {token}"));
-        }
-
-        let resp = req.send().await.map_err(|e| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "sync_replication_timeout",
-                e.to_string(),
-            )
-        })?;
-
-        if !resp.status().is_success() {
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "sync_replication_error",
-                format!("follower rejected sync commit: {}", resp.status()),
-            ));
+            push_sync_record(&client, base, token, lsn, &record).await?;
+            next += 1;
         }
     }
 
-    // A successful HTTP response from each individual commit is not enough:
-    // the follower may have acknowledged an idempotent retry below the target.
-    let mut verify_req = client.get(&health_url);
-    if let Some(token) = &follow_cfg.token {
-        verify_req = verify_req.header("Authorization", format!("Bearer {token}"));
-    }
-    let verified_next = verify_req
-        .send()
-        .await
-        .map_err(|e| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "sync_replication_timeout",
-                e.to_string(),
-            )
-        })?
-        .error_for_status()
-        .map_err(|e| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "sync_replication_error",
-                e.to_string(),
-            )
-        })?
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|e| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "sync_replication_error",
-                e.to_string(),
-            )
-        })?
-        .get("next_lsn")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    // A success response to each record is not enough on its own: confirm
+    // the follower's materialized position actually passed the target.
+    let verified_next = sync_follower_next_lsn(&client, base, token).await?;
     if verified_next <= target_lsn {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
+        return Err(sync_error(
             "sync_replication_target_not_reached",
             format!(
                 "follower next_lsn is {verified_next}, target requires {}",
@@ -2349,8 +2260,137 @@ pub async fn push_sync_replication(state: &AppState, target_lsn: u64) -> ApiResu
             ),
         ));
     }
-
     Ok(())
+}
+
+fn with_replication_token(
+    request: reqwest::RequestBuilder,
+    token: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match token {
+        Some(token) => request.header("Authorization", format!("Bearer {token}")),
+        None => request,
+    }
+}
+
+async fn sync_follower_next_lsn(
+    client: &reqwest::Client,
+    base: &str,
+    token: Option<&str>,
+) -> ApiResult<u64> {
+    let response = with_replication_token(client.get(format!("{base}/v1/health")), token)
+        .send()
+        .await
+        .map_err(|e| {
+            sync_error(
+                "sync_replication_timeout",
+                format!("follower unreachable: {e}"),
+            )
+        })?;
+    if !response.status().is_success() {
+        return Err(sync_error(
+            "sync_replication_error",
+            format!(
+                "follower health check failed with HTTP {}",
+                response.status()
+            ),
+        ));
+    }
+    let body: serde_json::Value = response.json().await.map_err(|e| {
+        sync_error(
+            "sync_replication_error",
+            format!("follower health response is not JSON: {e}"),
+        )
+    })?;
+    body.get("next_lsn")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            sync_error(
+                "sync_replication_error",
+                "follower health response has no next_lsn",
+            )
+        })
+}
+
+async fn push_sync_chunk(
+    state: &AppState,
+    client: &reqwest::Client,
+    base: &str,
+    token: Option<&str>,
+    hash: lg_core::Blake3,
+) -> ApiResult<()> {
+    let engine = state.engine();
+    let data = blocking(move || {
+        let guard = engine_lock(&engine)?;
+        let mut data = Vec::new();
+        let Some(_) = guard.read_blob(&hash, &mut data)? else {
+            return Err(ApiError::from(lg_core::Error::BlobMissing {
+                hash: hash.to_hex(),
+            }));
+        };
+        Ok(data)
+    })
+    .await?;
+    let url = format!("{base}/v1/blobs/{}", hash.to_hex());
+    let response = with_replication_token(client.put(url).body(data), token)
+        .send()
+        .await
+        .map_err(|e| sync_error("sync_replication_timeout", e.to_string()))?;
+    if !response.status().is_success() {
+        return Err(sync_error(
+            "sync_replication_error",
+            format!(
+                "follower rejected blob {}: HTTP {}",
+                hash.to_hex(),
+                response.status()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn push_sync_record(
+    client: &reqwest::Client,
+    base: &str,
+    token: Option<&str>,
+    lsn: u64,
+    record: &Record,
+) -> ApiResult<()> {
+    let payload = record
+        .encode()
+        .map_err(|e| sync_error("sync_replication_error", e.to_string()))?;
+    let request = client
+        .post(format!("{base}/v1/replication/sync-commit"))
+        .json(&SyncCommitPayload {
+            lsn,
+            kind: record.kind(),
+            payload,
+        });
+    let response = with_replication_token(request, token)
+        .send()
+        .await
+        .map_err(|e| sync_error("sync_replication_timeout", e.to_string()))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let kind = response
+        .json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|body| body.get("kind")?.as_str().map(str::to_owned));
+    if kind.as_deref() == Some("replication_history_diverged") {
+        return Err(sync_error(
+            "sync_replication_history_diverged",
+            format!(
+                "follower holds a different record at lsn {lsn}; it needs a full resync before it can acknowledge writes"
+            ),
+        ));
+    }
+    Err(sync_error(
+        "sync_replication_error",
+        format!("follower rejected the record at lsn {lsn}: HTTP {status}"),
+    ))
 }
 
 pub async fn get_blob(

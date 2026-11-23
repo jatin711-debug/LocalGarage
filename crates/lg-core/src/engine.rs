@@ -1513,13 +1513,23 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     }
 
     /// Read historical journal records starting from `from_lsn` up to `limit` records.
+    ///
+    /// Segments that end before `from_lsn` are not opened. Each segment ends
+    /// where the next begins, so the cost is one partial segment plus the
+    /// records returned, not the whole retained history.
     pub fn read_records_from(&self, from_lsn: u64, limit: usize) -> Result<Vec<(u64, Record)>> {
         let all_segments = crate::journal::replay::list_segments(&self.layout.journal())?;
         let mut results = Vec::new();
 
-        for segment_info in all_segments {
+        for (position, segment_info) in all_segments.iter().enumerate() {
             if results.len() >= limit {
                 break;
+            }
+            if all_segments
+                .get(position + 1)
+                .is_some_and(|next| next.first_lsn <= from_lsn)
+            {
+                continue;
             }
 
             let mut header_buf = [0u8; crate::journal::SEGMENT_HEADER_LEN];
@@ -1578,16 +1588,41 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         Ok(results)
     }
 
+    /// The journal record at `lsn`, or `None` if it is not yet written or is
+    /// no longer retained.
+    pub fn record_at(&self, lsn: u64) -> Result<Option<Record>> {
+        if lsn >= self.next_lsn() {
+            return Ok(None);
+        }
+        Ok(self
+            .read_records_from(lsn, 1)?
+            .pop()
+            .and_then(|(found, record)| (found == lsn).then_some(record)))
+    }
+
     /// Apply a replicated record from a primary node to the follower.
     ///
     /// Enforces:
-    /// 1. Idempotency: if lsn < next_lsn, returns Ok(()).
+    /// 1. Idempotency: a record at an LSN already held succeeds only if it is
+    ///    identical to the local record there. Anything else means the nodes
+    ///    have different histories, and acknowledging it would report data
+    ///    this node does not have.
     /// 2. Data Before Metadata: all referenced chunks must exist in `blobs/`.
     /// 3. LSN Continuity: primary and follower LSNs must match 1:1.
     pub fn apply_replicated_record(&mut self, lsn: u64, record: &Record) -> Result<()> {
         let next_local = self.next_lsn();
         if lsn < next_local {
-            return Ok(());
+            return match self.record_at(lsn)? {
+                Some(local) if local == *record => Ok(()),
+                Some(_) => Err(Error::ReplicationDiverged {
+                    lsn,
+                    reason: "it differs from the local record",
+                }),
+                None => Err(Error::ReplicationDiverged {
+                    lsn,
+                    reason: "the local record is no longer retained",
+                }),
+            };
         }
         if lsn > next_local {
             return Err(Error::LsnGap {

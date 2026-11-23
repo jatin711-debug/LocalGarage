@@ -334,6 +334,7 @@ fn parse_session_cookie(cookie: &str) -> Option<&str> {
 /// Build the router. Separated from `serve` so tests can drive it directly
 /// without binding a socket.
 pub fn router(state: AppState) -> axum::Router {
+    use axum::extract::DefaultBodyLimit;
     use axum::routing::{get, post, put};
     use tower_http::limit::RequestBodyLimitLayer;
 
@@ -370,13 +371,18 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/v1/metrics", get(routes::metrics))
         .route("/v1/system/diagnostics", get(routes::diagnostics))
         .route("/v1/replication/records", get(routes::replication_records))
+        // Buffered replication bodies need explicit limits: axum's 2 MiB
+        // extractor default is smaller than one full chunk.
         .route(
             "/v1/replication/sync-commit",
-            post(routes::receive_sync_commit),
+            post(routes::receive_sync_commit)
+                .layer(DefaultBodyLimit::max(routes::SYNC_COMMIT_BODY_LIMIT)),
         )
         .route(
             "/v1/blobs/{hash}",
-            get(routes::get_blob).put(routes::put_blob),
+            get(routes::get_blob)
+                .put(routes::put_blob)
+                .layer(DefaultBodyLimit::max(routes::REPLICATED_BLOB_BODY_LIMIT)),
         )
         .route("/v1/objects", get(routes::list_objects))
         .route(

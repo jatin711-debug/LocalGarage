@@ -67,6 +67,12 @@ pub enum Error {
     #[error("replication history before lsn {floor} is unavailable (requested {requested})")]
     HistoryUnavailable { requested: u64, floor: u64 },
 
+    /// A replicated record at an LSN this node already holds does not match
+    /// the local record there, or the local record can no longer be read to
+    /// compare. Either way the two nodes cannot be shown to share history.
+    #[error("replicated record at lsn {lsn} cannot be matched to local history: {reason}")]
+    ReplicationDiverged { lsn: u64, reason: &'static str },
+
     #[error("upload session {session_id} chunk exceeds {max} bytes")]
     SessionChunkTooLarge { session_id: String, max: usize },
 
