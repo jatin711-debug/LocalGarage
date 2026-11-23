@@ -248,6 +248,87 @@ pub fn run_hardening(root: &Path, ack_path: &Path, packed: bool) -> Result<()> {
     Ok(())
 }
 
+/// Journal compaction under crash injection.
+///
+/// Spreads each object's history across a compacted and an uncompacted
+/// segment, so copy-forward has to reorder it: overwrites whose older version
+/// is copied past the newer one, deletes left behind their copied commits,
+/// whole-object deletes followed by new versions, writes after a compaction,
+/// and a restore of a version that has been copied forward. Every logical
+/// operation is bracketed in the ack log; the verifier also rebuilds the index
+/// from the compacted journal.
+pub fn run_compaction(root: &Path, ack_path: &Path) -> Result<()> {
+    fn put(
+        engine: &mut HarnessEngine,
+        log: &mut AckLog,
+        ack_path: &Path,
+        i: u32,
+        seed: u32,
+    ) -> Result<()> {
+        let name = object_name(i);
+        let data = content(seed);
+        let id = log
+            .begin(&Op::Put {
+                name: name.clone(),
+                size: data.len() as u64,
+                hash: lg_core::Blake3::of(&data),
+            })
+            .map_err(|e| lg_core::Error::io(ack_path, e))?;
+        engine.put(&name, &data[..])?;
+        log.end(id).map_err(|e| lg_core::Error::io(ack_path, e))
+    }
+
+    fn delete(engine: &mut HarnessEngine, log: &mut AckLog, ack_path: &Path, i: u32) -> Result<()> {
+        let name = object_name(i);
+        let id = log
+            .begin(&Op::Delete { name: name.clone() })
+            .map_err(|e| lg_core::Error::io(ack_path, e))?;
+        engine.delete(&name)?;
+        log.end(id).map_err(|e| lg_core::Error::io(ack_path, e))
+    }
+
+    let mut engine = open(root)?;
+    let mut log = AckLog::create(ack_path).map_err(|e| lg_core::Error::io(ack_path, e))?;
+    let (e, l, a) = (&mut engine, &mut log, ack_path);
+
+    // Segment A: first versions, plus history that is entirely old.
+    for i in 0..8 {
+        put(e, l, a, i, i)?;
+    }
+    put(e, l, a, 0, 100)?;
+    delete(e, l, a, 1)?;
+    e.roll_journal()?;
+
+    // Segment B: later history for identities whose commits are in A.
+    put(e, l, a, 1, 101)?; // new version after a whole-object delete
+    put(e, l, a, 2, 102)?; // newer version than the one copied
+    delete(e, l, a, 3)?; // delete left behind its copied commit
+    delete(e, l, a, 6)?; // restored after it has been copied
+    e.compact(0)?;
+
+    // Writes after the first pass, then compact the copies themselves.
+    put(e, l, a, 0, 200)?;
+    put(e, l, a, 3, 103)?;
+    e.roll_journal()?;
+    delete(e, l, a, 4)?;
+    e.compact(0)?;
+
+    let data = content(6);
+    let id = l
+        .begin(&Op::Put {
+            name: object_name(6),
+            size: data.len() as u64,
+            hash: lg_core::Blake3::of(&data),
+        })
+        .map_err(|err| lg_core::Error::io(a, err))?;
+    e.restore_with_lsn(&object_name(6))?;
+    l.end(id).map_err(|err| lg_core::Error::io(a, err))?;
+    put(e, l, a, 2, 202)?;
+    e.roll_journal()?;
+    e.compact(0)?;
+    Ok(())
+}
+
 /// Replicate records from primary to replica engine.
 ///
 /// Log-ships chunks (via repair_blob) and journal records (via apply_replicated_record).

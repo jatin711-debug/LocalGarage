@@ -1813,7 +1813,7 @@ fn enforce_restore_quota(
         if let Some(restored) = engine
             .versions(name)?
             .into_iter()
-            .max_by_key(|version| version.lsn)
+            .max_by_key(|version| version.version)
         {
             let previous = engine.head(name)?.map(|version| version.size).unwrap_or(0);
             total = total.saturating_sub(previous).saturating_add(restored.size);

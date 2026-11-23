@@ -50,7 +50,10 @@ CREATE TABLE IF NOT EXISTS object_versions (
     crypto_scheme INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (object_id, version)
 );
-CREATE INDEX IF NOT EXISTS idx_versions_name ON object_versions(name, lsn DESC);
+-- Version order, not journal order, defines "newest": compaction re-appends
+-- old commits at new LSNs. The (name, lsn) index this replaces is dropped.
+DROP INDEX IF EXISTS idx_versions_name;
+CREATE INDEX IF NOT EXISTS idx_versions_name_version ON object_versions(name, version DESC);
 CREATE INDEX IF NOT EXISTS idx_versions_lsn  ON object_versions(lsn);
 
 CREATE TABLE IF NOT EXISTS version_chunks (
@@ -347,12 +350,12 @@ impl Index {
             .transpose()
     }
 
-    /// Every version of a name, newest first, including deleted ones.
+    /// Every version of a name, highest version first, including deleted ones.
     pub fn versions_of(&self, name: &str) -> Result<Vec<ObjectVersion>> {
         let mut stmt = self.conn.prepare(
             "SELECT object_id, version, name, size, content_hash,
                     created_at, lsn, deleted_at, crypto_scheme
-             FROM object_versions WHERE name = ?1 ORDER BY lsn DESC",
+             FROM object_versions WHERE name = ?1 ORDER BY version DESC, lsn DESC",
         )?;
         let rows = stmt.query_map(params![name], read_version)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -378,7 +381,7 @@ impl Index {
                    SELECT 1 FROM object_versions newer
                    WHERE newer.name = object_versions.name
                      AND newer.deleted_at IS NOT NULL
-                     AND newer.lsn > object_versions.lsn
+                     AND newer.version > object_versions.version
                )
              ORDER BY name, version DESC LIMIT ?3",
         )?;
@@ -413,7 +416,7 @@ impl Index {
                         created_at, lsn, deleted_at, crypto_scheme
                  FROM object_versions
                  WHERE name = ?1 AND deleted_at IS NOT NULL
-                 ORDER BY deleted_at DESC, lsn DESC LIMIT 1",
+                 ORDER BY deleted_at DESC, version DESC LIMIT 1",
                 params![name],
                 read_version,
             )
@@ -1274,17 +1277,19 @@ fn release_reference(tx: &Transaction, hash: &Blake3, now_ms: u64) -> Result<()>
     Ok(())
 }
 
-/// Recompute the live head for a name from the journal order already recorded.
+/// Recompute the live head for a name: its highest live version.
 ///
 /// Derived rather than tracked incrementally, so a commit and a delete cannot
-/// leave the head disagreeing with the versions behind it.
+/// leave the head disagreeing with the versions behind it. Ordered by version,
+/// never by LSN: compaction re-appends old commits at new LSNs, and a rebuilt
+/// index must choose the same head as the live one.
 fn refresh_head(tx: &Transaction, name: &str) -> Result<()> {
     tx.execute("DELETE FROM names WHERE name = ?1", params![name])?;
     tx.execute(
         "INSERT INTO names (name, object_id, version)
          SELECT name, object_id, version FROM object_versions
          WHERE name = ?1 AND deleted_at IS NULL
-         ORDER BY lsn DESC LIMIT 1",
+         ORDER BY version DESC, lsn DESC LIMIT 1",
         params![name],
     )?;
     Ok(())
@@ -1506,7 +1511,7 @@ impl IndexReader {
         let mut stmt = self.conn.prepare(
             "SELECT object_id, version, name, size, content_hash,
                     created_at, lsn, deleted_at, crypto_scheme
-             FROM object_versions WHERE name = ?1 ORDER BY lsn DESC",
+             FROM object_versions WHERE name = ?1 ORDER BY version DESC, lsn DESC",
         )?;
         let rows = stmt.query_map(params![name], read_version)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -1530,7 +1535,7 @@ impl IndexReader {
                    SELECT 1 FROM object_versions newer
                    WHERE newer.name = object_versions.name
                      AND newer.deleted_at IS NOT NULL
-                     AND newer.lsn > object_versions.lsn
+                     AND newer.version > object_versions.version
                )
              ORDER BY name, version DESC LIMIT ?3",
         )?;
@@ -1547,7 +1552,7 @@ impl IndexReader {
                         created_at, lsn, deleted_at, crypto_scheme
                  FROM object_versions
                  WHERE name = ?1 AND deleted_at IS NOT NULL
-                 ORDER BY deleted_at DESC, lsn DESC LIMIT 1",
+                 ORDER BY deleted_at DESC, version DESC LIMIT 1",
                 params![name],
                 read_version,
             )

@@ -1004,6 +1004,165 @@ fn compaction_refuses_a_stale_index_and_keeps_the_durable_commit() {
     );
 }
 
+// ---- compaction must not depend on the journal order it rewrites ----
+//
+// Copy-forward re-appends old records at the tail, after records in segments
+// that were not compacted. Each test below puts an object's history across a
+// compacted and an uncompacted segment, then checks the live index, a rebuilt
+// index, and the next write.
+
+#[test]
+fn compaction_keeps_the_newest_version_as_the_head() {
+    let (tmp, mut engine) = fresh();
+    engine.put("doc", &b"version one"[..]).unwrap();
+    engine.roll_journal().unwrap();
+    engine.put("doc", &b"version two"[..]).unwrap();
+
+    // Only the segment holding version 1 is closed, so only it is copied.
+    let stats = engine.compact(0).unwrap();
+    assert_eq!(stats.segments_compacted, 1);
+    assert_eq!(read(&engine, "doc"), Some(b"version two".to_vec()));
+
+    let next = engine.put("doc", &b"version three"[..]).unwrap();
+    assert_eq!(next.version, 3, "the next write must not reuse version 2");
+    assert_eq!(read(&engine, "doc"), Some(b"version three".to_vec()));
+
+    drop(engine);
+    wipe_index(tmp.path());
+    let engine = open(tmp.path());
+    assert_eq!(read(&engine, "doc"), Some(b"version three".to_vec()));
+    assert_eq!(engine.head("doc").unwrap().unwrap().version, 3);
+}
+
+#[test]
+fn compaction_does_not_resurrect_a_deleted_object_after_rebuild() {
+    let (tmp, mut engine) = fresh();
+    let data = big(7);
+    engine.put("gone", &data[..]).unwrap();
+    engine.roll_journal().unwrap();
+    // The delete stays behind in the active segment; the commit it deletes
+    // is copied forward past it.
+    engine.delete("gone").unwrap();
+
+    engine.compact(0).unwrap();
+    assert_eq!(read(&engine, "gone"), None);
+
+    drop(engine);
+    wipe_index(tmp.path());
+    let mut engine = open(tmp.path());
+    assert_eq!(read(&engine, "gone"), None, "resurrected by index rebuild");
+
+    // Still recoverable from Trash, with the original deletion time.
+    let trash = engine.reader().list_trash("", None, 10).unwrap();
+    assert_eq!(trash.len(), 1);
+    assert_eq!(trash[0].name, "gone");
+    engine.restore_with_lsn("gone").unwrap().unwrap();
+    assert_eq!(read(&engine, "gone"), Some(data));
+}
+
+#[test]
+fn compaction_does_not_let_an_old_delete_remove_newer_versions() {
+    let (tmp, mut engine) = fresh();
+    engine.put("doc", &b"before the delete"[..]).unwrap();
+    // `delete` tombstones every live version of the object at that moment.
+    engine.delete("doc").unwrap();
+    engine.roll_journal().unwrap();
+    let after = engine.put("doc", &b"after the delete"[..]).unwrap();
+    assert_eq!(after.version, 2);
+
+    engine.compact(0).unwrap();
+    assert_eq!(
+        read(&engine, "doc"),
+        Some(b"after the delete".to_vec()),
+        "a copied delete removed a version committed after it"
+    );
+
+    drop(engine);
+    wipe_index(tmp.path());
+    let engine = open(tmp.path());
+    assert_eq!(read(&engine, "doc"), Some(b"after the delete".to_vec()));
+    // The deleted version stays in Trash; the newer one stays live.
+    let versions = engine.versions("doc").unwrap();
+    assert_eq!(versions.len(), 2);
+    assert!(versions
+        .iter()
+        .any(|v| v.version == 1 && v.deleted_at_unix_ms.is_some()));
+    assert!(versions
+        .iter()
+        .any(|v| v.version == 2 && v.deleted_at_unix_ms.is_none()));
+}
+
+#[test]
+fn compaction_does_not_reuse_a_version_number_held_by_trash() {
+    let (tmp, mut engine) = fresh();
+    engine.put("doc", &b"version one"[..]).unwrap();
+    engine.roll_journal().unwrap();
+    engine.put("doc", &b"version two"[..]).unwrap();
+    engine.delete("doc").unwrap();
+
+    // Version 1 is copied forward, so it now has the highest journal position
+    // even though version 2 is newer.
+    engine.compact(0).unwrap();
+
+    let next = engine.put("doc", &b"version three"[..]).unwrap();
+    assert_eq!(next.version, 3, "version 2 is still in Trash");
+    assert_eq!(
+        read(&engine, "doc"),
+        Some(b"version three".to_vec()),
+        "an acknowledged write must be readable"
+    );
+
+    drop(engine);
+    wipe_index(tmp.path());
+    let engine = open(tmp.path());
+    assert_eq!(read(&engine, "doc"), Some(b"version three".to_vec()));
+}
+
+#[test]
+fn repeated_compaction_keeps_live_index_and_rebuild_identical() {
+    let (tmp, mut engine) = fresh();
+    engine.put("a", &b"a1"[..]).unwrap();
+    engine.put("b", &b"b1"[..]).unwrap();
+    engine.put("c", &big(3)[..]).unwrap();
+    engine.roll_journal().unwrap();
+    engine.put("a", &b"a2"[..]).unwrap();
+    engine.delete("b").unwrap();
+    engine.delete("c").unwrap();
+    engine.compact(0).unwrap();
+
+    engine.roll_journal().unwrap();
+    engine.put("b", &b"b2"[..]).unwrap();
+    engine.restore_with_lsn("c").unwrap().unwrap();
+    engine.compact(0).unwrap();
+    engine.roll_journal().unwrap();
+    engine.compact(0).unwrap();
+
+    let snapshot = |engine: &TestEngine| {
+        let mut names = Vec::new();
+        for name in ["a", "b", "c"] {
+            let mut versions = engine
+                .versions(name)
+                .unwrap()
+                .into_iter()
+                .map(|v| (v.version, v.deleted_at_unix_ms, v.content_hash))
+                .collect::<Vec<_>>();
+            versions.sort();
+            let head = engine.head(name).unwrap().map(|v| v.version);
+            names.push((name, head, versions, read(engine, name)));
+        }
+        names
+    };
+    let live = snapshot(&engine);
+    assert_eq!(live[0].3, Some(b"a2".to_vec()));
+    assert_eq!(live[1].3, Some(b"b2".to_vec()));
+    assert_eq!(live[2].3, Some(big(3)));
+
+    drop(engine);
+    wipe_index(tmp.path());
+    let engine = open(tmp.path());
+    assert_eq!(snapshot(&engine), live);
+}
+
 #[test]
 fn replication_read_records_and_replay_to_follower() {
     let (_tmp_primary, mut primary) = fresh();

@@ -597,6 +597,36 @@ re-append records still live per the index, then drop the originals. Truncation
 alone would suffice if the journal held only pointers, but it holds inline
 bodies, so live records have to move.
 
+Copy-forward changes journal order: copies land *after* records in segments
+that were not compacted. Four rules keep the live index and a rebuild from the
+compacted journal identical:
+
+1. **Version order, not LSN order, defines "newest".** A name's head is its
+   highest live version, and the next version number follows the highest
+   version recorded for the name. An object version's `lsn` says where its
+   commit currently sits in the journal and nothing more.
+2. **A copied version carries its state, not its history.** Compaction
+   re-appends each retained `ObjectCommit` and, when that version is in Trash,
+   an explicit single-version `ObjectDelete` with the original deletion time.
+   `ObjectDelete`, `ObjectRestore` and `ObjectPurge` are never copied verbatim.
+   A whole-object delete copied to the tail would also tombstone every version
+   committed after it.
+3. **Only a prefix is compacted.** A pass compacts an unbroken run of the
+   oldest closed segments and stops at the first one it must keep: too new,
+   above the retention floor, or unreadable. Rule 2 depends on this, because
+   every commit a dropped delete, restore or purge refers to must be in the
+   same run or an earlier one. Segment age alone is not enough, since the clock
+   can step backwards.
+4. **Compaction refuses a stale index.** It judges liveness from the index, and
+   a commit whose index apply failed after the journal fsync is durable but
+   invisible there.
+
+No record format changes: the explicit delete is an ordinary `ObjectDelete`.
+Journals compacted by v0.7.2 and earlier may already hold copies ordered after
+the deletes that should hide them. Rule 1 corrects their heads on rebuild, but a
+copied commit that already follows its delete reappears on rebuild and has to
+be deleted again.
+
 Retention floor is `min(checkpoint_lsn, oldest_follower_ack_lsn)` with a hard
 minimum of 24 hours or 1 GiB, whichever is larger. A follower that falls behind
 the floor does a full resync rather than an incremental catch-up.

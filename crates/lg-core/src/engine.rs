@@ -2166,6 +2166,13 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// still committed; judging liveness from that stale index would drop the
     /// only copy of it. Reopening the engine replays the journal and clears
     /// the condition.
+    ///
+    /// Copy-forward changes journal order: copies land after records in
+    /// segments that were not compacted. The index therefore never derives
+    /// "newest" from LSN (heads and version numbers follow version order), and
+    /// each copied object version carries its complete current state rather
+    /// than the records that produced it, so the live index and a rebuild from
+    /// the compacted journal agree.
     pub fn compact_with_retention(
         &mut self,
         older_than_ms: u64,
@@ -2181,28 +2188,33 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             segments_examined: all_segments.len(),
             ..Default::default()
         };
+        let trash_floor = now.saturating_sub(TRASH_RETENTION.as_millis() as u64);
+        // Object versions whose current state was already re-appended during
+        // this pass. One copy carries the complete state, so duplicates left
+        // behind by an interrupted earlier pass are not multiplied.
+        let mut copied_versions = std::collections::HashSet::new();
 
+        // Only an unbroken run of the oldest segments is ever compacted. The
+        // copy rules below drop delete, restore, and purge records on the
+        // basis that every commit they refer to sits in the same run or an
+        // earlier one, which only holds for a prefix of the journal. Every
+        // `break` below therefore ends the pass rather than skipping ahead.
         for segment_info in all_segments {
             if segment_info.path == current_active_path {
-                continue;
+                break;
             }
 
             let mut header_buf = [0u8; crate::journal::SEGMENT_HEADER_LEN];
-            let mut file = match File::open(&segment_info.path) {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
-            if file.read_exact(&mut header_buf).is_err() {
-                continue;
-            }
-            let header =
-                match crate::journal::SegmentHeader::decode(&header_buf, &segment_info.path) {
-                    Ok(h) => h,
-                    Err(_) => continue,
-                };
+            let mut file =
+                File::open(&segment_info.path).map_err(|e| Error::io(&segment_info.path, e))?;
+            file.read_exact(&mut header_buf)
+                .map_err(|e| Error::io(&segment_info.path, e))?;
+            let header = crate::journal::SegmentHeader::decode(&header_buf, &segment_info.path)?;
 
+            // Not monotonic if the clock stepped backwards, so a newer segment
+            // may look old enough; stopping here keeps the prefix property.
             if header.created_at_unix_ms > cutoff {
-                continue;
+                break;
             }
 
             let mut reader = std::io::BufReader::new(file);
@@ -2227,39 +2239,49 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                             })?;
                         match &record {
                             Record::ObjectCommit(commit) => {
-                                if let Some(version) =
+                                // Re-append the version's current state, not
+                                // its history: the commit, then an explicit
+                                // per-version delete if it is in Trash. Replay
+                                // of the tail then reaches the same state
+                                // whatever the uncompacted segments before it
+                                // say, because their deletes and restores of
+                                // this version find nothing to act on during a
+                                // rebuild and are no-ops on the live index.
+                                let key = (commit.object_id, commit.version);
+                                let current = if copied_versions.contains(&key) {
+                                    None
+                                } else {
                                     self.index.version(&commit.object_id, commit.version)?
-                                {
-                                    let retained_live = version.deleted_at_unix_ms.is_none();
-                                    let retained_trash = version
+                                };
+                                if let Some(version) = current {
+                                    let retained = version
                                         .deleted_at_unix_ms
-                                        .map(|deleted| {
-                                            deleted
-                                                > now.saturating_sub(
-                                                    TRASH_RETENTION.as_millis() as u64
-                                                )
-                                        })
-                                        .unwrap_or(false);
-                                    if retained_live || retained_trash {
+                                        .is_none_or(|deleted| deleted > trash_floor);
+                                    if retained {
+                                        let tombstone =
+                                            version.deleted_at_unix_ms.map(|deleted_at_unix_ms| {
+                                                Record::ObjectDelete(ObjectDelete {
+                                                    object_id: commit.object_id,
+                                                    name: version.name.clone(),
+                                                    version: Some(commit.version),
+                                                    deleted_at_unix_ms,
+                                                })
+                                            });
+                                        copied_versions.insert(key);
                                         records_to_copy.push(record);
+                                        records_to_copy.extend(tombstone);
                                     }
                                 }
                             }
-                            Record::ObjectDelete(delete) => {
-                                let retained =
-                                    self.index.versions_of(&delete.name)?.iter().any(|version| {
-                                        version.object_id == delete.object_id
-                                            && version.deleted_at_unix_ms.map(|deleted| {
-                                                deleted
-                                                    > now.saturating_sub(
-                                                        TRASH_RETENTION.as_millis() as u64,
-                                                    )
-                                            }) == Some(true)
-                                    });
-                                if retained {
-                                    records_to_copy.push(record);
-                                }
-                            }
+                            // Never copied verbatim. Their effect on every
+                            // version still in the index travels with that
+                            // version's commit copy, and the prefix rule means
+                            // that commit is in this run or an earlier one.
+                            // Copying a whole-object delete to the tail would
+                            // also tombstone versions committed after it.
+                            Record::ObjectDelete(_)
+                            | Record::ObjectRestore(_)
+                            | Record::ObjectPurge(_) => {}
                             Record::ConfigSet(cfg) => {
                                 if let Some(val) = self.index.config(&cfg.key)? {
                                     if val == cfg.value {
@@ -2301,10 +2323,11 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 }
             }
 
-            // If a follower is replicating from an LSN within or below this segment, retain it.
+            // If a follower is replicating from an LSN within or below this
+            // segment, retain it and everything after it.
             if let Some(floor) = retention_floor_lsn {
                 if current_lsn >= floor {
-                    continue;
+                    break;
                 }
             }
 

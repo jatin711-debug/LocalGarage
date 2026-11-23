@@ -122,6 +122,71 @@ const GC_FAILPOINTS: &[&str] = &[
     "gc.after_unlink",
 ];
 
+/// Reached only by the compaction workload; the main workload never compacts.
+const COMPACTION_FAILPOINTS: &[&str] = &[
+    "compact.after_journal_sync",
+    "compact.after_index_apply",
+    "compact.before_segment_remove",
+];
+
+fn run_compaction_workload(failpoints: &str) -> Case {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    let ack = tmp.path().join("acks.log");
+    init(&root).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+        .arg("--compaction")
+        .arg(&root)
+        .arg(&ack)
+        .env("LG_FAILPOINTS", failpoints)
+        .status()
+        .expect("the compaction victim should spawn");
+    Case {
+        _tmp: tmp,
+        root,
+        ack,
+        child_exited_cleanly: status.success(),
+    }
+}
+
+/// Copy-forward reorders each object's history. A kill at every compaction
+/// boundary, in each of the three passes, must leave the acknowledged state
+/// intact both on recovery and after rebuilding the index from the journal.
+#[test]
+fn compaction_failpoints_survive_being_killed_and_rebuilt() {
+    let clean = run_compaction_workload("");
+    assert!(
+        clean.child_exited_cleanly,
+        "compaction workload must succeed"
+    );
+    let verdict = check(&clean, "compaction clean run");
+    assert_eq!(verdict.attempts, verdict.completed);
+    assert!(verdict.objects_in_store > 0);
+
+    for point in COMPACTION_FAILPOINTS {
+        for nth in [1u32, 2, 3] {
+            let spec = format!("{point}=abort:{nth}");
+            let case = run_compaction_workload(&spec);
+            assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
+            check(&case, &spec);
+        }
+    }
+    // Journal boundaries that compaction shares with ordinary writes. The
+    // first pass appends its copies as records 15-26 and syncs them as the
+    // 15th sync, so these land mid-copy, at the copy's commit point, and in
+    // the writes that follow it.
+    for spec in [
+        "journal.after_append=abort:20",
+        "journal.after_append=abort:26",
+        "journal.after_sync=abort:15",
+        "journal.after_sync=abort:17",
+    ] {
+        let case = run_compaction_workload(spec);
+        assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
+        check(&case, spec);
+    }
+}
+
 fn run_hardening_workload(failpoints: &str) -> Case {
     run_hardening_mode(failpoints, false)
 }
@@ -257,6 +322,7 @@ fn every_failpoint_survives_being_killed() {
         if REPLICA_FAILPOINTS.contains(point)
             || BACKUP_FAILPOINTS.contains(point)
             || GC_FAILPOINTS.contains(point)
+            || COMPACTION_FAILPOINTS.contains(point)
         {
             continue;
         }
