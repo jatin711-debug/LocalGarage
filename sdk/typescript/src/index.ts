@@ -517,6 +517,14 @@ export class LocalGarageClient {
     );
   }
 
+  /**
+   * Upload through a resumable session in bounded chunks, then commit the
+   * object atomically.
+   *
+   * A Blob is sliced per request, so only one chunk is read into memory at a
+   * time. Empty input is sent as a plain PUT, because the daemon refuses to
+   * commit a session that staged no chunks.
+   */
   async uploadResumable(
     name: string,
     data: Uint8Array | ArrayBuffer | Blob,
@@ -526,16 +534,26 @@ export class LocalGarageClient {
     if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > SESSION_CHUNK_MAX) {
       throw new Error(`chunkSize must be between 1 and ${SESSION_CHUNK_MAX}`);
     }
-    const bytes = data instanceof Blob ? new Uint8Array(await data.arrayBuffer()) : data instanceof ArrayBuffer ? new Uint8Array(data) : data;
+    const source: Blob | Uint8Array = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
+    const total = source instanceof Blob ? source.size : source.byteLength;
+    if (options.signal?.aborted) throw new DOMException("Upload cancelled", "AbortError");
+    if (total === 0) {
+      const meta = await this.put(name, new Uint8Array(0));
+      options.onProgress?.(0, 0);
+      return meta;
+    }
     const sessionId = await this.createUploadSession(name);
     try {
-      for (let offset = 0, seq = 0; offset < bytes.byteLength; offset += chunkSize, seq += 1) {
+      for (let offset = 0, seq = 0; offset < total; offset += chunkSize, seq += 1) {
         if (options.signal?.aborted) throw new DOMException("Upload cancelled", "AbortError");
-        const chunk = bytes.slice(offset, Math.min(offset + chunkSize, bytes.byteLength));
+        const end = Math.min(offset + chunkSize, total);
+        // Blob.slice is lazy and subarray is a view: neither copies the input.
+        const chunk = source instanceof Blob ? source.slice(offset, end) : source.subarray(offset, end);
         await this.stageChunk(sessionId, seq, chunk);
-        options.onProgress?.(Math.min(offset + chunk.byteLength, bytes.byteLength), bytes.byteLength);
+        options.onProgress?.(end, total);
       }
-      return this.commitUploadSession(sessionId);
+      // Await here so a failed commit still aborts the session below.
+      return await this.commitUploadSession(sessionId);
     } catch (error) {
       try { await this.abortUploadSession(sessionId); } catch { /* preserve upload error */ }
       throw error;

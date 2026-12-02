@@ -28,4 +28,9 @@ pub enum Error {
 
     #[error("download truncation: expected {expected} bytes from Content-Length, got {actual}")]
     TruncatedDownload { expected: u64, actual: u64 },
+
+    /// The object name cannot be addressed faithfully through the HTTP API, so
+    /// the request was not sent.
+    #[error("invalid object name {name:?}: {reason}")]
+    InvalidName { name: String, reason: &'static str },
 }

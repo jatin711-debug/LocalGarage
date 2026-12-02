@@ -1417,14 +1417,37 @@ Start-Service -Name "LocalGarage""#,
             println!("Bytes checked: {}", report.bytes_checked);
             if report.is_clean() {
                 println!("Integrity: 100% HEALTHY (0 corrupt blobs)");
+                Ok(())
             } else {
                 println!("Integrity: CORRUPTION DETECTED!");
                 println!("Corrupt blobs ({}):", report.corrupt.len());
                 for hash in &report.corrupt {
                     println!("  - {}", hash.to_hex());
                 }
+                if !report.packed_corrupt.is_empty() {
+                    println!("Corrupt packed blobs: {}", report.packed_corrupt.len());
+                }
+                if !report.strays.is_empty() {
+                    println!("Stray payloads: {}", report.strays.len());
+                }
+                if !report.missing.is_empty() {
+                    println!(
+                        "Missing referenced chunks ({}), objects using them are known-lost:",
+                        report.missing.len()
+                    );
+                    for hash in &report.missing {
+                        println!("  - {}", hash.to_hex());
+                    }
+                }
+                if !report.inline_corrupt.is_empty() {
+                    println!(
+                        "Damaged inline bodies in index.db: {} (run `lg rebuild-index` to restore them from the journal)",
+                        report.inline_corrupt.len()
+                    );
+                }
+                // Scripts and monitoring rely on the exit status, not the text.
+                Err("integrity scrub found problems; see the report above".into())
             }
-            Ok(())
         }
         Commands::Gc { path } => {
             let (mut engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
@@ -1603,17 +1626,42 @@ Start-Service -Name "LocalGarage""#,
             ca_cert,
         } => {
             let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
-            let data = tokio::fs::read(&file).await?;
-            let pb = indicatif::ProgressBar::new(data.len() as u64);
-            if let Ok(style) = indicatif::ProgressStyle::default_bar()
-                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta}) {msg}")
-            {
-                pb.set_style(style.progress_chars("#>-"));
-            }
-            pb.set_message("Uploading chunks...");
-            pb.inc(data.len() as u64);
-            let meta = client.put(&name, data).await?;
+            let source = tokio::fs::File::open(&file).await?;
+            let len = source.metadata().await?.len();
+            let pb = byte_progress_bar(len);
+            pb.set_message("Uploading...");
+            // Stream the file with its length declared (bounded-quota
+            // accounts require it); the bar advances as the transport takes
+            // each chunk, not before the request starts.
+            let (digest_tx, digest_rx) = tokio::sync::oneshot::channel();
+            let body = file_upload_stream(UploadSource {
+                file: tokio::io::AsyncReadExt::take(source, len),
+                hasher: lg_core::Blake3Hasher::new(),
+                sent: 0,
+                len,
+                progress: pb.clone(),
+                digest: Some(digest_tx),
+            });
+            let meta = match client.put_stream_sized(&name, body, len, None).await {
+                Ok(meta) => meta,
+                Err(error) => {
+                    pb.abandon_with_message("Upload failed");
+                    return Err(error.into());
+                }
+            };
             pb.finish_with_message("Upload complete!");
+            if let Ok(local) = digest_rx.await {
+                if !local.eq_ignore_ascii_case(&meta.content_hash) {
+                    return Err(format!(
+                        "version {} of '{}' was committed with hash {}, but the bytes read from {} hash to {local}",
+                        meta.version,
+                        meta.name,
+                        meta.content_hash,
+                        file.display()
+                    )
+                    .into());
+                }
+            }
             println!("\n✅ Uploaded successfully!");
             println!("Object ID:     {}", meta.object_id);
             println!("Name:          {}", meta.name);
@@ -1635,18 +1683,32 @@ Start-Service -Name "LocalGarage""#,
             ca_cert,
         } => {
             let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
-            let pb = indicatif::ProgressBar::new_spinner();
-            if let Ok(style) = indicatif::ProgressStyle::default_spinner()
-                .template("{spinner:.green} [{elapsed_precise}] Downloading {msg}...")
-            {
-                pb.set_style(style);
+            let mut download = client.get_object_stream(&name).await?;
+            let pb = match download.content_length() {
+                Some(len) => byte_progress_bar(len),
+                None => {
+                    let pb = indicatif::ProgressBar::new_spinner();
+                    if let Ok(style) = indicatif::ProgressStyle::default_spinner()
+                        .template("{spinner:.green} [{elapsed_precise}] {bytes} {msg}")
+                    {
+                        pb.set_style(style);
+                    }
+                    pb
+                }
+            };
+            pb.set_message(format!("Downloading {name}"));
+            let progress = pb.clone();
+            match download_to_path(&mut download, &out, move |n| progress.inc(n)).await {
+                Ok(written) => {
+                    pb.finish_with_message(format!("Downloaded {written} bytes"));
+                    println!("✅ Downloaded {written} bytes to {}", out.display());
+                    Ok(())
+                }
+                Err(error) => {
+                    pb.abandon_with_message("Download failed");
+                    Err(error)
+                }
             }
-            pb.set_message(name.clone());
-            let bytes = client.get(&name).await?;
-            tokio::fs::write(&out, &bytes).await?;
-            pb.finish_with_message(format!("Downloaded {} bytes", bytes.len()));
-            println!("✅ Downloaded {} bytes to {}", bytes.len(), out.display());
-            Ok(())
         }
         Commands::Delete {
             endpoint,
@@ -1671,11 +1733,9 @@ Start-Service -Name "LocalGarage""#,
             ca_cert,
         } => {
             let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
-            let res = client.list(&prefix, None, None).await?;
-            println!("Objects ({}):", res.names.len());
-            for name in res.names {
-                println!("  - {name}");
-            }
+            println!("Objects:");
+            let total = print_listing(&client, &prefix, None, &mut std::io::stdout()).await?;
+            println!("({total} total)");
             Ok(())
         }
         Commands::Health {
@@ -1742,6 +1802,190 @@ Start-Service -Name "LocalGarage""#,
             Ok(())
         }
     }
+}
+
+/// Print every object name under `prefix`, following the listing cursor to
+/// the end. Pages are written as they arrive so a large namespace is never
+/// held in memory. Returns the number of names printed.
+async fn print_listing(
+    client: &Client,
+    prefix: &str,
+    page_size: Option<usize>,
+    out: &mut impl std::io::Write,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut total = 0usize;
+    let mut after: Option<String> = None;
+    loop {
+        let page = client.list(prefix, after.as_deref(), page_size).await?;
+        total += page.names.len();
+        for name in &page.names {
+            writeln!(out, "  - {name}")?;
+        }
+        match page.next_after {
+            Some(next) if after.as_deref() == Some(next.as_str()) => {
+                return Err("the server repeated a listing cursor".into());
+            }
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    Ok(total)
+}
+
+fn byte_progress_bar(len: u64) -> indicatif::ProgressBar {
+    let pb = indicatif::ProgressBar::new(len);
+    if let Ok(style) = indicatif::ProgressStyle::default_bar().template(
+        "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta}) {msg}",
+    ) {
+        pb.set_style(style.progress_chars("#>-"));
+    }
+    pb
+}
+
+/// Read size for streamed uploads. Each read is one blocking file operation,
+/// so it is kept large.
+const UPLOAD_READ_CHUNK: usize = 1024 * 1024;
+
+/// State for [`file_upload_stream`].
+struct UploadSource {
+    /// The file, limited to the length declared in Content-Length.
+    file: tokio::io::Take<tokio::fs::File>,
+    hasher: lg_core::Blake3Hasher,
+    sent: u64,
+    len: u64,
+    progress: indicatif::ProgressBar,
+    /// Receives the BLAKE3 hex digest of everything read, as soon as exactly
+    /// `len` bytes have been handed out. (The transport stops polling a
+    /// body once its Content-Length is satisfied, so the stream's own end
+    /// may never be observed.) Not sent for an empty file.
+    digest: Option<tokio::sync::oneshot::Sender<String>>,
+}
+
+/// Stream a file as an upload body. The progress bar advances when the
+/// transport pulls each chunk. A file that shrinks below the declared length
+/// ends the stream with an error, so the daemon never commits a short object.
+fn file_upload_stream(
+    source: UploadSource,
+) -> impl futures_util::Stream<Item = std::io::Result<lg_sdk::Bytes>> + Send + 'static {
+    futures_util::stream::try_unfold(source, |mut source| async move {
+        let remaining = source.len.saturating_sub(source.sent);
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let mut buf = vec![
+            0u8;
+            UPLOAD_READ_CHUNK
+                .min(usize::try_from(remaining).unwrap_or(UPLOAD_READ_CHUNK))
+        ];
+        let read = tokio::io::AsyncReadExt::read(&mut source.file, &mut buf).await?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "file shrank during upload: read {} of {} bytes",
+                    source.sent, source.len
+                ),
+            ));
+        }
+        buf.truncate(read);
+        source.hasher.update(&buf);
+        source.sent += read as u64;
+        source.progress.inc(read as u64);
+        if source.sent == source.len {
+            if let Some(digest) = source.digest.take() {
+                let _ = digest.send(source.hasher.finish().to_hex());
+            }
+        }
+        Ok(Some((lg_sdk::Bytes::from(buf), source)))
+    })
+}
+
+/// Hidden sibling path used while a download is in progress.
+fn partial_path(out: &std::path::Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let file_name = out
+        .file_name()
+        .ok_or_else(|| format!("{} does not name a file", out.display()))?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let partial = format!(
+        ".{}.lg-partial-{}-{nonce:08x}",
+        file_name.to_string_lossy(),
+        std::process::id()
+    );
+    Ok(match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(partial),
+        _ => PathBuf::from(partial),
+    })
+}
+
+/// Stream a download to `out` without ever exposing a partial file there.
+///
+/// Bytes go to a hidden sibling file. Only once the body has ended with
+/// exactly the advertised length, its BLAKE3 digest matches the object's
+/// content hash (when the server reports one), and the file is flushed and
+/// synced is it renamed over `out`. On any failure the temporary file is
+/// removed and `out` is left as it was.
+async fn download_to_path(
+    download: &mut lg_sdk::ObjectDownload,
+    out: &std::path::Path,
+    on_bytes: impl FnMut(u64),
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let temp = partial_path(out)?;
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .await?;
+    let outcome = match write_verified(download, file, on_bytes).await {
+        Ok(written) => tokio::fs::rename(&temp, out)
+            .await
+            .map(|()| written)
+            .map_err(Into::into),
+        Err(error) => Err(error),
+    };
+    if outcome.is_err() {
+        let _ = tokio::fs::remove_file(&temp).await;
+    }
+    outcome
+}
+
+async fn write_verified(
+    download: &mut lg_sdk::ObjectDownload,
+    file: tokio::fs::File,
+    mut on_bytes: impl FnMut(u64),
+) -> Result<u64, Box<dyn std::error::Error>> {
+    use tokio::io::AsyncWriteExt;
+
+    // One blocking write per MiB rather than one per network chunk.
+    let mut writer = tokio::io::BufWriter::with_capacity(1024 * 1024, file);
+    let mut hasher = lg_core::Blake3Hasher::new();
+    while let Some(chunk) = download.chunk().await? {
+        hasher.update(&chunk);
+        writer.write_all(&chunk).await?;
+        on_bytes(chunk.len() as u64);
+    }
+    writer.flush().await?;
+    let file = writer.into_inner();
+    file.sync_all().await?;
+    // Close the handle before the caller renames: Windows refuses to rename
+    // an open file.
+    drop(file);
+
+    let expected = download
+        .content_hash()
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    if let Some(expected) = expected {
+        let actual = hasher.finish().to_hex();
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "downloaded bytes hash to {actual}, but the object's content hash is {expected}"
+            )
+            .into());
+        }
+    }
+    Ok(download.received())
 }
 
 fn init(path: &std::path::Path) -> Result<lg_core::NodeId, Box<dyn std::error::Error>> {
@@ -1836,5 +2080,240 @@ impl Drop for WindowsDriveGuard {
                 .args(["/C", "net", "use", &self.drive_letter, "/delete", "/y"])
                 .output();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lg_daemon::auth::{create_account, mint_user_token};
+    use std::path::Path;
+
+    struct Node {
+        _tmp: tempfile::TempDir,
+        endpoint: String,
+        admin: String,
+        bounded: String,
+    }
+
+    async fn spawn_node() -> Node {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        lg_core::engine::init(&root).unwrap();
+        let config = EngineConfig {
+            free_bytes_floor: 0,
+            free_fraction_floor: 0.0,
+            ..EngineConfig::default()
+        };
+        let (mut engine, _) = Engine::open(&root, PlatformDurability, config).unwrap();
+        let admin = mint(&mut engine, "primary").unwrap().secret;
+        let account = create_account(
+            &mut engine,
+            "quota",
+            "quota-password-123",
+            "member",
+            Some(1 << 24),
+        )
+        .unwrap();
+        let scopes = vec!["objects:read".to_string(), "objects:write".to_string()];
+        let bounded = mint_user_token(&mut engine, &account, "quota", scopes)
+            .unwrap()
+            .secret;
+        let tokens = TokenStore::load(&engine).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = AppState::new(
+            engine,
+            tokens,
+            DaemonConfig {
+                bind: addr,
+                scrub_interval: None,
+                gc_interval: None,
+                session_sweep_interval: None,
+                ..DaemonConfig::default()
+            },
+        );
+        tokio::spawn(async move {
+            let _ = axum_serve(listener, state).await;
+        });
+        Node {
+            _tmp: tmp,
+            endpoint: format!("http://{addr}"),
+            admin,
+            bounded,
+        }
+    }
+
+    async fn axum_serve(listener: tokio::net::TcpListener, state: AppState) -> std::io::Result<()> {
+        axum::serve(listener, lg_daemon::router(state)).await
+    }
+
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn put_streams_a_file_with_its_length_to_a_bounded_account() {
+        let node = spawn_node().await;
+        let client = Client::with_token(&node.endpoint, &node.bounded).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("upload.bin");
+        let payload: Vec<u8> = (0..(UPLOAD_READ_CHUNK as u32 * 2 + 17))
+            .map(|i| (i % 241) as u8)
+            .collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let len = file.metadata().await.unwrap().len();
+        let progress = indicatif::ProgressBar::hidden();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let body = file_upload_stream(UploadSource {
+            file: tokio::io::AsyncReadExt::take(file, len),
+            hasher: lg_core::Blake3Hasher::new(),
+            sent: 0,
+            len,
+            progress: progress.clone(),
+            digest: Some(tx),
+        });
+        let meta = client
+            .put_stream_sized("cli/upload #1.bin", body, len, None)
+            .await
+            .unwrap();
+        assert_eq!(meta.size, payload.len() as u64);
+        assert_eq!(progress.position(), payload.len() as u64);
+        assert_eq!(rx.await.unwrap(), meta.content_hash);
+        assert_eq!(client.get("cli/upload #1.bin").await.unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn get_streams_through_a_temp_file_and_verifies_the_hash() {
+        let node = spawn_node().await;
+        let client = Client::with_token(&node.endpoint, &node.admin).unwrap();
+        let payload: Vec<u8> = (0..700_000u32).map(|i| (i % 239) as u8).collect();
+        client.put("cli/get.bin", payload.clone()).await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("get.bin");
+        std::fs::write(&out, b"previous contents").unwrap();
+        let mut download = client.get_object_stream("cli/get.bin").await.unwrap();
+        let mut seen = 0;
+        let written = download_to_path(&mut download, &out, |n| seen += n)
+            .await
+            .unwrap();
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(seen, payload.len() as u64);
+        assert_eq!(std::fs::read(&out).unwrap(), payload);
+        assert_eq!(dir_entries(dir.path()), vec!["get.bin"]);
+    }
+
+    /// Serve one canned HTTP response per connection.
+    async fn spawn_raw_server(response: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request).await;
+                let _ = socket.write_all(response).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn failed_downloads_never_touch_the_destination() {
+        let truncated = spawn_raw_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcd",
+        )
+        .await;
+        let wrong_hash = spawn_raw_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"0000000000000000000000000000000000000000000000000000000000000000\"\r\nConnection: close\r\n\r\nabcd",
+        )
+        .await;
+
+        for endpoint in [truncated, wrong_hash] {
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("keep.txt");
+            std::fs::write(&out, b"original").unwrap();
+            let client = Client::new(&endpoint).unwrap();
+            let mut download = client.get_object_stream("any").await.unwrap();
+            let result = download_to_path(&mut download, &out, |_| {}).await;
+            assert!(result.is_err(), "{endpoint} should fail");
+            assert_eq!(std::fs::read(&out).unwrap(), b"original");
+            assert_eq!(
+                dir_entries(dir.path()),
+                vec!["keep.txt"],
+                "temp file removed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_follows_the_cursor_past_the_first_page() {
+        let node = spawn_node().await;
+        let client = Client::with_token(&node.endpoint, &node.admin).unwrap();
+        for index in 0..5 {
+            client
+                .put(&format!("listing/item #{index}"), &b"x"[..])
+                .await
+                .unwrap();
+        }
+        let mut out = Vec::new();
+        let total = print_listing(&client, "listing/", Some(2), &mut out)
+            .await
+            .unwrap();
+        assert_eq!(total, 5);
+        let text = String::from_utf8(out).unwrap();
+        for index in 0..5 {
+            assert!(
+                text.contains(&format!("  - listing/item #{index}\n")),
+                "{text}"
+            );
+        }
+    }
+
+    fn find_blob(dir: &Path) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()? {
+            let path = entry.ok()?.path();
+            if path.is_dir() {
+                if let Some(found) = find_blob(&path) {
+                    return Some(found);
+                }
+            } else if path.file_name().is_some_and(|name| name.len() == 64) {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn scrub_exits_with_an_error_when_corruption_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        lg_core::engine::init(&root).unwrap();
+        {
+            let (mut engine, _) =
+                Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
+            let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 233) as u8).collect();
+            engine
+                .put("scrub/target.bin", std::io::Cursor::new(payload))
+                .unwrap();
+        }
+        let scrub = || Cli::try_parse_from(["lg", "scrub", root.to_str().unwrap()]).unwrap();
+        assert!(run(scrub()).await.is_ok(), "clean store scrubs cleanly");
+
+        let blob = find_blob(&root.join("blobs")).expect("a loose blob");
+        std::fs::write(&blob, b"not the original bytes").unwrap();
+        assert!(
+            run(scrub()).await.is_err(),
+            "corruption must fail the command"
+        );
     }
 }

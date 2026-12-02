@@ -293,7 +293,16 @@ fn render_explorer(f: &mut Frame, app: &App, area: Rect) {
             .collect()
     };
 
-    let count_text = format!(" Objects ({}/{}) ", visible.len(), app.objects.len());
+    let count_text = format!(
+        " Objects ({}/{}{}) ",
+        visible.len(),
+        app.objects.len(),
+        if app.objects_truncated {
+            "+ capped"
+        } else {
+            ""
+        }
+    );
     let list = List::new(items)
         .block(
             Block::default()

@@ -59,7 +59,7 @@ async function runTests() {
     assert.ok(ready, "Daemon failed to start in time");
 
     // Test 1: Health & Metrics
-    console.log("  [1/7] Testing Health and Metrics...");
+    console.log("  [1/8] Testing Health and Metrics...");
     const health = await client.health();
     assert.strictEqual(health.status, "ok");
     assert.ok(health.node_id.length > 0);
@@ -68,7 +68,7 @@ async function runTests() {
     assert.ok(metrics.includes("lg_requests_total"));
 
     // Test 2: Put and Get
-    console.log("  [2/7] Testing Put, Get, HEAD, and filtered listing...");
+    console.log("  [2/8] Testing Put, Get, HEAD, and filtered listing...");
     const testData = "Hello from TypeScript SDK!";
     const meta = await client.put("docs/ts_greeting.txt", testData);
     assert.strictEqual(meta.name, "docs/ts_greeting.txt");
@@ -87,12 +87,12 @@ async function runTests() {
     assert.ok(filtered.objects.some((item) => item.name === "docs/ts_greeting.txt"));
 
     // Test 3: Range Get
-    console.log("  [3/7] Testing HTTP Range Reads...");
+    console.log("  [3/8] Testing HTTP Range Reads...");
     const partial = await client.getRange("docs/ts_greeting.txt", 0, 4);
     assert.strictEqual(new TextDecoder().decode(partial), "Hello");
 
     // Test 4: List and Delete
-    console.log("  [4/7] Testing List and Delete...");
+    console.log("  [4/8] Testing List and Delete...");
     await client.put("docs/sub/another.txt", "another file");
     const list = await client.list({ prefix: "docs/" });
     assert.ok(list.includes("docs/ts_greeting.txt"));
@@ -105,7 +105,7 @@ async function runTests() {
     assert.ok(!listAfter.includes("docs/sub/another.txt"));
 
     // Test 5: Multipart Upload Session
-    console.log("  [5/7] Testing Multipart Upload Session and status...");
+    console.log("  [5/8] Testing Multipart Upload Session and status...");
     const sessionId = await client.createUploadSession("big_upload.bin");
     assert.ok(sessionId.length > 0);
     const session = await client.getUploadSession(sessionId);
@@ -125,7 +125,7 @@ async function runTests() {
     assert.strictEqual(fullDownloaded[0], 65);
     assert.strictEqual(fullDownloaded[10240], 66);
 
-    console.log("  [6/7] Testing structured daemon errors...");
+    console.log("  [6/8] Testing structured daemon errors...");
     try {
       await client.get("missing-object.bin");
       assert.fail("missing object should fail");
@@ -134,12 +134,41 @@ async function runTests() {
       assert.strictEqual(error.kind, "not_found");
     }
 
-    console.log("  [7/7] Testing high-level resumable upload...");
+    console.log("  [7/8] Testing high-level resumable upload...");
     const resumableData = new Uint8Array(12000).fill(82);
     const resumableMeta = await client.uploadResumable("helper-upload.bin", resumableData, { chunkSize: 4096 });
     assert.strictEqual(resumableMeta.size, resumableData.length);
 
-    console.log("\n✅ ALL 7 TYPESCRIPT SDK CHECKS PASSED SUCCESSFULLY!\n");
+    // A Blob is sliced per chunk and must arrive byte-for-byte.
+    const blobBytes = new Uint8Array(10000).map((_, i) => i % 251);
+    const progress = [];
+    const blobMeta = await client.uploadResumable("helper-blob.bin", new Blob([blobBytes]), {
+      chunkSize: 4096,
+      onProgress: (sent, total) => progress.push([sent, total]),
+    });
+    assert.strictEqual(blobMeta.size, blobBytes.length);
+    assert.deepStrictEqual(Array.from(await client.get("helper-blob.bin")), Array.from(blobBytes));
+    assert.deepStrictEqual(progress, [[4096, 10000], [8192, 10000], [10000, 10000]]);
+
+    // Empty input cannot be committed as a session; it falls back to PUT.
+    for (const empty of [new Uint8Array(0), new ArrayBuffer(0), new Blob([])]) {
+      const emptyMeta = await client.uploadResumable("helper-empty.bin", empty);
+      assert.strictEqual(emptyMeta.size, 0);
+      assert.strictEqual((await client.get("helper-empty.bin")).byteLength, 0);
+    }
+
+    console.log("  [8/8] Testing object names that need percent-encoding...");
+    await client.put("report", "original report");
+    for (const name of ["report#2", "a?b=c", "100%", "sp ace", "plus+sign", "ünï/cødé", "dir/sub/file"]) {
+      const payload = `payload of <${name}>`;
+      const putMeta = await client.put(name, payload);
+      assert.strictEqual(putMeta.name, name);
+      assert.strictEqual(new TextDecoder().decode(await client.get(name)), payload);
+      assert.deepStrictEqual(await client.list({ prefix: name }), [name]);
+    }
+    assert.strictEqual(new TextDecoder().decode(await client.get("report")), "original report");
+
+    console.log("\n✅ ALL 8 TYPESCRIPT SDK CHECKS PASSED SUCCESSFULLY!\n");
   } finally {
     daemonProc.kill();
     await new Promise((r) => setTimeout(r, 200));

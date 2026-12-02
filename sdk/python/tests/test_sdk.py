@@ -167,6 +167,30 @@ class TestLocalGaragePythonSDK(unittest.TestCase):
         file_meta = self.client.upload_file_resumable("streamed.bin", file_path, chunk_size=4096)
         self.assertEqual(file_meta.size, os.path.getsize(file_path))
 
+    def test_07b_resumable_helpers_accept_empty_input(self):
+        meta = self.client.upload_resumable("empty/resumable.bin", b"")
+        self.assertEqual(meta.size, 0)
+        self.assertEqual(self.client.get("empty/resumable.bin"), b"")
+
+        file_path = os.path.join(self.tmp_dir.name, "empty.bin")
+        open(file_path, "wb").close()
+        file_meta = self.client.upload_file_resumable("empty/file.bin", file_path)
+        self.assertEqual(file_meta.size, 0)
+        self.assertEqual(self.client.get("empty/file.bin"), b"")
+
+    def test_07c_special_object_names_round_trip(self):
+        self.client.put("report", b"original report")
+        names = ["report#2", "a?b=c", "100%", "sp ace", "plus+sign", "ünï/cødé", "dir/sub/file"]
+        for name in names:
+            payload = f"payload of <{name}>".encode("utf-8")
+            meta = self.client.put(name, payload)
+            self.assertEqual(meta.name, name)
+            self.assertEqual(self.client.get(name), payload)
+            self.assertEqual(self.client.list(prefix=name), [name])
+        self.assertEqual(self.client.get("report"), b"original report")
+        for name in names:
+            self.assertTrue(self.client.delete(name))
+
     def test_08_rejects_unsupported_certificate_pin(self):
         fingerprint = "ab" * 32
         with self.assertRaisesRegex(ValueError, "cannot enforce"):

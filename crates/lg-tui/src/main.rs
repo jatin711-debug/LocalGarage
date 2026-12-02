@@ -310,8 +310,26 @@ fn handle_key(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::Sender<
                                 return;
                             }
                         };
-                        let stream = tokio_util::io::ReaderStream::new(file);
-                        match client.put_stream(&n, stream, None).await {
+                        // Declare the length so bounded-quota accounts accept
+                        // the upload; the SDK fails the request if the file
+                        // changes size underneath it.
+                        let len = match file.metadata().await {
+                            Ok(metadata) => metadata.len(),
+                            Err(e) => {
+                                let _ = tx
+                                    .send(AppEvent::Status {
+                                        message: format!("Could not stat local file '{p}': {e}"),
+                                        is_error: true,
+                                    })
+                                    .await;
+                                return;
+                            }
+                        };
+                        let stream = tokio_util::io::ReaderStream::with_capacity(
+                            tokio::io::AsyncReadExt::take(file, len),
+                            UPLOAD_READ_CHUNK,
+                        );
+                        match client.put_stream_sized(&n, stream, len, None).await {
                             Ok(meta) => {
                                 let _ = tx
                                     .send(AppEvent::Status {
@@ -549,71 +567,22 @@ fn handle_tab_keys(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::Se
                             })
                             .await;
 
-                        match client.get_stream(&name).await {
-                            Ok((_len, mut stream)) => {
-                                use futures_util::StreamExt;
-                                use tokio::io::AsyncWriteExt;
-                                let path = PathBuf::from(&local_filename);
-                                let mut file = match tokio::fs::File::create(&path).await {
-                                    Ok(f) => f,
-                                    Err(e) => {
-                                        let _ = tx
-                                            .send(AppEvent::Status {
-                                                message: format!(
-                                                    "Cannot create file '{local_filename}': {e}"
-                                                ),
-                                                is_error: true,
-                                            })
-                                            .await;
-                                        return;
-                                    }
-                                };
-                                let mut failed = false;
-                                while let Some(chunk) = stream.next().await {
-                                    match chunk {
-                                        Ok(bytes) => {
-                                            if let Err(e) = file.write_all(&bytes).await {
-                                                let _ = tx
-                                                    .send(AppEvent::Status {
-                                                        message: format!("Disk write error: {e}"),
-                                                        is_error: true,
-                                                    })
-                                                    .await;
-                                                failed = true;
-                                                break;
-                                            }
-                                        }
-                                        Err(e) => {
-                                            let _ = tx
-                                                .send(AppEvent::Status {
-                                                    message: format!("Download error: {e}"),
-                                                    is_error: true,
-                                                })
-                                                .await;
-                                            failed = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if !failed {
-                                    let _ = file.flush().await;
-                                    let _ = tx
-                                        .send(AppEvent::Status {
-                                            message: format!("Saved to ./{local_filename}"),
-                                            is_error: false,
-                                        })
-                                        .await;
-                                }
-                            }
-                            Err(e) => {
-                                let _ = tx
-                                    .send(AppEvent::Status {
-                                        message: format!("Download error: {e}"),
-                                        is_error: true,
-                                    })
-                                    .await;
-                            }
-                        }
+                        let path = PathBuf::from(&local_filename);
+                        let result = match client.get_object_stream(&name).await {
+                            Ok(mut download) => download_to_path(&mut download, &path).await,
+                            Err(error) => Err(error.into()),
+                        };
+                        let status = match result {
+                            Ok(written) => AppEvent::Status {
+                                message: format!("Saved {written} bytes to ./{local_filename}"),
+                                is_error: false,
+                            },
+                            Err(error) => AppEvent::Status {
+                                message: format!("Download error: {error:#}"),
+                                is_error: true,
+                            },
+                        };
+                        let _ = tx.send(status).await;
                     });
                 }
             }
@@ -843,5 +812,166 @@ fn copy_to_clipboard(text: &str) {
         let _ = std::process::Command::new("termux-clipboard-set")
             .arg(text)
             .status();
+    }
+}
+
+/// Read size for streamed uploads; each read is one blocking file operation.
+const UPLOAD_READ_CHUNK: usize = 1024 * 1024;
+
+/// Hidden sibling path used while a download is in progress.
+fn partial_path(out: &Path) -> anyhow::Result<PathBuf> {
+    let file_name = out
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("{} does not name a file", out.display()))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let partial = format!(
+        ".{}.lg-partial-{}-{nonce:08x}",
+        file_name.to_string_lossy(),
+        std::process::id()
+    );
+    Ok(match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(partial),
+        _ => PathBuf::from(partial),
+    })
+}
+
+/// Stream a download to `out` without ever exposing a partial file there.
+///
+/// Bytes go to a hidden sibling file that is renamed over `out` only after
+/// the body ended with exactly the advertised length, its BLAKE3 digest
+/// matched the object's content hash (when reported), and the file was
+/// flushed and synced. Any failure removes the temporary file and leaves
+/// `out` untouched.
+async fn download_to_path(
+    download: &mut lg_sdk::ObjectDownload,
+    out: &Path,
+) -> anyhow::Result<u64> {
+    let temp = partial_path(out)?;
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .await
+        .map_err(|e| anyhow::anyhow!("cannot create {}: {e}", temp.display()))?;
+    let outcome = match write_verified(download, file).await {
+        Ok(written) => tokio::fs::rename(&temp, out)
+            .await
+            .map(|()| written)
+            .map_err(Into::into),
+        Err(error) => Err(error),
+    };
+    if outcome.is_err() {
+        let _ = tokio::fs::remove_file(&temp).await;
+    }
+    outcome
+}
+
+async fn write_verified(
+    download: &mut lg_sdk::ObjectDownload,
+    file: tokio::fs::File,
+) -> anyhow::Result<u64> {
+    use tokio::io::AsyncWriteExt;
+
+    // One blocking write per MiB rather than one per network chunk.
+    let mut writer = tokio::io::BufWriter::with_capacity(1024 * 1024, file);
+    let mut hasher = lg_core::Blake3Hasher::new();
+    while let Some(chunk) = download.chunk().await? {
+        hasher.update(&chunk);
+        writer.write_all(&chunk).await?;
+    }
+    writer.flush().await?;
+    let file = writer.into_inner();
+    file.sync_all().await?;
+    // Windows refuses to rename a file that is still open.
+    drop(file);
+
+    let expected = download
+        .content_hash()
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    if let Some(expected) = expected {
+        let actual = hasher.finish().to_hex();
+        if !actual.eq_ignore_ascii_case(expected) {
+            anyhow::bail!(
+                "downloaded bytes hash to {actual}, but the object's content hash is {expected}"
+            );
+        }
+    }
+    Ok(download.received())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Serve one canned HTTP response per connection.
+    async fn spawn_raw_server(response: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request).await;
+                let _ = socket.write_all(response).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn verified_download_replaces_the_destination() {
+        let expected = lg_core::Blake3::of(b"abcd").to_hex();
+        let response: &'static [u8] = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"{expected}\"\r\nConnection: close\r\n\r\nabcd"
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        );
+        let endpoint = spawn_raw_server(response).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("file.txt");
+        std::fs::write(&out, b"old").unwrap();
+
+        let client = lg_sdk::Client::new(&endpoint).unwrap();
+        let mut download = client.get_object_stream("file.txt").await.unwrap();
+        assert_eq!(download_to_path(&mut download, &out).await.unwrap(), 4);
+        assert_eq!(std::fs::read(&out).unwrap(), b"abcd");
+        assert_eq!(dir_entries(dir.path()), vec!["file.txt"]);
+    }
+
+    #[tokio::test]
+    async fn failed_download_leaves_no_partial_file() {
+        let truncated = spawn_raw_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcd",
+        )
+        .await;
+        let wrong_hash = spawn_raw_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"0000000000000000000000000000000000000000000000000000000000000000\"\r\nConnection: close\r\n\r\nabcd",
+        )
+        .await;
+        for endpoint in [truncated, wrong_hash] {
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("file.txt");
+            std::fs::write(&out, b"old").unwrap();
+            let client = lg_sdk::Client::new(&endpoint).unwrap();
+            let mut download = client.get_object_stream("file.txt").await.unwrap();
+            assert!(download_to_path(&mut download, &out).await.is_err());
+            assert_eq!(std::fs::read(&out).unwrap(), b"old");
+            assert_eq!(dir_entries(dir.path()), vec!["file.txt"]);
+        }
     }
 }

@@ -2,15 +2,26 @@
 //!
 //! Provides hierarchical directory navigation, streaming byte-range random access,
 //! and atomic file writes over the HTTP/HTTPS LocalGarage API.
+//!
+//! The directory tree is a client-side cache built from the paginated object
+//! listing. It is never authoritative: writes and deletes made through this
+//! type update it in place, and changes made by other clients appear on the
+//! next [`VirtualFileSystem::refresh`] (or [`VirtualFileSystem::refresh_if_stale`]
+//! once the cached listing has aged out).
 
+use bytes::Bytes;
 use reqwest::StatusCode;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, RwLock};
 
 use crate::error::{Error, Result};
-use crate::types::ObjectMeta;
+use crate::types::{ListedObject, ObjectMeta};
 use crate::Client;
+
+/// Page size used when walking the object listing.
+const LIST_PAGE_SIZE: usize = 1000;
 
 /// A node in the virtual filesystem.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,11 +29,14 @@ pub enum VfsNode {
     Directory {
         name: String,
         path: String,
+        /// Direct children, sorted and unique.
         entries: Vec<String>,
     },
     File {
         name: String,
         path: String,
+        /// Object metadata. Nodes built from a directory listing carry no
+        /// `object_id` (empty) or `lsn` (0); the listing does not return them.
         meta: ObjectMeta,
     },
 }
@@ -58,18 +72,30 @@ impl VfsNode {
     }
 }
 
+#[derive(Default)]
+struct TreeState {
+    nodes: HashMap<String, VfsNode>,
+    /// When the last complete listing was installed; `None` until the first.
+    listed_at: Option<Instant>,
+}
+
 /// High-level Virtual Filesystem client.
 #[derive(Clone)]
 pub struct VirtualFileSystem {
     client: Client,
-    tree: Arc<RwLock<HashMap<String, VfsNode>>>,
+    tree: Arc<RwLock<TreeState>>,
+    /// Serializes full listings with each other and with incremental cache
+    /// updates, so concurrent callers share one listing and an update made
+    /// after a write can never be overwritten by an older listing.
+    refresh_gate: Arc<Mutex<()>>,
 }
 
 impl VirtualFileSystem {
     pub fn new(client: Client) -> Self {
         VirtualFileSystem {
             client,
-            tree: Arc::new(RwLock::new(HashMap::new())),
+            tree: Arc::new(RwLock::new(TreeState::default())),
+            refresh_gate: Arc::new(Mutex::new(())),
         }
     }
 
@@ -78,78 +104,75 @@ impl VirtualFileSystem {
     }
 
     /// Synchronize the VFS directory tree from the LocalGarage remote endpoint.
+    ///
+    /// Walks every page of the object listing and builds the tree from the
+    /// metadata it returns, without a request per object.
     pub async fn refresh(&self) -> Result<()> {
-        let resp = self.client.list("", None, None).await?;
-        let mut new_tree: HashMap<String, VfsNode> = HashMap::new();
-        let mut dir_children: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let _gate = self.refresh_gate.lock().await;
+        self.refresh_locked().await
+    }
 
-        // Ensure root directory exists
-        dir_children.entry("".to_string()).or_default();
+    /// Refresh only if the cached listing is older than `max_age` (or there
+    /// is none). Concurrent callers that find the cache stale wait for one
+    /// listing instead of each issuing their own.
+    pub async fn refresh_if_stale(&self, max_age: Duration) -> Result<()> {
+        if self.listing_is_fresh(max_age).await {
+            return Ok(());
+        }
+        let _gate = self.refresh_gate.lock().await;
+        if self.listing_is_fresh(max_age).await {
+            return Ok(());
+        }
+        self.refresh_locked().await
+    }
 
-        for name in resp.names {
-            if let Some(meta) = self.client.head(&name).await? {
-                let clean_path = name.trim_matches('/').to_string();
-                let parts: Vec<&str> = clean_path.split('/').collect();
+    async fn listing_is_fresh(&self, max_age: Duration) -> bool {
+        self.tree
+            .read()
+            .await
+            .listed_at
+            .is_some_and(|at| at.elapsed() < max_age)
+    }
 
-                // Register parent directories
-                for i in 0..parts.len().saturating_sub(1) {
-                    let dir_path = parts[0..=i].join("/");
-                    let parent_path = if i == 0 {
-                        "".to_string()
-                    } else {
-                        parts[0..i].join("/")
-                    };
-                    dir_children
-                        .entry(parent_path)
-                        .or_default()
-                        .insert(parts[i].to_string());
-                    dir_children.entry(dir_path).or_default();
+    /// Full listing. The caller must hold `refresh_gate`.
+    async fn refresh_locked(&self) -> Result<()> {
+        let mut nodes = HashMap::new();
+        ensure_dir(&mut nodes, "");
+        let mut after: Option<String> = None;
+        loop {
+            let page = self
+                .client
+                .list("", after.as_deref(), Some(LIST_PAGE_SIZE))
+                .await?;
+            if page.objects.is_empty() && !page.names.is_empty() {
+                // Daemons that predate list metadata return names only.
+                for name in &page.names {
+                    if let Some(meta) = self.client.head(name).await? {
+                        insert_file(&mut nodes, name, meta);
+                    }
                 }
-
-                let parent_path = if parts.len() > 1 {
-                    parts[0..parts.len() - 1].join("/")
-                } else {
-                    "".to_string()
-                };
-
-                if let Some(filename) = parts.last() {
-                    dir_children
-                        .entry(parent_path)
-                        .or_default()
-                        .insert(filename.to_string());
+            } else {
+                for object in page.objects {
+                    let name = object.name.clone();
+                    insert_file(&mut nodes, &name, listed_meta(object));
                 }
-
-                let file_name = parts.last().unwrap_or(&name.as_str()).to_string();
-                new_tree.insert(
-                    clean_path.clone(),
-                    VfsNode::File {
-                        name: file_name,
-                        path: clean_path,
-                        meta,
-                    },
-                );
+            }
+            match page.next_after {
+                Some(next) if after.as_deref() == Some(next.as_str()) => {
+                    return Err(Error::Api {
+                        status: StatusCode::BAD_GATEWAY,
+                        kind: "invalid_cursor".to_string(),
+                        message: "object listing cursor did not advance".to_string(),
+                    });
+                }
+                Some(next) => after = Some(next),
+                None => break,
             }
         }
 
-        // Construct Directory nodes
-        for (dir_path, children) in dir_children {
-            let dir_name = if dir_path.is_empty() {
-                "/".to_string()
-            } else {
-                dir_path.split('/').next_back().unwrap_or("").to_string()
-            };
-            new_tree.insert(
-                dir_path.clone(),
-                VfsNode::Directory {
-                    name: dir_name,
-                    path: dir_path,
-                    entries: children.into_iter().collect(),
-                },
-            );
-        }
-
-        let mut tree_guard = self.tree.write().await;
-        *tree_guard = new_tree;
+        let mut tree = self.tree.write().await;
+        tree.nodes = nodes;
+        tree.listed_at = Some(Instant::now());
         Ok(())
     }
 
@@ -157,10 +180,13 @@ impl VirtualFileSystem {
     pub async fn lookup(&self, path: &str) -> Result<Option<VfsNode>> {
         let clean = path.trim_matches('/');
         let tree_guard = self.tree.read().await;
-        if let Some(node) = tree_guard.get(clean) {
+        if let Some(node) = tree_guard.nodes.get(clean) {
             return Ok(Some(node.clone()));
         }
         drop(tree_guard);
+        if clean.is_empty() {
+            return Ok(None);
+        }
 
         // Fallback: check remote head if not cached
         if let Some(meta) = self.client.head(clean).await? {
@@ -171,7 +197,7 @@ impl VirtualFileSystem {
                 meta,
             };
             let mut write_guard = self.tree.write().await;
-            write_guard.insert(clean.to_string(), node.clone());
+            write_guard.nodes.insert(clean.to_string(), node.clone());
             return Ok(Some(node));
         }
 
@@ -182,7 +208,7 @@ impl VirtualFileSystem {
     pub async fn readdir(&self, dir_path: &str) -> Result<Vec<VfsNode>> {
         let clean = dir_path.trim_matches('/');
         let tree_guard = self.tree.read().await;
-        let Some(node) = tree_guard.get(clean) else {
+        let Some(node) = tree_guard.nodes.get(clean) else {
             return Ok(Vec::new());
         };
 
@@ -193,14 +219,10 @@ impl VirtualFileSystem {
                 message: format!("{dir_path} is a regular file"),
             }),
             VfsNode::Directory { entries, path, .. } => {
-                let mut results = Vec::new();
+                let mut results = Vec::with_capacity(entries.len());
                 for child_name in entries {
-                    let child_path = if path.is_empty() {
-                        child_name.clone()
-                    } else {
-                        format!("{path}/{child_name}")
-                    };
-                    if let Some(child_node) = tree_guard.get(&child_path) {
+                    let child_path = join_path(path, child_name);
+                    if let Some(child_node) = tree_guard.nodes.get(&child_path) {
                         results.push(child_node.clone());
                     }
                 }
@@ -222,12 +244,46 @@ impl VirtualFileSystem {
         self.client.get(clean).await
     }
 
-    /// Atomically write or overwrite an object in the virtual filesystem.
+    /// Atomically write or overwrite an object from a borrowed buffer.
+    ///
+    /// The slice is copied once into an owned buffer for the request; use
+    /// [`VirtualFileSystem::write_bytes`] to hand over an owned buffer
+    /// without that copy.
     pub async fn write(&self, path: &str, data: &[u8]) -> Result<ObjectMeta> {
+        self.write_bytes(path, Bytes::copy_from_slice(data)).await
+    }
+
+    /// Atomically write or overwrite an object from an owned buffer.
+    pub async fn write_bytes(&self, path: &str, data: impl Into<Bytes>) -> Result<ObjectMeta> {
         let clean = path.trim_matches('/');
-        let bytes = bytes::Bytes::copy_from_slice(data);
-        let meta = self.client.put(clean, bytes).await?;
-        self.refresh().await?;
+        let meta = self.client.put(clean, data).await?;
+        self.record_write(clean, meta.clone()).await;
+        Ok(meta)
+    }
+
+    /// Atomically write or overwrite an object from a byte stream.
+    ///
+    /// With `len` set, the upload declares Content-Length (required by
+    /// bounded-quota accounts) and fails unless exactly `len` bytes arrive.
+    pub async fn write_stream<S>(
+        &self,
+        path: &str,
+        stream: S,
+        len: Option<u64>,
+    ) -> Result<ObjectMeta>
+    where
+        S: futures_util::Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send + 'static,
+    {
+        let clean = path.trim_matches('/');
+        let meta = match len {
+            Some(len) => {
+                self.client
+                    .put_stream_sized(clean, stream, len, None)
+                    .await?
+            }
+            None => self.client.put_stream(clean, stream, None).await?,
+        };
+        self.record_write(clean, meta.clone()).await;
         Ok(meta)
     }
 
@@ -236,8 +292,209 @@ impl VirtualFileSystem {
         let clean = path.trim_matches('/');
         let deleted = self.client.delete(clean).await?;
         if deleted {
-            self.refresh().await?;
+            self.record_remove(clean).await;
         }
         Ok(deleted)
+    }
+
+    /// Reflect a committed write in the cached tree. The write is already
+    /// durable, so a failure to populate the cache is not reported: the next
+    /// refresh retries the listing.
+    async fn record_write(&self, clean: &str, meta: ObjectMeta) {
+        let _gate = self.refresh_gate.lock().await;
+        if self.tree.read().await.listed_at.is_none() {
+            let _ = self.refresh_locked().await;
+        }
+        let mut tree = self.tree.write().await;
+        ensure_dir(&mut tree.nodes, "");
+        insert_file(&mut tree.nodes, clean, meta);
+    }
+
+    async fn record_remove(&self, clean: &str) {
+        let _gate = self.refresh_gate.lock().await;
+        if self.tree.read().await.listed_at.is_none() {
+            let _ = self.refresh_locked().await;
+        }
+        let mut tree = self.tree.write().await;
+        remove_file(&mut tree.nodes, clean);
+    }
+}
+
+fn listed_meta(object: ListedObject) -> ObjectMeta {
+    ObjectMeta {
+        name: object.name,
+        object_id: String::new(),
+        version: object.version,
+        size: object.size,
+        content_hash: object.content_hash,
+        mime_type: object.mime_type,
+        lsn: 0,
+        deduplicated: false,
+    }
+}
+
+fn join_path(parent: &str, child: &str) -> String {
+    if parent.is_empty() {
+        child.to_string()
+    } else {
+        format!("{parent}/{child}")
+    }
+}
+
+/// Make `path` a directory node. A directory replaces a file of the same
+/// path: when both `a` and `a/b` exist, `a` is presented as a directory.
+fn ensure_dir(nodes: &mut HashMap<String, VfsNode>, path: &str) {
+    if matches!(nodes.get(path), Some(VfsNode::Directory { .. })) {
+        return;
+    }
+    let name = if path.is_empty() {
+        "/".to_string()
+    } else {
+        path.rsplit('/').next().unwrap_or(path).to_string()
+    };
+    nodes.insert(
+        path.to_string(),
+        VfsNode::Directory {
+            name,
+            path: path.to_string(),
+            entries: Vec::new(),
+        },
+    );
+}
+
+fn add_entry(nodes: &mut HashMap<String, VfsNode>, dir: &str, child: &str) {
+    if let Some(VfsNode::Directory { entries, .. }) = nodes.get_mut(dir) {
+        if let Err(position) = entries.binary_search_by(|entry| entry.as_str().cmp(child)) {
+            entries.insert(position, child.to_string());
+        }
+    }
+}
+
+fn insert_file(nodes: &mut HashMap<String, VfsNode>, name: &str, meta: ObjectMeta) {
+    let clean = name.trim_matches('/');
+    let parts: Vec<&str> = clean.split('/').collect();
+    let Some((file_name, dirs)) = parts.split_last() else {
+        return;
+    };
+    if clean.is_empty() {
+        return;
+    }
+
+    let mut parent = String::new();
+    for dir in dirs {
+        let dir_path = join_path(&parent, dir);
+        ensure_dir(nodes, &dir_path);
+        add_entry(nodes, &parent, dir);
+        parent = dir_path;
+    }
+    add_entry(nodes, &parent, file_name);
+    if matches!(nodes.get(clean), Some(VfsNode::Directory { .. })) {
+        return;
+    }
+    nodes.insert(
+        clean.to_string(),
+        VfsNode::File {
+            name: (*file_name).to_string(),
+            path: clean.to_string(),
+            meta,
+        },
+    );
+}
+
+/// Remove a file node, unlink it from its parent, and drop ancestor
+/// directories that no longer contain anything (they only existed as
+/// prefixes of the removed name).
+fn remove_file(nodes: &mut HashMap<String, VfsNode>, clean: &str) {
+    if !matches!(nodes.get(clean), Some(VfsNode::File { .. })) {
+        return;
+    }
+    nodes.remove(clean);
+    let mut child = clean.to_string();
+    loop {
+        let (parent, leaf) = match child.rsplit_once('/') {
+            Some((parent, leaf)) => (parent.to_string(), leaf.to_string()),
+            None => (String::new(), child.clone()),
+        };
+        let parent_now_empty = match nodes.get_mut(&parent) {
+            Some(VfsNode::Directory { entries, .. }) => {
+                if let Ok(position) = entries.binary_search(&leaf) {
+                    entries.remove(position);
+                }
+                entries.is_empty()
+            }
+            _ => false,
+        };
+        if parent.is_empty() || !parent_now_empty {
+            break;
+        }
+        nodes.remove(&parent);
+        child = parent;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(name: &str) -> ObjectMeta {
+        ObjectMeta {
+            name: name.to_string(),
+            object_id: String::new(),
+            version: 1,
+            size: 1,
+            content_hash: String::new(),
+            mime_type: String::new(),
+            lsn: 0,
+            deduplicated: false,
+        }
+    }
+
+    fn entries(nodes: &HashMap<String, VfsNode>, dir: &str) -> Vec<String> {
+        match nodes.get(dir) {
+            Some(VfsNode::Directory { entries, .. }) => entries.clone(),
+            other => panic!("{dir:?} is not a directory: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn incremental_insert_and_remove_keep_the_tree_consistent() {
+        let mut nodes = HashMap::new();
+        ensure_dir(&mut nodes, "");
+        insert_file(&mut nodes, "a/b/c.txt", meta("a/b/c.txt"));
+        insert_file(&mut nodes, "a/d.txt", meta("a/d.txt"));
+        insert_file(&mut nodes, "z.txt", meta("z.txt"));
+        assert_eq!(entries(&nodes, ""), vec!["a", "z.txt"]);
+        assert_eq!(entries(&nodes, "a"), vec!["b", "d.txt"]);
+        assert_eq!(entries(&nodes, "a/b"), vec!["c.txt"]);
+
+        remove_file(&mut nodes, "a/b/c.txt");
+        assert!(!nodes.contains_key("a/b"));
+        assert_eq!(entries(&nodes, "a"), vec!["d.txt"]);
+
+        remove_file(&mut nodes, "a/d.txt");
+        assert!(!nodes.contains_key("a"));
+        assert_eq!(entries(&nodes, ""), vec!["z.txt"]);
+
+        remove_file(&mut nodes, "z.txt");
+        assert!(entries(&nodes, "").is_empty());
+    }
+
+    #[test]
+    fn directory_wins_over_file_with_the_same_path() {
+        let mut first_file = HashMap::new();
+        ensure_dir(&mut first_file, "");
+        insert_file(&mut first_file, "a", meta("a"));
+        insert_file(&mut first_file, "a/b", meta("a/b"));
+
+        let mut first_dir = HashMap::new();
+        ensure_dir(&mut first_dir, "");
+        insert_file(&mut first_dir, "a/b", meta("a/b"));
+        insert_file(&mut first_dir, "a", meta("a"));
+
+        assert_eq!(first_file, first_dir);
+        assert!(matches!(
+            first_file.get("a"),
+            Some(VfsNode::Directory { .. })
+        ));
     }
 }

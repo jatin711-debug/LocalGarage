@@ -2,11 +2,14 @@
 //!
 //! Provides an ergonomic asynchronous client to interact with LocalGarage nodes.
 
+pub mod encoding;
 pub mod error;
 pub mod types;
 pub mod vfs;
 pub mod webdav;
 
+pub use bytes::Bytes;
+pub use encoding::{encode_object_path, encode_path_segment};
 pub use error::{Error, Result};
 pub use types::{
     HealthResponse, LibraryQuery, ListResponse, ObjectMeta, SessionStatus, StageChunkMeta,
@@ -20,8 +23,14 @@ pub use webdav::{serve_webdav, WebDavState};
 /// before the request rather than after ciphertext is produced.
 pub const SESSION_CHUNK_MAX: usize = 4 * 1024 * 1024;
 
-use bytes::Bytes;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RANGE};
+/// Largest buffer reserved up front from a server-declared Content-Length when
+/// collecting a download into memory. Larger bodies still download; the
+/// buffer simply grows instead of trusting the header with one allocation.
+const DOWNLOAD_PREALLOC_MAX: u64 = 64 * 1024 * 1024;
+
+use reqwest::header::{
+    HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, RANGE,
+};
 use reqwest::{Client as HttpClient, StatusCode};
 use serde_json::json;
 use std::sync::Arc;
@@ -178,6 +187,16 @@ impl Client {
         format!("{}{path}", self.endpoint)
     }
 
+    /// URL of one object, with every segment of `name` percent-encoded so
+    /// characters such as `#`, `?`, `%` and spaces stay part of the name.
+    fn object_url(&self, name: &str) -> Result<String> {
+        Ok(format!(
+            "{}/v1/objects/{}",
+            self.endpoint,
+            encode_object_path(name)?
+        ))
+    }
+
     fn auth_headers(&self) -> HeaderMap {
         let mut headers = HeaderMap::new();
         if let Some(token) = &self.token {
@@ -188,7 +207,10 @@ impl Client {
         headers
     }
 
-    /// Put an object, streaming raw binary data.
+    /// Put an object from an in-memory buffer.
+    ///
+    /// Success means the daemon's journal commit for the new version is
+    /// durable.
     pub async fn put(&self, name: &str, data: impl Into<Bytes>) -> Result<ObjectMeta> {
         self.put_with_idempotency(name, data, None).await
     }
@@ -200,22 +222,21 @@ impl Client {
         data: impl Into<Bytes>,
         idempotency_key: Option<&str>,
     ) -> Result<ObjectMeta> {
-        let mut req = self
-            .http
-            .put(self.url(&format!("/v1/objects/{name}")))
-            .headers(self.auth_headers())
-            .header(CONTENT_TYPE, "application/octet-stream")
-            .body(data.into());
-
-        if let Some(key) = idempotency_key {
-            req = req.header("x-lg-idempotency-key", key);
-        }
-
-        let res = req.send().await?;
-        handle_error(res.status(), name, res).await
+        // Declare the length explicitly: the transport omits Content-Length
+        // for an empty body, and bounded-quota accounts reject uploads that
+        // do not declare one.
+        let data = data.into();
+        let len = data.len() as u64;
+        self.put_body(name, reqwest::Body::from(data), Some(len), idempotency_key)
+            .await
     }
 
-    /// Stream an object's payload directly to the daemon without buffering whole files in memory.
+    /// Stream an object's payload to the daemon without buffering it in
+    /// memory.
+    ///
+    /// No Content-Length is declared, so the body is sent chunked. Accounts
+    /// with a storage quota require a declared length; use
+    /// [`Client::put_stream_sized`] whenever the size is known in advance.
     pub async fn put_stream<S>(
         &self,
         name: &str,
@@ -223,27 +244,88 @@ impl Client {
         idempotency_key: Option<&str>,
     ) -> Result<ObjectMeta>
     where
-        S: futures_util::Stream<Item = std::result::Result<Bytes, std::io::Error>>
-            + Send
-            + Sync
-            + 'static,
+        S: futures_util::Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send + 'static,
     {
+        self.put_body(
+            name,
+            reqwest::Body::wrap_stream(stream),
+            None,
+            idempotency_key,
+        )
+        .await
+    }
+
+    /// Stream an object's payload with a declared length.
+    ///
+    /// `len` is sent as Content-Length, which the daemon requires for
+    /// bounded-quota accounts and uses to reject over-quota uploads before
+    /// any bytes are stored. The body is checked against `len` on the way
+    /// out: if the stream ends early or yields more than `len` bytes, the
+    /// request body fails and the daemon commits nothing.
+    pub async fn put_stream_sized<S>(
+        &self,
+        name: &str,
+        stream: S,
+        len: u64,
+        idempotency_key: Option<&str>,
+    ) -> Result<ObjectMeta>
+    where
+        S: futures_util::Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send + 'static,
+    {
+        let guarded = exact_length_stream(stream, len);
+        self.put_body(
+            name,
+            reqwest::Body::wrap_stream(guarded),
+            Some(len),
+            idempotency_key,
+        )
+        .await
+    }
+
+    async fn put_body(
+        &self,
+        name: &str,
+        body: reqwest::Body,
+        declared_len: Option<u64>,
+        idempotency_key: Option<&str>,
+    ) -> Result<ObjectMeta> {
         let mut req = self
             .http
-            .put(self.url(&format!("/v1/objects/{name}")))
+            .put(self.object_url(name)?)
             .headers(self.auth_headers())
-            .header(CONTENT_TYPE, "application/octet-stream")
-            .body(reqwest::Body::wrap_stream(stream));
-
+            .header(CONTENT_TYPE, "application/octet-stream");
+        if let Some(len) = declared_len {
+            req = req.header(CONTENT_LENGTH, len);
+        }
         if let Some(key) = idempotency_key {
             req = req.header("x-lg-idempotency-key", key);
         }
 
-        let res = req.send().await?;
+        let res = req.body(body).send().await?;
         handle_error(res.status(), name, res).await
     }
 
+    async fn send_object_get(
+        &self,
+        name: &str,
+        range: Option<String>,
+    ) -> Result<reqwest::Response> {
+        let mut req = self
+            .http
+            .get(self.object_url(name)?)
+            .headers(self.auth_headers());
+        if let Some(range) = range {
+            req = req.header(RANGE, range);
+        }
+        let res = req.send().await?;
+        check_object_response(name, res).await
+    }
+
     /// Download an object as a non-blocking byte stream.
+    ///
+    /// The returned length is the advertised Content-Length, or 0 when the
+    /// server sent none. The stream does not check that length; prefer
+    /// [`Client::get_object_stream`], which does.
     pub async fn get_stream(
         &self,
         name: &str,
@@ -251,40 +333,8 @@ impl Client {
         u64,
         impl futures_util::Stream<Item = std::result::Result<Bytes, reqwest::Error>>,
     )> {
-        let res = self
-            .http
-            .get(self.url(&format!("/v1/objects/{name}")))
-            .headers(self.auth_headers())
-            .send()
-            .await?;
-
-        if res.status() == StatusCode::NOT_FOUND {
-            return Err(Error::NotFound {
-                name: name.to_string(),
-            });
-        }
-        if res.status() == StatusCode::UNAUTHORIZED {
-            return Err(Error::Unauthorized {
-                message: "unauthorized".to_string(),
-            });
-        }
-        if !res.status().is_success() {
-            let status = res.status();
-            let text = res.text().await.unwrap_or_default();
-            return Err(Error::Api {
-                status,
-                kind: "error".to_string(),
-                message: text,
-            });
-        }
-
-        let expected_len = res
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-
+        let res = self.send_object_get(name, None).await?;
+        let expected_len = content_length(res.headers()).unwrap_or(0);
         Ok((expected_len, res.bytes_stream()))
     }
 
@@ -298,94 +348,29 @@ impl Client {
         u64,
         impl futures_util::Stream<Item = std::result::Result<Bytes, reqwest::Error>>,
     )> {
-        let range_header = format!("bytes={start}-{end}");
         let res = self
-            .http
-            .get(self.url(&format!("/v1/objects/{name}")))
-            .headers(self.auth_headers())
-            .header(RANGE, range_header)
-            .send()
+            .send_object_get(name, Some(format!("bytes={start}-{end}")))
             .await?;
-
-        if res.status() == StatusCode::NOT_FOUND {
-            return Err(Error::NotFound {
-                name: name.to_string(),
-            });
-        }
-        if res.status() == StatusCode::UNAUTHORIZED {
-            return Err(Error::Unauthorized {
-                message: "unauthorized".to_string(),
-            });
-        }
-        if !res.status().is_success() {
-            let status = res.status();
-            let text = res.text().await.unwrap_or_default();
-            return Err(Error::Api {
-                status,
-                kind: "error".to_string(),
-                message: text,
-            });
-        }
-
-        let content_len = res
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-
+        let content_len = content_length(res.headers()).unwrap_or(0);
         Ok((content_len, res.bytes_stream()))
     }
 
-    /// Download the content of an object.
+    /// Open a streaming, length-verified download of a whole object.
+    ///
+    /// Use this to write large objects to disk without holding them in
+    /// memory. See [`ObjectDownload`] for the verification contract.
+    pub async fn get_object_stream(&self, name: &str) -> Result<ObjectDownload> {
+        let res = self.send_object_get(name, None).await?;
+        Ok(ObjectDownload::new(res))
+    }
+
+    /// Download the content of an object into memory.
     ///
     /// Verifies that Content-Length is satisfied. On a damaged chunk, the daemon
     /// cuts the transfer short and this method returns [`Error::TruncatedDownload`].
+    /// For large objects prefer [`Client::get_object_stream`].
     pub async fn get(&self, name: &str) -> Result<Vec<u8>> {
-        let res = self
-            .http
-            .get(self.url(&format!("/v1/objects/{name}")))
-            .headers(self.auth_headers())
-            .send()
-            .await?;
-
-        if res.status() == StatusCode::NOT_FOUND {
-            return Err(Error::NotFound {
-                name: name.to_string(),
-            });
-        }
-        if res.status() == StatusCode::UNAUTHORIZED {
-            return Err(Error::Unauthorized {
-                message: "unauthorized".to_string(),
-            });
-        }
-        if !res.status().is_success() {
-            let status = res.status();
-            let text = res.text().await.unwrap_or_default();
-            return Err(Error::Api {
-                status,
-                kind: "error".to_string(),
-                message: text,
-            });
-        }
-
-        let expected_len = res
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
-
-        let bytes = res.bytes().await?;
-        if let Some(expected) = expected_len {
-            if bytes.len() as u64 != expected {
-                return Err(Error::TruncatedDownload {
-                    expected,
-                    actual: bytes.len() as u64,
-                });
-            }
-        }
-
-        Ok(bytes.to_vec())
+        self.get_object_stream(name).await?.into_vec().await
     }
 
     /// Download a byte subrange of an object using HTTP Range header.
@@ -394,66 +379,15 @@ impl Client {
             Some(e) => format!("bytes={start}-{e}"),
             None => format!("bytes={start}-"),
         };
-
-        let res = self
-            .http
-            .get(self.url(&format!("/v1/objects/{name}")))
-            .headers(self.auth_headers())
-            .header("range", range_val)
-            .send()
-            .await?;
-
-        if res.status() == StatusCode::NOT_FOUND {
-            return Err(Error::NotFound {
-                name: name.to_string(),
-            });
-        }
-        if res.status() == StatusCode::UNAUTHORIZED {
-            return Err(Error::Unauthorized {
-                message: "unauthorized".to_string(),
-            });
-        }
-        if res.status() == StatusCode::RANGE_NOT_SATISFIABLE {
-            return Err(Error::Api {
-                status: res.status(),
-                kind: "range_not_satisfiable".to_string(),
-                message: "requested byte range not satisfiable".to_string(),
-            });
-        }
-        if !res.status().is_success() {
-            let status = res.status();
-            let text = res.text().await.unwrap_or_default();
-            return Err(Error::Api {
-                status,
-                kind: "error".to_string(),
-                message: text,
-            });
-        }
-
-        let expected_len = res
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
-
-        let bytes = res.bytes().await?;
-        if let Some(expected) = expected_len {
-            if bytes.len() as u64 != expected {
-                return Err(Error::TruncatedDownload {
-                    expected,
-                    actual: bytes.len() as u64,
-                });
-            }
-        }
-
-        Ok(bytes.to_vec())
+        let res = self.send_object_get(name, Some(range_val)).await?;
+        ObjectDownload::new(res).into_vec().await
     }
 
     /// Retrieve object metadata via HEAD without downloading bytes.
     pub async fn head(&self, name: &str) -> Result<Option<ObjectMeta>> {
         let res = self
             .http
-            .head(self.url(&format!("/v1/objects/{name}")))
+            .head(self.object_url(name)?)
             .headers(self.auth_headers())
             .send()
             .await?;
@@ -475,16 +409,8 @@ impl Client {
         }
 
         let headers = res.headers();
-        let size = headers
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        let content_hash = headers
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim_matches('"').to_string())
-            .unwrap_or_default();
+        let size = content_length(headers).unwrap_or(0);
+        let content_hash = etag_hash(headers).unwrap_or_default();
         let version = headers
             .get("x-lg-version")
             .and_then(|v| v.to_str().ok())
@@ -522,7 +448,7 @@ impl Client {
     pub async fn delete(&self, name: &str) -> Result<bool> {
         let res = self
             .http
-            .delete(self.url(&format!("/v1/objects/{name}")))
+            .delete(self.object_url(name)?)
             .headers(self.auth_headers())
             .send()
             .await?;
@@ -792,7 +718,10 @@ impl Client {
     pub async fn backup_status(&self, job_id: &str) -> Result<serde_json::Value> {
         let res = self
             .http
-            .get(self.url(&format!("/v1/system/backups/{job_id}")))
+            .get(self.url(&format!(
+                "/v1/system/backups/{}",
+                encode_path_segment(job_id)
+            )))
             .headers(self.auth_headers())
             .send()
             .await?;
@@ -894,7 +823,10 @@ impl Client {
         }
         let res = self
             .http
-            .put(self.url(&format!("/v1/uploads/sessions/{session_id}/chunks/{seq}")))
+            .put(self.url(&format!(
+                "/v1/uploads/sessions/{}/chunks/{seq}",
+                encode_path_segment(session_id)
+            )))
             .headers(self.auth_headers())
             .header(CONTENT_TYPE, "application/octet-stream")
             .body(data)
@@ -926,15 +858,17 @@ impl Client {
             return Ok(vec![self.stage_chunk(session_id, first_seq, data).await?]);
         }
         let mut results = Vec::new();
-        for (index, part) in data.chunks(SESSION_CHUNK_MAX).enumerate() {
+        let mut offset = 0;
+        let mut seq = first_seq;
+        while offset < data.len() {
+            let end = data.len().min(offset + SESSION_CHUNK_MAX);
+            // `Bytes::slice` shares the buffer instead of copying each part.
             results.push(
-                self.stage_chunk(
-                    session_id,
-                    first_seq + index as u32,
-                    Bytes::copy_from_slice(part),
-                )
-                .await?,
+                self.stage_chunk(session_id, seq, data.slice(offset..end))
+                    .await?,
             );
+            offset = end;
+            seq += 1;
         }
         Ok(results)
     }
@@ -943,7 +877,10 @@ impl Client {
     pub async fn get_session(&self, session_id: &str) -> Result<SessionStatus> {
         let res = self
             .http
-            .get(self.url(&format!("/v1/uploads/sessions/{session_id}")))
+            .get(self.url(&format!(
+                "/v1/uploads/sessions/{}",
+                encode_path_segment(session_id)
+            )))
             .headers(self.auth_headers())
             .send()
             .await?;
@@ -968,7 +905,10 @@ impl Client {
     pub async fn commit_upload_session(&self, session_id: &str) -> Result<ObjectMeta> {
         let res = self
             .http
-            .post(self.url(&format!("/v1/uploads/sessions/{session_id}/commit")))
+            .post(self.url(&format!(
+                "/v1/uploads/sessions/{}/commit",
+                encode_path_segment(session_id)
+            )))
             .headers(self.auth_headers())
             .send()
             .await?;
@@ -988,7 +928,10 @@ impl Client {
     pub async fn abort_upload_session(&self, session_id: &str) -> Result<bool> {
         let res = self
             .http
-            .delete(self.url(&format!("/v1/uploads/sessions/{session_id}")))
+            .delete(self.url(&format!(
+                "/v1/uploads/sessions/{}",
+                encode_path_segment(session_id)
+            )))
             .headers(self.auth_headers())
             .send()
             .await?;
@@ -1097,6 +1040,193 @@ async fn handle_error(
         kind: "error".to_string(),
         message: text,
     })
+}
+
+/// Map a non-success object GET response to the SDK error it represents.
+async fn check_object_response(name: &str, res: reqwest::Response) -> Result<reqwest::Response> {
+    let status = res.status();
+    if status.is_success() {
+        return Ok(res);
+    }
+    if status == StatusCode::NOT_FOUND {
+        return Err(Error::NotFound {
+            name: name.to_string(),
+        });
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(Error::Unauthorized {
+            message: "unauthorized".to_string(),
+        });
+    }
+    if status == StatusCode::RANGE_NOT_SATISFIABLE {
+        return Err(Error::Api {
+            status,
+            kind: "range_not_satisfiable".to_string(),
+            message: "requested byte range not satisfiable".to_string(),
+        });
+    }
+    let text = res.text().await.unwrap_or_default();
+    Err(Error::Api {
+        status,
+        kind: "error".to_string(),
+        message: text,
+    })
+}
+
+fn content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+/// The object content hash carried in the ETag header, without quotes.
+fn etag_hash(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.trim()
+                .trim_start_matches("W/")
+                .trim_matches('"')
+                .to_string()
+        })
+        .filter(|v| !v.is_empty())
+}
+
+/// Pass `stream` through unchanged while enforcing that it yields exactly
+/// `len` bytes. A shortfall or an overrun becomes a stream error, which aborts
+/// the request body instead of letting the transport silently truncate or the
+/// daemon commit a short object.
+fn exact_length_stream<S>(
+    stream: S,
+    len: u64,
+) -> impl futures_util::Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send + 'static
+where
+    S: futures_util::Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send + 'static,
+{
+    use futures_util::StreamExt;
+    futures_util::stream::try_unfold(
+        (Box::pin(stream), 0u64),
+        move |(mut stream, sent)| async move {
+            match stream.next().await {
+                Some(Ok(chunk)) => {
+                    let sent = sent.saturating_add(chunk.len() as u64);
+                    if sent > len {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("upload stream exceeded its declared length of {len} bytes"),
+                        ));
+                    }
+                    Ok(Some((chunk, (stream, sent))))
+                }
+                Some(Err(error)) => Err(error),
+                None if sent == len => Ok(None),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("upload stream ended after {sent} of {len} declared bytes"),
+                )),
+            }
+        },
+    )
+}
+
+/// A streaming object download that verifies the body length.
+///
+/// Bytes are handed out as they arrive. [`ObjectDownload::chunk`] returns
+/// `Ok(None)` only once the body has ended with exactly the advertised
+/// Content-Length; a body that stops early yields
+/// [`Error::TruncatedDownload`]. The daemon verifies each chunk against its
+/// BLAKE3 hash before sending it and cuts the transfer short on a mismatch, so
+/// a clean end of stream means the whole object arrived. Callers persisting
+/// the bytes should still write to a temporary location and publish only after
+/// `Ok(None)`; [`ObjectDownload::content_hash`] allows an end-to-end check.
+#[derive(Debug)]
+pub struct ObjectDownload {
+    response: reqwest::Response,
+    content_length: Option<u64>,
+    content_hash: Option<String>,
+    received: u64,
+}
+
+impl ObjectDownload {
+    fn new(response: reqwest::Response) -> Self {
+        let content_length = content_length(response.headers());
+        let content_hash = etag_hash(response.headers());
+        ObjectDownload {
+            response,
+            content_length,
+            content_hash,
+            received: 0,
+        }
+    }
+
+    /// The advertised body length, if the server declared one.
+    pub fn content_length(&self) -> Option<u64> {
+        self.content_length
+    }
+
+    /// Lowercase hex BLAKE3 digest of the complete object, from the ETag.
+    pub fn content_hash(&self) -> Option<&str> {
+        self.content_hash.as_deref()
+    }
+
+    /// Bytes received so far.
+    pub fn received(&self) -> u64 {
+        self.received
+    }
+
+    /// Receive the next chunk of the body.
+    ///
+    /// Returns `Ok(None)` at a verified end of body. A transport failure
+    /// after Content-Length was declared is reported as
+    /// [`Error::TruncatedDownload`].
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>> {
+        match self.response.chunk().await {
+            Ok(Some(chunk)) => {
+                self.received = self.received.saturating_add(chunk.len() as u64);
+                Ok(Some(chunk))
+            }
+            Ok(None) => match self.content_length {
+                Some(expected) if expected != self.received => Err(Error::TruncatedDownload {
+                    expected,
+                    actual: self.received,
+                }),
+                _ => Ok(None),
+            },
+            Err(error) => match self.content_length {
+                Some(expected) => Err(Error::TruncatedDownload {
+                    expected,
+                    actual: self.received,
+                }),
+                None => Err(error.into()),
+            },
+        }
+    }
+
+    /// Convert into a byte stream with the same verification: the stream
+    /// ends cleanly only after exactly Content-Length bytes, and otherwise
+    /// yields an error as its last item.
+    pub fn into_stream(self) -> impl futures_util::Stream<Item = Result<Bytes>> + Send + 'static {
+        futures_util::stream::try_unfold(self, |mut download| async move {
+            Ok(download.chunk().await?.map(|chunk| (chunk, download)))
+        })
+    }
+
+    /// Collect the remaining body into one buffer with a single copy per
+    /// received chunk.
+    pub async fn into_vec(mut self) -> Result<Vec<u8>> {
+        let capacity = self
+            .content_length
+            .unwrap_or(0)
+            .min(DOWNLOAD_PREALLOC_MAX)
+            .saturating_sub(self.received);
+        let mut out = Vec::with_capacity(usize::try_from(capacity).unwrap_or(0));
+        while let Some(chunk) = self.chunk().await? {
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

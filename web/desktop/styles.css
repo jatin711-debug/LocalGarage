@@ -1325,6 +1325,12 @@ kbd {
 .trash-copy .trash-expiry {
   color: #fbbf24;
 }
+.trash-more {
+  display: flex;
+  justify-content: center;
+  padding: 10px 0 2px;
+}
+
 .trash-loading {
   display: grid;
   min-height: 230px;

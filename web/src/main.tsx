@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { AlertDialog, Badge, Button, Card, Input } from "./components/ui";
 import type { AdminUser, LibraryObject, SessionUser, TrashObject } from "./shared/types";
 import { groupObjectsByTimeline, timelineTimestamp } from "./shared/timeline";
+import { appendTrashPage, bulkTrashDescription, bulkTrashTitle, nextTrashCursor, trashCountLabel, trashPageUrl } from "./shared/trash";
 import "./styles.css";
 
 type Kind = import("./shared/types").LibraryKind;
@@ -383,6 +384,9 @@ function PasswordReset(props: { user: User; onComplete: (user: User) => void; lo
 function TrashScreen(props: {
   rows: TrashObject[];
   loading: boolean;
+  hasMore: boolean;
+  loadingMore: boolean;
+  loadMore: () => void;
   error: string;
   close: () => void;
   restore: (row: TrashObject) => void;
@@ -401,15 +405,15 @@ function TrashScreen(props: {
   return <div class="modal-backdrop" onClick={props.close}>
     <section class="trash-modal" onClick={(event) => event.stopPropagation()}>
       <Button class="close-button" variant="ghost" onClick={props.close} aria-label="Close trash">×</Button>
-      <div class="section-heading"><div><p class="eyebrow">RECOVERABLE STORAGE</p><h2>Trash</h2><p class="muted">Deleted files stay recoverable for 30 days, then are permanently purged.</p></div><Badge>{props.rows.length} shown</Badge></div>
-      <div class="trash-actions"><Button size="sm" variant="outline" disabled={!props.rows.length || props.loading} onClick={() => setConfirmation("restore-all")}>Restore all</Button><Button size="sm" variant="destructive" disabled={!props.rows.length || props.loading} onClick={() => setConfirmation("purge-all")}>Delete all forever</Button></div>
+      <div class="section-heading"><div><p class="eyebrow">RECOVERABLE STORAGE</p><h2>Trash</h2><p class="muted">Deleted files stay recoverable for 30 days, then are permanently purged.</p></div><Badge>{trashCountLabel(props.rows.length, props.hasMore)}</Badge></div>
+      <div class="trash-actions"><Button size="sm" variant="outline" disabled={!props.rows.length || props.loading} onClick={() => setConfirmation("restore-all")}>Restore all in Trash</Button><Button size="sm" variant="destructive" disabled={!props.rows.length || props.loading} onClick={() => setConfirmation("purge-all")}>Delete all in Trash forever</Button></div>
       {props.error && <div class="error-banner">{props.error}</div>}
-      {props.loading ? <div class="trash-loading"><div class="spinner" />Loading deleted files…</div> : props.rows.length ? <div class="trash-list">{props.rows.map((row) => <div class="trash-row" key={`${row.name}-${row.version}`}><div class={`trash-icon kind-${row.kind}`}>{kindIcon(row.kind)}</div><div class="trash-copy"><strong title={row.name}>{row.name}</strong><small>{row.kind} · {bytes(row.size)} · deleted {formatDate(row.deleted_at_unix_ms)}</small><small class="trash-expiry">Auto-purges {formatDate(row.expires_at_unix_ms)}</small></div><div class="trash-row-actions"><Button size="sm" variant="outline" onClick={() => props.restore(row)}>Restore</Button><Button size="sm" variant="ghost" onClick={() => setConfirmation(row)}>Delete forever</Button></div></div>)}</div> : <div class="empty-state trash-empty"><div class="empty-icon">♢</div><h3>Trash is empty</h3><p>Deleted files will appear here for 30 days.</p></div>}
+      {props.loading ? <div class="trash-loading"><div class="spinner" />Loading deleted files…</div> : props.rows.length ? <div class="trash-list">{props.rows.map((row) => <div class="trash-row" key={`${row.name}-${row.version}`}><div class={`trash-icon kind-${row.kind}`}>{kindIcon(row.kind)}</div><div class="trash-copy"><strong title={row.name}>{row.name}</strong><small>{row.kind} · {bytes(row.size)} · deleted {formatDate(row.deleted_at_unix_ms)}</small><small class="trash-expiry">Auto-purges {formatDate(row.expires_at_unix_ms)}</small></div><div class="trash-row-actions"><Button size="sm" variant="outline" onClick={() => props.restore(row)}>Restore</Button><Button size="sm" variant="ghost" onClick={() => setConfirmation(row)}>Delete forever</Button></div></div>)}{props.hasMore && <div class="trash-more"><Button size="sm" variant="outline" disabled={props.loadingMore} onClick={props.loadMore}>{props.loadingMore ? "Loading…" : "Load more"}</Button></div>}</div> : <div class="empty-state trash-empty"><div class="empty-icon">♢</div><h3>Trash is empty</h3><p>Deleted files will appear here for 30 days.</p></div>}
       <AlertDialog
         open={confirmation !== null}
-        title={confirmation === "restore-all" ? "Restore all files?" : "Delete forever?"}
-        description={confirmation === "restore-all" ? "Every recoverable item will return to your library." : confirmation === "purge-all" ? "Every item in Trash will be permanently removed. This cannot be undone." : `“${confirmation?.name || "This file"}” will be permanently removed. This cannot be undone.`}
-        confirmLabel={confirmation === "restore-all" ? "Restore all" : "Delete forever"}
+        title={confirmation === "restore-all" || confirmation === "purge-all" ? bulkTrashTitle(confirmation) : "Delete forever?"}
+        description={confirmation === "restore-all" || confirmation === "purge-all" ? bulkTrashDescription(confirmation, props.rows.length, props.hasMore) : `“${confirmation?.name || "This file"}” will be permanently removed. This cannot be undone.`}
+        confirmLabel={confirmation === "restore-all" ? "Restore all" : confirmation === "purge-all" ? "Delete all forever" : "Delete forever"}
         confirmVariant={confirmation === "restore-all" ? "default" : "destructive"}
         busy={props.loading}
         onConfirm={confirmAction}
@@ -673,6 +677,8 @@ function Library(props: { user: User; logout: () => void }) {
   const [trashOpen, setTrashOpen] = useState(false);
   const [trashRows, setTrashRows] = useState<TrashObject[]>([]);
   const [trashLoading, setTrashLoading] = useState(false);
+  const [trashNextAfter, setTrashNextAfter] = useState<string | null>(null);
+  const [trashLoadingMore, setTrashLoadingMore] = useState(false);
   const [trashError, setTrashError] = useState("");
   const [view, setView] = useState<"grid" | "list">("grid");
   const [admin, setAdmin] = useState(false);
@@ -755,16 +761,43 @@ function Library(props: { user: User; logout: () => void }) {
     const controller = new AbortController();
     trashAbort.current = controller;
     setTrashLoading(true);
+    setTrashLoadingMore(false);
     setTrashError("");
     try {
-      const result = await request("/v1/trash?limit=120", { signal: controller.signal });
-      if (!controller.signal.aborted) setTrashRows(result.objects || []);
+      const result = await request(trashPageUrl(null), { signal: controller.signal });
+      if (!controller.signal.aborted) {
+        setTrashRows(result.objects || []);
+        setTrashNextAfter(nextTrashCursor(result));
+      }
     } catch (cause) {
       if (!isAbortError(cause)) setTrashError(cause instanceof Error ? cause.message : "Could not load trash");
     } finally {
       if (trashAbort.current === controller) {
         trashAbort.current = null;
         setTrashLoading(false);
+      }
+    }
+  }
+
+  async function loadMoreTrash() {
+    const cursor = trashNextAfter;
+    if (!cursor || trashAbort.current) return;
+    const controller = new AbortController();
+    trashAbort.current = controller;
+    setTrashLoadingMore(true);
+    setTrashError("");
+    try {
+      const result = await request(trashPageUrl(cursor), { signal: controller.signal });
+      if (!controller.signal.aborted) {
+        setTrashRows((current: TrashObject[]) => appendTrashPage(current, result.objects || []));
+        setTrashNextAfter(nextTrashCursor(result));
+      }
+    } catch (cause) {
+      if (!isAbortError(cause)) setTrashError(cause instanceof Error ? cause.message : "Could not load more of the trash");
+    } finally {
+      if (trashAbort.current === controller) {
+        trashAbort.current = null;
+        setTrashLoadingMore(false);
       }
     }
   }
@@ -1026,7 +1059,7 @@ function Library(props: { user: User; logout: () => void }) {
     </main>
     <MobileNav sections={sections} active={kind} onNavigate={navigate} trashOpen={trashOpen} onTrash={() => setTrashOpen(true)} adminOpen={admin} isAdmin={props.user.role === "admin"} onAdmin={() => setAdmin(true)} />
     {selected && <Preview row={selected} close={() => setSelected(null)} deleted={(result) => { setSelected(null); setCleanupResult(result); setPage(1); setPageCursors([null]); void loadPage(1, null); void refreshStorage(); if (trashOpen) void loadTrash(); }} />}
-    {trashOpen && <TrashScreen rows={trashRows} loading={trashLoading} error={trashError} close={() => setTrashOpen(false)} restore={restoreTrash} purge={(row) => void purgeTrash(row)} restoreAll={() => void restoreAllTrash()} purgeAll={() => void purgeTrash()} />}
+    {trashOpen && <TrashScreen rows={trashRows} loading={trashLoading} hasMore={trashNextAfter !== null} loadingMore={trashLoadingMore} loadMore={() => void loadMoreTrash()} error={trashError} close={() => setTrashOpen(false)} restore={restoreTrash} purge={(row) => void purgeTrash(row)} restoreAll={() => void restoreAllTrash()} purgeAll={() => void purgeTrash()} />}
     {admin && <Admin close={() => setAdmin(false)} currentUser={props.user} />}
     <AlertDialog open={deleteDialogOpen} title={`Move ${selectedNames.length} file${selectedNames.length === 1 ? "" : "s"} to Trash?`} description={<span>These files will be recoverable for 30 days. <strong>{bytes(selectedSize)}</strong> of logical quota will be released.</span>} confirmLabel="Move to Trash" onConfirm={() => void deleteSelected()} onCancel={() => setDeleteDialogOpen(false)} />
     {deleteProgress && <DeleteProgress progress={deleteProgress} />}

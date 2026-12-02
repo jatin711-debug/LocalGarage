@@ -5,6 +5,7 @@ use lg_daemon::auth::{mint, TokenStore};
 use lg_daemon::{router, AppState, DaemonConfig};
 use lg_sdk::webdav::serve_webdav;
 use lg_sdk::{Client, VirtualFileSystem};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
@@ -123,4 +124,379 @@ async fn test_webdav_loopback_bridge_operations() {
         .await
         .unwrap();
     assert_eq!(check_resp.status(), StatusCode::NOT_FOUND);
+}
+
+struct Bridge {
+    _tmp: tempfile::TempDir,
+    dav: String,
+    client: Client,
+}
+
+/// Daemon plus WebDAV bridge, authenticated as a member account with a
+/// storage quota so every upload path must declare its length.
+async fn spawn_bounded_bridge() -> Bridge {
+    use lg_daemon::auth::{create_account, mint_user_token};
+
+    let dir = tempdir().unwrap();
+    init(dir.path()).unwrap();
+    let config = EngineConfig {
+        free_bytes_floor: 0,
+        free_fraction_floor: 0.0,
+        ..EngineConfig::default()
+    };
+    let (mut engine, _) = Engine::open(dir.path(), PlatformDurability, config).unwrap();
+    let account = create_account(
+        &mut engine,
+        "davuser",
+        "davuser-password-123",
+        "member",
+        Some(16 << 20),
+    )
+    .unwrap();
+    let scopes = vec!["objects:read".to_string(), "objects:write".to_string()];
+    let token = mint_user_token(&mut engine, &account, "dav", scopes)
+        .unwrap()
+        .secret;
+    let tokens = TokenStore::load(&engine).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(
+        engine,
+        tokens,
+        DaemonConfig {
+            bind: addr,
+            scrub_interval: None,
+            gc_interval: None,
+            session_sweep_interval: None,
+            ..DaemonConfig::default()
+        },
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router(state)).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let client = Client::with_token(format!("http://{addr}"), token).unwrap();
+    let vfs = Arc::new(VirtualFileSystem::new(client.clone()));
+    let dav_addr = serve_webdav(vfs, "127.0.0.1:0".parse().unwrap(), false)
+        .await
+        .unwrap();
+    Bridge {
+        _tmp: dir,
+        dav: format!("http://{dav_addr}"),
+        client,
+    }
+}
+
+fn method(name: &str) -> reqwest::Method {
+    reqwest::Method::from_bytes(name.as_bytes()).unwrap()
+}
+
+#[tokio::test]
+async fn webdav_names_are_decoded_and_escaped_in_propfind() {
+    let bridge = spawn_bounded_bridge().await;
+    let http = reqwest::Client::new();
+
+    // "a&b <c>#1.txt" as a client puts it on the wire.
+    let put = http
+        .put(format!("{}/docs/a%26b%20%3Cc%3E%231.txt", bridge.dav))
+        .body("escaped")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), StatusCode::CREATED);
+    assert_eq!(
+        bridge.client.get("docs/a&b <c>#1.txt").await.unwrap(),
+        b"escaped"
+    );
+
+    let propfind = http
+        .request(method("PROPFIND"), format!("{}/docs/", bridge.dav))
+        .header("Depth", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(propfind.status(), StatusCode::MULTI_STATUS);
+    let xml = propfind.text().await.unwrap();
+    assert!(
+        xml.contains("<D:displayname>a&amp;b &lt;c&gt;#1.txt</D:displayname>"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<D:href>/docs/a%26b%20%3Cc%3E%231.txt</D:href>"),
+        "{xml}"
+    );
+    assert!(!xml.contains("a&b"), "raw ampersand leaked: {xml}");
+
+    let get = http
+        .get(format!("{}/docs/a%26b%20%3Cc%3E%231.txt", bridge.dav))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get.status(), StatusCode::OK);
+    assert_eq!(get.headers()["content-length"], "7");
+    assert_eq!(get.text().await.unwrap(), "escaped");
+}
+
+#[tokio::test]
+async fn webdav_put_copy_move_stream_with_length_for_bounded_accounts() {
+    let bridge = spawn_bounded_bridge().await;
+    let http = reqwest::Client::new();
+    let payload: Vec<u8> = (0..(3u32 << 20)).map(|i| (i % 253) as u8).collect();
+
+    let put = http
+        .put(format!("{}/media/clip.bin", bridge.dav))
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), StatusCode::CREATED);
+
+    let copy = http
+        .request(method("COPY"), format!("{}/media/clip.bin", bridge.dav))
+        .header(
+            "Destination",
+            format!("{}/media/copy%20one.bin", bridge.dav),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(copy.status(), StatusCode::CREATED);
+    assert_eq!(
+        bridge.client.get("media/copy one.bin").await.unwrap(),
+        payload
+    );
+
+    let moved = http
+        .request(
+            method("MOVE"),
+            format!("{}/media/copy%20one.bin", bridge.dav),
+        )
+        .header("Destination", format!("{}/media/moved.bin", bridge.dav))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(moved.status(), StatusCode::CREATED);
+    assert_eq!(bridge.client.get("media/moved.bin").await.unwrap(), payload);
+    assert!(bridge
+        .client
+        .head("media/copy one.bin")
+        .await
+        .unwrap()
+        .is_none());
+
+    let mkcol = http
+        .request(method("MKCOL"), format!("{}/media/empty", bridge.dav))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mkcol.status(), StatusCode::CREATED);
+    assert!(bridge
+        .client
+        .head("media/empty/.lgkeep")
+        .await
+        .unwrap()
+        .is_some());
+
+    // The daemon rejects names over 1024 bytes; MKCOL must say so.
+    let long = "x".repeat(1100);
+    let mkcol = http
+        .request(method("MKCOL"), format!("{}/{long}", bridge.dav))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mkcol.status(), StatusCode::BAD_REQUEST);
+}
+
+fn lock_body(owner: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner><D:href>{owner}</D:href></D:owner></D:lockinfo>"
+    )
+}
+
+#[tokio::test]
+async fn webdav_locks_are_enforced() {
+    let bridge = spawn_bounded_bridge().await;
+    let http = reqwest::Client::new();
+    let target = format!("{}/locked/file.txt", bridge.dav);
+    let put = http.put(&target).body("v1").send().await.unwrap();
+    assert_eq!(put.status(), StatusCode::CREATED);
+
+    let lock = http
+        .request(method("LOCK"), &target)
+        .header("Timeout", "Second-600")
+        .body(lock_body("mailto:alice&amp;co@example.com"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lock.status(), StatusCode::OK);
+    let token_header = lock.headers()["lock-token"].to_str().unwrap().to_string();
+    let token = token_header
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .to_string();
+    assert!(token.starts_with("urn:uuid:"));
+    let xml = lock.text().await.unwrap();
+    assert!(xml.contains(&format!("<D:href>{token}</D:href>")), "{xml}");
+    assert!(xml.contains("<D:timeout>Second-600</D:timeout>"), "{xml}");
+    assert!(
+        xml.contains("<D:owner>mailto:alice&amp;co@example.com</D:owner>"),
+        "{xml}"
+    );
+
+    // A second exclusive lock conflicts.
+    let second = http
+        .request(method("LOCK"), &target)
+        .body(lock_body("mailto:bob@example.com"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::LOCKED);
+
+    // Writes without the token are refused and change nothing.
+    let put = http.put(&target).body("intruder").send().await.unwrap();
+    assert_eq!(put.status(), StatusCode::LOCKED);
+    let delete = http.delete(&target).send().await.unwrap();
+    assert_eq!(delete.status(), StatusCode::LOCKED);
+    let moved = http
+        .request(method("MOVE"), &target)
+        .header("Destination", format!("{}/elsewhere.txt", bridge.dav))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(moved.status(), StatusCode::LOCKED);
+    let other = format!("{}/other.txt", bridge.dav);
+    assert_eq!(
+        http.put(&other).body("o").send().await.unwrap().status(),
+        StatusCode::CREATED
+    );
+    let copy_onto = http
+        .request(method("COPY"), &other)
+        .header("Destination", &target)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(copy_onto.status(), StatusCode::LOCKED);
+    assert_eq!(bridge.client.get("locked/file.txt").await.unwrap(), b"v1");
+
+    // The holder can write and refresh.
+    let put = http
+        .put(&target)
+        .header("If", format!("(<{token}>)"))
+        .body("v2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), StatusCode::CREATED);
+    assert_eq!(bridge.client.get("locked/file.txt").await.unwrap(), b"v2");
+    let refresh = http
+        .request(method("LOCK"), &target)
+        .header("If", format!("(<{token}>)"))
+        .header("Timeout", "Second-120")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh.status(), StatusCode::OK);
+    assert!(refresh
+        .text()
+        .await
+        .unwrap()
+        .contains("<D:timeout>Second-120</D:timeout>"));
+
+    // Unknown tokens cannot unlock; the real one can.
+    let bogus = http
+        .request(method("UNLOCK"), &target)
+        .header(
+            "Lock-Token",
+            "<urn:uuid:00000000-0000-4000-8000-000000000000>",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bogus.status(), StatusCode::CONFLICT);
+    let unlock = http
+        .request(method("UNLOCK"), &target)
+        .header("Lock-Token", token_header)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlock.status(), StatusCode::NO_CONTENT);
+
+    let put = http.put(&target).body("v3").send().await.unwrap();
+    assert_eq!(put.status(), StatusCode::CREATED);
+}
+
+/// A stand-in daemon whose collection placeholders and deletes fail, to
+/// prove the bridge reports partial failures instead of claiming success.
+async fn spawn_failing_daemon() -> SocketAddr {
+    use axum::extract::Path;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::get;
+
+    async fn list() -> axum::Json<serde_json::Value> {
+        axum::Json(serde_json::json!({ "names": [], "objects": [], "next_after": null }))
+    }
+    async fn read(Path(_name): Path<String>) -> Response {
+        ([("etag", "\"00\"")], "data").into_response()
+    }
+    async fn write(Path(name): Path<String>, body: axum::body::Bytes) -> Response {
+        if name.ends_with(".lgkeep") {
+            return (StatusCode::INSUFFICIENT_STORAGE, "disk full").into_response();
+        }
+        axum::Json(serde_json::json!({
+            "name": name,
+            "object_id": "00",
+            "version": 1,
+            "size": body.len(),
+            "content_hash": "00",
+            "lsn": 1,
+        }))
+        .into_response()
+    }
+    async fn remove(Path(_name): Path<String>) -> StatusCode {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+
+    let app = axum::Router::new()
+        .route("/v1/objects", get(list))
+        .route("/v1/objects/{*name}", get(read).put(write).delete(remove));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    addr
+}
+
+#[tokio::test]
+async fn webdav_reports_upstream_failures() {
+    let daemon = spawn_failing_daemon().await;
+    let vfs = Arc::new(VirtualFileSystem::new(
+        Client::new(format!("http://{daemon}")).unwrap(),
+    ));
+    let dav_addr = serve_webdav(vfs, "127.0.0.1:0".parse().unwrap(), false)
+        .await
+        .unwrap();
+    let dav = format!("http://{dav_addr}");
+    let http = reqwest::Client::new();
+
+    let mkcol = http
+        .request(method("MKCOL"), format!("{dav}/folder"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mkcol.status(), StatusCode::INSUFFICIENT_STORAGE);
+
+    let moved = http
+        .request(method("MOVE"), format!("{dav}/src.txt"))
+        .header("Destination", format!("{dav}/dst.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(moved.status(), StatusCode::BAD_GATEWAY);
+    assert!(moved
+        .text()
+        .await
+        .unwrap()
+        .contains("source could not be removed"));
 }

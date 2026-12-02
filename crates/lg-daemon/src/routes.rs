@@ -940,9 +940,15 @@ pub async fn list_trash(
         Ok(reader.list_trash(&internal_prefix, internal_after.as_deref(), limit)?)
     })
     .await?;
-    let next_after = details
-        .last()
-        .map(|detail| visible_name(&principal, &detail.name));
+    // A short page is the last one: no cursor, so clients need not request an
+    // empty page to find the end.
+    let next_after = if details.len() < limit {
+        None
+    } else {
+        details
+            .last()
+            .map(|detail| visible_name(&principal, &detail.name))
+    };
     let objects = details
         .iter()
         .map(|detail| trash_json(&principal, detail))

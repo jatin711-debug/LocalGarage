@@ -212,6 +212,8 @@ pub struct App {
     pub metrics: NodeMetrics,
     pub sys_stats: SystemStats,
     pub objects: Vec<ObjectItem>,
+    /// More objects exist than the explorer loaded.
+    pub objects_truncated: bool,
     pub selected_index: usize,
     pub selected_tool_index: usize,
     pub selected_doc_index: usize,
@@ -253,6 +255,7 @@ impl App {
             metrics: NodeMetrics::default(),
             sys_stats: SystemStats::default(),
             objects: Vec::new(),
+            objects_truncated: false,
             selected_index: 0,
             selected_tool_index: 0,
             selected_doc_index: 0,
@@ -371,8 +374,67 @@ pub struct FreshData {
     pub diagnostics: Option<DiagnosticSnapshot>,
     pub metrics_text: Option<String>,
     pub objects: Option<Vec<ObjectItem>>,
+    /// The listing stopped at [`MAX_EXPLORER_OBJECTS`] with more remaining.
+    pub objects_truncated: bool,
     pub error: Option<String>,
     pub latency: Duration,
+}
+
+/// Page size for the explorer listing.
+pub const EXPLORER_PAGE_SIZE: usize = 1_000;
+
+/// Most objects the explorer loads per refresh. Refreshes repeat every few
+/// seconds, so a very large namespace is shown truncated (and flagged) rather
+/// than re-listed in full each time.
+pub const MAX_EXPLORER_OBJECTS: usize = 10_000;
+
+/// List objects for the explorer, following the cursor until the listing is
+/// exhausted or `cap` objects are loaded. Returns the objects and whether more
+/// remain.
+pub async fn list_explorer_objects(
+    client: &Client,
+    page_size: usize,
+    cap: usize,
+) -> anyhow::Result<(Vec<ObjectItem>, bool)> {
+    let mut objects = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let remaining = cap.saturating_sub(objects.len());
+        if remaining == 0 {
+            return Ok((objects, true));
+        }
+        let resp = client
+            .list("", after.as_deref(), Some(page_size.min(remaining).max(1)))
+            .await?;
+        if !resp.objects.is_empty() {
+            objects.extend(resp.objects.into_iter().map(|object| ObjectItem {
+                name: object.name.clone(),
+                meta: Some(ObjectMeta {
+                    name: object.name,
+                    object_id: String::new(),
+                    version: object.version,
+                    size: object.size,
+                    content_hash: object.content_hash,
+                    mime_type: object.mime_type,
+                    lsn: 0,
+                    deduplicated: false,
+                }),
+            }));
+        } else {
+            objects.extend(
+                resp.names
+                    .into_iter()
+                    .map(|name| ObjectItem { name, meta: None }),
+            );
+        }
+        match resp.next_after {
+            Some(next) if after.as_deref() == Some(next.as_str()) => {
+                anyhow::bail!("the server repeated a listing cursor");
+            }
+            Some(next) => after = Some(next),
+            None => return Ok((objects, false)),
+        }
+    }
 }
 
 pub async fn fetch_remote_data(
@@ -419,31 +481,7 @@ pub async fn fetch_remote_data(
     };
     let objects_request = async {
         let client = client.ok_or_else(|| anyhow::anyhow!("client is not configured"))?;
-        let resp = client.list("", None, None).await?;
-        let objects = if !resp.objects.is_empty() {
-            resp.objects
-                .into_iter()
-                .map(|object| ObjectItem {
-                    name: object.name.clone(),
-                    meta: Some(ObjectMeta {
-                        name: object.name,
-                        object_id: String::new(),
-                        version: object.version,
-                        size: object.size,
-                        content_hash: object.content_hash,
-                        mime_type: object.mime_type,
-                        lsn: 0,
-                        deduplicated: false,
-                    }),
-                })
-                .collect()
-        } else {
-            resp.names
-                .into_iter()
-                .map(|name| ObjectItem { name, meta: None })
-                .collect()
-        };
-        Ok::<_, anyhow::Error>(objects)
+        list_explorer_objects(client, EXPLORER_PAGE_SIZE, MAX_EXPLORER_OBJECTS).await
     };
 
     let (health_result, metrics_result, diagnostics_result, objects_result) = tokio::join!(
@@ -470,11 +508,11 @@ pub async fn fetch_remote_data(
     // Detailed diagnostics are administrator-only; ordinary operator tokens
     // should not appear degraded merely because this panel is unavailable.
     let diagnostics = diagnostics_result.ok();
-    let objects = match objects_result {
-        Ok(value) => Some(value),
+    let (objects, objects_truncated) = match objects_result {
+        Ok((value, truncated)) => (Some(value), truncated),
         Err(error) => {
             failures.push(format!("objects: {error}"));
-            None
+            (None, false)
         }
     };
 
@@ -483,6 +521,7 @@ pub async fn fetch_remote_data(
         diagnostics,
         metrics_text,
         objects,
+        objects_truncated,
         error: (!failures.is_empty()).then(|| failures.join("; ")),
         latency: started.elapsed(),
     }
@@ -503,6 +542,7 @@ impl App {
         }
         if let Some(objs) = data.objects {
             self.objects = objs;
+            self.objects_truncated = data.objects_truncated;
             self.rebuild_visible_indices();
         }
         self.is_loading = false;
@@ -935,6 +975,77 @@ mod tests {
 
     fn app() -> App {
         App::new("http://127.0.0.1:7700".to_string(), None, HttpClient::new()).unwrap()
+    }
+
+    /// A listing endpoint over the names `a`..`e` that honours `after` and
+    /// `limit`, like the daemon's keyset pagination.
+    async fn spawn_listing_server() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = vec![0u8; 4096];
+                let read = socket.read(&mut request).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&request[..read]).to_string();
+                let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+                let param = |key: &str| {
+                    query
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix(&format!("{key}=")))
+                        .map(str::to_string)
+                };
+                let after = param("after");
+                let limit: usize = param("limit").and_then(|v| v.parse().ok()).unwrap_or(1000);
+                let start = after
+                    .as_deref()
+                    .and_then(|after| NAMES.iter().position(|name| *name == after))
+                    .map(|index| index + 1)
+                    .unwrap_or(0);
+                let page: Vec<&str> = NAMES.iter().skip(start).take(limit).copied().collect();
+                let next = (start + page.len() < NAMES.len())
+                    .then(|| page.last().copied())
+                    .flatten();
+                let objects: Vec<serde_json::Value> = page
+                    .iter()
+                    .map(|name| {
+                        serde_json::json!({
+                            "name": name, "size": 1, "version": 1, "content_hash": "00"
+                        })
+                    })
+                    .collect();
+                let body = serde_json::json!({
+                    "names": page, "objects": objects, "next_after": next
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn explorer_listing_follows_cursor_and_flags_truncation() {
+        let endpoint = spawn_listing_server().await;
+        let client = Client::new(&endpoint).unwrap();
+
+        let (all, truncated) = list_explorer_objects(&client, 2, 100).await.unwrap();
+        let names: Vec<&str> = all.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b", "c", "d", "e"]);
+        assert!(!truncated);
+        assert!(all.iter().all(|item| item.meta.is_some()));
+
+        let (capped, truncated) = list_explorer_objects(&client, 2, 3).await.unwrap();
+        let names: Vec<&str> = capped.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b", "c"]);
+        assert!(truncated);
     }
 
     #[test]

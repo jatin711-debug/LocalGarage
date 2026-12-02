@@ -597,12 +597,18 @@ class LocalGarageClient:
         *,
         chunk_size: int = SESSION_CHUNK_MAX,
     ) -> ObjectMeta:
-        """Upload a bounded-chunk resumable object and commit it atomically."""
+        """Upload a bounded-chunk resumable object and commit it atomically.
+
+        Empty input is sent as a plain PUT: an upload session must stage at
+        least one chunk before the daemon will commit it.
+        """
         if not 1 <= chunk_size <= SESSION_CHUNK_MAX:
             raise ValueError(f"chunk_size must be between 1 and {SESSION_CHUNK_MAX}")
+        payload = memoryview(data).cast("B")
+        if len(payload) == 0:
+            return self.put(name, b"")
         session_id = self.create_upload_session(name)
         try:
-            payload = bytes(data)
             for seq, offset in enumerate(range(0, len(payload), chunk_size)):
                 self.stage_chunk(session_id, seq, payload[offset : offset + chunk_size])
             return self.commit_upload_session(session_id)
@@ -620,25 +626,33 @@ class LocalGarageClient:
         *,
         chunk_size: int = SESSION_CHUNK_MAX,
     ) -> ObjectMeta:
-        """Upload a local file with bounded memory through upload sessions."""
+        """Upload a local file with bounded memory through upload sessions.
+
+        An empty file is sent as a plain PUT: an upload session must stage at
+        least one chunk before the daemon will commit it.
+        """
         if not 1 <= chunk_size <= SESSION_CHUNK_MAX:
             raise ValueError(f"chunk_size must be between 1 and {SESSION_CHUNK_MAX}")
-        session_id = self.create_upload_session(name)
         file_path = Path(path)
-        try:
-            with file_path.open("rb") as stream:
-                for offset in range(0, file_path.stat().st_size, chunk_size):
-                    chunk = stream.read(chunk_size)
-                    if not chunk:
-                        break
-                    self.stage_chunk(session_id, offset // chunk_size, chunk)
-            return self.commit_upload_session(session_id)
-        except Exception:
+        with file_path.open("rb") as stream:
+            first = stream.read(chunk_size)
+            if not first:
+                return self.put(name, b"")
+            session_id = self.create_upload_session(name)
             try:
-                self.abort_upload_session(session_id)
+                seq = 0
+                chunk = first
+                while chunk:
+                    self.stage_chunk(session_id, seq, chunk)
+                    seq += 1
+                    chunk = stream.read(chunk_size)
+                return self.commit_upload_session(session_id)
             except Exception:
-                pass
-            raise
+                try:
+                    self.abort_upload_session(session_id)
+                except Exception:
+                    pass
+                raise
 
     def commit_upload_session(self, session_id: str) -> ObjectMeta:
         value = self._json(

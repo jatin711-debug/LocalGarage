@@ -1576,7 +1576,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 name = "lg-cli"
 version = "0.7.2"
 dependencies = [
+ "axum",
  "clap",
+ "futures-util",
  "indicatif",
  "lg-core",
  "lg-daemon",
@@ -1687,6 +1689,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sysinfo",
+ "tempfile",
  "tokio",
  "tokio-util",
 ]

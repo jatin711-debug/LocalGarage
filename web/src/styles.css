@@ -208,6 +208,7 @@ label { display: grid; gap: 8px; color: #d4d4d8; font-size: 12px; font-weight: 7
 .trash-modal h2 { margin: 0 0 8px; font-size: 30px; letter-spacing: -.06em; }
 .trash-actions { justify-content: flex-end; margin: 22px 0 14px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
 .trash-list { display: grid; gap: 8px; }
+.trash-more { display: flex; justify-content: center; padding: 10px 0 2px; }
 .trash-row { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: #09090b; }
 .trash-icon { display: grid; width: 34px; height: 34px; place-items: center; border-radius: 8px; background: #27272a; color: #d4d4d8; }
 .trash-copy { display: grid; min-width: 0; gap: 3px; }

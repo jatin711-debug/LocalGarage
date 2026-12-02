@@ -9,8 +9,10 @@ import type {
   LibraryResponse,
   SessionUser,
   TrashObject,
+  TrashResponse,
 } from "../src/shared/types";
 import { groupObjectsByTimeline, timelineTimestamp } from "../src/shared/timeline";
+import { appendTrashPage, bulkTrashDescription, bulkTrashTitle, nextTrashCursor, trashCountLabel, trashPageUrl } from "../src/shared/trash";
 import "./styles.css";
 
 const CHUNK_SIZE = 4 * 1024 * 1024;
@@ -734,6 +736,9 @@ function Preview({
 function TrashScreen({
   rows,
   loading,
+  hasMore,
+  loadingMore,
+  onLoadMore,
   error,
   onClose,
   onRestore,
@@ -743,6 +748,9 @@ function TrashScreen({
 }: {
   rows: TrashObject[];
   loading: boolean;
+  hasMore: boolean;
+  loadingMore: boolean;
+  onLoadMore: () => void;
   error: string;
   onClose: () => void;
   onRestore: (row: TrashObject) => void;
@@ -766,19 +774,19 @@ function TrashScreen({
       className="trash-dialog"
     >
       <div className="trash-toolbar">
-        <Badge>{rows.length} shown</Badge>
+        <Badge>{trashCountLabel(rows.length, hasMore)}</Badge>
         <div className="trash-actions">
-          <Button size="sm" variant="outline" disabled={!rows.length || loading} onClick={() => setConfirmation("restore-all")}>Restore all</Button>
-          <Button size="sm" variant="destructive" disabled={!rows.length || loading} onClick={() => setConfirmation("purge-all")}>Delete all forever</Button>
+          <Button size="sm" variant="outline" disabled={!rows.length || loading} onClick={() => setConfirmation("restore-all")}>Restore all in Trash</Button>
+          <Button size="sm" variant="destructive" disabled={!rows.length || loading} onClick={() => setConfirmation("purge-all")}>Delete all in Trash forever</Button>
         </div>
       </div>
       {error && <div className="form-error banner">{error}</div>}
-      {loading ? <div className="trash-loading"><div className="spinner" />Loading deleted files…</div> : rows.length ? <div className="trash-list">{rows.map((row) => <div className="trash-row" key={`${row.name}-${row.version}`}><div className={`trash-icon kind-${row.kind}`}>{kindIcon(row.kind)}</div><div className="trash-copy"><strong title={row.name}>{row.name}</strong><small>{row.kind} · {formatBytes(row.size)} · deleted {formatDate(row.deleted_at_unix_ms)}</small><small className="trash-expiry">Auto-purges {formatDate(row.expires_at_unix_ms)}</small></div><div className="trash-row-actions"><Button size="sm" variant="outline" onClick={() => onRestore(row)}>Restore</Button><Button size="sm" variant="ghost" onClick={() => setConfirmation(row)}>Delete forever</Button></div></div>)}</div> : <div className="empty-library trash-empty"><div className="empty-orb">♢</div><h2>Trash is empty.</h2><p>Deleted files will appear here for 30 days.</p></div>}
+      {loading ? <div className="trash-loading"><div className="spinner" />Loading deleted files…</div> : rows.length ? <div className="trash-list">{rows.map((row) => <div className="trash-row" key={`${row.name}-${row.version}`}><div className={`trash-icon kind-${row.kind}`}>{kindIcon(row.kind)}</div><div className="trash-copy"><strong title={row.name}>{row.name}</strong><small>{row.kind} · {formatBytes(row.size)} · deleted {formatDate(row.deleted_at_unix_ms)}</small><small className="trash-expiry">Auto-purges {formatDate(row.expires_at_unix_ms)}</small></div><div className="trash-row-actions"><Button size="sm" variant="outline" onClick={() => onRestore(row)}>Restore</Button><Button size="sm" variant="ghost" onClick={() => setConfirmation(row)}>Delete forever</Button></div></div>)}{hasMore && <div className="trash-more"><Button size="sm" variant="outline" disabled={loadingMore} onClick={onLoadMore}>{loadingMore ? "Loading…" : "Load more"}</Button></div>}</div> : <div className="empty-library trash-empty"><div className="empty-orb">♢</div><h2>Trash is empty.</h2><p>Deleted files will appear here for 30 days.</p></div>}
       <AlertDialog
         open={confirmation !== null}
-        title={confirmation === "restore-all" ? "Restore all files?" : "Delete forever?"}
-        description={confirmation === "restore-all" ? "Every recoverable item will return to your library." : confirmation === "purge-all" ? "Every item in Trash will be permanently removed. This cannot be undone." : `“${confirmation?.name || "This file"}” will be permanently removed. This cannot be undone.`}
-        confirmLabel={confirmation === "restore-all" ? "Restore all" : "Delete forever"}
+        title={confirmation === "restore-all" || confirmation === "purge-all" ? bulkTrashTitle(confirmation) : "Delete forever?"}
+        description={confirmation === "restore-all" || confirmation === "purge-all" ? bulkTrashDescription(confirmation, rows.length, hasMore) : `“${confirmation?.name || "This file"}” will be permanently removed. This cannot be undone.`}
+        confirmLabel={confirmation === "restore-all" ? "Restore all" : confirmation === "purge-all" ? "Delete all forever" : "Delete forever"}
         confirmVariant={confirmation === "restore-all" ? "default" : "destructive"}
         busy={loading}
         onConfirm={confirmAction}
@@ -1104,6 +1112,8 @@ function Library({
   const [trashOpen, setTrashOpen] = useState(false);
   const [trashRows, setTrashRows] = useState<TrashObject[]>([]);
   const [trashLoading, setTrashLoading] = useState(false);
+  const [trashNextAfter, setTrashNextAfter] = useState<string | null>(null);
+  const [trashLoadingMore, setTrashLoadingMore] = useState(false);
   const [trashError, setTrashError] = useState("");
   const [adminOpen, setAdminOpen] = useState(false);
   const [uploadItems, setUploadItems] = useState<UploadItem[]>([]);
@@ -1193,16 +1203,43 @@ function Library({
     const controller = new AbortController();
     trashAbort.current = controller;
     setTrashLoading(true);
+    setTrashLoadingMore(false);
     setTrashError("");
     try {
-      const result = await request<{ objects?: TrashObject[] }>("/v1/trash?limit=120", { signal: controller.signal });
-      if (!controller.signal.aborted) setTrashRows(result.objects || []);
+      const result = await request<TrashResponse>(trashPageUrl(null), { signal: controller.signal });
+      if (!controller.signal.aborted) {
+        setTrashRows(result.objects || []);
+        setTrashNextAfter(nextTrashCursor(result));
+      }
     } catch (cause) {
       if (!isAbortError(cause)) setTrashError(cause instanceof Error ? cause.message : "Could not load trash");
     } finally {
       if (trashAbort.current === controller) {
         trashAbort.current = null;
         setTrashLoading(false);
+      }
+    }
+  }
+
+  async function loadMoreTrash() {
+    const cursor = trashNextAfter;
+    if (!cursor || trashAbort.current) return;
+    const controller = new AbortController();
+    trashAbort.current = controller;
+    setTrashLoadingMore(true);
+    setTrashError("");
+    try {
+      const result = await request<TrashResponse>(trashPageUrl(cursor), { signal: controller.signal });
+      if (!controller.signal.aborted) {
+        setTrashRows((current) => appendTrashPage(current, result.objects || []));
+        setTrashNextAfter(nextTrashCursor(result));
+      }
+    } catch (cause) {
+      if (!isAbortError(cause)) setTrashError(cause instanceof Error ? cause.message : "Could not load more of the trash");
+    } finally {
+      if (trashAbort.current === controller) {
+        trashAbort.current = null;
+        setTrashLoadingMore(false);
       }
     }
   }
@@ -1724,7 +1761,7 @@ function Library({
       <UploadStatusBar items={uploadItems} fading={uploadFading} onDetails={() => setUploadPanelOpen(true)} onDismiss={() => { setUploadItems([]); setUploadFading(false); setUploadPanelOpen(false); }} />
       {commandOpen && <CommandPalette section={section} search={search} view={view} sections={sections} onSearch={setSearch} onSection={navigate} onFilters={() => setFiltersOpen(true)} onToggleView={() => setView((current) => current === "grid" ? "list" : "grid")} onClose={() => setCommandOpen(false)} />}
       {selected && <Preview row={selected} onClose={() => setSelected(null)} onDeleted={(result) => { setSelected(null); setCleanupResult(result); setPage(1); setPageCursors([null]); void loadPage(1, null); void onUserRefresh(); if (trashOpen) void loadTrash(); }} />}
-      {trashOpen && <TrashScreen rows={trashRows} loading={trashLoading} error={trashError} onClose={() => setTrashOpen(false)} onRestore={(row) => void restoreTrash(row)} onPurge={(row) => void purgeTrash(row)} onRestoreAll={() => void restoreAllTrash()} onPurgeAll={() => void purgeTrash()} />}
+      {trashOpen && <TrashScreen rows={trashRows} loading={trashLoading} hasMore={trashNextAfter !== null} loadingMore={trashLoadingMore} onLoadMore={() => void loadMoreTrash()} error={trashError} onClose={() => setTrashOpen(false)} onRestore={(row) => void restoreTrash(row)} onPurge={(row) => void purgeTrash(row)} onRestoreAll={() => void restoreAllTrash()} onPurgeAll={() => void purgeTrash()} />}
       {adminOpen && (
         <AdminDialog
           user={user}

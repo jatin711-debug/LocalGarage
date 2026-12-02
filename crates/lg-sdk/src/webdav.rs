@@ -3,23 +3,59 @@
 //! Exposes a LocalGarage Virtual File System as an RFC 4918 compliant WebDAV server,
 //! enabling direct mounting in Windows Explorer (as drive letters like `Z:`), macOS Finder,
 //! and Linux `davfs2`.
+//!
+//! Request paths are percent-decoded into object names, and every name echoed
+//! back (hrefs, display names) is percent-encoded and XML-escaped. Uploads and
+//! server-side copies are streamed with their declared length, so the bridge
+//! never buffers a whole object and bounded-quota accounts keep working.
+//!
+//! Locking is a small in-memory, advisory table: exclusive write locks of
+//! depth 0 with a bounded timeout. It protects cooperating WebDAV clients of
+//! this bridge from each other; it does not stop other LocalGarage clients
+//! from writing, and it does not survive a restart of the bridge.
 
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::{HeaderMap, HeaderValue};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use futures_util::TryStreamExt;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
+use crate::encoding::{encode_path_segment, percent_decode_path, xml_escape};
+use crate::error::Error;
 use crate::types::ObjectMeta;
 use crate::vfs::{VfsNode, VirtualFileSystem};
+
+/// How long PROPFIND may answer from the cached listing before re-listing.
+const PROPFIND_LISTING_TTL: Duration = Duration::from_secs(3);
+/// Lock lifetime when the client does not ask for one, and the longest
+/// lifetime granted for any request.
+const LOCK_TIMEOUT_DEFAULT: Duration = Duration::from_secs(3600);
+const LOCK_TIMEOUT_MAX: Duration = Duration::from_secs(3600);
+/// LOCK bodies are tiny XML documents.
+const LOCK_BODY_LIMIT: usize = 64 * 1024;
 
 /// Shared state for WebDAV HTTP requests.
 #[derive(Clone)]
 pub struct WebDavState {
     pub vfs: Arc<VirtualFileSystem>,
     pub read_only: bool,
+    locks: LockTable,
+}
+
+impl WebDavState {
+    pub fn new(vfs: Arc<VirtualFileSystem>, read_only: bool) -> Self {
+        WebDavState {
+            vfs,
+            read_only,
+            locks: LockTable::default(),
+        }
+    }
 }
 
 /// Start an embedded WebDAV server bound to `bind_addr`.
@@ -28,7 +64,7 @@ pub async fn serve_webdav(
     bind_addr: SocketAddr,
     read_only: bool,
 ) -> Result<SocketAddr, Box<dyn std::error::Error + Send + Sync>> {
-    let state = WebDavState { vfs, read_only };
+    let state = WebDavState::new(vfs, read_only);
 
     let app = axum::Router::new()
         .fallback(handle_webdav_request)
@@ -47,32 +83,78 @@ pub async fn serve_webdav(
 /// Catch-all dispatcher for WebDAV HTTP methods.
 async fn handle_webdav_request(State(state): State<WebDavState>, req: Request) -> Response {
     let method = req.method().clone();
-    let uri_path = req.uri().path().to_string();
-    let clean_path = uri_path.trim_matches('/').to_string();
+    let Some(decoded) = percent_decode_path(req.uri().path()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Malformed percent-encoding in path",
+        )
+            .into_response();
+    };
+    let clean_path = decoded.trim_matches('/').to_string();
+    let headers = req.headers().clone();
 
     match method.as_str() {
-        "OPTIONS" => handle_options().into_response(),
-        "PROPFIND" => handle_propfind(&state, &clean_path, req.headers())
-            .await
-            .into_response(),
-        "PROPPATCH" => handle_proppatch(&clean_path).into_response(),
-        "GET" => handle_get(&state, &clean_path, req.headers())
-            .await
-            .into_response(),
-        "HEAD" => handle_head(&state, &clean_path).await.into_response(),
-        "PUT" => handle_put(&state, &clean_path, req).await.into_response(),
-        "DELETE" => handle_delete(&state, &clean_path).await.into_response(),
-        "MKCOL" => handle_mkcol(&state, &clean_path).await.into_response(),
-        "MOVE" => handle_move(&state, &clean_path, req.headers())
-            .await
-            .into_response(),
-        "COPY" => handle_copy(&state, &clean_path, req.headers())
-            .await
-            .into_response(),
-        "LOCK" => handle_lock(&clean_path).into_response(),
-        "UNLOCK" => handle_unlock().into_response(),
+        "OPTIONS" => handle_options(),
+        "PROPFIND" => handle_propfind(&state, &clean_path, &headers).await,
+        "PROPPATCH" => handle_proppatch(&clean_path),
+        "GET" => handle_get(&state, &clean_path, &headers).await,
+        "HEAD" => handle_head(&state, &clean_path).await,
+        "PUT" => handle_put(&state, &clean_path, req).await,
+        "DELETE" => handle_delete(&state, &clean_path, &headers).await,
+        "MKCOL" => handle_mkcol(&state, &clean_path, &headers).await,
+        "MOVE" => handle_move(&state, &clean_path, &headers).await,
+        "COPY" => handle_copy(&state, &clean_path, &headers).await,
+        "LOCK" => handle_lock(&state, &clean_path, req).await,
+        "UNLOCK" => handle_unlock(&state, &clean_path, &headers).await,
         _ => (StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed").into_response(),
     }
+}
+
+/// Translate an SDK failure into the status a WebDAV client should see.
+fn upstream_status(error: &Error) -> StatusCode {
+    match error {
+        Error::NotFound { .. } => StatusCode::NOT_FOUND,
+        Error::InvalidName { .. } => StatusCode::BAD_REQUEST,
+        Error::Unauthorized { .. } => StatusCode::FORBIDDEN,
+        Error::Api { status, .. } => {
+            if *status == StatusCode::UNAUTHORIZED {
+                // The bridge's own credentials were refused; asking the
+                // WebDAV client to authenticate would not help.
+                StatusCode::FORBIDDEN
+            } else if status.is_client_error()
+                || *status == StatusCode::INSUFFICIENT_STORAGE
+                || *status == StatusCode::SERVICE_UNAVAILABLE
+            {
+                *status
+            } else {
+                StatusCode::BAD_GATEWAY
+            }
+        }
+        Error::Http(_) | Error::Json(_) | Error::TruncatedDownload { .. } => {
+            StatusCode::BAD_GATEWAY
+        }
+        Error::Configuration(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn upstream_failure(context: &str, error: &Error) -> Response {
+    (upstream_status(error), format!("{context}: {error}")).into_response()
+}
+
+fn read_only_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        "Filesystem is mounted in Read-Only mode",
+    )
+        .into_response()
+}
+
+fn locked_response(path: &str) -> Response {
+    (
+        StatusCode::LOCKED,
+        format!("/{path} is locked; supply its lock token in the If header"),
+    )
+        .into_response()
 }
 
 fn handle_options() -> Response {
@@ -90,8 +172,10 @@ fn handle_options() -> Response {
 }
 
 async fn handle_propfind(state: &WebDavState, clean_path: &str, headers: &HeaderMap) -> Response {
-    // Refresh VFS cache
-    let _ = state.vfs.refresh().await;
+    // Explorer and Finder issue PROPFIND in bursts; one listing serves them.
+    if let Err(error) = state.vfs.refresh_if_stale(PROPFIND_LISTING_TTL).await {
+        return upstream_failure("Listing failed", &error);
+    }
 
     let depth = headers
         .get("Depth")
@@ -102,29 +186,22 @@ async fn handle_propfind(state: &WebDavState, clean_path: &str, headers: &Header
         "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n<D:multistatus xmlns:D=\"DAV:\">\n",
     );
 
-    if clean_path.is_empty() {
-        // Root directory
-        xml.push_str(&render_dir_xml("", "/", 0));
-        if depth != "0" {
-            if let Ok(entries) = state.vfs.readdir("").await {
-                for node in entries {
-                    match node {
-                        VfsNode::Directory { path, name, .. } => {
-                            xml.push_str(&render_dir_xml(&path, &name, 0));
-                        }
-                        VfsNode::File { path, name, meta } => {
-                            xml.push_str(&render_file_xml(&path, &name, &meta));
-                        }
-                    }
-                }
-            }
-        }
+    let target = if clean_path.is_empty() {
+        Ok(Some(VfsNode::Directory {
+            name: "/".to_string(),
+            path: String::new(),
+            entries: Vec::new(),
+        }))
     } else {
-        match state.vfs.lookup(clean_path).await {
-            Ok(Some(VfsNode::Directory { path, name, .. })) => {
-                xml.push_str(&render_dir_xml(&path, &name, 0));
-                if depth != "0" {
-                    if let Ok(entries) = state.vfs.readdir(&path).await {
+        state.vfs.lookup(clean_path).await
+    };
+
+    match target {
+        Ok(Some(VfsNode::Directory { path, name, .. })) => {
+            xml.push_str(&render_dir_xml(&path, &name, 0));
+            if depth != "0" {
+                match state.vfs.readdir(&path).await {
+                    Ok(entries) => {
                         for node in entries {
                             match node {
                                 VfsNode::Directory { path, name, .. } => {
@@ -136,15 +213,17 @@ async fn handle_propfind(state: &WebDavState, clean_path: &str, headers: &Header
                             }
                         }
                     }
+                    Err(error) => return upstream_failure("Listing failed", &error),
                 }
             }
-            Ok(Some(VfsNode::File { path, name, meta })) => {
-                xml.push_str(&render_file_xml(&path, &name, &meta));
-            }
-            _ => {
-                return (StatusCode::NOT_FOUND, "Resource not found").into_response();
-            }
         }
+        Ok(Some(VfsNode::File { path, name, meta })) => {
+            xml.push_str(&render_file_xml(&path, &name, &meta));
+        }
+        Ok(None) => {
+            return (StatusCode::NOT_FOUND, "Resource not found").into_response();
+        }
+        Err(error) => return upstream_failure("Lookup failed", &error),
     }
 
     xml.push_str("</D:multistatus>");
@@ -159,12 +238,25 @@ async fn handle_propfind(state: &WebDavState, clean_path: &str, headers: &Header
     (StatusCode::MULTI_STATUS, resp_headers, xml).into_response()
 }
 
+/// Absolute href for a path: each segment percent-encoded, then XML-escaped.
+fn href_for(path: &str, collection: bool) -> String {
+    if path.is_empty() {
+        return "/".to_string();
+    }
+    let mut href = String::with_capacity(path.len() + 2);
+    for segment in path.split('/') {
+        href.push('/');
+        href.push_str(&encode_path_segment(segment));
+    }
+    if collection {
+        href.push('/');
+    }
+    xml_escape(&href)
+}
+
 fn render_dir_xml(path: &str, name: &str, unix_ts: u64) -> String {
-    let href = if path.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{path}/")
-    };
+    let href = href_for(path, true);
+    let name = xml_escape(name);
     let time_str = format_http_date(unix_ts);
     format!(
         "  <D:response>\n    <D:href>{href}</D:href>\n    <D:propstat>\n      <D:prop>\n        <D:displayname>{name}</D:displayname>\n        <D:resourcetype><D:collection/></D:resourcetype>\n        <D:getlastmodified>{time_str}</D:getlastmodified>\n        <D:creationdate>{time_str}</D:creationdate>\n      </D:prop>\n      <D:status>HTTP/1.1 200 OK</D:status>\n    </D:propstat>\n  </D:response>\n"
@@ -172,22 +264,25 @@ fn render_dir_xml(path: &str, name: &str, unix_ts: u64) -> String {
 }
 
 fn render_file_xml(path: &str, name: &str, meta: &ObjectMeta) -> String {
-    let href = format!("/{path}");
+    let href = href_for(path, false);
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let time_str = format_http_date(now_secs);
     let mime = guess_mime_type(name);
+    let name = xml_escape(name);
+    let etag = xml_escape(&meta.content_hash);
     format!(
-        "  <D:response>\n    <D:href>{href}</D:href>\n    <D:propstat>\n      <D:prop>\n        <D:displayname>{name}</D:displayname>\n        <D:resourcetype/>\n        <D:getcontentlength>{}</D:getcontentlength>\n        <D:getcontenttype>{mime}</D:getcontenttype>\n        <D:getlastmodified>{time_str}</D:getlastmodified>\n        <D:creationdate>{time_str}</D:creationdate>\n        <D:getetag>\"{}\"</D:getetag>\n      </D:prop>\n      <D:status>HTTP/1.1 200 OK</D:status>\n    </D:propstat>\n  </D:response>\n",
-        meta.size, meta.content_hash
+        "  <D:response>\n    <D:href>{href}</D:href>\n    <D:propstat>\n      <D:prop>\n        <D:displayname>{name}</D:displayname>\n        <D:resourcetype/>\n        <D:getcontentlength>{}</D:getcontentlength>\n        <D:getcontenttype>{mime}</D:getcontenttype>\n        <D:getlastmodified>{time_str}</D:getlastmodified>\n        <D:creationdate>{time_str}</D:creationdate>\n        <D:getetag>\"{etag}\"</D:getetag>\n      </D:prop>\n      <D:status>HTTP/1.1 200 OK</D:status>\n    </D:propstat>\n  </D:response>\n",
+        meta.size
     )
 }
 
 fn handle_proppatch(clean_path: &str) -> Response {
+    let href = href_for(clean_path, false);
     let xml = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n<D:multistatus xmlns:D=\"DAV:\">\n  <D:response>\n    <D:href>/{clean_path}</D:href>\n    <D:propstat>\n      <D:prop/>\n      <D:status>HTTP/1.1 200 OK</D:status>\n    </D:propstat>\n  </D:response>\n</D:multistatus>"
+        "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n<D:multistatus xmlns:D=\"DAV:\">\n  <D:response>\n    <D:href>{href}</D:href>\n    <D:propstat>\n      <D:prop/>\n      <D:status>HTTP/1.1 200 OK</D:status>\n    </D:propstat>\n  </D:response>\n</D:multistatus>"
     );
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -204,7 +299,8 @@ async fn handle_get(state: &WebDavState, clean_path: &str, headers: &HeaderMap) 
 
     let node = match state.vfs.lookup(clean_path).await {
         Ok(Some(n)) => n,
-        _ => return (StatusCode::NOT_FOUND, "Not Found").into_response(),
+        Ok(None) => return (StatusCode::NOT_FOUND, "Not Found").into_response(),
+        Err(error) => return upstream_failure("Lookup failed", &error),
     };
 
     if node.is_dir() {
@@ -246,35 +342,34 @@ async fn handle_get(state: &WebDavState, clean_path: &str, headers: &HeaderMap) 
                     return (StatusCode::PARTIAL_CONTENT, resp_headers, Body::from(data))
                         .into_response();
                 }
-                Err(_) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to stream range")
-                        .into_response()
-                }
+                Err(error) => return upstream_failure("Failed to stream range", &error),
             }
         }
     }
 
-    // Full GET
+    // Full GET: stream through. The length comes from the live response, not
+    // the cached listing, which may predate a newer version.
+    let download = match state.vfs.client().get_object_stream(clean_path).await {
+        Ok(download) => download,
+        Err(error) => return upstream_failure("Failed to read file", &error),
+    };
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
         "Content-Type",
         HeaderValue::from_str(mime).unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
     resp_headers.insert("Accept-Ranges", HeaderValue::from_static("bytes"));
-    if let Ok(value) = HeaderValue::from_str(&total_size.to_string()) {
-        resp_headers.insert("Content-Length", value);
+    if let Some(len) = download.content_length() {
+        resp_headers.insert("Content-Length", HeaderValue::from(len));
     }
-
-    if total_size > 16 * 1024 * 1024 {
-        if let Ok((_len, stream)) = state.vfs.client().get_stream(clean_path).await {
-            return (StatusCode::OK, resp_headers, Body::from_stream(stream)).into_response();
-        }
-    }
-
-    match state.vfs.read_all(clean_path).await {
-        Ok(bytes) => (StatusCode::OK, resp_headers, Body::from(bytes)).into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file").into_response(),
-    }
+    // A short or failed upstream body ends this response with an error
+    // rather than a clean end, so the client sees the truncation.
+    (
+        StatusCode::OK,
+        resp_headers,
+        Body::from_stream(download.into_stream()),
+    )
+        .into_response()
 }
 
 async fn handle_head(state: &WebDavState, clean_path: &str) -> Response {
@@ -297,196 +392,501 @@ async fn handle_head(state: &WebDavState, clean_path: &str) -> Response {
             }
             (StatusCode::OK, resp_headers, ()).into_response()
         }
-        _ => (StatusCode::NOT_FOUND, ()).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, ()).into_response(),
+        Err(error) => (upstream_status(&error), ()).into_response(),
     }
+}
+
+fn declared_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get("Content-Length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
 async fn handle_put(state: &WebDavState, clean_path: &str, req: Request) -> Response {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            "Filesystem is mounted in Read-Only mode",
-        )
-            .into_response();
+        return read_only_response();
     }
     if clean_path.is_empty() {
         return (StatusCode::BAD_REQUEST, "Cannot PUT directly to root").into_response();
     }
+    let headers = req.headers();
+    if !state
+        .locks
+        .permits(clean_path, &submitted_tokens(headers))
+        .await
+    {
+        return locked_response(clean_path);
+    }
 
-    let bytes = match axum::body::to_bytes(req.into_body(), 1024 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => {
-            return (StatusCode::BAD_REQUEST, "Failed to receive upload body").into_response()
-        }
-    };
-
-    match state.vfs.write(clean_path, &bytes).await {
+    // Stream the request body straight through; a declared length is passed
+    // on so bounded-quota accounts accept the upload.
+    let len = declared_length(headers);
+    let stream = req
+        .into_body()
+        .into_data_stream()
+        .map_err(std::io::Error::other);
+    match state.vfs.write_stream(clean_path, stream, len).await {
         Ok(_) => (StatusCode::CREATED, ()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Write failed: {e}"),
-        )
-            .into_response(),
+        Err(error) => upstream_failure("Write failed", &error),
     }
 }
 
-async fn handle_delete(state: &WebDavState, clean_path: &str) -> Response {
+async fn handle_delete(state: &WebDavState, clean_path: &str, headers: &HeaderMap) -> Response {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            "Filesystem is mounted in Read-Only mode",
-        )
-            .into_response();
+        return read_only_response();
     }
     if clean_path.is_empty() {
         return (StatusCode::FORBIDDEN, "Cannot delete root directory").into_response();
     }
+    if !state
+        .locks
+        .permits(clean_path, &submitted_tokens(headers))
+        .await
+    {
+        return locked_response(clean_path);
+    }
 
     match state.vfs.remove(clean_path).await {
-        Ok(true) => (StatusCode::NO_CONTENT, ()).into_response(),
+        Ok(true) => {
+            state.locks.clear(clean_path).await;
+            (StatusCode::NO_CONTENT, ()).into_response()
+        }
         Ok(false) => (StatusCode::NOT_FOUND, "Object not found").into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Delete failed: {e}"),
-        )
-            .into_response(),
+        Err(error) => upstream_failure("Delete failed", &error),
     }
 }
 
-async fn handle_mkcol(state: &WebDavState, clean_path: &str) -> Response {
+async fn handle_mkcol(state: &WebDavState, clean_path: &str, headers: &HeaderMap) -> Response {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            "Filesystem is mounted in Read-Only mode",
-        )
-            .into_response();
+        return read_only_response();
     }
-    // LocalGarage virtual folders exist implicitly through file prefixes.
-    // Creating a folder placeholder via empty file or acknowledging succeeds.
-    let _ = state.vfs.write(&format!("{clean_path}/.lgkeep"), b"").await;
-    (StatusCode::CREATED, ()).into_response()
+    if clean_path.is_empty() {
+        return (StatusCode::METHOD_NOT_ALLOWED, "The root collection exists").into_response();
+    }
+    if !state
+        .locks
+        .permits(clean_path, &submitted_tokens(headers))
+        .await
+    {
+        return locked_response(clean_path);
+    }
+    // LocalGarage folders exist implicitly through name prefixes, so an empty
+    // collection is materialized with a placeholder object. The collection
+    // exists only if that write committed.
+    match state
+        .vfs
+        .write_bytes(&format!("{clean_path}/.lgkeep"), bytes::Bytes::new())
+        .await
+    {
+        Ok(_) => (StatusCode::CREATED, ()).into_response(),
+        Err(error) => upstream_failure("Failed to create collection", &error),
+    }
+}
+
+/// Resolve the decoded, slash-trimmed object path named by `Destination`.
+fn destination_path(headers: &HeaderMap) -> Result<String, (StatusCode, &'static str)> {
+    let Some(dest_header) = headers.get("Destination").and_then(|v| v.to_str().ok()) else {
+        return Err((StatusCode::BAD_REQUEST, "Missing Destination header"));
+    };
+    let raw_path = match reqwest::Url::parse(dest_header) {
+        Ok(url) => url.path().to_string(),
+        Err(_) => dest_header.to_string(),
+    };
+    match percent_decode_path(&raw_path) {
+        Some(path) => Ok(path.trim_matches('/').to_string()),
+        None => Err((
+            StatusCode::BAD_REQUEST,
+            "Malformed percent-encoding in Destination",
+        )),
+    }
+}
+
+/// Stream one object to another name, carrying the source length so the
+/// destination upload declares it.
+async fn copy_object(
+    state: &WebDavState,
+    source: &str,
+    dest: &str,
+) -> Result<(), (StatusCode, String)> {
+    let download = match state.vfs.client().get_object_stream(source).await {
+        Ok(download) => download,
+        Err(error) => {
+            return Err((
+                upstream_status(&error),
+                format!("Failed to read source: {error}"),
+            ))
+        }
+    };
+    let len = download.content_length();
+    let stream = download.into_stream().map_err(std::io::Error::other);
+    match state.vfs.write_stream(dest, stream, len).await {
+        Ok(_) => Ok(()),
+        Err(error) => Err((
+            upstream_status(&error),
+            format!("Failed to write destination: {error}"),
+        )),
+    }
 }
 
 async fn handle_move(state: &WebDavState, clean_path: &str, headers: &HeaderMap) -> Response {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            "Filesystem is mounted in Read-Only mode",
-        )
-            .into_response();
+        return read_only_response();
     }
-
-    let Some(dest_header) = headers.get("Destination").and_then(|v| v.to_str().ok()) else {
-        return (StatusCode::BAD_REQUEST, "Missing Destination header").into_response();
+    let dest_clean = match destination_path(headers) {
+        Ok(path) => path,
+        Err(failure) => return failure.into_response(),
     };
-
-    let dest_clean = extract_destination_path(dest_header);
-    if dest_clean.is_empty() || dest_clean == clean_path {
+    if clean_path.is_empty() || dest_clean.is_empty() || dest_clean == clean_path {
         return (StatusCode::BAD_REQUEST, "Invalid destination path").into_response();
     }
-
-    // Stream source directly to destination
-    let (_expected_len, stream) = match state.vfs.client().get_stream(clean_path).await {
-        Ok(s) => s,
-        Err(_) => return (StatusCode::NOT_FOUND, "Source not found").into_response(),
-    };
-
-    use futures_util::StreamExt;
-    let io_stream = stream.map(|res| res.map_err(|e| std::io::Error::other(e.to_string())));
-
-    // Write destination
-    if let Err(e) = state
-        .vfs
-        .client()
-        .put_stream(&dest_clean, io_stream, None)
-        .await
-    {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to write destination: {e}"),
-        )
-            .into_response();
+    let tokens = submitted_tokens(headers);
+    if !state.locks.permits(clean_path, &tokens).await {
+        return locked_response(clean_path);
+    }
+    if !state.locks.permits(&dest_clean, &tokens).await {
+        return locked_response(&dest_clean);
     }
 
-    // Remove source
-    let _ = state.vfs.remove(clean_path).await;
-    (StatusCode::CREATED, ()).into_response()
+    if let Err(failure) = copy_object(state, clean_path, &dest_clean).await {
+        return failure.into_response();
+    }
+
+    // The destination is committed; the move is complete only once the
+    // source is gone. A source that has already disappeared counts.
+    match state.vfs.remove(clean_path).await {
+        Ok(_) => {
+            state.locks.clear(clean_path).await;
+            (StatusCode::CREATED, ()).into_response()
+        }
+        Err(error) => upstream_failure(
+            "Destination was written but the source could not be removed",
+            &error,
+        ),
+    }
 }
 
 async fn handle_copy(state: &WebDavState, clean_path: &str, headers: &HeaderMap) -> Response {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            "Filesystem is mounted in Read-Only mode",
-        )
-            .into_response();
+        return read_only_response();
     }
-
-    let Some(dest_header) = headers.get("Destination").and_then(|v| v.to_str().ok()) else {
-        return (StatusCode::BAD_REQUEST, "Missing Destination header").into_response();
+    let dest_clean = match destination_path(headers) {
+        Ok(path) => path,
+        Err(failure) => return failure.into_response(),
     };
-
-    let dest_clean = extract_destination_path(dest_header);
-    if dest_clean.is_empty() {
+    if clean_path.is_empty() || dest_clean.is_empty() || dest_clean == clean_path {
         return (StatusCode::BAD_REQUEST, "Invalid destination path").into_response();
     }
-
-    // Stream source directly to destination
-    let (_expected_len, stream) = match state.vfs.client().get_stream(clean_path).await {
-        Ok(s) => s,
-        Err(_) => return (StatusCode::NOT_FOUND, "Source not found").into_response(),
-    };
-
-    use futures_util::StreamExt;
-    let io_stream = stream.map(|res| res.map_err(|e| std::io::Error::other(e.to_string())));
-
-    if let Err(e) = state
-        .vfs
-        .client()
-        .put_stream(&dest_clean, io_stream, None)
+    if !state
+        .locks
+        .permits(&dest_clean, &submitted_tokens(headers))
         .await
     {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to copy: {e}"),
-        )
-            .into_response();
+        return locked_response(&dest_clean);
     }
 
-    (StatusCode::CREATED, ()).into_response()
+    match copy_object(state, clean_path, &dest_clean).await {
+        Ok(()) => (StatusCode::CREATED, ()).into_response(),
+        Err(failure) => failure.into_response(),
+    }
 }
 
-fn handle_lock(clean_path: &str) -> Response {
-    let mut bytes = [0u8; 16];
-    let _ = getrandom::fill(&mut bytes);
-    let mut token = String::with_capacity(32);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(token, "{b:02x}");
+// ---- locking ----
+
+#[derive(Clone, Debug)]
+struct LockEntry {
+    token: String,
+    owner: Option<String>,
+    timeout: Duration,
+    expires_at: Instant,
+}
+
+/// Exclusive, depth-0 write locks keyed by decoded object path.
+#[derive(Clone, Default)]
+struct LockTable {
+    inner: Arc<Mutex<HashMap<String, LockEntry>>>,
+}
+
+impl LockTable {
+    /// Whether a write to `path` may proceed: the path is unlocked, its lock
+    /// has expired, or the request presents the lock's token.
+    async fn permits(&self, path: &str, tokens: &[String]) -> bool {
+        let mut locks = self.inner.lock().await;
+        match locks.get(path) {
+            None => true,
+            Some(entry) if entry.expires_at <= Instant::now() => {
+                locks.remove(path);
+                true
+            }
+            Some(entry) => tokens.contains(&entry.token),
+        }
     }
+
+    /// Grant a new lock, or `None` if an unexpired lock already holds `path`.
+    async fn acquire(
+        &self,
+        path: &str,
+        owner: Option<String>,
+        timeout: Duration,
+        token: String,
+    ) -> Option<LockEntry> {
+        let mut locks = self.inner.lock().await;
+        let now = Instant::now();
+        if locks.get(path).is_some_and(|entry| entry.expires_at > now) {
+            return None;
+        }
+        let entry = LockEntry {
+            token,
+            owner,
+            timeout,
+            expires_at: now + timeout,
+        };
+        locks.insert(path.to_string(), entry.clone());
+        Some(entry)
+    }
+
+    /// Extend the lock on `path` if one of `tokens` is its token.
+    async fn refresh(&self, path: &str, tokens: &[String], timeout: Duration) -> Option<LockEntry> {
+        let mut locks = self.inner.lock().await;
+        let now = Instant::now();
+        let entry = locks.get_mut(path)?;
+        if entry.expires_at <= now || !tokens.contains(&entry.token) {
+            return None;
+        }
+        entry.timeout = timeout;
+        entry.expires_at = now + timeout;
+        Some(entry.clone())
+    }
+
+    /// Remove the lock on `path` if `token` is its token.
+    async fn release(&self, path: &str, token: &str) -> bool {
+        let mut locks = self.inner.lock().await;
+        let now = Instant::now();
+        match locks.get(path) {
+            Some(entry) if entry.token == token && entry.expires_at > now => {
+                locks.remove(path);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Drop any lock on a resource that no longer exists.
+    async fn clear(&self, path: &str) {
+        self.inner.lock().await.remove(path);
+    }
+}
+
+/// Lock tokens presented by the request, from `If` and `Lock-Token`.
+///
+/// Every `<...>` coded URL using a lock-token scheme counts. Resource tags
+/// and entity tags in the `If` grammar are not lock tokens and are ignored, as
+/// are `Not` conditions; this bridge only needs "does the client hold the
+/// token".
+fn submitted_tokens(headers: &HeaderMap) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for name in ["If", "Lock-Token"] {
+        for value in headers.get_all(name) {
+            let Ok(value) = value.to_str() else {
+                continue;
+            };
+            let mut rest = value;
+            while let Some(start) = rest.find('<') {
+                let after = &rest[start + 1..];
+                let Some(end) = after.find('>') else {
+                    break;
+                };
+                let candidate = after[..end].trim();
+                if candidate.starts_with("urn:uuid:") || candidate.starts_with("opaquelocktoken:") {
+                    tokens.push(candidate.to_string());
+                }
+                rest = &after[end + 1..];
+            }
+        }
+    }
+    tokens
+}
+
+/// Parse `Timeout: Second-N` / `Infinite`, clamped to [`LOCK_TIMEOUT_MAX`].
+fn requested_timeout(headers: &HeaderMap) -> Duration {
+    let Some(value) = headers.get("Timeout").and_then(|v| v.to_str().ok()) else {
+        return LOCK_TIMEOUT_DEFAULT;
+    };
+    for candidate in value.split(',').map(str::trim) {
+        if candidate.eq_ignore_ascii_case("Infinite") {
+            return LOCK_TIMEOUT_MAX;
+        }
+        if let Some(seconds) = candidate
+            .get(..7)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("Second-"))
+            .and_then(|_| candidate.get(7..))
+            .and_then(|digits| digits.parse::<u64>().ok())
+        {
+            return Duration::from_secs(seconds.max(1)).min(LOCK_TIMEOUT_MAX);
+        }
+    }
+    LOCK_TIMEOUT_DEFAULT
+}
+
+fn new_lock_token() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    // RFC 4122 version 4, variant 1.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!(
+        "urn:uuid:{}-{}-{}-{}-{}",
+        hex.get(0..8)?,
+        hex.get(8..12)?,
+        hex.get(12..16)?,
+        hex.get(16..20)?,
+        hex.get(20..32)?
+    ))
+}
+
+fn decode_xml_entities(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Whether an XML tag name (with or without a namespace prefix) is `local`.
+fn tag_is(tag: &str, local: &str) -> bool {
+    let name = tag
+        .trim_start_matches('/')
+        .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
+        .next()
+        .unwrap_or("");
+    name == local || name.rsplit_once(':').is_some_and(|(_, tail)| tail == local)
+}
+
+/// Text content of the `<owner>` element of a LOCK body, tags stripped.
+fn extract_owner(body: &str) -> Option<String> {
+    let mut search = 0;
+    let content_start = loop {
+        let open = search + body.get(search..)?.find('<')?;
+        let close = open + body.get(open..)?.find('>')?;
+        let tag = body.get(open + 1..close)?;
+        if !tag.starts_with('/') && tag_is(tag, "owner") {
+            if tag.ends_with('/') {
+                return None;
+            }
+            break close + 1;
+        }
+        search = close + 1;
+    };
+
+    let mut text = String::new();
+    let mut cursor = content_start;
+    loop {
+        let open = cursor + body.get(cursor..)?.find('<')?;
+        text.push_str(body.get(cursor..open)?);
+        let close = open + body.get(open..)?.find('>')?;
+        let tag = body.get(open + 1..close)?;
+        if tag.starts_with('/') && tag_is(tag, "owner") {
+            break;
+        }
+        cursor = close + 1;
+    }
+    let text = decode_xml_entities(text.trim());
+    (!text.is_empty()).then_some(text)
+}
+
+fn lock_discovery_response(status: StatusCode, path: &str, entry: &LockEntry) -> Response {
+    let root = href_for(path, false);
+    let token = xml_escape(&entry.token);
+    let owner = entry
+        .owner
+        .as_deref()
+        .map(|owner| format!("      <D:owner>{}</D:owner>\n", xml_escape(owner)))
+        .unwrap_or_default();
+    let seconds = entry.timeout.as_secs();
     let xml = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n<D:prop xmlns:D=\"DAV:\">\n  <D:lockdiscovery>\n    <D:activelock>\n      <D:locktype><D:write/></D:locktype>\n      <D:lockscope><D:exclusive/></D:lockscope>\n      <D:depth>0</D:depth>\n      <D:timeout>Second-3600</D:timeout>\n      <D:locktoken><D:href>urn:uuid:{token}</D:href></D:locktoken>\n      <D:lockroot><D:href>/{clean_path}</D:href></D:lockroot>\n    </D:activelock>\n  </D:lockdiscovery>\n</D:prop>"
+        "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n<D:prop xmlns:D=\"DAV:\">\n  <D:lockdiscovery>\n    <D:activelock>\n      <D:locktype><D:write/></D:locktype>\n      <D:lockscope><D:exclusive/></D:lockscope>\n      <D:depth>0</D:depth>\n{owner}      <D:timeout>Second-{seconds}</D:timeout>\n      <D:locktoken><D:href>{token}</D:href></D:locktoken>\n      <D:lockroot><D:href>{root}</D:href></D:lockroot>\n    </D:activelock>\n  </D:lockdiscovery>\n</D:prop>"
     );
     let mut headers = HeaderMap::new();
     headers.insert(
         "Content-Type",
         HeaderValue::from_static("application/xml; charset=utf-8"),
     );
-    if let Ok(value) = HeaderValue::from_str(&format!("<urn:uuid:{token}>")) {
+    if let Ok(value) = HeaderValue::from_str(&format!("<{}>", entry.token)) {
         headers.insert("Lock-Token", value);
     }
-    (StatusCode::OK, headers, xml).into_response()
+    (status, headers, xml).into_response()
 }
 
-fn handle_unlock() -> Response {
-    (StatusCode::NO_CONTENT, ()).into_response()
+async fn handle_lock(state: &WebDavState, clean_path: &str, req: Request) -> Response {
+    let headers = req.headers().clone();
+    let timeout = requested_timeout(&headers);
+    let body = match axum::body::to_bytes(req.into_body(), LOCK_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(_) => return (StatusCode::BAD_REQUEST, "Unreadable LOCK body").into_response(),
+    };
+    let body = String::from_utf8_lossy(&body);
+
+    if body.trim().is_empty() {
+        // A LOCK without a body refreshes a lock the client already holds.
+        let tokens = submitted_tokens(&headers);
+        if tokens.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                "A LOCK refresh requires the lock token in the If header",
+            )
+                .into_response();
+        }
+        return match state.locks.refresh(clean_path, &tokens, timeout).await {
+            Some(entry) => lock_discovery_response(StatusCode::OK, clean_path, &entry),
+            None => (
+                StatusCode::PRECONDITION_FAILED,
+                "No matching lock to refresh",
+            )
+                .into_response(),
+        };
+    }
+
+    let Some(token) = new_lock_token() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not generate a lock token",
+        )
+            .into_response();
+    };
+    match state
+        .locks
+        .acquire(clean_path, extract_owner(&body), timeout, token)
+        .await
+    {
+        Some(entry) => lock_discovery_response(StatusCode::OK, clean_path, &entry),
+        None => locked_response(clean_path),
+    }
 }
 
-fn extract_destination_path(dest_header: &str) -> String {
-    if let Ok(url) = reqwest::Url::parse(dest_header) {
-        url.path().trim_matches('/').to_string()
+async fn handle_unlock(state: &WebDavState, clean_path: &str, headers: &HeaderMap) -> Response {
+    let token = headers
+        .get("Lock-Token")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .trim()
+                .to_string()
+        });
+    let Some(token) = token.filter(|t| !t.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "Missing Lock-Token header").into_response();
+    };
+    if state.locks.release(clean_path, &token).await {
+        (StatusCode::NO_CONTENT, ()).into_response()
     } else {
-        dest_header.trim_matches('/').to_string()
+        (
+            StatusCode::CONFLICT,
+            "Lock token does not match a lock on this resource",
+        )
+            .into_response()
     }
 }
 

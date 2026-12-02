@@ -28,5 +28,8 @@ futures-util = "0.3"
 tokio-util = { version = "0.7", features = ["io"] }
 anyhow = "1"
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [target.'cfg(not(target_os = "android"))'.dependencies]
 arboard = "3.4"
