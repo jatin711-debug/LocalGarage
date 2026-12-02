@@ -103,7 +103,9 @@ impl From<Error> for ApiError {
 
             // Damage the caller cannot do anything about, but must not be told
             // is merely "not found".
-            Error::BlobCorrupt { .. } => (S::INTERNAL_SERVER_ERROR, "data_corrupt"),
+            Error::BlobCorrupt { .. } | Error::ChecksumMismatch { .. } => {
+                (S::INTERNAL_SERVER_ERROR, "data_corrupt")
+            }
             Error::BlobMissing { .. } => (S::INTERNAL_SERVER_ERROR, "data_missing"),
             Error::ChunkLenMismatch { .. } => (S::INTERNAL_SERVER_ERROR, "manifest_mismatch"),
             Error::IndexCorrupt { .. } => (S::INTERNAL_SERVER_ERROR, "index_corrupt"),

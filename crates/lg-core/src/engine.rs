@@ -370,7 +370,9 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         // not seen. The writer position and the index cursor come from the same
         // scan, so they cannot drift.
         let resume_from = index.resume_from()?;
-        let mut pending: Vec<(Lsn, Record)> = Vec::new();
+        // `None` is an optional record kind this version ignores; the index
+        // cursor still advances past it.
+        let mut pending: Vec<(Lsn, Option<Record>)> = Vec::new();
         let mut records_applied = 0u64;
 
         let (journal, replay) = JournalWriter::open_with(
@@ -380,18 +382,16 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             config.journal.clone(),
             resume_from,
             |lsn, kind, _flags, payload| {
-                if let Some(record) = Record::decode(kind, payload, lsn)? {
-                    pending.push((lsn, record));
-                    if pending.len() >= REPLAY_BATCH {
-                        records_applied += index.apply_all(&pending)?;
-                        pending.clear();
-                    }
+                pending.push((lsn, Record::decode(kind, payload, lsn)?));
+                if pending.len() >= REPLAY_BATCH {
+                    records_applied += index.apply_entries(&pending)?;
+                    pending.clear();
                 }
                 Ok(())
             },
         )?;
         if !pending.is_empty() {
-            records_applied += index.apply_all(&pending)?;
+            records_applied += index.apply_entries(&pending)?;
         }
 
         // The index only ever applies records after their journal sync, so an
@@ -1072,6 +1072,33 @@ impl BlobReader {
         Err(Error::BlobMissing { hash: hex })
     }
 
+    /// Recover an inline body's plaintext and prove it against the manifest's
+    /// content hash before any of it reaches a caller.
+    ///
+    /// Inline bodies are served from the derived index, which SQLite's own
+    /// structural checks do not authenticate. A damaged cached copy must fail
+    /// the read; rebuilding the index restores the journal's bytes.
+    fn verified_inline<'a>(
+        &self,
+        plan: &ReadPlan,
+        bytes: &'a [u8],
+    ) -> Result<std::borrow::Cow<'a, [u8]>> {
+        let plain = if plan.head.crypto_scheme == 1 {
+            let c = self.crypto.as_ref().ok_or(Error::KeyRequired)?;
+            std::borrow::Cow::Owned(c.decrypt_inline(bytes)?)
+        } else {
+            std::borrow::Cow::Borrowed(bytes)
+        };
+        let actual = Blake3::of(&plain);
+        if actual != plan.head.content_hash {
+            return Err(Error::ChecksumMismatch {
+                expected: plan.head.content_hash.to_hex(),
+                actual: actual.to_hex(),
+            });
+        }
+        Ok(plain)
+    }
+
     pub fn stream<W: Write>(&self, plan: &ReadPlan, out: &mut W) -> Result<u64> {
         if plan.head.crypto_scheme == 1 && self.crypto.is_none() {
             return Err(Error::KeyRequired);
@@ -1079,15 +1106,9 @@ impl BlobReader {
 
         match &plan.body {
             ReadBody::Inline(bytes) => {
-                if plan.head.crypto_scheme == 1 {
-                    let c = self.crypto.as_ref().ok_or(Error::KeyRequired)?;
-                    let plain = c.decrypt_inline(bytes)?;
-                    out.write_all(&plain).map_err(Error::Stream)?;
-                    Ok(plain.len() as u64)
-                } else {
-                    out.write_all(bytes).map_err(Error::Stream)?;
-                    Ok(bytes.len() as u64)
-                }
+                let plain = self.verified_inline(plan, bytes)?;
+                out.write_all(&plain).map_err(Error::Stream)?;
+                Ok(plain.len() as u64)
             }
             ReadBody::Chunked(chunks) => {
                 let mut total = 0u64;
@@ -1128,12 +1149,7 @@ impl BlobReader {
 
         match &plan.body {
             ReadBody::Inline(bytes) => {
-                let plain = if plan.head.crypto_scheme == 1 {
-                    let c = self.crypto.as_ref().ok_or(Error::KeyRequired)?;
-                    c.decrypt_inline(bytes)?
-                } else {
-                    bytes.clone()
-                };
+                let plain = self.verified_inline(plan, bytes)?;
 
                 if start >= plain.len() as u64 {
                     return Ok(0);
@@ -2298,15 +2314,19 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 let outcome = crate::journal::frame::read_frame(&mut reader, &mut scratch)
                     .map_err(|e| Error::io(&segment_info.path, e))?;
                 match outcome {
-                    crate::journal::FrameOutcome::Record { kind, .. } => {
-                        let record =
-                            Record::decode(kind, &scratch, current_lsn)?.ok_or_else(|| {
-                                Error::Decode {
-                                    lsn: current_lsn,
-                                    reason: "unknown optional record kind during compaction"
-                                        .to_string(),
-                                }
-                            })?;
+                    crate::journal::FrameOutcome::Record { kind, flags } => {
+                        // An optional kind this version does not understand
+                        // cannot be judged live or dead, so it travels
+                        // verbatim; whatever wrote it may need it later.
+                        let Some(record) = Record::decode(kind, &scratch, current_lsn)? else {
+                            records_to_copy.push(CompactionCopy::Raw {
+                                kind,
+                                flags,
+                                payload: scratch.clone(),
+                            });
+                            current_lsn += 1;
+                            continue;
+                        };
                         match &record {
                             Record::ObjectCommit(commit) => {
                                 // Re-append the version's current state, not
@@ -2338,8 +2358,9 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                                                 })
                                             });
                                         copied_versions.insert(key);
-                                        records_to_copy.push(record);
-                                        records_to_copy.extend(tombstone);
+                                        records_to_copy.push(CompactionCopy::Record(record));
+                                        records_to_copy
+                                            .extend(tombstone.map(CompactionCopy::Record));
                                     }
                                 }
                             }
@@ -2355,20 +2376,20 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                             Record::ConfigSet(cfg) => {
                                 if let Some(val) = self.index.config(&cfg.key)? {
                                     if val == cfg.value {
-                                        records_to_copy.push(record);
+                                        records_to_copy.push(CompactionCopy::Record(record));
                                     }
                                 }
                             }
                             Record::QuotaUsage(usage)
                                 if self.index.quota_usage(&usage.scope_id)? == usage.bytes =>
                             {
-                                records_to_copy.push(record);
+                                records_to_copy.push(CompactionCopy::Record(record));
                             }
                             Record::SecurityEvent(_) => {
                                 // Audit history is authoritative too. Never
                                 // discard a security event merely because it
                                 // has already been materialized in SQLite.
-                                records_to_copy.push(record);
+                                records_to_copy.push(CompactionCopy::Record(record));
                             }
                             _ => {}
                         }
@@ -2404,16 +2425,28 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             // Copy-forward live records. The copied journal records must be
             // durable before the derived index cursor can advance.
             let mut copied = Vec::with_capacity(records_to_copy.len());
-            for record in records_to_copy {
-                let new_lsn = self.journal.append_record(&record)?;
-                copied.push((new_lsn, record));
+            for item in records_to_copy {
+                match item {
+                    CompactionCopy::Record(record) => {
+                        let new_lsn = self.journal.append_record(&record)?;
+                        copied.push((new_lsn, Some(record)));
+                    }
+                    CompactionCopy::Raw {
+                        kind,
+                        flags,
+                        payload,
+                    } => {
+                        let new_lsn = self.journal.append(kind, flags, &payload)?;
+                        copied.push((new_lsn, None));
+                    }
+                }
             }
             self.journal.sync()?;
 
             crate::failpoint!("compact.after_journal_sync");
 
             if !copied.is_empty() {
-                self.index.apply_all(&copied)?;
+                self.index.apply_entries(&copied)?;
                 crate::failpoint!("compact.after_index_apply");
                 stats.records_copied += copied.len() as u64;
             }
@@ -2480,6 +2513,17 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         let _ = self.blobs.drop_session_staging(session_id);
         let _ = self.index.drop_session(session_id);
     }
+}
+
+/// A record compaction carries forward: decoded, or an optional kind this
+/// version does not understand and copies byte for byte.
+enum CompactionCopy {
+    Record(Record),
+    Raw {
+        kind: u8,
+        flags: u8,
+        payload: Vec<u8>,
+    },
 }
 
 fn physical_blob_expired(path: &Path, cutoff_ms: u64) -> Result<bool> {

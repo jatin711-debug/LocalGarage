@@ -1474,3 +1474,163 @@ fn rebuild_index_never_touches_a_locked_directory() {
     );
     engine.put("after", &b"writes continue"[..]).unwrap();
 }
+
+/// Inline bodies are served from the derived index. A same-length change to
+/// the cached bytes passes SQLite's structural checks, so the read path must
+/// prove the bytes against the manifest hash itself, including range reads.
+/// Rebuilding the index restores the journal's copy.
+#[test]
+fn a_damaged_inline_body_fails_the_read_and_a_rebuild_restores_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    {
+        let mut engine = open(tmp.path());
+        engine.put("pet", &b"cat"[..]).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(tmp.path().join("index.db")).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE object_versions SET inline_body = ?1 WHERE name = 'pet'",
+                [b"bat".to_vec()],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    let engine = open(tmp.path());
+    let mut out = Vec::new();
+    assert!(matches!(
+        engine.get("pet", &mut out),
+        Err(Error::ChecksumMismatch { .. })
+    ));
+    assert!(out.is_empty(), "no unverified byte reached the caller");
+    let mut ranged = Vec::new();
+    assert!(matches!(
+        engine.get_range("pet", 1, 1, &mut ranged),
+        Err(Error::ChecksumMismatch { .. })
+    ));
+    assert!(ranged.is_empty());
+    drop(engine);
+
+    let (engine, _) = Engine::<PlatformDurability, lg_core::chunk::FixedChunker>::rebuild_index(
+        tmp.path(),
+        PlatformDurability,
+        config(),
+    )
+    .unwrap();
+    assert_eq!(read(&engine, "pet").as_deref(), Some(&b"cat"[..]));
+}
+
+/// Count frames of one kind across every live journal segment.
+fn frames_of_kind(root: &Path, wanted: u8) -> usize {
+    let mut count = 0;
+    journal::replay(
+        &root.join("journal"),
+        lg_core::NodeId::ZERO,
+        0,
+        |_, kind, _, _| {
+            if kind == wanted {
+                count += 1;
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    count
+}
+
+/// An optional record kind written by a newer version changes no state this
+/// version knows about, but the index cursor must still move past it, or the
+/// writer reports a stale index forever. Compaction carries it verbatim.
+#[test]
+fn an_unknown_optional_record_neither_stalls_the_writer_nor_vanishes_in_compaction() {
+    const FUTURE_KIND: u8 = 200;
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    {
+        let mut engine = open(tmp.path());
+        engine.put("before", &b"one"[..]).unwrap();
+    }
+    let segment = journal::list_segments(&tmp.path().join("journal"))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .path;
+    {
+        use std::io::Write;
+        let mut frame = Vec::new();
+        journal::frame::encode_into(&mut frame, FUTURE_KIND, 0, b"from the future").unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&segment)
+            .unwrap();
+        file.write_all(&frame).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    let mut engine = open(tmp.path());
+    assert_eq!(engine.next_lsn(), 2);
+    engine.require_current_index().unwrap();
+    engine.put("after", &b"two"[..]).unwrap();
+    assert_eq!(read(&engine, "before").as_deref(), Some(&b"one"[..]));
+    assert_eq!(read(&engine, "after").as_deref(), Some(&b"two"[..]));
+
+    engine.roll_journal().unwrap();
+    let stats = engine.compact(0).unwrap();
+    assert!(
+        stats.segments_compacted >= 1,
+        "the segment holding it was compacted"
+    );
+    engine.require_current_index().unwrap();
+    drop(engine);
+    assert_eq!(frames_of_kind(tmp.path(), FUTURE_KIND), 1);
+
+    let mut engine = open(tmp.path());
+    engine.require_current_index().unwrap();
+    engine.put("later", &b"three"[..]).unwrap();
+    drop(engine);
+    wipe_index(tmp.path());
+    let engine = open(tmp.path());
+    engine.require_current_index().unwrap();
+    assert_eq!(read(&engine, "after").as_deref(), Some(&b"two"[..]));
+    assert_eq!(read(&engine, "later").as_deref(), Some(&b"three"[..]));
+}
+
+/// Prefix ranges must include names whose next character is U+10FFFF. The
+/// upper bound is the prefix followed by a byte no UTF-8 string can contain,
+/// so every extension of the prefix sorts below it under binary collation.
+#[test]
+fn prefix_listing_includes_the_highest_code_point() {
+    let (_tmp, mut engine) = fresh();
+    let names = [
+        "a",
+        "a\u{10FFFF}",
+        "a\u{10FFFF}tail",
+        "ab",
+        "b",
+        "\u{10FFFF}top",
+    ];
+    for name in names {
+        engine.put(name, &b"x"[..]).unwrap();
+    }
+
+    let listed = |prefix: &str| engine.list(prefix, None, 100).unwrap();
+    assert_eq!(
+        listed("a"),
+        vec!["a", "ab", "a\u{10FFFF}", "a\u{10FFFF}tail"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        listed("a\u{10FFFF}"),
+        vec!["a\u{10FFFF}".to_string(), "a\u{10FFFF}tail".to_string()]
+    );
+    assert_eq!(
+        listed("").len(),
+        names.len(),
+        "an empty prefix lists everything"
+    );
+    assert_eq!(listed("\u{10FFFF}"), vec!["\u{10FFFF}top".to_string()]);
+}

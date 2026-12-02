@@ -320,6 +320,29 @@ impl Index {
         Ok(applied)
     }
 
+    /// Apply replayed journal entries in one transaction. `None` marks an
+    /// optional record kind this version does not understand: it changes no
+    /// state, but the cursor still advances past it in the same transaction,
+    /// so the index stays current with the journal and replay stays
+    /// idempotent.
+    pub fn apply_entries(&mut self, entries: &[(Lsn, Option<Record>)]) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        let mut applied = 0;
+        for (lsn, record) in entries {
+            match record {
+                Some(record) => {
+                    record.validate_at(*lsn)?;
+                    if apply_in(&tx, *lsn, record)? {
+                        applied += 1;
+                    }
+                }
+                None => skip_in(&tx, *lsn)?,
+            }
+        }
+        tx.commit()?;
+        Ok(applied)
+    }
+
     /// Live head for a name, or `None` if it never existed or was deleted.
     pub fn head(&self, name: &str) -> Result<Option<ObjectVersion>> {
         self.conn
@@ -375,7 +398,7 @@ impl Index {
             "SELECT object_id, version, name, size, content_hash, created_at, lsn, deleted_at, crypto_scheme
              FROM object_versions
              WHERE deleted_at IS NOT NULL
-               AND name >= ?1 AND name < (?1 || CHAR(0x10FFFF))
+               AND name >= ?1 AND name < (?1 || X'FF')
                AND (?2 IS NULL OR name > ?2)
                AND NOT EXISTS (
                    SELECT 1 FROM object_versions newer
@@ -428,7 +451,7 @@ impl Index {
     pub fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT name FROM names
-             WHERE name >= ?1 AND name < ?1 || CHAR(0x10FFFF)
+             WHERE name >= ?1 AND name < ?1 || X'FF'
                AND (?2 IS NULL OR name > ?2)
              ORDER BY name LIMIT ?3",
         )?;
@@ -449,7 +472,7 @@ impl Index {
             "SELECT v.object_id, v.version, v.name, v.size, v.content_hash, v.created_at, v.lsn, v.deleted_at, v.crypto_scheme
              FROM names n
              JOIN object_versions v ON n.object_id = v.object_id AND n.version = v.version
-             WHERE n.name >= ?1 AND n.name < ?1 || CHAR(0x10FFFF)
+             WHERE n.name >= ?1 AND n.name < ?1 || X'FF'
                AND (?2 IS NULL OR n.name > ?2)
              ORDER BY n.name LIMIT ?3",
         )?;
@@ -501,7 +524,7 @@ impl Index {
             "SELECT COALESCE(SUM(v.size), 0)
              FROM names n
              JOIN object_versions v ON n.object_id = v.object_id AND n.version = v.version
-             WHERE n.name >= ?1 AND n.name < ?1 || CHAR(0x10FFFF)",
+             WHERE n.name >= ?1 AND n.name < ?1 || X'FF'",
             params![prefix],
             |row| row.get(0),
         )?;
@@ -612,7 +635,7 @@ impl Index {
     pub fn config_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT key, value FROM config
-             WHERE key >= ?1 AND key < ?1 || CHAR(0x10FFFF)
+             WHERE key >= ?1 AND key < ?1 || X'FF'
              ORDER BY key",
         )?;
         let rows = stmt.query_map(params![prefix], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -969,16 +992,26 @@ impl Collection<'_> {
 
 // ---- record application ----
 
-fn apply_in(tx: &Transaction, lsn: Lsn, record: &Record) -> Result<bool> {
-    let cursor: Option<i64> = tx
+fn cursor_in(tx: &Transaction) -> Result<Option<i64>> {
+    Ok(tx
         .query_row(
             "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'last_applied_lsn'",
             [],
             |row| row.get(0),
         )
-        .optional()?;
+        .optional()?)
+}
 
-    if let Some(cursor) = cursor {
+/// Advance the cursor past a record that changes no derived state.
+fn skip_in(tx: &Transaction, lsn: Lsn) -> Result<()> {
+    if cursor_in(tx)?.is_none_or(|cursor| lsn > cursor as Lsn) {
+        set_meta(tx, "last_applied_lsn", &lsn.to_string())?;
+    }
+    Ok(())
+}
+
+fn apply_in(tx: &Transaction, lsn: Lsn, record: &Record) -> Result<bool> {
+    if let Some(cursor) = cursor_in(tx)? {
         if lsn <= cursor as Lsn {
             return Ok(false);
         }
@@ -1014,7 +1047,7 @@ fn apply_in(tx: &Transaction, lsn: Lsn, record: &Record) -> Result<bool> {
                      action, result, created_at, correlation_id, detail)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(event_id) DO UPDATE SET
-                    lsn = excluded.lsn,
+                    lsn = MIN(security_events.lsn, excluded.lsn),
                     actor_account_id = excluded.actor_account_id,
                     target_account_id = excluded.target_account_id,
                     target_token_id = excluded.target_token_id,
@@ -1529,7 +1562,7 @@ impl IndexReader {
             "SELECT object_id, version, name, size, content_hash, created_at, lsn, deleted_at, crypto_scheme
              FROM object_versions
              WHERE deleted_at IS NOT NULL
-               AND name >= ?1 AND name < (?1 || CHAR(0x10FFFF))
+               AND name >= ?1 AND name < (?1 || X'FF')
                AND (?2 IS NULL OR name > ?2)
                AND NOT EXISTS (
                    SELECT 1 FROM object_versions newer
@@ -1563,7 +1596,7 @@ impl IndexReader {
     pub fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT name FROM names
-             WHERE name >= ?1 AND name < ?1 || CHAR(0x10FFFF)
+             WHERE name >= ?1 AND name < ?1 || X'FF'
                AND (?2 IS NULL OR name > ?2)
              ORDER BY name LIMIT ?3",
         )?;
@@ -1585,7 +1618,7 @@ impl IndexReader {
              FROM names n
              JOIN object_versions v
                ON v.object_id = n.object_id AND v.version = n.version
-             WHERE n.name >= ?1 AND n.name < ?1 || CHAR(0x10FFFF)
+             WHERE n.name >= ?1 AND n.name < ?1 || X'FF'
                AND (?2 IS NULL OR n.name > ?2)
              ORDER BY n.name LIMIT ?3",
         )?;
@@ -1600,7 +1633,7 @@ impl IndexReader {
             "SELECT COALESCE(SUM(v.size), 0)
              FROM names n
              JOIN object_versions v ON n.object_id = v.object_id AND n.version = v.version
-             WHERE n.name >= ?1 AND n.name < ?1 || CHAR(0x10FFFF)",
+             WHERE n.name >= ?1 AND n.name < ?1 || X'FF'",
             params![prefix],
             |row| row.get(0),
         )?;
@@ -1712,7 +1745,7 @@ impl IndexReader {
     pub fn config_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT key, value FROM config
-             WHERE key >= ?1 AND key < ?1 || CHAR(0x10FFFF)
+             WHERE key >= ?1 AND key < ?1 || X'FF'
              ORDER BY key",
         )?;
         let rows = stmt.query_map(params![prefix], |row| Ok((row.get(0)?, row.get(1)?)))?;
