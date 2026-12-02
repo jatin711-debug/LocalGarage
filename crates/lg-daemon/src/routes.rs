@@ -711,10 +711,11 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Response> {
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let reader = state.reader();
+    // Two point queries on one leased connection. Health is polled by
+    // synchronous replication and load balancers; it must not scan the catalog.
     let (next_lsn, sessions) = blocking(move || {
-        let lsn = reader.next_lsn()?;
-        let stats = reader.stats()?;
-        Ok((lsn, stats.active_sessions))
+        let index = reader.index_reader()?;
+        Ok((index.next_lsn()?, index.active_session_count()?))
     })
     .await?;
 
@@ -773,7 +774,20 @@ pub async fn list_objects(
     let (details, next_internal) = blocking(move || {
         let mut details = Vec::with_capacity(limit);
         let mut next_internal = None;
-        let fetch_limit = limit.saturating_mul(4).clamp(limit, 10_000);
+        // Over-fetch only when filters may reject rows; an unfiltered page is
+        // exactly one indexed seek of `limit` rows.
+        let filtered = kind_filter.is_some()
+            || mime_filter.is_some()
+            || search_filter.is_some()
+            || from_unix_ms.is_some()
+            || to_unix_ms.is_some()
+            || min_size.is_some()
+            || max_size.is_some();
+        let fetch_limit = if filtered {
+            limit.saturating_mul(4).clamp(limit, 10_000)
+        } else {
+            limit
+        };
         loop {
             let batch =
                 reader.list_details(&internal_prefix, internal_after.as_deref(), fetch_limit)?;
@@ -784,14 +798,13 @@ pub async fn list_objects(
             internal_after = batch.last().map(|value| value.name.clone());
             let mut last_returned = None;
             for detail in batch {
-                let visible = detail.name.to_ascii_lowercase();
                 let kind_matches = kind_filter
                     .as_deref()
                     .map(|expected| media_kind(&detail.name) == expected)
                     .unwrap_or(true);
                 let search_matches = search_filter
                     .as_deref()
-                    .map(|expected| visible.contains(expected))
+                    .map(|expected| detail.name.to_ascii_lowercase().contains(expected))
                     .unwrap_or(true);
                 let mime_matches = mime_filter
                     .as_deref()
@@ -2496,34 +2509,34 @@ pub async fn get_blob(
 
     let hash = lg_core::hash::Blake3::from_hex(&hash_str)
         .ok_or_else(|| ApiError::bad_request("invalid blob hex hash"))?;
-    let engine = state.engine();
 
-    let exists = {
-        let engine = engine.clone();
-        blocking(move || {
-            let guard = engine_lock(&engine)?;
-            Ok(guard.verify_blob(&hash)?)
-        })
-        .await?
-    };
-    if !exists {
-        return Err(ApiError::not_found("blob not found"));
-    }
-
-    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-
-    tokio::task::spawn_blocking(move || {
-        let guard = engine.lock();
-        let mut writer = ChannelWriter { tx };
-        if let Err(e) = guard.read_blob(&hash, &mut writer) {
-            let _ = writer
-                .tx
-                .blocking_send(Err(io::Error::other(e.to_string())));
+    // One verified read through the lock-free reader: the bytes that were
+    // hashed are the bytes sent. A chunk is at most one 4 MiB payload plus
+    // AEAD overhead, so it is held in memory once rather than streamed while
+    // holding the engine, which used to stall every writer behind a slow peer.
+    let reader = state.reader();
+    let bytes = blocking(move || {
+        let pack_entry = reader.index_reader()?.pack_entry(&hash)?;
+        let chunk = lg_core::engine::ResolvedChunk {
+            hash,
+            len: 0,
+            pack_entry,
+        };
+        match reader.blob_reader().fetch_chunk(&chunk) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(lg_core::Error::BlobMissing { .. }) => Ok(None),
+            Err(lg_core::Error::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
         }
-    });
+    })
+    .await?;
+    let Some(bytes) = bytes else {
+        return Err(ApiError::not_found("blob not found"));
+    };
 
-    let mut response = Body::from_stream(stream).into_response();
+    let mut response = Body::from(bytes).into_response();
     set_header(
         response.headers_mut(),
         "content-type",

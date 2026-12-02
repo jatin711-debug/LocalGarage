@@ -1170,6 +1170,24 @@ pub enum ReadBody {
     Chunked(Vec<ResolvedChunk>),
 }
 
+impl From<crate::index::PlannedBody> for ReadBody {
+    fn from(body: crate::index::PlannedBody) -> Self {
+        match body {
+            crate::index::PlannedBody::Inline(bytes) => ReadBody::Inline(bytes),
+            crate::index::PlannedBody::Chunked(chunks) => ReadBody::Chunked(
+                chunks
+                    .into_iter()
+                    .map(|(hash, len, pack_entry)| ResolvedChunk {
+                        hash,
+                        len,
+                        pack_entry,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadPlan {
     pub head: ObjectVersion,
@@ -1447,6 +1465,64 @@ pub struct EngineReader {
     packs_dir: PathBuf,
     crypto: Option<CryptoSuite>,
     node_id: NodeId,
+    /// Idle read connections shared by every clone of this reader. Opening a
+    /// connection costs a file open and three pragmas, which dominated small
+    /// metadata requests; leasing one is a mutex and a pop.
+    pool: Arc<ReaderPool>,
+}
+
+/// Bounded set of idle read-only index connections.
+struct ReaderPool {
+    idle: std::sync::Mutex<Vec<crate::index::IndexReader>>,
+}
+
+/// Idle connections kept per reader family. Callers beyond this open a
+/// connection and close it when done, so concurrency is never limited here.
+const READER_POOL_IDLE: usize = 8;
+
+impl ReaderPool {
+    fn take(&self) -> Option<crate::index::IndexReader> {
+        self.idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+    }
+
+    fn give_back(&self, reader: crate::index::IndexReader) {
+        let mut idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if idle.len() < READER_POOL_IDLE {
+            idle.push(reader);
+        }
+    }
+}
+
+/// A leased read connection, returned to its pool when dropped. Holds no
+/// transaction between statements, so it never pins an old WAL snapshot.
+pub struct PooledIndexReader {
+    reader: Option<crate::index::IndexReader>,
+    pool: Arc<ReaderPool>,
+}
+
+impl std::ops::Deref for PooledIndexReader {
+    type Target = crate::index::IndexReader;
+
+    fn deref(&self) -> &Self::Target {
+        // Present from construction until drop.
+        self.reader
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("a leased reader is present until drop"))
+    }
+}
+
+impl Drop for PooledIndexReader {
+    fn drop(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            self.pool.give_back(reader);
+        }
+    }
 }
 
 impl EngineReader {
@@ -1463,11 +1539,22 @@ impl EngineReader {
             packs_dir,
             crypto,
             node_id,
+            pool: Arc::new(ReaderPool {
+                idle: std::sync::Mutex::new(Vec::new()),
+            }),
         }
     }
 
-    pub fn index_reader(&self) -> Result<crate::index::IndexReader> {
-        crate::index::IndexReader::open(&self.index_path)
+    /// Lease a read-only index connection from this reader's pool.
+    pub fn index_reader(&self) -> Result<PooledIndexReader> {
+        let reader = match self.pool.take() {
+            Some(reader) => reader,
+            None => crate::index::IndexReader::open(&self.index_path)?,
+        };
+        Ok(PooledIndexReader {
+            reader: Some(reader),
+            pool: self.pool.clone(),
+        })
     }
 
     pub fn blob_reader(&self) -> BlobReader {
@@ -1484,25 +1571,10 @@ impl EngineReader {
         let Some(head) = index.head(name)? else {
             return Ok(None);
         };
-        let Some(body) = index.body(&head.object_id, head.version)? else {
+        let Some(body) = index.planned_body(&head.object_id, head.version)? else {
             return Ok(None);
         };
-
-        let read_body = match body {
-            Body::Inline(bytes) => ReadBody::Inline(bytes),
-            Body::Chunked(chunks) => {
-                let mut resolved = Vec::with_capacity(chunks.len());
-                for chunk in chunks {
-                    let pack_entry = index.pack_entry(&chunk.hash)?;
-                    resolved.push(ResolvedChunk {
-                        hash: chunk.hash,
-                        len: chunk.len,
-                        pack_entry,
-                    });
-                }
-                ReadBody::Chunked(resolved)
-            }
-        };
+        let read_body = ReadBody::from(body);
 
         Ok(Some(ReadPlan {
             head,
@@ -1602,25 +1674,10 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         let Some(head) = self.index.head(name)? else {
             return Ok(None);
         };
-        let Some(body) = self.index.body(&head.object_id, head.version)? else {
+        let Some(body) = self.index.planned_body(&head.object_id, head.version)? else {
             return Ok(None);
         };
-
-        let read_body = match body {
-            Body::Inline(bytes) => ReadBody::Inline(bytes),
-            Body::Chunked(chunks) => {
-                let mut resolved = Vec::with_capacity(chunks.len());
-                for chunk in chunks {
-                    let pack_entry = self.index.pack_entry(&chunk.hash)?;
-                    resolved.push(ResolvedChunk {
-                        hash: chunk.hash,
-                        len: chunk.len,
-                        pack_entry,
-                    });
-                }
-                ReadBody::Chunked(resolved)
-            }
-        };
+        let read_body = ReadBody::from(body);
 
         Ok(Some(ReadPlan {
             head,

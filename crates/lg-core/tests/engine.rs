@@ -1757,3 +1757,27 @@ fn a_resumable_chunk_follows_its_sessions_scheme() {
         data.len() as u64
     );
 }
+
+/// Pagination seeks on the cursor. A cursor before the prefix starts at the
+/// prefix, one inside it continues strictly after it, and one past the range
+/// returns nothing.
+#[test]
+fn list_cursors_inside_before_and_after_the_prefix() {
+    let (_tmp, mut engine) = fresh();
+    for name in ["a1", "a2", "a3", "b1", "c1"] {
+        engine.put(name, &b"x"[..]).unwrap();
+    }
+    let page = |after: Option<&str>| engine.list("a", after, 10).unwrap();
+    assert_eq!(page(None), vec!["a1", "a2", "a3"]);
+    assert_eq!(page(Some("0")), vec!["a1", "a2", "a3"]);
+    assert_eq!(page(Some("a1")), vec!["a2", "a3"]);
+    assert_eq!(page(Some("a3")), Vec::<String>::new());
+    assert_eq!(page(Some("b")), Vec::<String>::new());
+    assert_eq!(engine.list("", Some("a3"), 2).unwrap(), vec!["b1", "c1"]);
+
+    let details = engine.list_details("a", Some("a1"), 10).unwrap();
+    assert_eq!(
+        details.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
+        vec!["a2", "a3"]
+    );
+}

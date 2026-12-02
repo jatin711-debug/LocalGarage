@@ -394,12 +394,11 @@ impl Index {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ObjectVersion>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT object_id, version, name, size, content_hash, created_at, lsn, deleted_at, crypto_scheme
              FROM object_versions
              WHERE deleted_at IS NOT NULL
-               AND name >= ?1 AND name < (?1 || X'FF')
-               AND (?2 IS NULL OR name > ?2)
+               AND {lower} AND name < ?1 || X'FF'
                AND NOT EXISTS (
                    SELECT 1 FROM object_versions newer
                    WHERE newer.name = object_versions.name
@@ -407,6 +406,8 @@ impl Index {
                      AND newer.version > object_versions.version
                )
              ORDER BY name, version DESC LIMIT ?3",
+            lower = cursor_lower("name", prefix, after)
+        )
         )?;
         let rows = stmt.query_map(params![prefix, after, i64_of(limit as u64)], read_version)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -449,12 +450,12 @@ impl Index {
 
     /// Live names under a prefix, ordered, starting after `after`.
     pub fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT name FROM names
-             WHERE name >= ?1 AND name < ?1 || X'FF'
-               AND (?2 IS NULL OR name > ?2)
+             WHERE {lower} AND name < ?1 || X'FF'
              ORDER BY name LIMIT ?3",
-        )?;
+            lower = cursor_lower("name", prefix, after)
+        ))?;
         let rows = stmt.query_map(params![prefix, after, i64_of(limit as u64)], |row| {
             row.get(0)
         })?;
@@ -468,13 +469,14 @@ impl Index {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ObjectVersion>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT v.object_id, v.version, v.name, v.size, v.content_hash, v.created_at, v.lsn, v.deleted_at, v.crypto_scheme
              FROM names n
              JOIN object_versions v ON n.object_id = v.object_id AND n.version = v.version
-             WHERE n.name >= ?1 AND n.name < ?1 || X'FF'
-               AND (?2 IS NULL OR n.name > ?2)
+             WHERE {lower} AND n.name < ?1 || X'FF'
              ORDER BY n.name LIMIT ?3",
+            lower = cursor_lower("n.name", prefix, after)
+        )
         )?;
         let rows = stmt.query_map(params![prefix, after, i64_of(limit as u64)], |row| {
             let id: Vec<u8> = row.get(0)?;
@@ -571,6 +573,11 @@ impl Index {
             });
         }
         Ok(Some(Body::Chunked(chunks)))
+    }
+
+    /// A version's body with packed locations, ready for a read plan.
+    pub fn planned_body(&self, object_id: &ObjectId, version: u64) -> Result<Option<PlannedBody>> {
+        planned_body_in(&self.conn, object_id, version)
     }
 
     pub fn chunk_state(&self, hash: &Blake3) -> Result<Option<ChunkState>> {
@@ -1087,6 +1094,72 @@ impl Collection<'_> {
     }
 }
 
+/// Lower bound of a paginated prefix range as one indexable predicate:
+/// strictly after the cursor when the cursor lies at or beyond the prefix,
+/// otherwise the prefix itself. A single bound lets SQLite seek straight to
+/// the page instead of scanning from the prefix and filtering.
+fn cursor_lower(column: &str, prefix: &str, after: Option<&str>) -> String {
+    match after {
+        Some(after) if after >= prefix => format!("{column} > ?2"),
+        _ => format!("{column} >= ?1"),
+    }
+}
+
+/// What a read needs to stream a version: its inline bytes, or every chunk in
+/// order with its packed location when it has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlannedBody {
+    Inline(Vec<u8>),
+    Chunked(Vec<(Blake3, u32, Option<PackEntry>)>),
+}
+
+/// Resolve a version's body and pack locations in two statements, however
+/// many chunks it has, instead of one pack lookup per chunk.
+fn planned_body_in(
+    conn: &Connection,
+    object_id: &ObjectId,
+    version: u64,
+) -> Result<Option<PlannedBody>> {
+    let inline: Option<Option<Vec<u8>>> = conn
+        .query_row(
+            "SELECT inline_body FROM object_versions WHERE object_id = ?1 AND version = ?2",
+            params![&object_id.0[..], i64_of(version)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(inline) = inline else {
+        return Ok(None);
+    };
+    if let Some(bytes) = inline {
+        return Ok(Some(PlannedBody::Inline(bytes)));
+    }
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.hash, c.len, p.pack_id, p.offset, p.len
+         FROM version_chunks c
+         LEFT JOIN pack_entries p ON p.hash = c.hash
+         WHERE c.object_id = ?1 AND c.version = ?2
+         ORDER BY c.seq",
+    )?;
+    let mut rows = stmt.query(params![&object_id.0[..], i64_of(version)])?;
+    let mut chunks = Vec::new();
+    while let Some(row) = rows.next()? {
+        let hash: Vec<u8> = row.get(0)?;
+        let len: i64 = row.get(1)?;
+        let pack_id: Option<String> = row.get(2)?;
+        let pack_entry = match pack_id {
+            Some(pack_id) => Some(PackEntry {
+                pack_id,
+                offset: row.get::<_, i64>(3)? as u64,
+                len: row.get::<_, i64>(4)? as u32,
+            }),
+            None => None,
+        };
+        chunks.push((Blake3::from_bytes(bytes32(&hash)?), len as u32, pack_entry));
+    }
+    Ok(Some(PlannedBody::Chunked(chunks)))
+}
+
 // ---- record application ----
 
 fn cursor_in(tx: &Transaction) -> Result<Option<i64>> {
@@ -1522,6 +1595,20 @@ pub struct IndexReader {
 }
 
 impl IndexReader {
+    /// A version's body with packed locations, ready for a read plan.
+    pub fn planned_body(&self, object_id: &ObjectId, version: u64) -> Result<Option<PlannedBody>> {
+        planned_body_in(&self.conn, object_id, version)
+    }
+
+    /// Upload sessions currently open. A single indexed count, for health
+    /// checks that must stay cheap however large the catalog grows.
+    pub fn active_session_count(&self) -> Result<u64> {
+        let count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM upload_sessions", [], |row| row.get(0))?;
+        Ok(count as u64)
+    }
+
     /// Open a read-only reader connection to `index.db`.
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(
@@ -1655,12 +1742,11 @@ impl IndexReader {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ObjectVersion>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT object_id, version, name, size, content_hash, created_at, lsn, deleted_at, crypto_scheme
              FROM object_versions
              WHERE deleted_at IS NOT NULL
-               AND name >= ?1 AND name < (?1 || X'FF')
-               AND (?2 IS NULL OR name > ?2)
+               AND {lower} AND name < ?1 || X'FF'
                AND NOT EXISTS (
                    SELECT 1 FROM object_versions newer
                    WHERE newer.name = object_versions.name
@@ -1668,6 +1754,8 @@ impl IndexReader {
                      AND newer.version > object_versions.version
                )
              ORDER BY name, version DESC LIMIT ?3",
+            lower = cursor_lower("name", prefix, after)
+        )
         )?;
         let rows = stmt.query_map(params![prefix, after, i64_of(limit as u64)], read_version)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -1691,12 +1779,12 @@ impl IndexReader {
     }
 
     pub fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT name FROM names
-             WHERE name >= ?1 AND name < ?1 || X'FF'
-               AND (?2 IS NULL OR name > ?2)
+             WHERE {lower} AND name < ?1 || X'FF'
              ORDER BY name LIMIT ?3",
-        )?;
+            lower = cursor_lower("name", prefix, after)
+        ))?;
         let rows = stmt.query_map(params![prefix, after, i64_of(limit as u64)], |row| {
             row.get(0)
         })?;
@@ -1709,16 +1797,16 @@ impl IndexReader {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ObjectVersion>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT v.object_id, v.version, v.name, v.size, v.content_hash,
                     v.created_at, v.lsn, v.deleted_at, v.crypto_scheme
              FROM names n
              JOIN object_versions v
                ON v.object_id = n.object_id AND v.version = n.version
-             WHERE n.name >= ?1 AND n.name < ?1 || X'FF'
-               AND (?2 IS NULL OR n.name > ?2)
+             WHERE {lower} AND n.name < ?1 || X'FF'
              ORDER BY n.name LIMIT ?3",
-        )?;
+            lower = cursor_lower("n.name", prefix, after)
+        ))?;
         let rows = stmt.query_map(params![prefix, after, i64_of(limit as u64)], read_version)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
