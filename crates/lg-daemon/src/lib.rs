@@ -604,7 +604,13 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                                 .unwrap_or_default()
                                 .as_millis() as u64;
                             let purge_lsn = guard.purge_expired_with_lsn(now).map_err(|e| e.to_string())?;
-                            let stats = guard.collect_garbage(now).map_err(|e| e.to_string())?;
+                            // A backup that started after the check above
+                            // holds collection off; the next tick retries.
+                            let stats = match guard.collect_garbage(now) {
+                                Ok(stats) => stats,
+                                Err(lg_core::Error::MaintenanceHeld { .. }) => Default::default(),
+                                Err(e) => return Err(e.to_string()),
+                            };
                             Ok::<_, String>((purge_lsn, stats))
                         }).await;
                         match res {

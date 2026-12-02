@@ -13,10 +13,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::durability::Durability;
-use crate::engine::Engine;
+use crate::engine::{Engine, MaintenanceHold};
 use crate::hash::Blake3Hasher;
-use crate::journal::replay::list_segments;
-use crate::{Error, Result};
+use crate::journal::replay::{list_segments, replay_with, ReplayPolicy};
+use crate::{Error, NodeId, Result};
 
 pub const BACKUP_FORMAT_VERSION: u32 = 1;
 pub const MANIFEST_FILE: &str = "manifest.bin";
@@ -46,6 +46,10 @@ pub struct BackupSnapshot<D: Durability + Clone> {
     pub encrypted: bool,
     pub journal_lengths: Vec<(String, u64)>,
     pub durability: D,
+    node_id: NodeId,
+    /// Keeps packing, collection, and compaction from moving or removing the
+    /// files being copied. Released when the snapshot is dropped.
+    _hold: MaintenanceHold,
 }
 
 /// Create and atomically publish a verified backup bundle.
@@ -53,6 +57,10 @@ pub struct BackupSnapshot<D: Durability + Clone> {
 /// Capture the durable journal cutoff and immutable source metadata. The
 /// caller only needs to hold the engine lock for this short operation; the
 /// actual copy can proceed while ordinary writes continue.
+///
+/// The snapshot holds off destructive maintenance until it is dropped, so
+/// every file it lists stays where the copy expects it. Ordinary writes only
+/// add files, and a later journal roll lands outside the captured segments.
 pub fn capture<D, C>(engine: &mut Engine<D, C>) -> Result<BackupSnapshot<D>>
 where
     D: Durability + Clone,
@@ -71,6 +79,7 @@ where
             .to_string();
         journal_lengths.push((format!("journal/{name}"), metadata.len()));
     }
+    let hold = engine.hold_maintenance();
     crate::failpoint!("backup.after_cutoff_capture");
     Ok(BackupSnapshot {
         layout,
@@ -79,6 +88,8 @@ where
         encrypted: engine.is_encrypted(),
         journal_lengths,
         durability: engine.durability(),
+        node_id: engine.node_id(),
+        _hold: hold,
     })
 }
 
@@ -159,6 +170,32 @@ where
     }
     crate::failpoint!("backup.after_payload_copy");
 
+    // Every captured segment must have been copied at its captured length,
+    // and together they must replay cleanly to the cutoff. A segment that
+    // vanished or shrank would otherwise publish a bundle whose cutoff
+    // promises history it does not hold.
+    for (relative, captured) in &snapshot.journal_lengths {
+        match files.iter().find(|file| &file.path == relative) {
+            Some(file) if file.bytes == *captured => {}
+            Some(file) => {
+                return Err(Error::Encode(format!(
+                    "backup copied {} bytes of {relative}, captured at {captured}",
+                    file.bytes
+                )))
+            }
+            None => {
+                return Err(Error::Encode(format!(
+                    "journal segment {relative} captured at the cutoff was not copied"
+                )))
+            }
+        }
+    }
+    verify_journal_coverage(
+        &temp_path.join("journal"),
+        snapshot.node_id,
+        snapshot.cutoff_lsn,
+    )?;
+
     let total_bytes = files.iter().map(|file| file.bytes).sum();
     let manifest = BackupManifest {
         format_version: BACKUP_FORMAT_VERSION,
@@ -194,11 +231,60 @@ where
     Ok((final_path, manifest))
 }
 
-/// Read and verify every file named by a completed backup manifest.
+/// Read and verify every file named by a completed backup manifest, and that
+/// its journal replays without damage or gaps through the manifest's cutoff.
 pub fn verify_bundle(bundle: &Path) -> Result<BackupManifest> {
     let manifest = read_manifest(bundle)?;
     verify_manifest_files(bundle, &manifest)?;
+    if !manifest.files.iter().any(|file| file.path == "node_id") {
+        return Err(Error::Encode(
+            "backup manifest does not include the node identity".to_string(),
+        ));
+    }
+    let node_id = crate::engine::read_node_id(&safe_join(bundle, "node_id")?)?;
+    if node_id.to_string() != manifest.source_node_id {
+        return Err(Error::Encode(
+            "backup node identity does not match its manifest".to_string(),
+        ));
+    }
+    verify_journal_coverage(&bundle.join("journal"), node_id, manifest.cutoff_lsn)?;
     Ok(manifest)
+}
+
+/// Replay a copied journal read-only and require it to end exactly at
+/// `cutoff_lsn`, with no damaged frame anywhere, including the tail.
+fn verify_journal_coverage(journal: &Path, node_id: NodeId, cutoff_lsn: u64) -> Result<()> {
+    let outcome = replay_with(
+        journal,
+        node_id,
+        crate::Lsn::MAX,
+        ReplayPolicy::Strict,
+        |_, _, _, _| Ok(()),
+    )?;
+    if let Some(truncation) = &outcome.truncation {
+        return Err(Error::Encode(format!(
+            "backup journal is damaged in {} at byte {}",
+            truncation.path.display(),
+            truncation.offset
+        )));
+    }
+    if !outcome.superseded.is_empty() {
+        return Err(Error::Encode(
+            "backup journal holds segments beyond its valid history".to_string(),
+        ));
+    }
+    // The cutoff is the last LSN the source had committed, so the copy must
+    // end with the next LSN after it. A journal that never committed anything
+    // captures cutoff 0 and replays to next LSN 0.
+    let reaches_cutoff = outcome.next_lsn == cutoff_lsn.saturating_add(1)
+        || (outcome.next_lsn == 0 && cutoff_lsn == 0);
+    if !reaches_cutoff {
+        return Err(Error::Encode(format!(
+            "backup journal ends before lsn {} but its cutoff is {cutoff_lsn}",
+            outcome.next_lsn
+        )));
+    }
+    Ok(())
 }
 
 /// Restore a verified bundle into a new or empty directory.
@@ -370,6 +456,14 @@ fn copy_file_limited(
             .read(&mut buffer[..requested])
             .map_err(|e| Error::io(source, e))?;
         if read == 0 {
+            if let Some(left) = remaining.filter(|left| *left > 0) {
+                // A captured length is a promise about what the snapshot
+                // holds; a file that ends early cannot keep it.
+                return Err(Error::Encode(format!(
+                    "{} ended {left} bytes before its captured length",
+                    source.display()
+                )));
+            }
             break;
         }
         output

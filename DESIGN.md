@@ -285,7 +285,16 @@ flowchart TD
 The daemon accepts only a single relative backup name under the configured
 `--backup-root`; remote callers cannot select an arbitrary filesystem path.
 Backup jobs are single-flight. GC, pack removal, and compaction are paused
-while a job copies, while reads and ordinary writes remain available. The
+while a job copies, while reads and ordinary writes remain available. The pause
+is enforced by the engine, not by the daemon's job flag: capturing the cutoff
+takes a maintenance hold under the engine, and packing, collection, pack
+compaction, and journal compaction refuse (`maintenance_deferred`) while any
+hold is outstanding. Maintenance therefore either finished before the cutoff or
+starts after the bundle is published; it can never move or remove a file the
+copy has listed. Before publishing, every captured journal segment must have
+been copied at exactly its captured length, and the copied journal must replay
+with no damaged frame and end at the cutoff. Restore verification repeats the
+replay check against the bundle's own `node_id`. The
 bundle contains journal segments through the durable cutoff, payload files,
 node identity, and `SALT` when present. It excludes `index.db`, staging, keys,
 and plaintext. A temporary bundle without a complete manifest is not a

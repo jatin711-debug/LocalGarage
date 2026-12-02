@@ -247,6 +247,18 @@ pub struct VolumeStats {
     pub used_bytes: u64,
 }
 
+/// Defers destructive maintenance while held. See [`Engine::hold_maintenance`].
+#[derive(Debug)]
+pub struct MaintenanceHold {
+    holds: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for MaintenanceHold {
+    fn drop(&mut self) {
+        self.holds.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 pub struct Engine<D: Durability + Clone, C: Chunker> {
     layout: Layout,
     node_id: NodeId,
@@ -260,6 +272,9 @@ pub struct Engine<D: Durability + Clone, C: Chunker> {
     /// Chunks held by uploads staging outside the engine. Collection never
     /// removes a pinned chunk.
     pins: Arc<ChunkPins>,
+    /// Backups still copying and scrubs still reading. Destructive
+    /// maintenance refuses while any is held.
+    maintenance_holds: Arc<std::sync::atomic::AtomicUsize>,
     // Dropped last, releasing the data directory.
     _lock: DataDirLock<D>,
 }
@@ -357,6 +372,37 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// True if at-rest encryption is active.
     pub fn is_encrypted(&self) -> bool {
         self.crypto.is_some()
+    }
+
+    /// Keep destructive maintenance (packing, garbage collection, pack and
+    /// journal compaction) from running until the returned hold is dropped.
+    ///
+    /// A backup takes this under the engine together with its cutoff, then
+    /// copies outside the engine; a detached scrub holds it while it reads.
+    /// Maintenance checks the hold under the engine too, so an operation
+    /// either finished before the hold was taken or cannot start until it is
+    /// released: no file the holder has listed is moved or removed
+    /// underneath it.
+    pub fn hold_maintenance(&mut self) -> MaintenanceHold {
+        self.maintenance_holds
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        MaintenanceHold {
+            holds: self.maintenance_holds.clone(),
+        }
+    }
+
+    /// Whether a [`MaintenanceHold`] is outstanding.
+    pub fn maintenance_held(&self) -> bool {
+        self.maintenance_holds
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    }
+
+    fn ensure_maintenance_allowed(&self, operation: &'static str) -> Result<()> {
+        if self.maintenance_held() {
+            return Err(Error::MaintenanceHeld { operation });
+        }
+        Ok(())
     }
 
     /// Flush the active journal segment and return the last LSN included in a
@@ -480,6 +526,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             index,
             crypto: None,
             pins: Arc::default(),
+            maintenance_holds: Arc::default(),
             _lock: lock,
         };
 
@@ -1783,6 +1830,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// Consolidates blobs <= `max_blob_size` (e.g. 256 KiB) into `blobs/packs/<pack_id>.pack`,
     /// indexes them in SQLite `pack_entries`, and safely reclaims directory inodes.
     pub fn pack_small_blobs(&mut self, max_blob_size: u64) -> Result<PackStats> {
+        self.ensure_maintenance_allowed("packing")?;
         let mut stats = PackStats::default();
         let mut candidates = Vec::new();
 
@@ -2362,6 +2410,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// reference on a chunk being collected. If this fails partway the claim
     /// rolls back and the chunks stay collectable.
     pub fn collect_garbage(&mut self, now_ms: u64) -> Result<GcStats> {
+        self.ensure_maintenance_allowed("garbage collection")?;
         self.require_current_index()?;
         let grace_ms = self.config.gc_grace.as_millis().min(u128::from(u64::MAX)) as u64;
         let cutoff = now_ms.saturating_sub(grace_ms);
@@ -2437,6 +2486,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// Compaction for packfiles: rewrites packs containing dead blobs,
     /// permanently reclaiming disk space and removing unlinked packed data.
     pub fn compact_packs(&mut self) -> Result<usize> {
+        self.ensure_maintenance_allowed("pack compaction")?;
         let packs_dir = self.layout.packs();
         let mut packs_compacted = 0;
 
@@ -2685,6 +2735,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         older_than_ms: u64,
         retention_floor_lsn: Option<u64>,
     ) -> Result<CompactionStats> {
+        self.ensure_maintenance_allowed("journal compaction")?;
         self.require_current_index()?;
         let all_segments = crate::journal::replay::list_segments(&self.layout.journal())?;
         let now = now_unix_ms();
@@ -3037,7 +3088,7 @@ impl<D: Durability> Drop for DataDirLock<D> {
     }
 }
 
-fn read_node_id(path: &Path) -> Result<NodeId> {
+pub(crate) fn read_node_id(path: &Path) -> Result<NodeId> {
     let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
     let mut bytes = [0u8; 16];
     let trimmed = text.trim();

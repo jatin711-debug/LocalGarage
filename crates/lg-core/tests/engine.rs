@@ -1915,3 +1915,71 @@ fn a_journal_written_by_the_first_release_still_replays() {
     );
     assert_eq!(read(&engine, "modern.txt").as_deref(), Some(&b"modern"[..]));
 }
+
+// ---- maintenance coordination and retention ----
+
+#[test]
+fn destructive_maintenance_waits_for_a_backup_hold() {
+    let (_tmp, mut engine) = fresh();
+    engine.put("kept", &big(3)[..]).unwrap();
+    engine.roll_journal().unwrap();
+
+    let hold = engine.hold_maintenance();
+    assert!(engine.maintenance_held());
+    for result in [
+        engine.pack_small_blobs(u64::MAX).map(|_| ()),
+        engine.collect_garbage(u64::MAX).map(|_| ()),
+        engine.compact(0).map(|_| ()),
+        engine.compact_packs().map(|_| ()),
+    ] {
+        assert!(
+            matches!(result, Err(Error::MaintenanceHeld { .. })),
+            "{result:?}"
+        );
+    }
+    // Ordinary writes and reads are unaffected.
+    engine.put("during", &b"still writable"[..]).unwrap();
+    assert_eq!(read(&engine, "kept").as_deref(), Some(&big(3)[..]));
+
+    drop(hold);
+    assert!(!engine.maintenance_held());
+    engine.pack_small_blobs(u64::MAX).unwrap();
+    engine.compact(0).unwrap();
+    assert_eq!(read(&engine, "kept").as_deref(), Some(&big(3)[..]));
+}
+
+#[test]
+fn a_backup_refuses_a_segment_shorter_than_its_captured_length() {
+    let (tmp, mut engine) = fresh();
+    engine.put("a", &big(1)[..]).unwrap();
+    engine.put("b", &b"small"[..]).unwrap();
+    let snapshot = lg_core::backup::capture(&mut engine).unwrap();
+    assert!(
+        engine.maintenance_held(),
+        "the snapshot holds maintenance off"
+    );
+
+    // Damage the captured tail out from under the copy.
+    let segment = journal::list_segments(&tmp.path().join("journal"))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .path;
+    let len = std::fs::metadata(&segment).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&segment)
+        .unwrap()
+        .set_len(len - 3)
+        .unwrap();
+
+    let backups = tempfile::tempdir().unwrap();
+    let error = lg_core::backup::create_snapshot(snapshot, backups.path(), "short")
+        .expect_err("a short copy must not be published");
+    assert!(error.to_string().contains("captured length"), "{error}");
+    assert!(!backups.path().join("short").exists());
+    assert!(
+        !engine.maintenance_held(),
+        "the hold ends with the snapshot"
+    );
+}

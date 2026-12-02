@@ -148,6 +148,9 @@ pub enum Error {
     #[error("chunk {hash} staged for this upload was collected before it could be committed; retry the upload")]
     StagedChunkVanished { hash: String },
 
+    #[error("{operation} is deferred while a backup or scrub reads the data directory")]
+    MaintenanceHeld { operation: &'static str },
+
     #[error("could not obtain randomness: {detail}")]
     Entropy { detail: String },
 
