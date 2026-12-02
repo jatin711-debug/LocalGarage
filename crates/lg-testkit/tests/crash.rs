@@ -483,6 +483,43 @@ fn backup_failpoints_leave_only_verified_bundles() {
     }
 }
 
+/// A node identity is either absent, so `init` runs again, or complete: never
+/// a `node_id` without its `SALT`, which would silently derive encryption keys
+/// from the legacy global salt, and never a half-written file.
+#[test]
+fn a_kill_during_init_leaves_no_half_formed_identity() {
+    for point in ["init.after_salt", "init.after_node_id"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        let output = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+            .arg("--init")
+            .arg(&root)
+            .env("LG_FAILPOINTS", format!("{point}=abort"))
+            .output()
+            .expect("init victim should spawn");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(&format!("failpoint {point}: aborting")),
+            "{point}: failpoint did not fire: {stderr}"
+        );
+
+        if root.join("node_id").exists() {
+            let node = std::fs::read_to_string(root.join("node_id")).unwrap();
+            assert_eq!(node.trim().len(), 32, "{point}: node_id is half-written");
+            let salt = std::fs::read(root.join("SALT")).unwrap();
+            assert_eq!(
+                salt.len(),
+                16,
+                "{point}: node_id exists without a whole SALT"
+            );
+        } else {
+            init(&root).unwrap_or_else(|e| panic!("{point}: re-init refused: {e}"));
+        }
+        let engine = lg_testkit::workload::open(&root).unwrap();
+        drop(engine);
+    }
+}
+
 /// The commit point specifically: the object is durable, the index has not been
 /// told, and the process dies in that window. Recovery must find it.
 #[test]
@@ -648,6 +685,8 @@ fn the_harness_declares_a_failpoint_for_every_durability_boundary() {
         "backup.after_payload_copy",
         "backup.after_manifest_sync",
         "backup.before_publish",
+        "init.after_salt",
+        "init.after_node_id",
     ];
 
     assert_eq!(

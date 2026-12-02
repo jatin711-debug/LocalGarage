@@ -1781,3 +1781,66 @@ fn list_cursors_inside_before_and_after_the_prefix() {
         vec!["a2", "a3"]
     );
 }
+
+// ---- durable directories ----
+
+/// Durability that records every directory it is asked to flush.
+#[derive(Clone, Default)]
+struct RecordingDurability {
+    synced_dirs: std::sync::Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
+}
+
+impl lg_core::durability::Durability for RecordingDurability {
+    fn sync_file(&self, file: &std::fs::File) -> std::io::Result<()> {
+        PlatformDurability.sync_file(file)
+    }
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        self.synced_dirs.lock().unwrap().push(dir.to_path_buf());
+        PlatformDurability.sync_dir(dir)
+    }
+    fn atomic_replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        PlatformDurability.atomic_replace(from, to)
+    }
+    fn try_lock_file(&self, file: &std::fs::File) -> std::io::Result<bool> {
+        PlatformDurability.try_lock_file(file)
+    }
+    fn unlock_file(&self, file: &std::fs::File) -> std::io::Result<()> {
+        PlatformDurability.unlock_file(file)
+    }
+    fn describe(&self) -> &str {
+        "recording"
+    }
+}
+
+#[test]
+fn a_new_blob_flushes_every_fanout_directory_it_created() {
+    let durability = RecordingDurability::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("vault");
+    lg_core::engine::init_with(&root, &durability).unwrap();
+    {
+        let synced = durability.synced_dirs.lock().unwrap();
+        // The new data directory is flushed into its parent, and the identity
+        // files and layout directories into the data directory.
+        assert!(synced.contains(&tmp.path().to_path_buf()), "{synced:?}");
+        assert!(synced.contains(&root), "{synced:?}");
+    }
+
+    let (mut engine, _) = Engine::open(&root, durability.clone(), config()).unwrap();
+    durability.synced_dirs.lock().unwrap().clear();
+    let body = big(9);
+    engine.put("fanout", &body[..]).unwrap();
+
+    let hex = Blake3::of(&body).to_hex();
+    let blobs = root.join("blobs");
+    let first = blobs.join(&hex[0..2]);
+    let second = first.join(&hex[2..4]);
+    let synced = durability.synced_dirs.lock().unwrap();
+    for dir in [&blobs, &first, &second] {
+        assert!(
+            synced.contains(dir),
+            "{} was not flushed: {synced:?}",
+            dir.display()
+        );
+    }
+}

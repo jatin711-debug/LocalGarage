@@ -62,6 +62,9 @@ pub const ALL: &[&str] = &[
     "backup.after_payload_copy",
     "backup.after_manifest_sync",
     "backup.before_publish",
+    // Node initialization: identity is either absent or complete.
+    "init.after_salt",
+    "init.after_node_id",
 ];
 
 /// Evaluate a failpoint by name.

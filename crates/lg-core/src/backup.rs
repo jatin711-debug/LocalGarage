@@ -343,7 +343,9 @@ fn copy_file_limited(
 ) -> Result<(u64, String)> {
     let mut input = File::open(source).map_err(|e| Error::io(source, e))?;
     if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+        durability
+            .create_dir_all(parent)
+            .map_err(|e| Error::io(parent, e))?;
     }
     let mut output = OpenOptions::new()
         .create(true)

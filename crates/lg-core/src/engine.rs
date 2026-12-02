@@ -288,7 +288,21 @@ impl<D: Durability + Clone> Engine<D, FixedChunker> {
 
 /// Prepare a fresh data directory and mint its node identity and unique cryptographic salt.
 pub fn init(root: &Path) -> Result<NodeId> {
-    std::fs::create_dir_all(root).map_err(|e| Error::io(root, e))?;
+    init_with(root, &crate::durability::PlatformDurability)
+}
+
+/// [`init`] with an explicit durability policy.
+///
+/// Durability contract: when this returns, the directory layout, `SALT`, and
+/// `node_id` are on stable storage. `node_id` is written last and marks a
+/// finished init: a crash before it leaves a directory that `init` accepts
+/// again, and a crash after it can never leave `node_id` without its `SALT`
+/// (which would silently derive keys from the legacy global salt) or either
+/// file half-written.
+pub fn init_with<D: Durability>(root: &Path, durability: &D) -> Result<NodeId> {
+    durability
+        .create_dir_all(root)
+        .map_err(|e| Error::io(root, e))?;
     let layout = Layout::new(root);
 
     if layout.node_file().exists() {
@@ -297,16 +311,23 @@ pub fn init(root: &Path) -> Result<NodeId> {
         });
     }
 
-    let node_id = NodeId::from_bytes(random_bytes::<16>()?);
-    std::fs::write(layout.node_file(), node_id.to_string())
-        .map_err(|e| Error::io(layout.node_file(), e))?;
+    for dir in [layout.journal(), layout.blobs(), layout.staging()] {
+        durability
+            .create_dir_all(&dir)
+            .map_err(|e| Error::io(&dir, e))?;
+    }
 
     let salt_bytes = random_bytes::<16>()?;
-    std::fs::write(layout.salt_file(), salt_bytes).map_err(|e| Error::io(layout.salt_file(), e))?;
+    durability
+        .write_file_atomic(&layout.salt_file(), &salt_bytes)
+        .map_err(|e| Error::io(layout.salt_file(), e))?;
+    crate::failpoint!("init.after_salt");
 
-    for dir in [layout.journal(), layout.blobs(), layout.staging()] {
-        std::fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
-    }
+    let node_id = NodeId::from_bytes(random_bytes::<16>()?);
+    durability
+        .write_file_atomic(&layout.node_file(), node_id.to_string().as_bytes())
+        .map_err(|e| Error::io(layout.node_file(), e))?;
+    crate::failpoint!("init.after_node_id");
     Ok(node_id)
 }
 
@@ -1810,6 +1831,9 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         }
 
         let pack_id = format!("pack_{}", new_session_id()?);
+        self.durability
+            .create_dir_all(&self.layout.packs())
+            .map_err(|e| Error::io(self.layout.packs(), e))?;
         let mut writer = crate::pack::PackWriter::create(&self.layout.packs(), &pack_id)?;
 
         let mut loose_to_remove = Vec::new();

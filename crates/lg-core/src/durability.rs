@@ -48,6 +48,60 @@ pub trait Durability: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Create `dir` and any missing ancestors, flushing each new entry into
+    /// its parent where the platform supports directory synchronization.
+    ///
+    /// Syncing a file's own directory does not make that directory's entry in
+    /// *its* parent durable. A blob published into a freshly created fanout
+    /// directory is only as durable as every newly created ancestor, so each
+    /// ancestor this call finds missing is created and its parent synced
+    /// before the call returns. An ancestor another thread created first is
+    /// synced too, since its creator may not have reached its own sync yet.
+    /// Existing directories cost one `stat` and nothing else.
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+        let mut missing = Vec::new();
+        let mut cursor = Some(dir);
+        while let Some(path) = cursor {
+            if path.as_os_str().is_empty() || path.is_dir() {
+                break;
+            }
+            missing.push(path);
+            cursor = path.parent();
+        }
+        for path in missing.into_iter().rev() {
+            match std::fs::create_dir(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+                Err(e) => return Err(e),
+            }
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                self.sync_dir(parent)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Write a small file so that it is either absent or complete after a
+    /// crash: write a sibling temporary file, flush it, rename it into place,
+    /// and flush the directory.
+    fn write_file_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".tmp");
+        let temp = parent.join(name);
+        {
+            let mut file = File::create(&temp)?;
+            file.write_all(bytes)?;
+            self.sync_file(&file)?;
+        }
+        self.atomic_replace(&temp, path)?;
+        self.sync_dir(parent)
+    }
+
     /// Short label for logs and health output.
     fn describe(&self) -> &str;
 }

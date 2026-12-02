@@ -56,7 +56,9 @@ impl<D: Durability> BlobStore<D> {
     /// finishes with a rename between them, and a cross-device rename is not a
     /// rename at all.
     pub fn open(root: &Path, staging: &Path, durability: D) -> Result<Self> {
-        std::fs::create_dir_all(root).map_err(|e| Error::io(root, e))?;
+        durability
+            .create_dir_all(root)
+            .map_err(|e| Error::io(root, e))?;
         std::fs::create_dir_all(staging).map_err(|e| Error::io(staging, e))?;
         Ok(BlobStore {
             root: root.to_path_buf(),
@@ -204,7 +206,11 @@ impl<D: Durability> BlobStore<D> {
         }
 
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+            // New fanout directories are flushed into their parents here; the
+            // sync below only covers the blob's own entry.
+            self.durability
+                .create_dir_all(parent)
+                .map_err(|e| Error::io(parent, e))?;
         }
 
         self.durability

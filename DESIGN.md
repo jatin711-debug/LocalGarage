@@ -749,6 +749,20 @@ A `Durability` trait, implemented per platform, from the first commit.
 | Directory flush | `fsync` on parent dir | **Does not exist** — rely on NTFS metadata journaling |
 | Atomic replace | `rename` | `MoveFileExW(MOVEFILE_REPLACE_EXISTING \| MOVEFILE_WRITE_THROUGH)` |
 
+Syncing a directory makes the entries *in* it durable, not the directory's own
+entry in its parent. Every durable directory the engine creates (the blob
+fan-out, the pack directory, the data directory and its layout at `init`, backup
+bundle trees) is created through `Durability::create_dir_all`, which flushes each
+newly created directory into its parent before returning. A fan-out directory
+that already existed costs one `stat`.
+
+`init` writes `SALT` and then `node_id`, each to a temporary file that is flushed
+and renamed into place, with the directory flushed after each. `node_id` marks a
+finished init: a crash before it leaves a directory `init` accepts again, and no
+crash leaves `node_id` without a whole `SALT`, which would otherwise make key
+derivation fall back silently to the legacy global salt. The crash harness kills
+`init` at both boundaries.
+
 Windows-specific landmines:
 
 - **`MAX_PATH` 260** unless long paths are enabled. Use `\\?\`-prefixed paths.

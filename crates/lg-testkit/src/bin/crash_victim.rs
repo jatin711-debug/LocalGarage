@@ -9,7 +9,15 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() == 4 && args[1] == "--replica" {
+    if args.len() == 3 && args[1] == "--init" {
+        match lg_core::engine::init(Path::new(&args[2])) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("init victim failed: {e}");
+                ExitCode::from(70)
+            }
+        }
+    } else if args.len() == 4 && args[1] == "--replica" {
         match lg_testkit::workload::run_replication(Path::new(&args[2]), Path::new(&args[3])) {
             Ok(_) => ExitCode::SUCCESS,
             Err(e) => {
