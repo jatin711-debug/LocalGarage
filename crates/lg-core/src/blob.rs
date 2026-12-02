@@ -218,6 +218,43 @@ impl<D: Durability> BlobStore<D> {
         Ok(true)
     }
 
+    /// Store one chunk whose address the caller computed from these exact
+    /// in-memory bytes, unless an equivalent copy is already resident.
+    ///
+    /// A resident copy is reused only after it verifies: a loose blob is
+    /// rehashed here, and `packed` must verify a packed copy before answering
+    /// `true`. Reusing a verified resident skips the staging write and its
+    /// fsync entirely, which is the common case for deduplicated uploads.
+    /// Otherwise the bytes are staged, synced, and linked exactly as before,
+    /// so the chunk is durable before any commit can reference it.
+    ///
+    /// Returns whether the chunk was new to the store.
+    pub fn store_chunk(
+        &self,
+        session_id: &str,
+        seq: u32,
+        bytes: &[u8],
+        hash: Blake3,
+        packed: &dyn Fn(&Blake3) -> Result<bool>,
+    ) -> Result<bool> {
+        if self.contains(&hash) {
+            if let Verification::Ok { len } = self.verify(&hash)? {
+                if len == bytes.len() as u64 {
+                    return Ok(false);
+                }
+            }
+            // A corrupt or wrong-length resident is replaced below.
+        } else if packed(&hash)? {
+            return Ok(false);
+        }
+
+        let mut staged = self.stage(session_id, seq)?;
+        staged.known = Some(hash);
+        staged.write(bytes)?;
+        let sealed = staged.seal(&self.durability)?;
+        self.link(sealed)
+    }
+
     /// Stage, seal, and link one buffer. Convenience for small writes.
     pub fn put(&self, bytes: &[u8]) -> Result<Blake3> {
         let mut staged = self.stage_direct()?;
@@ -300,49 +337,71 @@ impl<D: Durability> BlobStore<D> {
         F: FnMut(Blake3, u64) -> Result<()>,
     {
         let mut count = 0u64;
-        for (hash, len, _) in self.walk()? {
-            if let Some(hash) = hash {
+        self.walk(|entry| {
+            if let LooseEntry::Blob { hash, len, .. } = entry {
                 visit(hash, len)?;
                 count += 1;
             }
-        }
+            Ok(())
+        })?;
         Ok(count)
     }
 
     /// Files under `blobs/` that are not named like blobs. Always a bug or an
     /// interrupted operation from an older build; never normal.
     pub fn strays(&self) -> Result<Vec<PathBuf>> {
-        Ok(self
-            .walk()?
-            .into_iter()
-            .filter(|(hash, _, _)| hash.is_none())
-            .map(|(_, _, path)| path)
-            .collect())
+        let mut out = Vec::new();
+        self.walk(|entry| {
+            if let LooseEntry::Stray(path) = entry {
+                out.push(path);
+            }
+            Ok(())
+        })?;
+        Ok(out)
     }
 
-    fn walk(&self) -> Result<Vec<(Option<Blake3>, u64, PathBuf)>> {
-        let mut out = Vec::new();
+    /// Stream every entry of the loose fan-out, one directory at a time, so
+    /// memory stays bounded by the widest directory rather than the store.
+    ///
+    /// The pack directory lives beside the fan-out and has its own format and
+    /// verification; its files are neither loose blobs nor strays.
+    pub fn walk<F>(&self, mut visit: F) -> Result<()>
+    where
+        F: FnMut(LooseEntry) -> Result<()>,
+    {
         for level1 in read_dir_sorted(&self.root)? {
             if !level1.is_dir() {
-                out.push((None, 0, level1));
+                visit(LooseEntry::Stray(level1))?;
+                continue;
+            }
+            if level1.file_name().and_then(|n| n.to_str()) == Some(PACK_DIR) {
                 continue;
             }
             for level2 in read_dir_sorted(&level1)? {
                 if !level2.is_dir() {
-                    out.push((None, 0, level2));
+                    visit(LooseEntry::Stray(level2))?;
                     continue;
                 }
                 for entry in read_dir_sorted(&level2)? {
-                    let len = std::fs::metadata(&entry).map(|m| m.len()).unwrap_or(0);
                     let hash = entry
                         .file_name()
                         .and_then(|n| n.to_str())
                         .and_then(Blake3::from_hex);
-                    out.push((hash, len, entry));
+                    match hash {
+                        Some(hash) => {
+                            let len = std::fs::metadata(&entry).map(|m| m.len()).unwrap_or(0);
+                            visit(LooseEntry::Blob {
+                                hash,
+                                len,
+                                path: entry,
+                            })?;
+                        }
+                        None => visit(LooseEntry::Stray(entry))?,
+                    }
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Discard everything staged under one session.
@@ -384,12 +443,31 @@ fn read_dir_sorted(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// Name of the pack directory inside the blob root. Not a fan-out level.
+pub const PACK_DIR: &str = "packs";
+
+/// One entry of the loose blob fan-out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LooseEntry {
+    /// A file named like a blob.
+    Blob {
+        hash: Blake3,
+        len: u64,
+        path: PathBuf,
+    },
+    /// Anything else in the fan-out.
+    Stray(PathBuf),
+}
+
 /// A blob being written into staging, hashed as it streams.
 pub struct StagedBlob {
     path: PathBuf,
     file: File,
     hasher: Blake3Hasher,
     len: u64,
+    /// Address already computed by the caller from the same in-memory bytes
+    /// being written, so they are not hashed a second time while staging.
+    known: Option<Blake3>,
 }
 
 impl StagedBlob {
@@ -404,6 +482,7 @@ impl StagedBlob {
             file,
             hasher: Blake3Hasher::new(),
             len: 0,
+            known: None,
         })
     }
 
@@ -411,7 +490,9 @@ impl StagedBlob {
         self.file
             .write_all(bytes)
             .map_err(|e| Error::io(&self.path, e))?;
-        self.hasher.update(bytes);
+        if self.known.is_none() {
+            self.hasher.update(bytes);
+        }
         self.len += bytes.len() as u64;
 
         crate::failpoint!("blob.after_stage_write");
@@ -439,9 +520,13 @@ impl StagedBlob {
         // Durable under a temporary name, not yet addressable.
         crate::failpoint!("blob.after_seal");
 
+        let hash = match self.known {
+            Some(hash) => hash,
+            None => self.hasher.finish(),
+        };
         Ok(SealedBlob {
             path: self.path,
-            hash: self.hasher.finish(),
+            hash,
             len: self.len,
         })
     }

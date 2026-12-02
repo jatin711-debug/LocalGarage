@@ -66,7 +66,8 @@ impl Layout {
     }
 
     pub fn packs(&self) -> PathBuf {
-        self.blobs().join("packs")
+        // The loose walker skips this directory by the same name.
+        self.blobs().join(crate::blob::PACK_DIR)
     }
 
     /// Staging must share a filesystem with blobs: the write path ends in a
@@ -142,6 +143,9 @@ pub struct Recovery {
     pub sessions_swept: u64,
     pub staging_swept: u64,
     pub index_check: String,
+    /// Damaged regions found while recovering pack locations at open. Intact
+    /// entries around them were still indexed.
+    pub pack_damage: Vec<crate::pack::PackDamage>,
 }
 
 impl Recovery {
@@ -186,11 +190,27 @@ pub struct ScrubReport {
     pub packed_bytes_checked: u64,
     pub packed_corrupt: Vec<Blake3>,
     pub strays: Vec<PathBuf>,
+    /// Distinct chunks referenced by a retained manifest (live or in Trash).
+    pub referenced_chunks_checked: u64,
+    /// Referenced chunks present neither loose nor in an indexed pack. Every
+    /// object naming one is known-lost until a peer repairs it.
+    pub missing: Vec<Blake3>,
+    pub inline_checked: u64,
+    /// Inline bodies in the index that no longer match their manifest hash.
+    /// The journal holds the authoritative copy; rebuilding the index
+    /// restores them.
+    pub inline_corrupt: Vec<(ObjectId, u64)>,
+    /// Encrypted inline bodies that could not be checked without the key.
+    pub inline_unverified: u64,
 }
 
 impl ScrubReport {
     pub fn is_clean(&self) -> bool {
-        self.corrupt.is_empty() && self.packed_corrupt.is_empty() && self.strays.is_empty()
+        self.corrupt.is_empty()
+            && self.packed_corrupt.is_empty()
+            && self.strays.is_empty()
+            && self.missing.is_empty()
+            && self.inline_corrupt.is_empty()
     }
 }
 
@@ -406,10 +426,17 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             });
         }
 
-        // Recover all packfile entries directly from self-describing blobs/packs/*.pack
-        let pack_entries = crate::pack::scan_pack_dir(&layout.packs())?;
-        if !pack_entries.is_empty() {
-            index.insert_pack_entries(&pack_entries)?;
+        // Recover pack locations from the self-describing pack files. A pack
+        // the index already knows was indexed in one transaction after it was
+        // durable, so only unknown packs (a fresh or rebuilt index, or a crash
+        // between writing a pack and indexing it) are read and verified here.
+        // Reading every pack on every boot would scale with the whole store.
+        let known_packs: std::collections::HashSet<String> =
+            index.list_pack_ids()?.into_iter().collect();
+        let pack_scan =
+            crate::pack::scan_pack_dir_report(&layout.packs(), &|id| known_packs.contains(id))?;
+        if !pack_scan.entries.is_empty() {
+            index.insert_pack_entries_if_absent(&pack_scan.entries)?;
         }
 
         let mut engine = Engine {
@@ -433,6 +460,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             sessions_swept,
             staging_swept,
             index_check,
+            pack_damage: pack_scan.damage,
         };
         Ok((engine, recovery))
     }
@@ -609,11 +637,15 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         self.index
             .set_session_crypto_scheme(&session_id, u8::from(self.crypto.is_some()))?;
 
-        let outcome = match self.chunks.write_stream_with_crypto(
+        let packs_dir = self.layout.packs();
+        let index = &self.index;
+        let packed = |hash: &Blake3| packed_copy_verifies(index, &packs_dir, hash);
+        let outcome = match self.chunks.write_stream_deduplicated(
             &self.blobs,
             &session_id,
             reader,
             self.crypto.as_ref(),
+            &packed,
         ) {
             Ok(outcome) => outcome,
             Err(e) => {
@@ -1020,6 +1052,9 @@ pub struct BlobReader {
     blobs_dir: PathBuf,
     packs_dir: PathBuf,
     crypto: Option<crate::crypto::CryptoSuite>,
+    /// Lets a detached plan find a chunk that packing or pack compaction
+    /// moved after the plan was resolved.
+    index_path: Option<PathBuf>,
 }
 
 impl BlobReader {
@@ -1032,10 +1067,63 @@ impl BlobReader {
             blobs_dir: blobs_dir.into(),
             packs_dir: packs_dir.into(),
             crypto,
+            index_path: None,
         }
     }
 
+    /// Re-resolve relocated chunks through this index when a plan's recorded
+    /// location has gone away.
+    pub fn with_index(mut self, index_path: impl Into<PathBuf>) -> Self {
+        self.index_path = Some(index_path.into());
+        self
+    }
+
+    /// Fetch one chunk of a plan, verified against its hash.
+    ///
+    /// Chunks are immutable, but their physical location is not: packing
+    /// unlinks loose copies and pack compaction rewrites packs while a
+    /// detached plan may still name the old place. When the planned location
+    /// is gone, the current one is looked up and verified again. Only absence
+    /// triggers this; a copy that exists and fails verification is reported.
     pub fn fetch_chunk(&self, chunk: &ResolvedChunk) -> Result<Vec<u8>> {
+        match self.fetch_planned(chunk) {
+            Err(error) if is_absent(&error) => match self.fetch_relocated(chunk)? {
+                Some(bytes) => Ok(bytes),
+                None => Err(error),
+            },
+            other => other,
+        }
+    }
+
+    fn fetch_relocated(&self, chunk: &ResolvedChunk) -> Result<Option<Vec<u8>>> {
+        let Some(index_path) = &self.index_path else {
+            return Ok(None);
+        };
+        let hex = chunk.hash.to_hex();
+        let path = self.blobs_dir.join(&hex[0..2]).join(&hex[2..4]).join(&hex);
+        match std::fs::read(&path) {
+            Ok(bytes) if Blake3::of(&bytes) == chunk.hash => return Ok(Some(bytes)),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io(&path, e)),
+        }
+        let current = crate::index::IndexReader::open(index_path)?.pack_entry(&chunk.hash)?;
+        match current {
+            Some(entry) if Some(&entry) != chunk.pack_entry.as_ref() => {
+                crate::pack::read_pack_blob(
+                    &self.packs_dir,
+                    &entry.pack_id,
+                    entry.offset,
+                    entry.len,
+                    &chunk.hash,
+                )
+                .map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn fetch_planned(&self, chunk: &ResolvedChunk) -> Result<Vec<u8>> {
         let hex = chunk.hash.to_hex();
         let path = self.blobs_dir.join(&hex[0..2]).join(&hex[2..4]).join(&hex);
         match std::fs::read(&path) {
@@ -1253,6 +1341,7 @@ impl EngineReader {
 
     pub fn blob_reader(&self) -> BlobReader {
         BlobReader::new(&self.blobs_dir, &self.packs_dir, self.crypto.clone())
+            .with_index(&self.index_path)
     }
 
     pub fn node_id(&self) -> NodeId {
@@ -1374,6 +1463,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// Return a thread-safe blob reader that streams verified blobs without holding the engine lock.
     pub fn blob_reader(&self) -> BlobReader {
         BlobReader::new(self.blobs.root(), self.layout.packs(), self.crypto.clone())
+            .with_index(self.layout.index())
     }
 
     /// Resolve an object's manifest and pack entries into a detached ReadPlan.
@@ -1495,6 +1585,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         })?;
 
         let mut to_pack = Vec::new();
+        let mut redundant_loose = Vec::new();
         for (hash, _len) in candidates {
             match self.index.pack_entry(&hash)? {
                 Some(entry) => {
@@ -1506,7 +1597,12 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                         &hash,
                     )
                     .is_ok();
-                    if !valid {
+                    if valid {
+                        // Already packed and verified just now: the loose
+                        // copy is redundant (left by a re-upload or an
+                        // interrupted pass). Readers fall back to the pack.
+                        redundant_loose.push(hash);
+                    } else {
                         // pack_entries is derived state. A stale row must not
                         // hide a valid loose resident from the packer.
                         self.index.remove_pack_entry(&hash)?;
@@ -1515,6 +1611,10 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 }
                 None => to_pack.push(hash),
             }
+        }
+
+        for hash in redundant_loose {
+            self.blobs.remove(&hash)?;
         }
 
         if to_pack.is_empty() {
@@ -2085,41 +2185,56 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// permanently reclaiming disk space and removing unlinked packed data.
     pub fn compact_packs(&mut self) -> Result<usize> {
         let packs_dir = self.layout.packs();
-        if !packs_dir.exists() {
-            return Ok(0);
-        }
-
-        let disk_entries = crate::pack::scan_pack_dir(&packs_dir)?;
-        let mut disk_by_pack: std::collections::HashMap<String, Vec<(Blake3, u64, u32)>> =
-            std::collections::HashMap::new();
-        for (hash, pack_id, offset, len) in disk_entries {
-            disk_by_pack
-                .entry(pack_id)
-                .or_default()
-                .push((hash, offset, len));
-        }
-
         let mut packs_compacted = 0;
 
-        for (pack_id, disk_blobs) in disk_by_pack {
+        // Dead space is decided from sizes alone: the index lists every live
+        // entry of a pack, so a file larger than its live entries holds dead
+        // or damaged bytes. No pack is read unless it is being rewritten.
+        for (pack_id, pack_path) in crate::pack::list_pack_files(&packs_dir)? {
             let live_entries = self.index.pack_entries_for_pack(&pack_id)?;
             if live_entries.is_empty() {
                 // All blobs in this pack are dead; remove packfile from disk
-                let pack_path = packs_dir.join(format!("{pack_id}.pack"));
                 crate::failpoint!("pack.compact.before_pack_remove");
                 self.durability
                     .remove_file(&pack_path)
                     .map_err(|e| Error::io(&pack_path, e))?;
                 packs_compacted += 1;
-            } else if live_entries.len() < disk_blobs.len() {
+                continue;
+            }
+            let file_len = std::fs::metadata(&pack_path)
+                .map_err(|e| Error::io(&pack_path, e))?
+                .len();
+            let live_bytes: u64 = live_entries
+                .iter()
+                .map(|(_, _, len)| crate::pack::entry_size(*len))
+                .sum();
+            if file_len > live_bytes {
                 // Pack contains dead blobs: rewrite live blobs into a fresh pack
                 let new_pack_id = format!("pack_{}", new_session_id()?);
                 let mut writer = crate::pack::PackWriter::create(&packs_dir, &new_pack_id)?;
 
+                let mut unreadable = false;
                 for (hash, offset, len) in &live_entries {
-                    let bytes =
-                        crate::pack::read_pack_blob(&packs_dir, &pack_id, *offset, *len, hash)?;
-                    writer.append(hash, &bytes)?;
+                    match crate::pack::read_pack_blob(&packs_dir, &pack_id, *offset, *len, hash) {
+                        Ok(bytes) => {
+                            writer.append(hash, &bytes)?;
+                        }
+                        Err(_) => {
+                            unreadable = true;
+                            break;
+                        }
+                    }
+                }
+                if unreadable {
+                    // A live entry fails verification. Leave this pack exactly
+                    // as it is for scrub to report and repair to fix; the
+                    // unfinished replacement was never indexed.
+                    let new_path = writer.path().to_path_buf();
+                    drop(writer);
+                    self.durability
+                        .remove_file(&new_path)
+                        .map_err(|e| Error::io(&new_path, e))?;
+                    continue;
                 }
 
                 let new_index_entries = writer.finish_with(&self.durability)?;
@@ -2148,32 +2263,85 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// A single node can detect damage but cannot repair it. The report names
     /// what is broken so an operator, or eventually a peer, can act on it.
     pub fn scrub(&self) -> Result<ScrubReport> {
-        let mut report = ScrubReport {
-            strays: self.blobs.strays()?,
-            ..ScrubReport::default()
-        };
+        let mut report = ScrubReport::default();
 
+        // One streaming pass over the loose fan-out: verify blobs and collect
+        // strays together.
         let mut corrupt = Vec::new();
+        let mut strays = Vec::new();
         let mut checked = 0u64;
         let mut bytes = 0u64;
-        self.blobs.for_each_blob(|hash, _len| {
-            match self.blobs.verify(&hash)? {
-                Verification::Ok { len } => bytes += len,
-                Verification::Corrupt { len, .. } => {
-                    bytes += len;
-                    corrupt.push(hash);
+        self.blobs.walk(|entry| {
+            match entry {
+                crate::blob::LooseEntry::Blob { hash, .. } => {
+                    match self.blobs.verify(&hash)? {
+                        Verification::Ok { len } => bytes += len,
+                        Verification::Corrupt { len, .. } => {
+                            bytes += len;
+                            corrupt.push(hash);
+                        }
+                        // Vanished between enumeration and verification: a
+                        // concurrent collection, not damage.
+                        Verification::Missing => {}
+                    }
+                    checked += 1;
                 }
-                // Vanished between enumeration and verification: a concurrent
-                // collection, not damage.
-                Verification::Missing => {}
+                crate::blob::LooseEntry::Stray(path) => strays.push(path),
             }
-            checked += 1;
             Ok(())
         })?;
 
         report.blobs_checked = checked;
         report.bytes_checked = bytes;
         report.corrupt = corrupt;
+        report.strays = strays;
+
+        // Existing files verifying is half the invariant. The other half is
+        // that every chunk a retained manifest names is actually present.
+        let mut referenced = 0u64;
+        let mut missing = Vec::new();
+        self.index.for_each_referenced_chunk(|hash| {
+            referenced += 1;
+            if !self.blobs.contains(&hash) && self.index.pack_entry(&hash)?.is_none() {
+                missing.push(hash);
+            }
+            Ok(())
+        })?;
+        report.referenced_chunks_checked = referenced;
+        report.missing = missing;
+
+        let mut inline_checked = 0u64;
+        let mut inline_unverified = 0u64;
+        let mut inline_corrupt = Vec::new();
+        self.index
+            .for_each_inline_body(|object_id, version, content_hash, scheme, body| {
+                let plain = if scheme == 1 {
+                    match self.crypto.as_ref() {
+                        Some(c) => match c.decrypt_inline(body) {
+                            Ok(plain) => std::borrow::Cow::Owned(plain),
+                            Err(_) => {
+                                inline_checked += 1;
+                                inline_corrupt.push((object_id, version));
+                                return Ok(());
+                            }
+                        },
+                        None => {
+                            inline_unverified += 1;
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    std::borrow::Cow::Borrowed(body)
+                };
+                inline_checked += 1;
+                if Blake3::of(&plain) != content_hash {
+                    inline_corrupt.push((object_id, version));
+                }
+                Ok(())
+            })?;
+        report.inline_checked = inline_checked;
+        report.inline_unverified = inline_unverified;
+        report.inline_corrupt = inline_corrupt;
 
         let mut packed_checked = 0u64;
         let mut packed_bytes = 0u64;
@@ -2513,6 +2681,28 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         let _ = self.blobs.drop_session_staging(session_id);
         let _ = self.index.drop_session(session_id);
     }
+}
+
+/// A chunk's planned location no longer exists (as opposed to existing and
+/// failing verification).
+fn is_absent(error: &Error) -> bool {
+    match error {
+        Error::BlobMissing { .. } => true,
+        Error::Io { source, .. } => source.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
+/// Whether an indexed packed copy of `hash` exists and verifies right now.
+/// A stale or damaged entry answers `false`, so the caller stores the chunk.
+fn packed_copy_verifies(index: &Index, packs_dir: &Path, hash: &Blake3) -> Result<bool> {
+    let Some(entry) = index.pack_entry(hash)? else {
+        return Ok(false);
+    };
+    Ok(
+        crate::pack::read_pack_blob(packs_dir, &entry.pack_id, entry.offset, entry.len, hash)
+            .is_ok(),
+    )
 }
 
 /// A record compaction carries forward: decoded, or an optional kind this

@@ -197,6 +197,14 @@ impl AppState {
         if snapshot.journal_truncated {
             Metrics::incr(&self.metrics.replay_truncations, 1);
         }
+        for damage in &recovery.pack_damage {
+            tracing::warn!(
+                path = %damage.path.display(),
+                offset = damage.offset,
+                reason = damage.reason,
+                "damaged pack region found at open; intact entries around it were indexed"
+            );
+        }
     }
 
     pub fn recovery(&self) -> RecoverySnapshot {

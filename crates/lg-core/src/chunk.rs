@@ -143,8 +143,26 @@ impl<C: Chunker> ChunkEngine<C> {
         &self,
         store: &BlobStore<D>,
         session_id: &str,
+        reader: R,
+        crypto: Option<&crate::crypto::CryptoSuite>,
+    ) -> Result<WriteOutcome>
+    where
+        D: Durability,
+        R: Read,
+    {
+        self.write_stream_deduplicated(store, session_id, reader, crypto, &|_| Ok(false))
+    }
+
+    /// [`Self::write_stream_with_crypto`], also treating chunks for which
+    /// `packed` returns `true` as resident. `packed` must only answer `true`
+    /// after verifying the packed copy against its hash.
+    pub fn write_stream_deduplicated<D, R>(
+        &self,
+        store: &BlobStore<D>,
+        session_id: &str,
         mut reader: R,
         crypto: Option<&crate::crypto::CryptoSuite>,
+        packed: &dyn Fn(&Blake3) -> Result<bool>,
     ) -> Result<WriteOutcome>
     where
         D: Durability,
@@ -198,19 +216,24 @@ impl<C: Chunker> ChunkEngine<C> {
                     let chunk = &buffered[offset..offset + len];
                     hasher.update(chunk);
 
-                    let mut staged = store.stage(session_id, seq)?;
+                    // Address the stored payload from the in-memory bytes
+                    // first, so a verified resident skips the write and fsync.
                     if let Some(c) = crypto {
-                        let (cipher_payload, _) = c.encrypt_chunk(chunk)?;
+                        let (cipher_payload, cipher_hash) = c.encrypt_chunk(chunk)?;
                         chunk_len = cipher_payload.len() as u32;
-                        staged.write(&cipher_payload)?;
+                        hash = cipher_hash;
+                        is_new = store.store_chunk(
+                            session_id,
+                            seq,
+                            &cipher_payload,
+                            cipher_hash,
+                            packed,
+                        )?;
                     } else {
                         chunk_len = len as u32;
-                        staged.write(chunk)?;
+                        hash = Blake3::of(chunk);
+                        is_new = store.store_chunk(session_id, seq, chunk, hash, packed)?;
                     }
-
-                    let sealed = store.seal(staged)?;
-                    hash = sealed.hash;
-                    is_new = store.link(sealed)?;
                 }
 
                 if is_new {

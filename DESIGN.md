@@ -836,7 +836,9 @@ heterogeneous links this project targets.
 
 ### 2. Self-Describing Small-Blob Packfiles (`blobs/packs/`)
 - **Layout**: `[4-byte magic b"LPK1"][32-byte BLAKE3][4-byte u32 LE len][N bytes payload][4-byte CRC32C]`.
-- **The Delete Test**: Deleting `index.db` triggers a full startup scan (`scan_pack_dir`), validating all pack magic and CRC32C footers, seamlessly restoring SQLite `pack_entries` from self-describing on-disk containers.
+- **The Delete Test**: Deleting `index.db` triggers a full startup scan (`scan_pack_dir`), validating all pack magic and CRC32C footers, seamlessly restoring SQLite `pack_entries` from self-describing on-disk containers. Packs the index already knows are not rescanned at boot: a pack is indexed in one transaction after it is durable, so only unknown packs (fresh index, or a crash between writing and indexing) are read.
+- **Damage does not end a scan**: every entry is self-verifying (CRC32C over the frame, BLAKE3 over the payload against its address), so a scan records a damaged region and resumes at the next entry that verifies. Intact entries after damage stay reachable; a resynchronized entry can never be served under the wrong hash. Recovered locations never displace an existing index entry for the same hash.
+- **Relocation**: packing and pack compaction move immutable chunks. A detached read plan whose recorded location is gone re-resolves the chunk through the index and verifies it again; a copy that exists but fails verification is reported, never bypassed.
 - **Compaction & GC**: Unreferenced packed blobs are dropped from `pack_entries` during GC, and `compact_packs()` rewrites sparsely populated packs into fresh containers, permanently erasing deleted data from disk.
 
 ### 3. WebDAV Virtual Filesystem & Native OS Mount

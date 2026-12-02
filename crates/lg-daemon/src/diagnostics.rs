@@ -90,18 +90,10 @@ pub fn collect_fresh(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
     let (scrub, missing_payloads) = {
         let engine = state.engine();
         let guard = engine.lock();
+        // Scrub already proves every retained manifest's chunks are present,
+        // so the referenced set is not hashed a second time here.
         let scrub = guard.scrub()?;
-        let active_chunks = reader.index_reader()?.active_chunk_hashes()?;
-        let mut missing = 0u64;
-        for hash in active_chunks {
-            match guard.verify_blob(&hash) {
-                Ok(true) => {}
-                Ok(false) | Err(lg_core::Error::BlobMissing { .. }) => {
-                    missing = missing.saturating_add(1);
-                }
-                Err(_) => {}
-            }
-        }
+        let missing = scrub.missing.len() as u64;
         (scrub, missing)
     };
     let accounts = state.tokens().read().accounts().to_vec();
@@ -153,7 +145,9 @@ pub fn collect_fresh(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
         physical_available_bytes: volume.available_bytes,
         loose_blobs_checked: scrub.blobs_checked,
         packed_blobs_checked: scrub.packed_blobs_checked,
-        corrupt_payloads: (scrub.corrupt.len() + scrub.packed_corrupt.len()) as u64,
+        corrupt_payloads: (scrub.corrupt.len()
+            + scrub.packed_corrupt.len()
+            + scrub.inline_corrupt.len()) as u64,
         missing_payloads,
         stray_payloads: scrub.strays.len() as u64,
         active_sessions: stats.active_sessions,

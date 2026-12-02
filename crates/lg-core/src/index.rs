@@ -857,6 +857,50 @@ impl Index {
         Ok(self.conn.query_row(pragma, [], |row| row.get(0))?)
     }
 
+    /// Visit each distinct chunk hash referenced by a retained manifest, live
+    /// or in Trash, streaming rather than materializing the set.
+    pub fn for_each_referenced_chunk<F>(&self, mut visit: F) -> Result<()>
+    where
+        F: FnMut(Blake3) -> Result<()>,
+    {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT hash FROM version_chunks ORDER BY hash")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let bytes: Vec<u8> = row.get(0)?;
+            visit(Blake3::from_bytes(bytes32(&bytes)?))?;
+        }
+        Ok(())
+    }
+
+    /// Visit every inline body with the manifest hash it must match.
+    pub fn for_each_inline_body<F>(&self, mut visit: F) -> Result<()>
+    where
+        F: FnMut(ObjectId, u64, Blake3, u8, &[u8]) -> Result<()>,
+    {
+        let mut stmt = self.conn.prepare(
+            "SELECT object_id, version, content_hash, crypto_scheme, inline_body
+             FROM object_versions WHERE inline_body IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let object_id: Vec<u8> = row.get(0)?;
+            let version: i64 = row.get(1)?;
+            let hash: Vec<u8> = row.get(2)?;
+            let scheme: i64 = row.get(3)?;
+            let body: Vec<u8> = row.get(4)?;
+            visit(
+                ObjectId(bytes16(&object_id)?),
+                version as u64,
+                Blake3::from_bytes(bytes32(&hash)?),
+                scheme as u8,
+                &body,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn pack_entry(&self, hash: &Blake3) -> Result<Option<PackEntry>> {
         let mut stmt = self
             .conn
@@ -934,6 +978,36 @@ impl Index {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Record pack locations recovered by a directory scan, without moving
+    /// any hash that already has an indexed location. After an interrupted
+    /// pack compaction the old and new packs both hold the same payloads; the
+    /// indexed copy stays authoritative and the other pack becomes dead space
+    /// for the next compaction.
+    pub fn insert_pack_entries_if_absent(
+        &mut self,
+        entries: &[(Blake3, String, u64, u32)],
+    ) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        let mut inserted = 0u64;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO pack_entries (hash, pack_id, offset, len)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(hash) DO NOTHING",
+            )?;
+            for (hash, pack_id, offset, len) in entries {
+                inserted += stmt.execute(params![
+                    &hash.as_bytes()[..],
+                    pack_id,
+                    *offset as i64,
+                    *len as i64,
+                ])? as u64;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
     }
 
     /// Open a read-only snapshot reader against the index.

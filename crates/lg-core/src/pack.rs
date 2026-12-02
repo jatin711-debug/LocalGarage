@@ -82,6 +82,11 @@ impl PackWriter {
         Ok(entry_offset)
     }
 
+    /// Where this pack is being written.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Finish writing, flush to storage, and return the index entries.
     pub fn finish(mut self) -> Result<Vec<(Blake3, String, u64, u32)>> {
         self.file.flush().map_err(|e| Error::io(&self.path, e))?;
@@ -170,100 +175,199 @@ pub fn read_pack_blob(
     Ok(payload)
 }
 
-/// Walk entries inside `<pack_id>.pack`, validating magic and CRC32C checksums,
-/// stopping cleanly at EOF or first corrupted frame.
-pub fn scan_pack_file(pack_path: &Path, pack_id: &str) -> Result<Vec<(Blake3, String, u64, u32)>> {
-    let mut file = match File::open(pack_path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(Error::io(pack_path, e)),
-    };
-
-    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut entries = Vec::new();
-    let mut offset = 0u64;
-
-    loop {
-        let mut header = [0u8; PACK_HEADER_LEN];
-        match file.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(Error::io(pack_path, e)),
-        }
-
-        if &header[0..4] != PACK_MAGIC {
-            // Stop at first invalid magic
-            break;
-        }
-
-        let mut hash_bytes = [0u8; 32];
-        hash_bytes.copy_from_slice(&header[4..36]);
-        let hash = Blake3::from_bytes(hash_bytes);
-        let len = u32::from_le_bytes([header[36], header[37], header[38], header[39]]);
-
-        let remaining = file_len.saturating_sub(offset);
-        let overhead = (PACK_HEADER_LEN + PACK_FOOTER_LEN) as u64;
-        if (len as u64) > remaining.saturating_sub(overhead) {
-            // Length exceeds remaining bytes in file; corrupted header, stop cleanly
-            break;
-        }
-
-        let mut payload = vec![0u8; len as usize];
-        if file.read_exact(&mut payload).is_err() {
-            // Truncated entry, stop cleanly
-            break;
-        }
-
-        let mut footer = [0u8; PACK_FOOTER_LEN];
-        if file.read_exact(&mut footer).is_err() {
-            // Truncated footer, stop cleanly
-            break;
-        }
-
-        let expected_crc = u32::from_le_bytes(footer);
-        let mut actual_crc = crc32c::crc32c(&header);
-        actual_crc = crc32c::crc32c_append(actual_crc, &payload);
-
-        if actual_crc != expected_crc {
-            // Corrupt entry, stop cleanly
-            break;
-        }
-
-        let actual_hash = Blake3::of(&payload);
-        if actual_hash != hash {
-            // The CRC protects the frame against accidental damage; the
-            // content hash protects the address/content contract. Do not
-            // recreate an index entry for a payload under the wrong hash.
-            break;
-        }
-
-        let entry_size = PACK_HEADER_LEN as u64 + len as u64 + PACK_FOOTER_LEN as u64;
-        entries.push((hash, pack_id.to_string(), offset, len));
-        offset += entry_size;
-    }
-
-    Ok(entries)
+/// Byte length of one pack entry with a payload of `len` bytes.
+pub const fn entry_size(len: u32) -> u64 {
+    PACK_HEADER_LEN as u64 + len as u64 + PACK_FOOTER_LEN as u64
 }
 
-/// Scan `blobs/packs/*.pack` to recover all pack index records on startup or index rebuild.
-pub fn scan_pack_dir(packs_dir: &Path) -> Result<Vec<(Blake3, String, u64, u32)>> {
-    if !packs_dir.exists() {
-        return Ok(Vec::new());
+/// A region of a pack that did not verify during a scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackDamage {
+    pub path: PathBuf,
+    pub offset: u64,
+    pub reason: &'static str,
+}
+
+/// Verified entries recovered from packs, plus every damaged region found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackScan {
+    pub entries: Vec<(Blake3, String, u64, u32)>,
+    pub damage: Vec<PackDamage>,
+}
+
+enum EntryAt {
+    Valid { hash: Blake3, len: u32 },
+    Damaged(&'static str),
+    End,
+}
+
+/// Parse and fully verify the entry starting at `offset`.
+fn entry_at(file: &mut File, path: &Path, offset: u64, file_len: u64) -> Result<EntryAt> {
+    if offset >= file_len {
+        return Ok(EntryAt::End);
+    }
+    let overhead = (PACK_HEADER_LEN + PACK_FOOTER_LEN) as u64;
+    let remaining = file_len - offset;
+    if remaining < overhead {
+        return Ok(EntryAt::Damaged("truncated entry"));
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| Error::io(path, e))?;
+    let mut header = [0u8; PACK_HEADER_LEN];
+    file.read_exact(&mut header)
+        .map_err(|e| Error::io(path, e))?;
+    if &header[0..4] != PACK_MAGIC {
+        return Ok(EntryAt::Damaged("invalid entry magic"));
+    }
+    let mut hash_bytes = [0u8; 32];
+    hash_bytes.copy_from_slice(&header[4..36]);
+    let hash = Blake3::from_bytes(hash_bytes);
+    let len = u32::from_le_bytes([header[36], header[37], header[38], header[39]]);
+    if u64::from(len) > remaining - overhead {
+        return Ok(EntryAt::Damaged(
+            "entry length runs past the end of the pack",
+        ));
     }
 
-    let dir = std::fs::read_dir(packs_dir).map_err(|e| Error::io(packs_dir, e))?;
-    let mut all_entries = Vec::new();
+    let mut payload = vec![0u8; len as usize];
+    file.read_exact(&mut payload)
+        .map_err(|e| Error::io(path, e))?;
+    let mut footer = [0u8; PACK_FOOTER_LEN];
+    file.read_exact(&mut footer)
+        .map_err(|e| Error::io(path, e))?;
 
-    for entry in dir {
-        let entry = entry.map_err(|e| Error::io(packs_dir, e))?;
-        let path = entry.path();
-        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("pack") {
-            if let Some(pack_id) = path.file_stem().and_then(|s| s.to_str()) {
-                let pack_entries = scan_pack_file(&path, pack_id)?;
-                all_entries.extend(pack_entries);
+    let expected_crc = u32::from_le_bytes(footer);
+    let mut actual_crc = crc32c::crc32c(&header);
+    actual_crc = crc32c::crc32c_append(actual_crc, &payload);
+    if actual_crc != expected_crc {
+        return Ok(EntryAt::Damaged("entry checksum mismatch"));
+    }
+    // The CRC protects the frame against accidental damage; the content hash
+    // protects the address/content contract. Never index a payload under a
+    // hash it does not have.
+    if Blake3::of(&payload) != hash {
+        return Ok(EntryAt::Damaged("entry content does not match its hash"));
+    }
+    Ok(EntryAt::Valid { hash, len })
+}
+
+/// Offset of the next entry magic at or after `from`, if any.
+fn next_magic(file: &mut File, path: &Path, from: u64, file_len: u64) -> Result<Option<u64>> {
+    const WINDOW: usize = 64 * 1024;
+    let mut buf = vec![0u8; WINDOW];
+    let mut pos = from;
+    while pos + PACK_MAGIC.len() as u64 <= file_len {
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|e| Error::io(path, e))?;
+        let want = WINDOW.min((file_len - pos) as usize);
+        file.read_exact(&mut buf[..want])
+            .map_err(|e| Error::io(path, e))?;
+        if let Some(i) = buf[..want]
+            .windows(PACK_MAGIC.len())
+            .position(|w| w == PACK_MAGIC)
+        {
+            return Ok(Some(pos + i as u64));
+        }
+        if want < WINDOW {
+            break;
+        }
+        // Overlap so a magic straddling two windows is still found.
+        pos += (want - (PACK_MAGIC.len() - 1)) as u64;
+    }
+    Ok(None)
+}
+
+/// Walk every entry of `<pack_id>.pack`, verifying each in full.
+///
+/// Every entry is self-verifying (CRC32C over the frame, BLAKE3 over the
+/// payload against the hash it is filed under), so damage does not end the
+/// scan: it is recorded, and the scan resumes at the next position holding an
+/// entry that verifies. Intact entries after a damaged one stay reachable,
+/// and a resynchronized entry can never be served under the wrong hash.
+pub fn scan_pack_report(pack_path: &Path, pack_id: &str) -> Result<PackScan> {
+    let mut scan = PackScan::default();
+    let mut file = match File::open(pack_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(scan),
+        Err(e) => return Err(Error::io(pack_path, e)),
+    };
+    let file_len = file.metadata().map_err(|e| Error::io(pack_path, e))?.len();
+
+    let mut offset = 0u64;
+    loop {
+        match entry_at(&mut file, pack_path, offset, file_len)? {
+            EntryAt::End => break,
+            EntryAt::Valid { hash, len } => {
+                scan.entries.push((hash, pack_id.to_string(), offset, len));
+                offset += entry_size(len);
+            }
+            EntryAt::Damaged(reason) => {
+                scan.damage.push(PackDamage {
+                    path: pack_path.to_path_buf(),
+                    offset,
+                    reason,
+                });
+                let mut probe = offset + 1;
+                let mut resumed = None;
+                while let Some(candidate) = next_magic(&mut file, pack_path, probe, file_len)? {
+                    if let EntryAt::Valid { .. } =
+                        entry_at(&mut file, pack_path, candidate, file_len)?
+                    {
+                        resumed = Some(candidate);
+                        break;
+                    }
+                    probe = candidate + 1;
+                }
+                match resumed {
+                    Some(candidate) => offset = candidate,
+                    None => break,
+                }
             }
         }
     }
+    Ok(scan)
+}
 
-    Ok(all_entries)
+/// Verified entries of one pack. See [`scan_pack_report`] for damage details.
+pub fn scan_pack_file(pack_path: &Path, pack_id: &str) -> Result<Vec<(Blake3, String, u64, u32)>> {
+    Ok(scan_pack_report(pack_path, pack_id)?.entries)
+}
+
+/// `(pack_id, path)` of every `.pack` file in the pack directory.
+pub fn list_pack_files(packs_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let dir = match std::fs::read_dir(packs_dir) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io(packs_dir, e)),
+    };
+    let mut out = Vec::new();
+    for entry in dir {
+        let path = entry.map_err(|e| Error::io(packs_dir, e))?.path();
+        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("pack") {
+            if let Some(pack_id) = path.file_stem().and_then(|s| s.to_str()) {
+                out.push((pack_id.to_string(), path.clone()));
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Scan the pack directory, skipping packs for which `skip` returns `true`.
+pub fn scan_pack_dir_report(packs_dir: &Path, skip: &dyn Fn(&str) -> bool) -> Result<PackScan> {
+    let mut all = PackScan::default();
+    for (pack_id, path) in list_pack_files(packs_dir)? {
+        if skip(&pack_id) {
+            continue;
+        }
+        let scan = scan_pack_report(&path, &pack_id)?;
+        all.entries.extend(scan.entries);
+        all.damage.extend(scan.damage);
+    }
+    Ok(all)
+}
+
+/// Scan `blobs/packs/*.pack` to recover all pack index records on index rebuild.
+pub fn scan_pack_dir(packs_dir: &Path) -> Result<Vec<(Blake3, String, u64, u32)>> {
+    Ok(scan_pack_dir_report(packs_dir, &|_| false)?.entries)
 }

@@ -2598,6 +2598,14 @@ pub struct ScrubResponse {
     pub packed_bytes_checked: u64,
     pub packed_corrupt: Vec<String>,
     pub strays: Vec<String>,
+    pub referenced_chunks_checked: u64,
+    /// Chunks a retained manifest needs that are present nowhere.
+    pub missing: Vec<String>,
+    pub inline_checked: u64,
+    /// `object_id:version` of inline bodies that fail their manifest hash.
+    pub inline_corrupt: Vec<String>,
+    pub inline_unverified: u64,
+    pub clean: bool,
 }
 
 /// Run a read-only integrity scrub, including loose and packed payloads.
@@ -2613,10 +2621,23 @@ pub async fn scrub(State(state): State<AppState>, headers: HeaderMap) -> ApiResu
     .await?;
     Metrics::incr(
         &state.metrics().scrub_corrupt,
-        (report.corrupt.len() + report.packed_corrupt.len()) as u64,
+        (report.corrupt.len()
+            + report.packed_corrupt.len()
+            + report.missing.len()
+            + report.inline_corrupt.len()) as u64,
     );
 
     Ok(Json(ScrubResponse {
+        clean: report.is_clean(),
+        referenced_chunks_checked: report.referenced_chunks_checked,
+        missing: report.missing.iter().map(|hash| hash.to_hex()).collect(),
+        inline_checked: report.inline_checked,
+        inline_corrupt: report
+            .inline_corrupt
+            .iter()
+            .map(|(object_id, version)| format!("{}:{version}", hex16(&object_id.0)))
+            .collect(),
+        inline_unverified: report.inline_unverified,
         blobs_checked: report.blobs_checked,
         bytes_checked: report.bytes_checked,
         corrupt: report.corrupt.iter().map(|hash| hash.to_hex()).collect(),

@@ -196,3 +196,207 @@ fn packed_corruption_is_reported_and_repaired() {
     assert_eq!(repaired, data);
     assert!(engine.scrub().unwrap().packed_corrupt.is_empty());
 }
+
+/// The pack directory sits beside the loose fan-out. A healthy pack is not a
+/// stray, and a store holding only packed payloads scrubs clean.
+#[test]
+fn a_healthy_pack_scrubs_clean() {
+    let (_tmp, mut engine) = fresh();
+    let data = vec![4u8; 8192];
+    engine.put("packed", &data[..]).unwrap();
+    engine.pack_small_blobs(1024 * 1024).unwrap();
+
+    let report = engine.scrub().unwrap();
+    assert!(report.strays.is_empty(), "strays: {:?}", report.strays);
+    assert_eq!(report.packed_blobs_checked, 1);
+    assert_eq!(report.referenced_chunks_checked, 1);
+    assert!(report.missing.is_empty());
+    assert!(report.is_clean(), "{report:?}");
+}
+
+/// Verifying the files that exist is only half of the invariant. A chunk a
+/// retained manifest needs that exists nowhere must fail the scrub, live or
+/// in Trash, so restore cannot certify a vault with an unreadable object.
+#[test]
+fn a_missing_referenced_chunk_fails_the_scrub() {
+    let (tmp, mut engine) = fresh();
+    let data = vec![5u8; 8192];
+    engine.put("live", &data[..]).unwrap();
+    let trashed = vec![6u8; 8192];
+    engine.put("trashed", &trashed[..]).unwrap();
+    engine.delete("trashed").unwrap();
+
+    for payload in [&data, &trashed] {
+        let hash = lg_core::Blake3::of(payload);
+        let hex = hash.to_hex();
+        let path = tmp
+            .path()
+            .join("blobs")
+            .join(&hex[0..2])
+            .join(&hex[2..4])
+            .join(&hex);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    let report = engine.scrub().unwrap();
+    assert_eq!(report.blobs_checked, 0);
+    assert_eq!(report.missing.len(), 2);
+    assert!(report.missing.contains(&lg_core::Blake3::of(&data)));
+    assert!(report.missing.contains(&lg_core::Blake3::of(&trashed)));
+    assert!(!report.is_clean());
+}
+
+/// Scrub also proves inline bodies cached in the index against the manifest
+/// hash, so a damaged copy is reported instead of the vault looking clean.
+#[test]
+fn a_damaged_inline_body_fails_the_scrub() {
+    let (tmp, mut engine) = fresh();
+    engine.put("pet", &b"cat"[..]).unwrap();
+    assert!(engine.scrub().unwrap().is_clean());
+    drop(engine);
+    {
+        let conn = rusqlite::Connection::open(tmp.path().join("index.db")).unwrap();
+        conn.execute(
+            "UPDATE object_versions SET inline_body = ?1 WHERE name = 'pet'",
+            [b"bat".to_vec()],
+        )
+        .unwrap();
+    }
+    let (engine, _) = Engine::<PlatformDurability, lg_core::chunk::FixedChunker>::open(
+        tmp.path(),
+        PlatformDurability,
+        EngineConfig::default(),
+    )
+    .unwrap();
+    let report = engine.scrub().unwrap();
+    assert_eq!(report.inline_checked, 1);
+    assert_eq!(report.inline_corrupt.len(), 1);
+    assert!(!report.is_clean());
+}
+
+/// Damage near the front of a pack must not hide the intact entries after it
+/// when the index is rebuilt: every entry is self-verifying, so the scan
+/// resynchronizes on the next entry that verifies.
+#[test]
+fn damage_to_one_pack_entry_does_not_hide_later_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    init(&root).unwrap();
+    let first = vec![1u8; 8192];
+    let second = vec![2u8; 8192];
+    {
+        let (mut engine, _) =
+            Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
+        engine.put("first", &first[..]).unwrap();
+        engine.put("second", &second[..]).unwrap();
+        let stats = engine.pack_small_blobs(1024 * 1024).unwrap();
+        assert_eq!(stats.blobs_packed, 2);
+    }
+    let pack_path = std::fs::read_dir(root.join("blobs").join("packs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    {
+        // Break the magic of the first entry, whichever payload it holds.
+        let mut bytes = std::fs::read(&pack_path).unwrap();
+        bytes[0] ^= 0xff;
+        std::fs::write(&pack_path, bytes).unwrap();
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(root.join(format!("index.db{suffix}")));
+    }
+
+    let (engine, recovery) = Engine::<PlatformDurability, lg_core::chunk::FixedChunker>::open(
+        &root,
+        PlatformDurability,
+        EngineConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(recovery.pack_damage.len(), 1);
+    assert_eq!(recovery.pack_damage[0].offset, 0);
+
+    let readable: Vec<_> = ["first", "second"]
+        .into_iter()
+        .filter(|name| {
+            let mut out = Vec::new();
+            engine.get(name, &mut out).is_ok_and(|n| n.is_some())
+        })
+        .collect();
+    assert_eq!(readable.len(), 1, "the intact entry stays reachable");
+    let report = engine.scrub().unwrap();
+    assert_eq!(
+        report.missing.len(),
+        1,
+        "the damaged one is reported missing"
+    );
+}
+
+/// Re-uploading content whose only copy is packed deduplicates against the
+/// verified pack instead of writing a fresh loose copy.
+#[test]
+fn a_reupload_of_packed_content_deduplicates() {
+    let (tmp, mut engine) = fresh();
+    let data = vec![7u8; 8192];
+    engine.put("original", &data[..]).unwrap();
+    engine.pack_small_blobs(1024 * 1024).unwrap();
+
+    let again = engine.put("copy", &data[..]).unwrap();
+    assert!(again.deduplicated);
+    let hex = lg_core::Blake3::of(&data).to_hex();
+    let loose = tmp
+        .path()
+        .join("blobs")
+        .join(&hex[0..2])
+        .join(&hex[2..4])
+        .join(&hex);
+    assert!(!loose.exists(), "no redundant loose copy was written");
+    let mut out = Vec::new();
+    engine.get("copy", &mut out).unwrap();
+    assert_eq!(out, data);
+}
+
+/// A loose copy left beside a verified packed copy (an older re-upload or an
+/// interrupted pass) is removed by the next packing pass.
+#[test]
+fn packing_removes_a_redundant_loose_copy() {
+    let (tmp, mut engine) = fresh();
+    let data = vec![8u8; 8192];
+    engine.put("original", &data[..]).unwrap();
+    let hex = lg_core::Blake3::of(&data).to_hex();
+    let loose = tmp
+        .path()
+        .join("blobs")
+        .join(&hex[0..2])
+        .join(&hex[2..4])
+        .join(&hex);
+    let saved = std::fs::read(&loose).unwrap();
+    engine.pack_small_blobs(1024 * 1024).unwrap();
+    assert!(!loose.exists());
+
+    std::fs::write(&loose, &saved).unwrap();
+    let stats = engine.pack_small_blobs(1024 * 1024).unwrap();
+    assert_eq!(stats.blobs_packed, 0);
+    assert!(!loose.exists(), "the redundant loose copy was removed");
+    let mut out = Vec::new();
+    engine.get("original", &mut out).unwrap();
+    assert_eq!(out, data);
+}
+
+/// A detached read plan captured while a chunk was loose must still succeed
+/// after packing moves the chunk.
+#[test]
+fn a_detached_plan_survives_packing() {
+    let (_tmp, mut engine) = fresh();
+    let data = vec![9u8; 8192];
+    engine.put("moving", &data[..]).unwrap();
+    let plan = engine.read_plan("moving").unwrap().unwrap();
+    let reader = engine.blob_reader();
+
+    engine.pack_small_blobs(1024 * 1024).unwrap();
+
+    let mut out = Vec::new();
+    reader.stream(&plan, &mut out).unwrap();
+    assert_eq!(out, data);
+}
