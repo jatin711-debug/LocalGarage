@@ -536,8 +536,8 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                     _ = ticker.tick() => {
                         let engine = state_worker.engine();
                         let res = tokio::task::spawn_blocking(move || {
-                            let guard = engine.lock();
-                            guard.scrub().map_err(|e| e.to_string())
+                            let scrubber = engine.lock().scrubber();
+                            scrubber.run().map_err(|e| e.to_string())
                         }).await;
                         match res {
                             Ok(Ok(report)) => {

@@ -1983,3 +1983,28 @@ fn a_backup_refuses_a_segment_shorter_than_its_captured_length() {
         "the hold ends with the snapshot"
     );
 }
+
+#[test]
+fn a_detached_scrub_lets_writes_continue_and_defers_maintenance() {
+    let (_tmp, mut engine) = fresh();
+    engine.put("before", &big(4)[..]).unwrap();
+    engine.pack_small_blobs(u64::MAX).unwrap();
+    engine.put("loose", &big(5)[..]).unwrap();
+
+    let scrubber = engine.scrubber();
+    // The engine is free: writes proceed while the scrub is outstanding, and
+    // nothing may move a file underneath it.
+    engine.put("during", &big(6)[..]).unwrap();
+    assert!(matches!(
+        engine.collect_garbage(u64::MAX),
+        Err(Error::MaintenanceHeld { .. })
+    ));
+    let report = scrubber.run().unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert!(report.packed_blobs_checked >= 1, "{report:?}");
+    assert!(report.blobs_checked >= 2, "{report:?}");
+    assert_eq!(report, engine.scrub().unwrap());
+
+    drop(scrubber);
+    engine.collect_garbage(u64::MAX).unwrap();
+}

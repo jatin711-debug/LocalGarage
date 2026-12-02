@@ -2566,108 +2566,32 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// A single node can detect damage but cannot repair it. The report names
     /// what is broken so an operator, or eventually a peer, can act on it.
     pub fn scrub(&self) -> Result<ScrubReport> {
-        let mut report = ScrubReport::default();
+        scrub_with(
+            &self.blobs,
+            self.index.connection(),
+            &self.layout.packs(),
+            self.crypto.as_ref(),
+        )
+    }
 
-        // One streaming pass over the loose fan-out: verify blobs and collect
-        // strays together.
-        let mut corrupt = Vec::new();
-        let mut strays = Vec::new();
-        let mut checked = 0u64;
-        let mut bytes = 0u64;
-        self.blobs.walk(|entry| {
-            match entry {
-                crate::blob::LooseEntry::Blob { hash, .. } => {
-                    match self.blobs.verify(&hash)? {
-                        Verification::Ok { len } => bytes += len,
-                        Verification::Corrupt { len, .. } => {
-                            bytes += len;
-                            corrupt.push(hash);
-                        }
-                        // Vanished between enumeration and verification: a
-                        // concurrent collection, not damage.
-                        Verification::Missing => {}
-                    }
-                    checked += 1;
-                }
-                crate::blob::LooseEntry::Stray(path) => strays.push(path),
-            }
-            Ok(())
-        })?;
-
-        report.blobs_checked = checked;
-        report.bytes_checked = bytes;
-        report.corrupt = corrupt;
-        report.strays = strays;
-
-        // Existing files verifying is half the invariant. The other half is
-        // that every chunk a retained manifest names is actually present.
-        let mut referenced = 0u64;
-        let mut missing = Vec::new();
-        self.index.for_each_referenced_chunk(|hash| {
-            referenced += 1;
-            if !self.blobs.contains(&hash) && self.index.pack_entry(&hash)?.is_none() {
-                missing.push(hash);
-            }
-            Ok(())
-        })?;
-        report.referenced_chunks_checked = referenced;
-        report.missing = missing;
-
-        let mut inline_checked = 0u64;
-        let mut inline_unverified = 0u64;
-        let mut inline_corrupt = Vec::new();
-        self.index
-            .for_each_inline_body(|object_id, version, content_hash, scheme, body| {
-                let plain = if scheme == 1 {
-                    match self.crypto.as_ref() {
-                        Some(c) => match c.decrypt_inline(body) {
-                            Ok(plain) => std::borrow::Cow::Owned(plain),
-                            Err(_) => {
-                                inline_checked += 1;
-                                inline_corrupt.push((object_id, version));
-                                return Ok(());
-                            }
-                        },
-                        None => {
-                            inline_unverified += 1;
-                            return Ok(());
-                        }
-                    }
-                } else {
-                    std::borrow::Cow::Borrowed(body)
-                };
-                inline_checked += 1;
-                if Blake3::of(&plain) != content_hash {
-                    inline_corrupt.push((object_id, version));
-                }
-                Ok(())
-            })?;
-        report.inline_checked = inline_checked;
-        report.inline_unverified = inline_unverified;
-        report.inline_corrupt = inline_corrupt;
-
-        let mut packed_checked = 0u64;
-        let mut packed_bytes = 0u64;
-        let mut packed_corrupt = Vec::new();
-        for pack_id in self.index.list_pack_ids()? {
-            for (hash, offset, len) in self.index.pack_entries_for_pack(&pack_id)? {
-                packed_checked += 1;
-                match crate::pack::read_pack_blob(
-                    &self.layout.packs(),
-                    &pack_id,
-                    offset,
-                    len,
-                    &hash,
-                ) {
-                    Ok(payload) => packed_bytes += payload.len() as u64,
-                    Err(_) => packed_corrupt.push(hash),
-                }
-            }
+    /// Prepare a scrub that runs without the engine.
+    ///
+    /// Scrub reads every payload, which takes as long as the data is large;
+    /// holding the engine for it stalls every write. The scrubber holds
+    /// maintenance off instead (see [`Engine::hold_maintenance`]), so nothing
+    /// moves or removes a file while it reads, and queries a reader
+    /// connection. Concurrent writes only add files and references, and a
+    /// referenced chunk is always durable before its manifest commits, so a
+    /// report is never wrong about damage or loss; it may simply miss what
+    /// was written after it started.
+    pub fn scrubber(&mut self) -> Scrubber<D> {
+        Scrubber {
+            blobs: self.blobs.clone(),
+            index_path: self.layout.index(),
+            packs_dir: self.layout.packs(),
+            crypto: self.crypto.clone(),
+            _hold: self.hold_maintenance(),
         }
-        report.packed_blobs_checked = packed_checked;
-        report.packed_bytes_checked = packed_bytes;
-        report.packed_corrupt = packed_corrupt;
-        Ok(report)
     }
 
     /// Drop staging that no live session claims, and sessions past their TTL.
@@ -3085,6 +3009,136 @@ impl<D: Durability> Drop for DataDirLock<D> {
             let _ = file.set_len(0);
             let _ = self.durability.unlock_file(&file);
         }
+    }
+}
+
+/// A complete scrub over one consistent index connection. Shared by the
+/// engine (under its lock) and [`Scrubber`] (on a reader, without it).
+fn scrub_with<D: Durability>(
+    blobs: &BlobStore<D>,
+    conn: &rusqlite::Connection,
+    packs_dir: &Path,
+    crypto: Option<&CryptoSuite>,
+) -> Result<ScrubReport> {
+    let mut report = ScrubReport::default();
+
+    // One streaming pass over the loose fan-out: verify blobs and collect
+    // strays together.
+    let mut corrupt = Vec::new();
+    let mut strays = Vec::new();
+    let mut checked = 0u64;
+    let mut bytes = 0u64;
+    blobs.walk(|entry| {
+        match entry {
+            crate::blob::LooseEntry::Blob { hash, .. } => {
+                match blobs.verify(&hash)? {
+                    Verification::Ok { len } => bytes += len,
+                    Verification::Corrupt { len, .. } => {
+                        bytes += len;
+                        corrupt.push(hash);
+                    }
+                    // Vanished between enumeration and verification: a
+                    // concurrent collection, not damage.
+                    Verification::Missing => {}
+                }
+                checked += 1;
+            }
+            crate::blob::LooseEntry::Stray(path) => strays.push(path),
+        }
+        Ok(())
+    })?;
+
+    report.blobs_checked = checked;
+    report.bytes_checked = bytes;
+    report.corrupt = corrupt;
+    report.strays = strays;
+
+    // Existing files verifying is half the invariant. The other half is
+    // that every chunk a retained manifest names is actually present.
+    let mut referenced = 0u64;
+    let mut missing = Vec::new();
+    crate::index::referenced_chunks_in(conn, &mut |hash| {
+        referenced += 1;
+        if !blobs.contains(&hash) && crate::index::pack_entry_in(conn, &hash)?.is_none() {
+            missing.push(hash);
+        }
+        Ok(())
+    })?;
+    report.referenced_chunks_checked = referenced;
+    report.missing = missing;
+
+    let mut inline_checked = 0u64;
+    let mut inline_unverified = 0u64;
+    let mut inline_corrupt = Vec::new();
+    crate::index::inline_bodies_in(
+        conn,
+        &mut |object_id, version, content_hash, scheme, body| {
+            let plain = if scheme == 1 {
+                match crypto {
+                    Some(c) => match c.decrypt_inline(body) {
+                        Ok(plain) => std::borrow::Cow::Owned(plain),
+                        Err(_) => {
+                            inline_checked += 1;
+                            inline_corrupt.push((object_id, version));
+                            return Ok(());
+                        }
+                    },
+                    None => {
+                        inline_unverified += 1;
+                        return Ok(());
+                    }
+                }
+            } else {
+                std::borrow::Cow::Borrowed(body)
+            };
+            inline_checked += 1;
+            if Blake3::of(&plain) != content_hash {
+                inline_corrupt.push((object_id, version));
+            }
+            Ok(())
+        },
+    )?;
+    report.inline_checked = inline_checked;
+    report.inline_unverified = inline_unverified;
+    report.inline_corrupt = inline_corrupt;
+
+    let mut packed_checked = 0u64;
+    let mut packed_bytes = 0u64;
+    let mut packed_corrupt = Vec::new();
+    for pack_id in crate::index::list_pack_ids_in(conn)? {
+        for (hash, offset, len) in crate::index::pack_entries_for_pack_in(conn, &pack_id)? {
+            packed_checked += 1;
+            match crate::pack::read_pack_blob(packs_dir, &pack_id, offset, len, &hash) {
+                Ok(payload) => packed_bytes += payload.len() as u64,
+                Err(_) => packed_corrupt.push(hash),
+            }
+        }
+    }
+    report.packed_blobs_checked = packed_checked;
+    report.packed_bytes_checked = packed_bytes;
+    report.packed_corrupt = packed_corrupt;
+    Ok(report)
+}
+
+/// A scrub detached from the engine. See [`Engine::scrubber`].
+pub struct Scrubber<D: Durability> {
+    blobs: Arc<BlobStore<D>>,
+    index_path: PathBuf,
+    packs_dir: PathBuf,
+    crypto: Option<CryptoSuite>,
+    _hold: MaintenanceHold,
+}
+
+impl<D: Durability> Scrubber<D> {
+    /// Run the scrub. Maintenance stays deferred until the scrubber drops.
+    pub fn run(&self) -> Result<ScrubReport> {
+        let reader = crate::index::IndexReader::open(&self.index_path)?;
+        scrub_with(
+            &self.blobs,
+            reader.connection(),
+            &self.packs_dir,
+            self.crypto.as_ref(),
+        )
     }
 }
 

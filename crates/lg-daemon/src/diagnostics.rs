@@ -88,11 +88,11 @@ pub fn collect_fresh(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
     let staging_entries = count_entries(&data_root.join("staging"))?;
     let recovery = state.recovery();
     let (scrub, missing_payloads) = {
-        let engine = state.engine();
-        let guard = engine.lock();
-        // Scrub already proves every retained manifest's chunks are present,
-        // so the referenced set is not hashed a second time here.
-        let scrub = guard.scrub()?;
+        // Held only to set the scrub up; the payload pass runs without the
+        // engine. Scrub already proves every retained manifest's chunks are
+        // present, so the referenced set is not hashed a second time here.
+        let scrubber = state.engine().lock().scrubber();
+        let scrub = scrubber.run()?;
         let missing = scrub.missing.len() as u64;
         (scrub, missing)
     };

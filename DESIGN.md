@@ -264,6 +264,14 @@ The response from scrub is a complete report, not a boolean. Clients must
 surface authorization failures, follower rejection, and durability errors rather
 than treating a failed operation as a successful no-op.
 
+Scrub, and the diagnostics snapshot that embeds one, hold the engine only to set
+up: they take a maintenance hold and read through a reader connection, so writes
+continue while every payload is hashed. Nothing can move or remove a file during
+the pass, and a referenced chunk is always durable before its manifest commits,
+so a report is never wrong about damage or loss; it may miss what was written
+after it began. Pack, GC, and compaction answer `409 maintenance_deferred` while
+a scrub or backup holds maintenance; periodic workers retry on their next tick.
+
 ## v0.7.2 trust and operations hardening plus safe deletion workflows
 
 The v0.7.2 operational layer adds verified directory backups, new-target-only

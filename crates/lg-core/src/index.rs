@@ -893,15 +893,7 @@ impl Index {
     where
         F: FnMut(Blake3) -> Result<()>,
     {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT hash FROM version_chunks ORDER BY hash")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let bytes: Vec<u8> = row.get(0)?;
-            visit(Blake3::from_bytes(bytes32(&bytes)?))?;
-        }
-        Ok(())
+        referenced_chunks_in(&self.conn, &mut visit)
     }
 
     /// Visit every inline body with the manifest hash it must match.
@@ -909,42 +901,16 @@ impl Index {
     where
         F: FnMut(ObjectId, u64, Blake3, u8, &[u8]) -> Result<()>,
     {
-        let mut stmt = self.conn.prepare(
-            "SELECT object_id, version, content_hash, crypto_scheme, inline_body
-             FROM object_versions WHERE inline_body IS NOT NULL",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let object_id: Vec<u8> = row.get(0)?;
-            let version: i64 = row.get(1)?;
-            let hash: Vec<u8> = row.get(2)?;
-            let scheme: i64 = row.get(3)?;
-            let body: Vec<u8> = row.get(4)?;
-            visit(
-                ObjectId(bytes16(&object_id)?),
-                version as u64,
-                Blake3::from_bytes(bytes32(&hash)?),
-                scheme as u8,
-                &body,
-            )?;
-        }
-        Ok(())
+        inline_bodies_in(&self.conn, &mut visit)
+    }
+
+    /// The writer connection, for read-only helpers shared with readers.
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
     }
 
     pub fn pack_entry(&self, hash: &Blake3) -> Result<Option<PackEntry>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT pack_id, offset, len FROM pack_entries WHERE hash = ?1")?;
-        let entry = stmt
-            .query_row(params![&hash.as_bytes()[..]], |row| {
-                Ok(PackEntry {
-                    pack_id: row.get(0)?,
-                    offset: row.get::<_, i64>(1)? as u64,
-                    len: row.get::<_, i64>(2)? as u32,
-                })
-            })
-            .optional()?;
-        Ok(entry)
+        pack_entry_in(&self.conn, hash)
     }
 
     pub fn remove_pack_entry(&mut self, hash: &Blake3) -> Result<bool> {
@@ -956,34 +922,11 @@ impl Index {
     }
 
     pub fn list_pack_ids(&self) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT pack_id FROM pack_entries")?;
-        let rows = stmt.query_map([], |row| row.get(0))?;
-        let mut ids = Vec::new();
-        for r in rows {
-            ids.push(r?);
-        }
-        Ok(ids)
+        list_pack_ids_in(&self.conn)
     }
 
     pub fn pack_entries_for_pack(&self, pack_id: &str) -> Result<Vec<(Blake3, u64, u32)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT hash, offset, len FROM pack_entries WHERE pack_id = ?1 ORDER BY offset ASC",
-        )?;
-        let rows = stmt.query_map(params![pack_id], |row| {
-            let hash_bytes: Vec<u8> = row.get(0)?;
-            let mut h = [0u8; 32];
-            h.copy_from_slice(&hash_bytes);
-            let offset: i64 = row.get(1)?;
-            let len: i64 = row.get(2)?;
-            Ok((Blake3::from_bytes(h), offset as u64, len as u32))
-        })?;
-        let mut entries = Vec::new();
-        for r in rows {
-            entries.push(r?);
-        }
-        Ok(entries)
+        pack_entries_for_pack_in(&self.conn, pack_id)
     }
 
     pub fn insert_pack_entries(&mut self, entries: &[(Blake3, String, u64, u32)]) -> Result<()> {
@@ -1098,6 +1041,98 @@ impl Collection<'_> {
 /// strictly after the cursor when the cursor lies at or beyond the prefix,
 /// otherwise the prefix itself. A single bound lets SQLite seek straight to
 /// the page instead of scanning from the prefix and filtering.
+/// Visit each distinct chunk hash a retained manifest references, live or in
+/// Trash, streaming rather than materializing the set.
+pub(crate) fn referenced_chunks_in(
+    conn: &Connection,
+    visit: &mut dyn FnMut(Blake3) -> Result<()>,
+) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT DISTINCT hash FROM version_chunks ORDER BY hash")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let bytes: Vec<u8> = row.get(0)?;
+        visit(Blake3::from_bytes(bytes32(&bytes)?))?;
+    }
+    Ok(())
+}
+
+/// Receives one inline body: its version, the manifest hash it must match,
+/// its crypto scheme, and the stored bytes.
+pub(crate) type InlineBodyVisitor<'a> =
+    dyn FnMut(ObjectId, u64, Blake3, u8, &[u8]) -> Result<()> + 'a;
+
+/// Visit every inline body with the manifest hash it must match.
+pub(crate) fn inline_bodies_in(conn: &Connection, visit: &mut InlineBodyVisitor<'_>) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT object_id, version, content_hash, crypto_scheme, inline_body
+         FROM object_versions WHERE inline_body IS NOT NULL",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let object_id: Vec<u8> = row.get(0)?;
+        let version: i64 = row.get(1)?;
+        let hash: Vec<u8> = row.get(2)?;
+        let scheme: i64 = row.get(3)?;
+        let body: Vec<u8> = row.get(4)?;
+        visit(
+            ObjectId(bytes16(&object_id)?),
+            version as u64,
+            Blake3::from_bytes(bytes32(&hash)?),
+            scheme as u8,
+            &body,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn pack_entry_in(conn: &Connection, hash: &Blake3) -> Result<Option<PackEntry>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT pack_id, offset, len FROM pack_entries WHERE hash = ?1")?;
+    let entry = stmt
+        .query_row(params![&hash.as_bytes()[..]], |row| {
+            Ok(PackEntry {
+                pack_id: row.get(0)?,
+                offset: row.get::<_, i64>(1)? as u64,
+                len: row.get::<_, i64>(2)? as u32,
+            })
+        })
+        .optional()?;
+    Ok(entry)
+}
+
+pub(crate) fn list_pack_ids_in(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT DISTINCT pack_id FROM pack_entries")?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    let mut ids = Vec::new();
+    for r in rows {
+        ids.push(r?);
+    }
+    Ok(ids)
+}
+
+pub(crate) fn pack_entries_for_pack_in(
+    conn: &Connection,
+    pack_id: &str,
+) -> Result<Vec<(Blake3, u64, u32)>> {
+    let mut stmt = conn.prepare(
+        "SELECT hash, offset, len FROM pack_entries WHERE pack_id = ?1 ORDER BY offset ASC",
+    )?;
+    let mut rows = stmt.query(params![pack_id])?;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        let hash: Vec<u8> = row.get(0)?;
+        let offset: i64 = row.get(1)?;
+        let len: i64 = row.get(2)?;
+        // A malformed hash is index damage to report, not a reason to panic.
+        entries.push((
+            Blake3::from_bytes(bytes32(&hash)?),
+            offset as u64,
+            len as u32,
+        ));
+    }
+    Ok(entries)
+}
+
 fn cursor_lower(column: &str, prefix: &str, after: Option<&str>) -> String {
     match after {
         Some(after) if after >= prefix => format!("{column} > ?2"),
@@ -1600,6 +1635,11 @@ impl IndexReader {
         planned_body_in(&self.conn, object_id, version)
     }
 
+    /// The reader connection, for read-only helpers shared with the writer.
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Upload sessions currently open. A single indexed count, for health
     /// checks that must stay cheap however large the catalog grows.
     pub fn active_session_count(&self) -> Result<u64> {
@@ -1978,50 +2018,15 @@ impl IndexReader {
     }
 
     pub fn pack_entry(&self, hash: &Blake3) -> Result<Option<PackEntry>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT pack_id, offset, len FROM pack_entries WHERE hash = ?1")?;
-        let entry = stmt
-            .query_row(params![&hash.as_bytes()[..]], |row| {
-                Ok(PackEntry {
-                    pack_id: row.get(0)?,
-                    offset: row.get::<_, i64>(1)? as u64,
-                    len: row.get::<_, i64>(2)? as u32,
-                })
-            })
-            .optional()?;
-        Ok(entry)
+        pack_entry_in(&self.conn, hash)
     }
 
     pub fn list_pack_ids(&self) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT pack_id FROM pack_entries")?;
-        let rows = stmt.query_map([], |row| row.get(0))?;
-        let mut ids = Vec::new();
-        for r in rows {
-            ids.push(r?);
-        }
-        Ok(ids)
+        list_pack_ids_in(&self.conn)
     }
 
     pub fn pack_entries_for_pack(&self, pack_id: &str) -> Result<Vec<(Blake3, u64, u32)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT hash, offset, len FROM pack_entries WHERE pack_id = ?1 ORDER BY offset ASC",
-        )?;
-        let rows = stmt.query_map(params![pack_id], |row| {
-            let hash_bytes: Vec<u8> = row.get(0)?;
-            let mut h = [0u8; 32];
-            h.copy_from_slice(&hash_bytes);
-            let offset: i64 = row.get(1)?;
-            let len: i64 = row.get(2)?;
-            Ok((Blake3::from_bytes(h), offset as u64, len as u32))
-        })?;
-        let mut entries = Vec::new();
-        for r in rows {
-            entries.push(r?);
-        }
-        Ok(entries)
+        pack_entries_for_pack_in(&self.conn, pack_id)
     }
 
     pub fn stats(&self) -> Result<IndexStats> {

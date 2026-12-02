@@ -2759,8 +2759,10 @@ pub async fn scrub(State(state): State<AppState>, headers: HeaderMap) -> ApiResu
 
     let engine = state.engine();
     let report = blocking(move || {
-        let guard = engine_lock(&engine)?;
-        Ok(guard.scrub()?)
+        // The engine is held only to set the scrub up; reading every payload
+        // happens without it, so writes continue while the scrub runs.
+        let scrubber = engine_lock(&engine)?.scrubber();
+        Ok(scrubber.run()?)
     })
     .await?;
     Metrics::incr(
