@@ -680,6 +680,11 @@ export class LocalGarageClient {
     return this.json<ReplicationResponse>(`/v1/replication/records?${params}`);
   }
 
+  /**
+   * Push one replication record to a node started with
+   * `--accept-sync-replication`, using a push credential
+   * (`lg token mint --replication-push`). Every other node refuses it.
+   */
   async syncCommit(lsn: number, kind: number, payload: Uint8Array): Promise<void> {
     await this.json<void>(
       "/v1/replication/sync-commit",
@@ -692,6 +697,7 @@ export class LocalGarageClient {
     return new Uint8Array(await (await this.request(`/v1/blobs/${this.component(hash)}`)).arrayBuffer());
   }
 
+  /** Push a chunk using a push credential; the daemon verifies it against its hash. */
   async putBlob(hash: string, data: Uint8Array | ArrayBuffer | Blob): Promise<void> {
     await this.request(`/v1/blobs/${this.component(hash)}`, { method: "PUT", body: data as unknown as BodyInit }, true);
   }

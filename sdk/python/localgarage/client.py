@@ -794,7 +794,10 @@ class LocalGarageClient:
         return self._json("GET", f"/v1/replication/records?{query}")
 
     def sync_commit(self, lsn: int, kind: int, payload: bytes) -> None:
-        """Apply one replication record; the daemon verifies its LSN and payload."""
+        """Push one replication record to a node started with
+        ``--accept-sync-replication``, using a push credential
+        (``lg token mint --replication-push``). The daemon verifies its LSN and
+        payload; every other node refuses pushed records."""
         self._json(
             "POST",
             "/v1/replication/sync-commit",
@@ -810,7 +813,8 @@ class LocalGarageClient:
             return response.read()
 
     def put_blob(self, content_hash: str, data: bytes) -> None:
-        """Repair/transfer a blob; the daemon verifies the supplied hash."""
+        """Push a blob using a push credential (``lg token mint
+        --replication-push``); the daemon verifies the supplied hash."""
         request = self._request(
             "PUT",
             f"/v1/blobs/{self._component(content_hash)}",

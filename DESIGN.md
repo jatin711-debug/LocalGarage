@@ -710,6 +710,17 @@ Retention floor is `min(checkpoint_lsn, oldest_follower_ack_lsn)` with a hard
 minimum of 24 hours or 1 GiB, whichever is larger. A follower that falls behind
 the floor does a full resync rather than an incremental catch-up.
 
+A follower acknowledges by asking: a request for records from LSN `n` means it
+holds everything before `n`. The primary keeps the latest position per
+replication credential (and per synchronous follower) in memory, and periodic
+compaction keeps the segment holding the slowest position and everything after
+it, never less than the newest 24 hours and the newest 1 GiB of journal. A
+position not refreshed for 7 days stops holding history back, so a
+decommissioned follower cannot pin the journal forever. Positions are not
+persisted: after a primary restart only the 24 h / 1 GiB minimum protects a
+follower until it next polls. A manual compaction may pass an explicit floor,
+which overrides the computed one.
+
 **Fix these constants before v0.1 ships.** Once a second node exists, changing
 them changes the replication protocol.
 
@@ -887,6 +898,7 @@ heterogeneous links this project targets.
 | Segment size | 64 MiB | Retention math |
 | Segment roll interval | 1 hour | Retention math |
 | Retention floor | max(24h, 1 GiB) | **The replication protocol** |
+| Follower position expiry | 7 days | How long an offline follower can rejoin incrementally before it needs a full resync |
 | GC grace period | > max upload duration; start at 24h | Correctness of the resurrect rule |
 | Session TTL | 24 h | Client resume expectations |
 | Free-space floor | max(1 GiB, 2%) | Nothing; safe to tune |
@@ -934,6 +946,28 @@ heterogeneous links this project targets.
   - Ordinary authenticated client tokens cannot invoke follower mutation or replication-control endpoints.
   - A follower can never perform mutating writes on the primary; follower nodes strictly run in read-only replica mode (`403 read_only_replica`).
 - **Revocation & Expiration**: Tickets can be revoked at any time by dropping the bearer token from the primary node's journaled config (`lg token revoke <token_id>`). Once revoked, ongoing and new replication sessions are rejected with `401 unauthorized`.
+- **Reading and writing history are separate authorities.** A replication
+  credential (`lg token mint --replication`) reads records and chunks. Delivering
+  them, `POST /v1/replication/sync-commit` and `PUT /v1/blobs/{hash}`, needs a
+  push credential (`lg token mint --replication-push`). Records are accepted
+  only by a node started with `--accept-sync-replication`; every other node
+  answers `403 replication_receive_disabled`, so no credential can splice
+  history into a primary's journal. A receiver is a replica: clients may read
+  but not write, and it cannot also pull from a primary.
+- **Promotion.** `POST /v1/system/promote` is accepted from a running replica.
+  Under the engine it journals the role records, including
+  `replication.promoted_node` naming this node, and only then stops
+  replication; pulled and pushed records are applied under the engine and check
+  that flag first, so none lands after the node accepts its own writes. A
+  promotion naming this node keeps it primary across restarts, whatever replica
+  flags it is started with. Role records replicate like all history, which is
+  why the record names a node: a follower never mistakes its primary's earlier
+  promotion for its own.
+- **Follower state.** Diagnostics report the follower worker's state
+  (`streaming`, `retrying`, `resync_required`, `stopped`, `promoted`), its last
+  error, and `replication_lag_lsn` against the primary's next LSN, which each
+  records response now carries. On a primary the lag is that of the slowest
+  recently seen follower.
 
 ### 7. Native OS Mount Architecture & Video Streaming
 - **Windows WebClient Cache Behavior**: The built-in Windows WebDAV redirector (`net use Z: \\127.0.0.1@7700\dav`) materializes files into the local OS cache for media players that perform open-ended handle queries.

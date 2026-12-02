@@ -94,6 +94,11 @@ pub struct DaemonConfig {
     pub follow: Option<FollowConfig>,
     /// Optional synchronous follower peer configuration. When set, writes await follower ack.
     pub sync_follower: Option<FollowConfig>,
+    /// Accept history pushed by a synchronous-replication primary. A receiver
+    /// is a replica: clients may read but not write, and only a credential
+    /// minted for pushing (`lg token mint --replication-push`) may deliver
+    /// records or chunks. Every other node refuses pushed records.
+    pub accept_sync_replication: bool,
     /// Optional cryptographic master key for zero-knowledge at-rest encryption.
     pub encryption_key: Option<lg_core::crypto::MasterKey>,
     /// Destination root for verified backup bundles.
@@ -113,6 +118,7 @@ impl Default for DaemonConfig {
             tls: None,
             follow: None,
             sync_follower: None,
+            accept_sync_replication: false,
             encryption_key: None,
             backup_root: std::path::PathBuf::from("backups"),
         }
@@ -130,6 +136,9 @@ pub struct AppState {
     rate_limiter: Arc<RateLimiter>,
     backups: Arc<backup::BackupManager>,
     recovery: Arc<Mutex<RecoverySnapshot>>,
+    replication: Arc<replication::ReplicationTracker>,
+    /// Client for the synchronous follower, built on first use and reused.
+    sync_client: Arc<Mutex<Option<reqwest::Client>>>,
     node_id: NodeId,
     data_root: std::path::PathBuf,
     started: Instant,
@@ -146,6 +155,23 @@ impl AppState {
         let backup_root = config.backup_root.clone();
         let metrics = Arc::new(Metrics::default());
         let cache = Arc::new(cache::CacheManager::new(metrics.clone()));
+        let replication = Arc::new(replication::ReplicationTracker::default());
+        // A durable promotion of this node outlives the flags it was started
+        // with: following again would splice the old primary's history onto
+        // writes this node accepted as primary.
+        let promoted_here = engine
+            .config(replication::PROMOTED_NODE_KEY)
+            .ok()
+            .flatten()
+            .is_some_and(|node| node == node_id.to_string());
+        if promoted_here {
+            if config.follow.is_some() || config.accept_sync_replication {
+                tracing::warn!(
+                    "this node was promoted to primary; ignoring its replica configuration"
+                );
+            }
+            replication.mark_promoted();
+        }
         AppState {
             engine: Arc::new(Mutex::new(engine)),
             reader,
@@ -156,6 +182,8 @@ impl AppState {
             rate_limiter: Arc::new(RateLimiter::default()),
             backups: Arc::new(backup::BackupManager::new(backup_root, metrics)),
             recovery: Arc::new(Mutex::new(RecoverySnapshot::default())),
+            replication,
+            sync_client: Arc::new(Mutex::new(None)),
             node_id,
             data_root,
             started: Instant::now(),
@@ -188,6 +216,39 @@ impl AppState {
 
     pub fn backups(&self) -> &Arc<backup::BackupManager> {
         &self.backups
+    }
+
+    pub fn replication(&self) -> &Arc<replication::ReplicationTracker> {
+        &self.replication
+    }
+
+    /// The HTTP client for the synchronous follower. Built once: a client per
+    /// write would repeat TLS setup and discard its pooled connections.
+    pub fn sync_client(&self, cfg: &FollowConfig) -> Result<reqwest::Client, String> {
+        let mut slot = self.sync_client.lock();
+        if let Some(client) = slot.as_ref() {
+            return Ok(client.clone());
+        }
+        let client = replication::create_replication_client(cfg).map_err(|e| e.to_string())?;
+        *slot = Some(client.clone());
+        Ok(client)
+    }
+
+    /// Whether this node currently replicates from a primary, by pulling or by
+    /// receiving pushes, and so must refuse client mutations. A promotion
+    /// makes it a primary for the rest of the process and across restarts.
+    pub fn is_replica(&self) -> bool {
+        (self.config.follow.is_some() || self.config.accept_sync_replication)
+            && !self.replication.is_promoted()
+    }
+
+    /// The role reported by health, discovery, and diagnostics.
+    pub fn role(&self) -> &'static str {
+        if self.is_replica() {
+            "follower"
+        } else {
+            "primary"
+        }
     }
 
     /// Record startup recovery details for the shared diagnostics snapshot.
@@ -296,6 +357,42 @@ impl AppState {
         self.authorize_with(header, true)
     }
 
+    /// Authorize a follower reading history, returning the label of the
+    /// credential it presented, which identifies the follower for retention.
+    pub fn replication_peer(&self, header: Option<&str>) -> Result<String, ApiError> {
+        if self.config.allow_anonymous {
+            return Ok("anonymous".to_string());
+        }
+        let presented = bearer(header)?;
+        self.tokens
+            .read()
+            .verify_replication(presented)
+            .map(str::to_string)
+            .ok_or_else(|| ApiError::unauthorized("a replication-scoped bearer token is required"))
+    }
+
+    /// Authorize a primary delivering records or chunks to this node. Only a
+    /// push credential qualifies: a pull credential, such as the one inside a
+    /// P2P ticket, grants reading history and never writing it.
+    pub fn authorize_replication_push(&self, header: Option<&str>) -> Result<(), ApiError> {
+        if self.config.allow_anonymous {
+            return Ok(());
+        }
+        let presented = bearer(header)?;
+        if self
+            .tokens
+            .read()
+            .verify_replication_push(presented)
+            .is_some()
+        {
+            Ok(())
+        } else {
+            Err(ApiError::unauthorized(
+                "a replication push credential is required",
+            ))
+        }
+    }
+
     /// Authorize a blob read for either an ordinary client or a replication
     /// worker. Replication needs to fetch verified payloads before applying
     /// metadata, but its credential must not gain access to mutation routes.
@@ -335,6 +432,17 @@ impl AppState {
             Err(ApiError::unauthorized("token not recognized"))
         }
     }
+}
+
+/// The trimmed secret of a bearer authorization header.
+fn bearer(header: Option<&str>) -> Result<&str, ApiError> {
+    let Some(value) = header else {
+        return Err(ApiError::unauthorized("a bearer token is required"));
+    };
+    value
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .ok_or_else(|| ApiError::unauthorized("authorization must be a bearer token"))
 }
 
 fn parse_session_cookie(cookie: &str) -> Option<&str> {
@@ -506,11 +614,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
     let node_info = crate::discovery::DiscoveredNode {
         node_id: state.node_id().to_string(),
         endpoint: format!("{proto}://{local}"),
-        role: if state.config.follow.is_some() {
-            "follower".to_string()
-        } else {
-            "primary".to_string()
-        },
+        role: state.role().to_string(),
         tls: state.config.tls.is_some(),
     };
     tokio::spawn(async move {
@@ -518,7 +622,12 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
     });
 
     // Background Replication Worker (Follower mode)
-    if let Some(follow_cfg) = state.config.follow.clone() {
+    if let Some(follow_cfg) = state
+        .config
+        .follow
+        .clone()
+        .filter(|_| !state.replication().is_promoted())
+    {
         let state_rep = state.clone();
         tokio::spawn(async move {
             crate::replication::run_replication_loop(state_rep, follow_cfg, shutdown_rx_rep).await;
@@ -546,7 +655,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                                 } else {
                                     tracing::error!(corrupt = ?report.corrupt, strays = ?report.strays, "periodic scrub: damaged blobs found");
                                     // Automatic Peer Self-Healing
-                                    if let Some(follow_cfg) = &state_worker.config.follow {
+                                    if let Some(follow_cfg) = state_worker.config.follow.as_ref().filter(|_| state_worker.is_replica()) {
                                         for corrupt_hash in &report.corrupt {
                                             let client = crate::replication::create_replication_client(follow_cfg);
                                             if let Ok(c) = client {
@@ -593,7 +702,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        if state_worker.backups().is_active() || state_worker.config().follow.is_some() {
+                        if state_worker.backups().is_active() || state_worker.is_replica() {
                             continue;
                         }
                         let engine = state_worker.engine();
@@ -664,9 +773,10 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
         });
     }
 
-    // Background Compaction Worker (Primary mode)
+    // Background Compaction Worker (primary only; a promoted replica starts
+    // compacting from its promotion on)
     if let Some(interval) = state.config.compaction_interval {
-        if state.config.follow.is_none() {
+        {
             let state_worker = state.clone();
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(interval);
@@ -674,17 +784,27 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                 loop {
                     tokio::select! {
                         _ = ticker.tick() => {
-                            if state_worker.backups().is_active() {
+                            if state_worker.backups().is_active() || state_worker.is_replica() {
                                 continue;
                             }
                             let engine = state_worker.engine();
+                            let follower_lsn = state_worker.replication().slowest_follower_lsn();
                             let res = tokio::task::spawn_blocking(move || {
                                 let mut guard = engine.lock();
-                                let older_than_ms = 86_400_000; // 24 hours
                                 let checkpoint_lsn = guard.index().checkpoint_lsn().unwrap_or(None);
-                                guard.compact_with_retention(older_than_ms, checkpoint_lsn).map_err(|e| e.to_string())
+                                // DESIGN.md "Compaction and retention": keep what the
+                                // slowest follower and the checkpoint need, and never
+                                // less than the newest 24 hours or 1 GiB.
+                                guard.compact_with_policy(lg_core::engine::RetentionPolicy {
+                                    older_than_ms: crate::replication::RETENTION_MIN_AGE.as_millis() as u64,
+                                    floor_lsn: crate::replication::retention_floor(checkpoint_lsn, follower_lsn),
+                                    retain_newest_bytes: crate::replication::RETENTION_MIN_BYTES,
+                                })
                             }).await;
                             match res {
+                                Ok(Err(lg_core::Error::MaintenanceHeld { .. })) => {
+                                    tracing::debug!("periodic compaction deferred by a running backup");
+                                }
                                 Ok(Ok(stats)) => {
                                     if stats.segments_compacted > 0 {
                                         tracing::info!(

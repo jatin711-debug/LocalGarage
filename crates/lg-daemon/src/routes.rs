@@ -756,8 +756,8 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Response> {
     })
     .await?;
 
-    let is_follower = state.config().follow.is_some();
-    let role = if is_follower { "follower" } else { "primary" };
+    let is_follower = state.is_replica();
+    let role = state.role();
     let durability = if is_follower {
         "replicated-follower: replicating from primary"
     } else {
@@ -1051,10 +1051,30 @@ pub async fn purge_all_trash(
 }
 
 fn check_writable(state: &AppState) -> ApiResult<()> {
-    if let Some(follow) = &state.config().follow {
-        return Err(ApiError::read_only_replica(Some(&follow.primary_url)));
+    if state.is_replica() {
+        return Err(ApiError::read_only_replica(
+            state
+                .config()
+                .follow
+                .as_ref()
+                .map(|f| f.primary_url.as_str()),
+        ));
     }
     Ok(())
+}
+
+/// Pushed history is accepted only by a node configured to receive it and not
+/// since promoted. A primary that accepted pushed records would let any
+/// credential holder splice history into its journal.
+fn check_receiver(state: &AppState) -> ApiResult<()> {
+    if state.config().accept_sync_replication && !state.replication().is_promoted() {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "replication_receive_disabled",
+        "this node does not accept pushed replication history",
+    ))
 }
 
 fn check_backup_idle(state: &AppState) -> ApiResult<()> {
@@ -1066,14 +1086,6 @@ fn check_backup_idle(state: &AppState) -> ApiResult<()> {
         ));
     }
     Ok(())
-}
-
-fn authorize_replication(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
-    state.authorize_replication(
-        headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok()),
-    )
 }
 
 pub async fn put_object(
@@ -2173,12 +2185,19 @@ pub async fn replication_records(
     headers: HeaderMap,
     Query(query): Query<ReplicationQuery>,
 ) -> ApiResult<Response> {
-    authorize_replication(&state, &headers)?;
+    let follower = state.replication_peer(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+    )?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let engine = state.engine();
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let from_lsn = query.from_lsn;
+    // Asking for `from_lsn` acknowledges everything before it; compaction
+    // keeps what the slowest recent follower still needs.
+    state.replication().record_ack(&follower, from_lsn);
 
     let (records, history_floor_lsn, source_next_lsn) = blocking(move || {
         let guard = engine_lock(&engine)?;
@@ -2255,6 +2274,7 @@ pub async fn replication_records(
         resync_required: false,
         records: dtos,
         has_more,
+        source_next_lsn: Some(source_next_lsn),
     })
     .into_response())
 }
@@ -2271,13 +2291,28 @@ pub async fn receive_sync_commit(
     headers: HeaderMap,
     Json(payload): Json<SyncCommitPayload>,
 ) -> ApiResult<Response> {
-    authorize_replication(&state, &headers)?;
+    state.authorize_replication_push(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+    )?;
+    check_receiver(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let engine = state.engine();
     let tokens = state.tokens().clone();
+    let tracker = state.replication().clone();
     blocking(move || {
         let mut guard = engine_lock(&engine)?;
+        // Re-checked under the engine: a promotion that won the engine first
+        // must not be followed by one more replicated record.
+        if tracker.is_promoted() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "replication_receive_disabled",
+                "this node was promoted and no longer accepts pushed history",
+            ));
+        }
         let record = Record::decode(payload.kind, &payload.payload, payload.lsn)?
             .ok_or_else(|| ApiError::bad_request("unknown record kind in sync commit"))?;
         guard.apply_replicated_record(payload.lsn, &record)?;
@@ -2325,8 +2360,9 @@ pub async fn push_sync_replication(state: &AppState, target_lsn: u64) -> ApiResu
     let Some(follow_cfg) = &state.config().sync_follower else {
         return Ok(());
     };
-    let client = crate::replication::create_replication_client(follow_cfg)
-        .map_err(|e| sync_error("sync_replication_error", e.to_string()))?;
+    let client = state
+        .sync_client(follow_cfg)
+        .map_err(|e| sync_error("sync_replication_error", e))?;
     let base = follow_cfg.primary_url.trim_end_matches('/');
     let token = follow_cfg.token.as_deref();
 
@@ -2395,6 +2431,9 @@ pub async fn push_sync_replication(state: &AppState, target_lsn: u64) -> ApiResu
     // A success response to each record is not enough on its own: confirm
     // the follower's materialized position actually passed the target.
     let verified_next = sync_follower_next_lsn(&client, base, token).await?;
+    state
+        .replication()
+        .record_ack(&format!("sync:{base}"), verified_next);
     if verified_next <= target_lsn {
         return Err(sync_error(
             "sync_replication_target_not_reached",
@@ -2463,16 +2502,17 @@ async fn push_sync_chunk(
     token: Option<&str>,
     hash: lg_core::Blake3,
 ) -> ApiResult<()> {
-    let engine = state.engine();
+    // Verified through the lock-free reader: a slow follower must not hold
+    // the engine, and every writer behind it, while a chunk is read.
+    let reader = state.reader();
     let data = blocking(move || {
-        let guard = engine_lock(&engine)?;
-        let mut data = Vec::new();
-        let Some(_) = guard.read_blob(&hash, &mut data)? else {
-            return Err(ApiError::from(lg_core::Error::BlobMissing {
-                hash: hash.to_hex(),
-            }));
+        let pack_entry = reader.index_reader()?.pack_entry(&hash)?;
+        let chunk = lg_core::engine::ResolvedChunk {
+            hash,
+            len: 0,
+            pack_entry,
         };
-        Ok(data)
+        Ok(reader.blob_reader().fetch_chunk(&chunk)?)
     })
     .await?;
     let url = format!("{base}/v1/blobs/{}", hash.to_hex());
@@ -2596,7 +2636,13 @@ pub async fn put_blob(
     Path(hash_str): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    authorize_replication(&state, &headers)?;
+    // Delivering a chunk is a push: a pull credential may read chunks, never
+    // write them. The chunk is verified against its address before storing.
+    state.authorize_replication_push(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+    )?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let hash = lg_core::hash::Blake3::from_hex(&hash_str)
@@ -2641,12 +2687,20 @@ pub async fn compact(
         .as_ref()
         .and_then(|r| r.older_than_ms)
         .unwrap_or(86_400_000);
+    // An explicit floor is an operator override; otherwise keep what the
+    // checkpoint and the slowest recent follower need.
     let retention_floor = req.as_ref().and_then(|r| r.retention_floor_lsn);
+    let follower_lsn = state.replication().slowest_follower_lsn();
 
     let engine = state.engine();
     let stats = blocking(move || {
         let mut guard = engine_lock(&engine)?;
-        let floor = retention_floor.or_else(|| guard.index().checkpoint_lsn().unwrap_or(None));
+        let floor = retention_floor.or_else(|| {
+            crate::replication::retention_floor(
+                guard.index().checkpoint_lsn().unwrap_or(None),
+                follower_lsn,
+            )
+        });
         Ok(guard.compact_with_retention(older_than_ms, floor)?)
     })
     .await?;
@@ -2667,19 +2721,30 @@ pub struct PromoteResponse {
     pub promoted_at_lsn: u64,
 }
 
+/// Promote this node to primary while it runs.
+///
+/// Promotion is what a replica is for, so unlike other mutations it is
+/// accepted from one. The role records are made durable first, then
+/// replication is stopped, both under the engine: a pulled or pushed record is
+/// applied under the engine and checks the flag first, so none can land after
+/// the node starts accepting its own writes. The record naming this node keeps
+/// it a primary across restarts, whatever flags it is started with.
 pub async fn promote(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     require_admin_mutating(&state, &headers)?;
-    check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let engine = state.engine();
+    let tracker = state.replication().clone();
     let (node_id, next_lsn) = blocking(move || {
         let mut guard = engine_lock(&engine)?;
         let next_lsn = guard.next_lsn();
+        let node_id = guard.node_id().to_string();
         guard.set_config("replication.role", "primary")?;
         guard.set_config("replication.promoted_at_lsn", &next_lsn.to_string())?;
         guard.set_config("replication.follow_url", "")?;
-        Ok((guard.node_id().to_string(), next_lsn))
+        guard.set_config(crate::replication::PROMOTED_NODE_KEY, &node_id)?;
+        tracker.mark_promoted();
+        Ok((node_id, next_lsn))
     })
     .await?;
 

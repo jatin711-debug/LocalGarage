@@ -45,8 +45,14 @@ pub struct DiagnosticSnapshot {
     pub durability: String,
     pub lock_status: String,
     pub backup_root_same_filesystem: bool,
+    /// Records this node is behind its primary (on a follower), or the
+    /// slowest recently seen follower is behind this node (on a primary).
+    /// `None` when there is nothing to compare against.
     pub replication_lag_lsn: Option<u64>,
     pub resync_required: bool,
+    /// The follower worker's last observed state, on a node that pulls from
+    /// a primary.
+    pub replication: Option<crate::replication::FollowerStatus>,
 }
 
 /// Return a short-lived cached snapshot when one is available.
@@ -108,14 +114,27 @@ pub fn collect_fresh(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
         "degraded"
     };
     let checkpoint_lsn = checkpoint;
+    let follower = (state.config().follow.is_some() && state.is_replica())
+        .then(|| state.replication().follower_status());
+    let (replication_lag_lsn, resync_required) = match &follower {
+        Some(status) => (
+            status
+                .source_next_lsn
+                .map(|source| source.saturating_sub(next_lsn)),
+            status.state == crate::replication::FollowerState::ResyncRequired,
+        ),
+        None => (
+            state
+                .replication()
+                .slowest_follower_lsn()
+                .map(|follower| next_lsn.saturating_sub(follower)),
+            false,
+        ),
+    };
     let snapshot = DiagnosticSnapshot {
         status: status.to_string(),
         node_id: state.node_id().to_string(),
-        role: if state.config().follow.is_some() {
-            "follower".to_string()
-        } else {
-            "primary".to_string()
-        },
+        role: state.role().to_string(),
         journal_first_lsn: first_lsn,
         journal_last_lsn: next_lsn.checked_sub(1),
         next_lsn,
@@ -156,8 +175,9 @@ pub fn collect_fresh(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
         durability,
         lock_status: "held by daemon".to_string(),
         backup_root_same_filesystem: same_filesystem(&data_root, &backup_root),
-        replication_lag_lsn: None,
-        resync_required: false,
+        replication_lag_lsn,
+        resync_required,
+        replication: follower,
     };
     state
         .metrics()

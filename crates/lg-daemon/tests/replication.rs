@@ -14,6 +14,21 @@ async fn spawn_test_server(
     data_dir: &std::path::Path,
     follow: Option<FollowConfig>,
 ) -> (SocketAddr, tokio::sync::broadcast::Sender<()>, AppState) {
+    spawn_node(data_dir, follow, false).await
+}
+
+/// A passive node that accepts history pushed by a synchronous primary.
+async fn spawn_sync_receiver(
+    data_dir: &std::path::Path,
+) -> (SocketAddr, tokio::sync::broadcast::Sender<()>, AppState) {
+    spawn_node(data_dir, None, true).await
+}
+
+async fn spawn_node(
+    data_dir: &std::path::Path,
+    follow: Option<FollowConfig>,
+    accept_sync_replication: bool,
+) -> (SocketAddr, tokio::sync::broadcast::Sender<()>, AppState) {
     let _ = init(data_dir);
     let (engine, _) = Engine::open(
         data_dir,
@@ -41,6 +56,7 @@ async fn spawn_test_server(
         session_sweep_interval: None,
         tls: None,
         follow: follow.clone(),
+        accept_sync_replication,
         ..DaemonConfig::default()
     };
 
@@ -470,7 +486,7 @@ async fn synchronous_2node_replication_zero_rpo_guarantee() {
     let tmp_follower = tempfile::tempdir().unwrap();
 
     // 1. Spawn follower (pure passive follower node without active pull loop)
-    let (follower_addr, _shutdown_f, state_f) = spawn_test_server(tmp_follower.path(), None).await;
+    let (follower_addr, _shutdown_f, state_f) = spawn_sync_receiver(tmp_follower.path()).await;
     let follower_url = format!("http://{follower_addr}");
 
     // 2. Spawn primary configured with synchronous replication to follower
@@ -543,7 +559,7 @@ async fn spawn_sync_pair() -> (
 ) {
     let tmp_primary = tempfile::tempdir().unwrap();
     let tmp_follower = tempfile::tempdir().unwrap();
-    let (follower_addr, shutdown_f, state_f) = spawn_test_server(tmp_follower.path(), None).await;
+    let (follower_addr, shutdown_f, state_f) = spawn_sync_receiver(tmp_follower.path()).await;
     let follower_url = format!("http://{follower_addr}");
     let sync_cfg = FollowConfig {
         primary_url: follower_url.clone(),
@@ -653,4 +669,208 @@ async fn synchronous_replication_refuses_a_follower_with_different_history() {
             .unwrap();
         assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND, "{name}");
     }
+}
+
+/// Wait until `check` holds, for at most a few seconds.
+async fn eventually(mut check: impl FnMut() -> bool) {
+    for _ in 0..100 {
+        if check() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("condition not reached in time");
+}
+
+/// Pushed history is accepted only by a node configured to receive it. A
+/// primary that accepted it would let a replication credential splice records
+/// into its journal.
+#[tokio::test]
+async fn a_primary_refuses_pushed_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (addr, _shutdown, state) = spawn_test_server(tmp.path(), None).await;
+    let client = reqwest::Client::new();
+
+    let record = lg_core::journal::Record::ConfigSet(lg_core::journal::ConfigSet {
+        key: "injected".to_string(),
+        value: "by a peer".to_string(),
+        set_at_unix_ms: 1,
+    });
+    let res = client
+        .post(format!("http://{addr}/v1/replication/sync-commit"))
+        .json(&serde_json::json!({
+            "lsn": 0,
+            "kind": record.kind(),
+            "payload": record.encode().unwrap(),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::FORBIDDEN);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["kind"], "replication_receive_disabled", "{body}");
+    assert_eq!(state.engine().lock().next_lsn(), 0, "nothing was appended");
+}
+
+/// Promotion is what a follower is for: it must be accepted while following,
+/// stop replication before the node takes its own writes, and survive a
+/// restart with the same follow flags.
+#[tokio::test]
+async fn a_running_follower_can_be_promoted_over_http() {
+    let tmp_primary = tempfile::tempdir().unwrap();
+    let tmp_follower = tempfile::tempdir().unwrap();
+    let (primary_addr, _shutdown_p, state_p) = spawn_test_server(tmp_primary.path(), None).await;
+    let primary_url = format!("http://{primary_addr}");
+    let follow_cfg = FollowConfig {
+        primary_url: primary_url.clone(),
+        token: None,
+        insecure: true,
+        ca_cert: None,
+    };
+    let (follower_addr, _shutdown_f, state_f) =
+        spawn_test_server(tmp_follower.path(), Some(follow_cfg.clone())).await;
+    let follower_url = format!("http://{follower_addr}");
+    let client = reqwest::Client::new();
+
+    let res = client
+        .put(format!("{primary_url}/v1/objects/before.txt"))
+        .body("replicated before promotion")
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success());
+    let primary_next = state_p.engine().lock().next_lsn();
+    eventually(|| state_f.engine().lock().next_lsn() == primary_next).await;
+
+    // The primary tracks how far its follower got; the follower reports how
+    // far behind it is.
+    eventually(|| state_p.replication().slowest_follower_lsn() == Some(primary_next)).await;
+    let status = state_f.replication().follower_status();
+    assert_eq!(
+        status.state,
+        lg_daemon::replication::FollowerState::Streaming
+    );
+    assert_eq!(status.source_next_lsn, Some(primary_next));
+
+    let res = client
+        .post(format!("{follower_url}/v1/system/promote"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        reqwest::StatusCode::OK,
+        "{:?}",
+        res.text().await
+    );
+    let health: serde_json::Value = client
+        .get(format!("{follower_url}/v1/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["role"], "primary");
+
+    // The promoted node takes writes, and the old primary's later history no
+    // longer reaches it.
+    let res = client
+        .put(format!("{follower_url}/v1/objects/after.txt"))
+        .body("written on the promoted node")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::CREATED);
+    let res = client
+        .put(format!("{primary_url}/v1/objects/stale.txt"))
+        .body("written on the old primary")
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let res = client
+        .get(format!("{follower_url}/v1/objects/stale.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND);
+    let res = client
+        .get(format!("{follower_url}/v1/objects/before.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+
+    // The durable promotion outlives the follow flags it was started with.
+    let promoted_node = state_f.node_id().to_string();
+    assert_eq!(
+        state_f
+            .engine()
+            .lock()
+            .config(lg_daemon::replication::PROMOTED_NODE_KEY)
+            .unwrap()
+            .as_deref(),
+        Some(promoted_node.as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_recorded_promotion_keeps_a_restarted_node_primary() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    let (mut engine, _) =
+        Engine::open(tmp.path(), PlatformDurability, EngineConfig::default()).unwrap();
+    let node = engine.node_id().to_string();
+    engine
+        .set_config(lg_daemon::replication::PROMOTED_NODE_KEY, &node)
+        .unwrap();
+    let tokens = TokenStore::load(&engine).unwrap();
+    let state = AppState::new(
+        engine,
+        tokens,
+        DaemonConfig {
+            follow: Some(FollowConfig {
+                primary_url: "http://127.0.0.1:9".to_string(),
+                token: None,
+                insecure: true,
+                ca_cert: None,
+            }),
+            ..DaemonConfig::default()
+        },
+    );
+    assert!(!state.is_replica());
+    assert_eq!(state.role(), "primary");
+}
+
+/// A promotion replicated from another node names that node, not this one,
+/// and must not stop this follower from following.
+#[tokio::test]
+async fn a_replicated_promotion_of_another_node_is_not_ours() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    let (mut engine, _) =
+        Engine::open(tmp.path(), PlatformDurability, EngineConfig::default()).unwrap();
+    engine
+        .set_config(
+            lg_daemon::replication::PROMOTED_NODE_KEY,
+            "00000000000000000000000000000001",
+        )
+        .unwrap();
+    let tokens = TokenStore::load(&engine).unwrap();
+    let state = AppState::new(
+        engine,
+        tokens,
+        DaemonConfig {
+            follow: Some(FollowConfig {
+                primary_url: "http://127.0.0.1:9".to_string(),
+                token: None,
+                insecure: true,
+                ca_cert: None,
+            }),
+            ..DaemonConfig::default()
+        },
+    );
+    assert!(state.is_replica());
 }

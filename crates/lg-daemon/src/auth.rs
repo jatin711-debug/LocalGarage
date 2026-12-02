@@ -18,9 +18,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Config key prefix under which token hashes are stored.
 pub const TOKEN_PREFIX: &str = "auth.token.";
-/// Tokens under this prefix may call follower mutation endpoints. They are
+/// Tokens under this prefix may read replication history and chunks. They are
 /// intentionally separate from ordinary API credentials.
 pub const REPLICATION_TOKEN_PREFIX: &str = "auth.replication.";
+/// Tokens under this prefix may deliver records and chunks to a node that
+/// accepts synchronous replication. Reading history and writing it are
+/// separate authorities: a pull credential never grants a push.
+pub const REPLICATION_PUSH_TOKEN_PREFIX: &str = "auth.replication_push.";
 
 /// Config key prefix under which drop tokens are stored.
 pub const DROP_TOKEN_PREFIX: &str = "drop.token.";
@@ -201,6 +205,7 @@ where
     let credential_key = [
         TOKEN_PREFIX,
         REPLICATION_TOKEN_PREFIX,
+        REPLICATION_PUSH_TOKEN_PREFIX,
         ACCOUNT_PREFIX,
         USER_TOKEN_PREFIX,
         DROP_TOKEN_PREFIX,
@@ -216,10 +221,18 @@ where
     Ok(())
 }
 
+/// A replication credential: its label, the hash of its secret, and whether
+/// it pushes history (`true`) or reads it (`false`).
+struct ReplicationCredential {
+    label: String,
+    hash: Blake3,
+    push: bool,
+}
+
 pub struct TokenStore {
     /// (label, hash of the secret)
     tokens: Vec<(String, Blake3)>,
-    replication_tokens: Vec<(String, Blake3)>,
+    replication_tokens: Vec<ReplicationCredential>,
     accounts: Vec<Account>,
     user_tokens: Vec<UserToken>,
     /// Browser sessions keyed by the BLAKE3 digest of their secret, so the
@@ -247,10 +260,15 @@ impl TokenStore {
         }
 
         let mut replication_tokens = Vec::new();
-        for (key, value) in engine.config_prefix(REPLICATION_TOKEN_PREFIX)? {
-            let label = key.trim_start_matches(REPLICATION_TOKEN_PREFIX).to_string();
-            if let Some(hash) = Blake3::from_hex(&value) {
-                replication_tokens.push((label, hash));
+        for (prefix, push) in [
+            (REPLICATION_TOKEN_PREFIX, false),
+            (REPLICATION_PUSH_TOKEN_PREFIX, true),
+        ] {
+            for (key, value) in engine.config_prefix(prefix)? {
+                let label = key.trim_start_matches(prefix).to_string();
+                if let Some(hash) = Blake3::from_hex(&value) {
+                    replication_tokens.push(ReplicationCredential { label, hash, push });
+                }
             }
         }
 
@@ -531,13 +549,24 @@ impl TokenStore {
             .retain(|_, session| session.account_id != account_id);
     }
 
-    /// Verify a credential reserved for replication control-plane mutation.
+    /// Verify a credential that may read replication history and chunks.
     pub fn verify_replication(&self, presented: &str) -> Option<&str> {
+        self.verify_replication_kind(presented, false)
+    }
+
+    /// Verify a credential that may push history to a receiving node.
+    pub fn verify_replication_push(&self, presented: &str) -> Option<&str> {
+        self.verify_replication_kind(presented, true)
+    }
+
+    fn verify_replication_kind(&self, presented: &str, push: bool) -> Option<&str> {
         let presented = Blake3::of(presented.as_bytes());
         let mut found = None;
-        for (label, known) in &self.replication_tokens {
-            if constant_time_eq(presented.as_bytes(), known.as_bytes()) {
-                found = Some(label.as_str());
+        for credential in &self.replication_tokens {
+            if constant_time_eq(presented.as_bytes(), credential.hash.as_bytes())
+                && credential.push == push
+            {
+                found = Some(credential.label.as_str());
             }
         }
         found
@@ -648,6 +677,35 @@ where
     commit_config_with_event(
         engine,
         format!("{TOKEN_PREFIX}{label}"),
+        hash.to_hex(),
+        event,
+    )?;
+    Ok(MintedToken {
+        label: label.to_string(),
+        secret,
+    })
+}
+
+/// Mint a credential that lets a synchronous-replication primary push history
+/// into this node. Only meaningful on a node started with
+/// `--accept-sync-replication`.
+pub fn mint_replication_push<D, C>(engine: &mut Engine<D, C>, label: &str) -> Result<MintedToken>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
+    let secret = random_secret()?;
+    let hash = Blake3::of(secret.as_bytes());
+    let event = make_security_event(
+        None,
+        None,
+        None,
+        "replication_push_token.minted",
+        "replication push token minted",
+    )?;
+    commit_config_with_event(
+        engine,
+        format!("{REPLICATION_PUSH_TOKEN_PREFIX}{label}"),
         hash.to_hex(),
         event,
     )?;
@@ -1009,6 +1067,10 @@ where
     for (prefix, action) in [
         (TOKEN_PREFIX, "token.revoked"),
         (REPLICATION_TOKEN_PREFIX, "replication_token.revoked"),
+        (
+            REPLICATION_PUSH_TOKEN_PREFIX,
+            "replication_push_token.revoked",
+        ),
     ] {
         if engine.config(&format!("{prefix}{label}"))?.is_some() {
             let event = make_security_event(

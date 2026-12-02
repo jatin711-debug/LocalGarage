@@ -220,6 +220,19 @@ impl ScrubReport {
     }
 }
 
+/// How much journal history compaction must keep. Each bound alone keeps a
+/// suffix of the journal; compaction keeps the longest of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    /// Keep segments created less than this long ago.
+    pub older_than_ms: u64,
+    /// Keep the segment holding this LSN and everything after it: the
+    /// position the slowest follower or the latest checkpoint still needs.
+    pub floor_lsn: Option<u64>,
+    /// Keep at least this many bytes of the newest journal segments.
+    pub retain_newest_bytes: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompactionStats {
     pub segments_examined: usize,
@@ -2659,12 +2672,42 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         older_than_ms: u64,
         retention_floor_lsn: Option<u64>,
     ) -> Result<CompactionStats> {
+        self.compact_with_policy(RetentionPolicy {
+            older_than_ms,
+            floor_lsn: retention_floor_lsn,
+            retain_newest_bytes: 0,
+        })
+    }
+
+    /// [`Engine::compact_with_retention`] with every retention bound explicit.
+    /// A segment is compacted only when all of them allow it, so the history
+    /// kept is the largest any one of them asks for.
+    pub fn compact_with_policy(&mut self, policy: RetentionPolicy) -> Result<CompactionStats> {
+        let RetentionPolicy {
+            older_than_ms,
+            floor_lsn: retention_floor_lsn,
+            retain_newest_bytes,
+        } = policy;
         self.ensure_maintenance_allowed("journal compaction")?;
         self.require_current_index()?;
         let all_segments = crate::journal::replay::list_segments(&self.layout.journal())?;
         let now = now_unix_ms();
         let cutoff = now.saturating_sub(older_than_ms);
         let current_active_path = self.journal.current_segment_path().to_path_buf();
+
+        // Bytes of journal newer than each segment, for the size bound.
+        let mut sizes = Vec::with_capacity(all_segments.len());
+        for segment in &all_segments {
+            sizes.push(
+                std::fs::metadata(&segment.path)
+                    .map_err(|e| Error::io(&segment.path, e))?
+                    .len(),
+            );
+        }
+        let mut newer_bytes = vec![0u64; sizes.len()];
+        for index in (0..sizes.len().saturating_sub(1)).rev() {
+            newer_bytes[index] = newer_bytes[index + 1].saturating_add(sizes[index + 1]);
+        }
 
         let mut stats = CompactionStats {
             segments_examined: all_segments.len(),
@@ -2681,8 +2724,12 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         // basis that every commit they refer to sits in the same run or an
         // earlier one, which only holds for a prefix of the journal. Every
         // `break` below therefore ends the pass rather than skipping ahead.
-        for segment_info in all_segments {
+        for (segment_index, segment_info) in all_segments.into_iter().enumerate() {
             if segment_info.path == current_active_path {
+                break;
+            }
+            // Too little history would remain after this segment.
+            if newer_bytes[segment_index] < retain_newest_bytes {
                 break;
             }
 

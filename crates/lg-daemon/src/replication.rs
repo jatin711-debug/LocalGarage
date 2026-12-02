@@ -4,10 +4,12 @@
 //! next LSN, pulls missing chunk payloads directly by BLAKE3 hash into the local blob store,
 //! and applies records in deterministic lockstep to its local journal and index.db.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -43,6 +45,9 @@ pub struct ReplicationResponse {
     pub resync_required: bool,
     pub records: Vec<ReplicatedRecordDto>,
     pub has_more: bool,
+    /// The primary's next LSN when it answered. Absent from older primaries.
+    #[serde(default)]
+    pub source_next_lsn: Option<u64>,
 }
 
 pub fn create_replication_client(
@@ -156,15 +161,154 @@ fn parse_fingerprint(value: &str) -> Result<[u8; 32], Box<dyn std::error::Error 
     Ok(out)
 }
 
+/// Config key naming the node a promotion was recorded for. Role records are
+/// ordinary journal history and replicate like everything else, so only a
+/// promotion naming this node's own identity changes how it starts.
+pub const PROMOTED_NODE_KEY: &str = "replication.promoted_node";
+
+/// A follower not heard from for this long no longer holds back journal
+/// compaction. Without an expiry, one decommissioned follower would pin the
+/// journal forever.
+pub const FOLLOWER_ACK_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// History periodic compaction always keeps, whatever followers report: the
+/// newest 24 hours and the newest 1 GiB, whichever covers more. A follower
+/// this node has not heard from since it started can still catch up within it.
+pub const RETENTION_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+pub const RETENTION_MIN_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// What the follower worker is doing, for diagnostics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowerState {
+    /// Not yet in contact with the primary.
+    #[default]
+    Starting,
+    /// Applying history, or caught up and polling.
+    Streaming,
+    /// A transient failure; retrying from the durable position.
+    Retrying,
+    /// The primary no longer retains the history this node needs next.
+    ResyncRequired,
+    /// Stopped on a protocol violation or a local failure.
+    Stopped,
+    /// This node was promoted; replicated history is no longer applied.
+    Promoted,
+}
+
+/// The follower worker's last observed state.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FollowerStatus {
+    pub state: FollowerState,
+    /// The primary's next LSN as of the last successful poll.
+    pub source_next_lsn: Option<u64>,
+    /// This node's next LSN after the last record it applied.
+    pub applied_next_lsn: Option<u64>,
+    pub last_contact_unix_ms: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+/// This node's runtime replication role and what it has observed of its
+/// peers. Everything here is a process-local observation except promotion,
+/// which mirrors a durable record and is restored at startup.
+#[derive(Debug, Default)]
+pub struct ReplicationTracker {
+    promoted: AtomicBool,
+    /// Next LSN each follower asked for, keyed by its credential label, and
+    /// when. A follower asking for LSN `n` holds everything before it.
+    acks: parking_lot::Mutex<HashMap<String, (u64, Instant)>>,
+    follower: parking_lot::Mutex<FollowerStatus>,
+}
+
+impl ReplicationTracker {
+    pub fn is_promoted(&self) -> bool {
+        self.promoted.load(Ordering::Acquire)
+    }
+
+    /// Stop applying replicated history. Call with the engine held, after the
+    /// promotion is durable: replicated records are applied under the engine
+    /// and check this first, so none lands after the role changed.
+    pub fn mark_promoted(&self) {
+        self.promoted.store(true, Ordering::Release);
+        self.follower.lock().state = FollowerState::Promoted;
+    }
+
+    pub fn record_ack(&self, follower: &str, next_lsn: u64) {
+        self.acks
+            .lock()
+            .insert(follower.to_string(), (next_lsn, Instant::now()));
+    }
+
+    /// The lowest position a follower seen within [`FOLLOWER_ACK_TTL`] still
+    /// needs, if any.
+    pub fn slowest_follower_lsn(&self) -> Option<u64> {
+        let mut acks = self.acks.lock();
+        acks.retain(|_, (_, seen)| seen.elapsed() < FOLLOWER_ACK_TTL);
+        acks.values().map(|(lsn, _)| *lsn).min()
+    }
+
+    pub fn follower_status(&self) -> FollowerStatus {
+        self.follower.lock().clone()
+    }
+
+    fn update_follower(&self, update: impl FnOnce(&mut FollowerStatus)) {
+        update(&mut self.follower.lock());
+    }
+
+    fn note_failure(&self, state: FollowerState, error: impl Into<String>) {
+        self.update_follower(|status| {
+            if status.state != FollowerState::Promoted {
+                status.state = state;
+            }
+            status.last_error = Some(error.into());
+        });
+    }
+}
+
+/// The lowest LSN compaction must retain for replication: the older of the
+/// latest checkpoint and the slowest recent follower, whichever are known.
+pub fn retention_floor(checkpoint_lsn: Option<u64>, follower_lsn: Option<u64>) -> Option<u64> {
+    match (checkpoint_lsn, follower_lsn) {
+        (Some(checkpoint), Some(follower)) => Some(checkpoint.min(follower)),
+        (checkpoint, follower) => checkpoint.or(follower),
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+/// Run engine work on the blocking pool: the engine lock can be held for a
+/// long time by maintenance, and waiting on it must not stall the executor.
+/// `None` means the closure panicked.
+async fn with_engine<T, F>(state: &AppState, work: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut crate::DaemonEngine) -> T + Send + 'static,
+{
+    let engine = state.engine();
+    tokio::task::spawn_blocking(move || work(&mut engine.lock()))
+        .await
+        .ok()
+}
+
 pub async fn run_replication_loop(
     state: AppState,
     cfg: FollowConfig,
     mut shutdown: broadcast::Receiver<()>,
 ) {
+    let tracker = state.replication().clone();
     let client = match create_replication_client(&cfg) {
         Ok(c) => c,
         Err(e) => {
             error!(error = %e, "failed to build replication HTTP client; replication aborted");
+            tracker.note_failure(
+                FollowerState::Stopped,
+                format!("cannot build replication client: {e}"),
+            );
             return;
         }
     };
@@ -184,11 +328,14 @@ pub async fn run_replication_loop(
             }
             _ = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
+        if tracker.is_promoted() {
+            info!("node was promoted; follower replication stopped");
+            break;
+        }
 
-        let engine = state.engine();
-        let local_lsn = {
-            let guard = engine.lock();
-            guard.next_lsn()
+        let Some(local_lsn) = with_engine(&state, |guard| guard.next_lsn()).await else {
+            tracker.note_failure(FollowerState::Stopped, "engine task panicked");
+            break;
         };
 
         // 1. Fetch records batch from primary
@@ -202,6 +349,7 @@ pub async fn run_replication_loop(
             Ok(r) => r,
             Err(e) => {
                 warn!(error = %e, "replication request to primary failed; retrying");
+                tracker.note_failure(FollowerState::Retrying, format!("primary unreachable: {e}"));
                 tokio::select! {
                     _ = shutdown.recv() => break,
                     _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
@@ -214,9 +362,14 @@ pub async fn run_replication_loop(
             let body = resp.text().await.unwrap_or_default();
             if status == reqwest::StatusCode::CONFLICT {
                 error!(status = %status, body = %body, "primary requires a full replication resync");
+                tracker.note_failure(FollowerState::ResyncRequired, body);
                 break 'replication;
             }
             warn!(status = %status, body = %body, "primary refused replication request; retrying in 2s");
+            tracker.note_failure(
+                FollowerState::Retrying,
+                format!("primary answered HTTP {status}"),
+            );
             tokio::select! {
                 _ = shutdown.recv() => break,
                 _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
@@ -227,6 +380,13 @@ pub async fn run_replication_loop(
             Ok(b) => b,
             Err(e) => {
                 error!(error = %e, "failed to decode replication response from primary");
+                tracker.note_failure(
+                    FollowerState::Retrying,
+                    format!("undecodable replication response: {e}"),
+                );
+                if !pause(&mut shutdown, &mut retry_delay).await {
+                    break 'replication;
+                }
                 continue;
             }
         };
@@ -237,6 +397,13 @@ pub async fn run_replication_loop(
                 floor = batch.history_floor_lsn,
                 "replication history is below the retained floor"
             );
+            tracker.note_failure(
+                FollowerState::ResyncRequired,
+                format!(
+                    "next lsn {local_lsn} is below the primary's retained floor {}",
+                    batch.history_floor_lsn
+                ),
+            );
             break 'replication;
         }
         if batch.requested_lsn != local_lsn {
@@ -245,8 +412,21 @@ pub async fn run_replication_loop(
                 returned_for = batch.requested_lsn,
                 "replication response does not match request"
             );
+            tracker.note_failure(
+                FollowerState::Stopped,
+                "replication response does not match request",
+            );
             break 'replication;
         }
+
+        tracker.update_follower(|status| {
+            if status.state != FollowerState::Promoted {
+                status.state = FollowerState::Streaming;
+            }
+            status.source_next_lsn = batch.source_next_lsn;
+            status.applied_next_lsn = Some(local_lsn);
+            status.last_contact_unix_ms = Some(now_unix_ms());
+        });
 
         if batch.records.is_empty() {
             if batch.continuation_lsn != local_lsn || batch.ending_lsn.is_some() || batch.has_more {
@@ -254,6 +434,10 @@ pub async fn run_replication_loop(
                     local_lsn,
                     continuation = batch.continuation_lsn,
                     "empty replication response hides a journal gap"
+                );
+                tracker.note_failure(
+                    FollowerState::Stopped,
+                    "empty replication response hides a journal gap",
                 );
                 break 'replication;
             }
@@ -269,6 +453,10 @@ pub async fn run_replication_loop(
                 Ok(p) => p,
                 Err(e) => {
                     error!(error = %e, lsn = item.lsn, "corrupt base64 payload in replication batch");
+                    tracker.note_failure(
+                        FollowerState::Stopped,
+                        format!("corrupt payload at lsn {}", item.lsn),
+                    );
                     break 'replication;
                 }
             };
@@ -281,10 +469,18 @@ pub async fn run_replication_loop(
                         kind = item.kind,
                         "unknown record kind in replication batch"
                     );
+                    tracker.note_failure(
+                        FollowerState::Stopped,
+                        format!("unknown record kind {} at lsn {}", item.kind, item.lsn),
+                    );
                     break 'replication;
                 }
                 Err(e) => {
                     error!(error = %e, lsn = item.lsn, "failed to decode replicated record");
+                    tracker.note_failure(
+                        FollowerState::Stopped,
+                        format!("undecodable record at lsn {}: {e}", item.lsn),
+                    );
                     break 'replication;
                 }
             };
@@ -298,6 +494,10 @@ pub async fn run_replication_loop(
             || batch.continuation_lsn != decoded.last().map_or(local_lsn, |(lsn, _)| lsn + 1)
         {
             error!(local_lsn, "replication batch is not contiguous");
+            tracker.note_failure(
+                FollowerState::Stopped,
+                "replication batch is not contiguous",
+            );
             break 'replication;
         }
 
@@ -307,9 +507,11 @@ pub async fn run_replication_loop(
                 if let Body::Chunked(chunks) = &commit.body {
                     for chunk_ref in chunks {
                         let hash = chunk_ref.hash;
-                        let verified = {
-                            let guard = engine.lock();
-                            guard.verify_blob(&hash)
+                        let Some(verified) =
+                            with_engine(&state, move |guard| guard.verify_blob(&hash)).await
+                        else {
+                            tracker.note_failure(FollowerState::Stopped, "engine task panicked");
+                            break 'replication;
                         };
 
                         let needs_pull = match verified {
@@ -319,6 +521,10 @@ pub async fn run_replication_loop(
                             | Err(lg_core::Error::BlobCorrupt { .. }) => true,
                             Err(e) => {
                                 error!(hash = %hash.to_hex(), error = %e, "cannot verify local replicated chunk");
+                                tracker.note_failure(
+                                    FollowerState::Stopped,
+                                    format!("cannot verify local chunk {}: {e}", hash.to_hex()),
+                                );
                                 break 'replication;
                             }
                         };
@@ -336,6 +542,14 @@ pub async fn run_replication_loop(
                                 Ok(r) if r.status().is_success() => r,
                                 Ok(r) => {
                                     warn!(hash = %hash.to_hex(), status = %r.status(), retry_in = ?retry_delay, "failed to pull missing chunk from primary; retrying");
+                                    tracker.note_failure(
+                                        FollowerState::Retrying,
+                                        format!(
+                                            "chunk {} pull answered HTTP {}",
+                                            hash.to_hex(),
+                                            r.status()
+                                        ),
+                                    );
                                     if !pause(&mut shutdown, &mut retry_delay).await {
                                         break 'replication;
                                     }
@@ -343,6 +557,10 @@ pub async fn run_replication_loop(
                                 }
                                 Err(e) => {
                                     warn!(hash = %hash.to_hex(), error = %e, retry_in = ?retry_delay, "network error while pulling chunk from primary; retrying");
+                                    tracker.note_failure(
+                                        FollowerState::Retrying,
+                                        format!("chunk {} pull failed: {e}", hash.to_hex()),
+                                    );
                                     if !pause(&mut shutdown, &mut retry_delay).await {
                                         break 'replication;
                                     }
@@ -354,6 +572,10 @@ pub async fn run_replication_loop(
                                 Ok(b) => b,
                                 Err(e) => {
                                     warn!(hash = %hash.to_hex(), error = %e, retry_in = ?retry_delay, "incomplete chunk read from primary; retrying");
+                                    tracker.note_failure(
+                                        FollowerState::Retrying,
+                                        format!("chunk {} read incomplete: {e}", hash.to_hex()),
+                                    );
                                     if !pause(&mut shutdown, &mut retry_delay).await {
                                         break 'replication;
                                     }
@@ -363,16 +585,28 @@ pub async fn run_replication_loop(
 
                             // Verify and store chunk locally. repair_blob
                             // checks the bytes against their address first.
-                            let stored = {
-                                let mut guard = engine.lock();
+                            let Some(stored) = with_engine(&state, move |guard| {
                                 guard
                                     .repair_blob(&hash, &bytes)
                                     .and_then(|()| guard.verify_blob(&hash))
+                            })
+                            .await
+                            else {
+                                tracker
+                                    .note_failure(FollowerState::Stopped, "engine task panicked");
+                                break 'replication;
                             };
                             match stored {
                                 Ok(true) => {}
                                 Ok(false) => {
                                     warn!(hash = %hash.to_hex(), retry_in = ?retry_delay, "pulled chunk failed local verification; retrying");
+                                    tracker.note_failure(
+                                        FollowerState::Retrying,
+                                        format!(
+                                            "pulled chunk {} failed verification",
+                                            hash.to_hex()
+                                        ),
+                                    );
                                     if !pause(&mut shutdown, &mut retry_delay).await {
                                         break 'replication;
                                     }
@@ -380,6 +614,10 @@ pub async fn run_replication_loop(
                                 }
                                 Err(e) => {
                                     warn!(hash = %hash.to_hex(), error = %e, retry_in = ?retry_delay, "failed to store pulled chunk; retrying");
+                                    tracker.note_failure(
+                                        FollowerState::Retrying,
+                                        format!("cannot store chunk {}: {e}", hash.to_hex()),
+                                    );
                                     if !pause(&mut shutdown, &mut retry_delay).await {
                                         break 'replication;
                                     }
@@ -391,27 +629,55 @@ pub async fn run_replication_loop(
                 }
             }
 
-            // 3. Atomically apply replicated record to local journal and index.db
-            {
-                let mut guard = engine.lock();
-                if let Err(e) = guard.apply_replicated_record(lsn, &record) {
-                    error!(lsn, error = %e, "failed to apply replicated record to follower");
+            // 3. Atomically apply replicated record to local journal and
+            // index.db. Authorization follows the replicated history in apply
+            // order; a revocation must not wait for a restart. A promotion
+            // that won the engine first ends replication here.
+            let tokens = state.tokens().clone();
+            let promoted = tracker.clone();
+            let Some(applied) = with_engine(&state, move |guard| {
+                if promoted.is_promoted() {
+                    return Ok(false);
+                }
+                guard.apply_replicated_record(lsn, &record)?;
+                crate::auth::refresh_after_replicated(&tokens, &record, guard)?;
+                Ok::<bool, lg_core::Error>(true)
+            })
+            .await
+            else {
+                tracker.note_failure(FollowerState::Stopped, "engine task panicked");
+                break 'replication;
+            };
+            match applied {
+                Ok(true) => {}
+                Ok(false) => {
+                    info!(lsn, "node was promoted; follower replication stopped");
                     break 'replication;
                 }
-                // Authorization follows the replicated history in apply
-                // order; a revocation must not wait for a restart.
-                if let Err(e) =
-                    crate::auth::refresh_after_replicated(state.tokens(), &record, &guard)
-                {
-                    error!(lsn, error = %e, "failed to refresh authorization after replication");
+                Err(e) => {
+                    error!(lsn, error = %e, "failed to apply replicated record to follower");
+                    tracker.note_failure(
+                        FollowerState::Stopped,
+                        format!("cannot apply lsn {lsn}: {e}"),
+                    );
                     break 'replication;
                 }
             }
 
+            tracker.update_follower(|status| status.applied_next_lsn = Some(lsn + 1));
             state.metrics().requests.fetch_add(1, Relaxed);
             retry_delay = MIN_RETRY_DELAY;
         }
     }
+
+    tracker.update_follower(|status| {
+        if matches!(
+            status.state,
+            FollowerState::Starting | FollowerState::Streaming | FollowerState::Retrying
+        ) {
+            status.state = FollowerState::Stopped;
+        }
+    });
 }
 
 const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);

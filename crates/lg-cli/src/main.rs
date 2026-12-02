@@ -78,6 +78,11 @@ enum Commands {
         /// Path to synchronous follower CA certificate PEM.
         #[arg(long)]
         sync_ca_cert: Option<PathBuf>,
+        /// Receive history pushed by a synchronous-replication primary. The
+        /// node becomes a read-only replica; the primary authenticates with a
+        /// credential from `lg token mint --replication-push`.
+        #[arg(long, conflicts_with_all = ["follow", "sync_replication_to"])]
+        accept_sync_replication: bool,
         /// Passphrase for zero-knowledge at-rest ChaCha20-Poly1305 encryption.
         #[arg(long)]
         passphrase: Option<String>,
@@ -364,6 +369,10 @@ enum TokenCommands {
         /// Mint a credential accepted only by replication control-plane routes.
         #[arg(long)]
         replication: bool,
+        /// Mint a credential a synchronous-replication primary uses to push
+        /// history into this node (started with --accept-sync-replication).
+        #[arg(long, conflicts_with = "replication")]
+        replication_push: bool,
     },
     /// List active token labels.
     List {
@@ -599,6 +608,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             sync_token,
             sync_insecure,
             sync_ca_cert,
+            accept_sync_replication,
             passphrase,
             key_file,
             skip_lock,
@@ -747,6 +757,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             let role_str = if follow_config.is_some() {
                 "Follower"
+            } else if accept_sync_replication {
+                "Follower (Sync Replication Receiver)"
             } else if sync_follower_config.is_some() {
                 "Primary (Sync Replication Active)"
             } else {
@@ -761,6 +773,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 tls: tls_config,
                 follow: follow_config,
                 sync_follower: sync_follower_config,
+                accept_sync_replication,
                 encryption_key: master_key,
                 backup_root,
                 ..DaemonConfig::default()
@@ -813,6 +826,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             engine.set_config("replication.role", "primary")?;
             engine.set_config("replication.promoted_at_lsn", &next_lsn.to_string())?;
             engine.set_config("replication.follow_url", "")?;
+            engine.set_config(
+                lg_daemon::replication::PROMOTED_NODE_KEY,
+                &node_id.to_string(),
+            )?;
             println!(
                 "Node {node_id} at {} successfully verified and promoted to Primary.",
                 path.display()
@@ -920,13 +937,16 @@ Start-Service -Name "LocalGarage""#,
                 label,
                 skip_lock,
                 replication,
+                replication_push,
             } => {
                 if skip_lock {
                     std::env::set_var("LG_SKIP_LOCK", "1");
                 }
                 let (mut engine, _) =
                     Engine::open(&path, PlatformDurability, EngineConfig::default())?;
-                let minted = if replication {
+                let minted = if replication_push {
+                    lg_daemon::auth::mint_replication_push(&mut engine, &label)?
+                } else if replication {
                     mint_replication(&mut engine, &label)?
                 } else {
                     mint(&mut engine, &label)?

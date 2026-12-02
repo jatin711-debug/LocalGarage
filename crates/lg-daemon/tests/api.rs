@@ -488,6 +488,26 @@ async fn replication_scope_is_required_for_control_plane_and_can_read_blobs() {
         .build();
     let (status, _, _) = h.send(ordinary_push).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Reading history and writing it are separate authorities: the pull
+    // credential that may read chunks may not deliver them or records.
+    let pull_push = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/blobs/{hash}"))
+        .header(header::AUTHORIZATION, format!("Bearer {replication_token}"))
+        .body(Body::from(data.clone()))
+        .unwrap();
+    let (status, _, _) = h.send(pull_push).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let pull_commit = Request::builder()
+        .method("POST")
+        .uri("/v1/replication/sync-commit")
+        .header(header::AUTHORIZATION, format!("Bearer {replication_token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"lsn":1,"kind":3,"payload":[]}"#))
+        .unwrap();
+    let (status, _, _) = h.send(pull_commit).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

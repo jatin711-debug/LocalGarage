@@ -2008,3 +2008,27 @@ fn a_detached_scrub_lets_writes_continue_and_defers_maintenance() {
     drop(scrubber);
     engine.collect_garbage(u64::MAX).unwrap();
 }
+
+#[test]
+fn compaction_keeps_the_newest_bytes_it_is_asked_to() {
+    let (_tmp, mut engine) = fresh();
+    for i in 0..3u8 {
+        engine.put("same-name", &[i; 64][..]).unwrap();
+        engine.roll_journal().unwrap();
+    }
+    let keep_everything = lg_core::engine::RetentionPolicy {
+        older_than_ms: 0,
+        floor_lsn: None,
+        retain_newest_bytes: u64::MAX,
+    };
+    let stats = engine.compact_with_policy(keep_everything).unwrap();
+    assert_eq!(stats.segments_compacted, 0, "{stats:?}");
+
+    let keep_nothing = lg_core::engine::RetentionPolicy {
+        retain_newest_bytes: 0,
+        ..keep_everything
+    };
+    let stats = engine.compact_with_policy(keep_nothing).unwrap();
+    assert!(stats.segments_compacted > 0, "{stats:?}");
+    assert_eq!(read(&engine, "same-name").as_deref(), Some(&[2u8; 64][..]));
+}
