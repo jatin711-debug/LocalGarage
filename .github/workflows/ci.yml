@@ -39,6 +39,10 @@ jobs:
 
       - name: Run Test Suite
         run: cargo test --workspace
+        env:
+          # The restore drill backs up and restores onto this directory. On
+          # Linux, /dev/shm is tmpfs: a different filesystem from the checkout.
+          LG_RESTORE_DRILL_TARGET: ${{ runner.os == 'Linux' && '/dev/shm/lg-restore-drill' || '' }}
 
       - name: Run Crash-Injection Testkit
         run: cargo test -p lg-testkit --release
