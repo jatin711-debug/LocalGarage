@@ -149,7 +149,10 @@ impl<D: Durability> BlobStore<D> {
     pub fn stage(&self, session_id: &str, seq: u32) -> Result<StagedBlob> {
         let dir = self.staging.join(session_id);
         std::fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
-        let path = dir.join(format!("{seq:08}"));
+        // Staging runs outside the engine, so two requests may stage the same
+        // sequence at once; a per-store counter keeps their files apart.
+        let unique = self.direct_seq.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{seq:08}.{unique:016}"));
         StagedBlob::create(path)
     }
 

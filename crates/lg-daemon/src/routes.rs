@@ -1028,26 +1028,41 @@ pub async fn put_object(
     // Start the consumer first: the channel is bounded, so the producer below
     // needs somebody draining it.
     let commit = tokio::task::spawn_blocking(move || -> Result<Committed, ApiError> {
-        let mut guard = engine_lock(&engine)?;
-        if let Some(key) = token.as_deref() {
-            if let Some(committed) = guard.idempotent_commit(&task_name, key)? {
-                return Ok(committed);
+        // Admission, briefly under the engine.
+        let stager = {
+            let mut guard = engine_lock(&engine)?;
+            if let Some(key) = token.as_deref() {
+                if let Some(committed) = guard.idempotent_commit(&task_name, key)? {
+                    return Ok(committed);
+                }
             }
-        }
-        let budget = object_write_budget(&guard, &principal, &task_name, max_object_bytes)?;
-        if let Some(size) = declared_len {
-            check_upload_budget(size, budget)?;
-        } else if account_quota(&guard, &principal)?.is_some() {
-            return Err(ApiError::bad_request(
-                "Content-Length is required for uploads to a bounded account",
-            ));
-        }
-        let reader = ChannelReader::new(rx);
-        let committed = match token {
-            Some(token) => guard.put_idempotent(&task_name, &token, reader)?,
-            None => guard.put(&task_name, reader)?,
+            let budget = object_write_budget(&guard, &principal, &task_name, max_object_bytes)?;
+            if let Some(size) = declared_len {
+                check_upload_budget(size, budget)?;
+            } else if account_quota(&guard, &principal)?.is_some() {
+                return Err(ApiError::new(
+                    StatusCode::LENGTH_REQUIRED,
+                    "length_required",
+                    "Content-Length is required for uploads to a bounded account",
+                ));
+            }
+            guard.begin_put(&task_name)?
         };
-        Ok(committed)
+
+        // Streaming, without the engine: a slow client delays only itself.
+        let staged = stage_outside_engine(&engine, stager, ChannelReader::new(rx))?;
+
+        // Commit, briefly under the engine. Other writes may have committed
+        // while this one streamed, so the budget is checked again against
+        // the bytes actually staged.
+        let mut guard = engine_lock(&engine)?;
+        let admitted = object_write_budget(&guard, &principal, &task_name, max_object_bytes)
+            .and_then(|budget| check_upload_budget(staged.size(), budget));
+        if let Err(e) = admitted {
+            guard.abandon_upload(staged.session_id());
+            return Err(e);
+        }
+        Ok(guard.commit_put(staged, Vec::new(), token.as_deref(), None, None)?)
     });
 
     let bytes_in = forward_upload(body, tx, declared_len).await;
@@ -1426,13 +1441,22 @@ pub async fn stage_chunk(
         .and_then(|value| value.parse::<u64>().ok());
 
     let stage = tokio::task::spawn_blocking(move || -> Result<(lg_core::Blake3, u32), ApiError> {
+        let session_budget = |guard: &DaemonEngine| -> ApiResult<u64> {
+            let session = guard
+                .session(&id)?
+                .ok_or_else(|| ApiError::not_found("upload session not found"))?;
+            object_write_budget(guard, &principal, &session.name, max_object_bytes)
+        };
+        // Admission under the engine; the chunk body is read without it.
+        let stager = {
+            let mut guard = engine_lock(&engine)?;
+            let budget = session_budget(&guard)?;
+            guard.begin_stage_chunk(&id, seq, budget)?
+        };
+        let staged = stager.write(ChannelReader::new(rx))?;
         let mut guard = engine_lock(&engine)?;
-        let session = guard
-            .session(&id)?
-            .ok_or_else(|| ApiError::not_found("upload session not found"))?;
-        let budget = object_write_budget(&guard, &principal, &session.name, max_object_bytes)?;
-        let reader = ChannelReader::new(rx);
-        Ok(guard.stage_upload_chunk_limited(&id, seq, reader, budget)?)
+        let budget = session_budget(&guard)?;
+        Ok(guard.record_staged_chunk(staged, budget)?)
     });
 
     forward_upload(body, tx, declared_len).await;
@@ -1969,7 +1993,13 @@ async fn forward_upload(
     loop {
         let frame = tokio::select! {
             _ = tx.closed() => return bytes,
-            frame = body.frame() => frame,
+            frame = tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, body.frame()) => match frame {
+                Ok(frame) => frame,
+                Err(_) => {
+                    let _ = tx.send(UploadMessage::Error(idle_upload_error())).await;
+                    return bytes;
+                }
+            },
         };
         let Some(frame) = frame else { break };
         match frame {
@@ -2011,6 +2041,41 @@ async fn forward_upload(
 }
 
 /// Take the engine lock.
+/// Stream a staged upload into the blob store without holding the engine,
+/// abandoning its session if staging fails.
+fn stage_outside_engine(
+    engine: &Arc<Mutex<DaemonEngine>>,
+    stager: lg_core::upload::Stager<
+        lg_core::durability::PlatformDurability,
+        lg_core::chunk::FixedChunker,
+    >,
+    reader: ChannelReader,
+) -> ApiResult<lg_core::upload::StagedUpload> {
+    let session_id = stager.session_id().to_string();
+    match stager.write(reader) {
+        Ok(staged) => Ok(staged),
+        Err(e) => {
+            engine.lock().abandon_upload(&session_id);
+            Err(e.into())
+        }
+    }
+}
+
+/// How long an upload body may go without delivering a byte. Staging no
+/// longer holds the engine, but a stalled client still holds a blocking
+/// thread, a session, and pinned chunks.
+const UPLOAD_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn idle_upload_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "no upload data for {} seconds",
+            UPLOAD_IDLE_TIMEOUT.as_secs()
+        ),
+    )
+}
+
 fn engine_lock(
     engine: &Arc<Mutex<DaemonEngine>>,
 ) -> ApiResult<parking_lot::MutexGuard<'_, DaemonEngine>> {
@@ -2956,9 +3021,13 @@ pub async fn drop_upload(
     let quota_scope = token_id.clone();
     let quota_max = token.max_bytes;
     let commit = tokio::task::spawn_blocking(move || -> Result<(Committed, u64), ApiError> {
+        let stager = engine_lock(&engine)?.begin_put(&task_name)?;
+        let staged = stage_outside_engine(&engine, stager, ChannelReader::new(rx))?;
+        // The durable quota is checked and recorded with the commit, under
+        // the engine, so concurrent drops cannot both spend the same bytes.
         let mut guard = engine_lock(&engine)?;
-        let reader = ChannelReader::new(rx);
-        let committed = guard.put_with_quota_limit(&task_name, reader, &quota_scope, quota_max)?;
+        let committed =
+            guard.commit_put(staged, Vec::new(), None, Some(&quota_scope), quota_max)?;
         let durable_bytes = guard.quota_usage(&quota_scope)?;
         Ok((committed, durable_bytes))
     });
@@ -2974,7 +3043,14 @@ pub async fn drop_upload(
                 body_failed = true;
                 break;
             }
-            frame = body.frame() => frame,
+            frame = tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, body.frame()) => match frame {
+                Ok(frame) => frame,
+                Err(_) => {
+                    body_failed = true;
+                    let _ = tx.send(UploadMessage::Error(idle_upload_error())).await;
+                    break;
+                }
+            },
         };
         let Some(frame) = frame else { break };
         match frame {

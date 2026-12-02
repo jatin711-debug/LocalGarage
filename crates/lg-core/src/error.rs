@@ -145,6 +145,9 @@ pub enum Error {
     #[error("the journal writer stopped after an I/O failure ({detail}); nothing further can be committed until the data directory is reopened")]
     JournalUnusable { detail: String },
 
+    #[error("chunk {hash} staged for this upload was collected before it could be committed; retry the upload")]
+    StagedChunkVanished { hash: String },
+
     #[error("could not obtain randomness: {detail}")]
     Entropy { detail: String },
 

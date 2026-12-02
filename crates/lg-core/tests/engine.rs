@@ -1634,3 +1634,126 @@ fn prefix_listing_includes_the_highest_code_point() {
     );
     assert_eq!(listed("\u{10FFFF}"), vec!["\u{10FFFF}top".to_string()]);
 }
+
+// ---- staging outside the engine ----
+
+fn loose_path(root: &Path, data: &[u8]) -> std::path::PathBuf {
+    let hex = Blake3::of(data).to_hex();
+    root.join("blobs")
+        .join(&hex[0..2])
+        .join(&hex[2..4])
+        .join(&hex)
+}
+
+/// Two uploads can stage at once; identity is assigned at commit, under the
+/// engine, so the second commit to a name becomes the next version.
+#[test]
+fn two_uploads_stage_concurrently_and_commit_in_order() {
+    let (_tmp, mut engine) = fresh();
+    let first = engine.begin_put("shared").unwrap();
+    let second = engine.begin_put("shared").unwrap();
+
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| first.write(&big(1)[..]).unwrap());
+        let b = scope.spawn(|| second.write(&big(2)[..]).unwrap());
+        (a.join().unwrap(), b.join().unwrap())
+    });
+
+    let committed_b = engine.commit_put(b, Vec::new(), None, None, None).unwrap();
+    let committed_a = engine.commit_put(a, Vec::new(), None, None, None).unwrap();
+    assert_eq!(committed_b.version + 1, committed_a.version);
+    assert_eq!(read(&engine, "shared").as_deref(), Some(&big(1)[..]));
+    assert!(
+        engine.sessions().unwrap().is_empty(),
+        "both sessions were discarded"
+    );
+}
+
+/// A chunk an upload deduplicated against while staging is pinned: a
+/// collection running before the upload commits must leave it in place.
+#[test]
+fn a_chunk_pinned_by_a_staging_upload_survives_collection() {
+    let (tmp, mut engine) = fresh();
+    engine.put("old", &big(3)[..]).unwrap();
+    engine.delete("old").unwrap();
+    engine.purge_with_lsn("old").unwrap();
+
+    let stager = engine.begin_put("new").unwrap();
+    let staged = stager.write(&big(3)[..]).unwrap();
+    assert!(loose_path(tmp.path(), &big(3)).exists());
+
+    let stats = engine.collect_garbage(u64::MAX / 2).unwrap();
+    assert!(stats.chunks_pinned >= 1, "{stats:?}");
+    assert!(
+        loose_path(tmp.path(), &big(3)).exists(),
+        "a pinned chunk is never unlinked"
+    );
+
+    engine
+        .commit_put(staged, Vec::new(), None, None, None)
+        .unwrap();
+    assert_eq!(read(&engine, "new").as_deref(), Some(&big(3)[..]));
+
+    // Once committed, the reference protects it; once purged, it is fair game.
+    engine.delete("new").unwrap();
+    engine.purge_with_lsn("new").unwrap();
+    let stats = engine.collect_garbage(u64::MAX / 2).unwrap();
+    assert_eq!(stats.chunks_pinned, 0);
+    assert!(!loose_path(tmp.path(), &big(3)).exists());
+}
+
+/// If a staged chunk is gone by commit time, the commit is refused before
+/// anything is appended to the journal, and the session is discarded.
+#[test]
+fn a_staged_chunk_that_vanished_refuses_the_commit() {
+    let (tmp, mut engine) = fresh();
+    let stager = engine.begin_put("doomed").unwrap();
+    let staged = stager.write(&big(4)[..]).unwrap();
+    let lsn_before = engine.next_lsn();
+
+    std::fs::remove_file(loose_path(tmp.path(), &big(4))).unwrap();
+    let result = engine.commit_put(staged, Vec::new(), None, None, None);
+    assert!(matches!(result, Err(Error::StagedChunkVanished { .. })));
+    assert_eq!(engine.next_lsn(), lsn_before, "nothing reached the journal");
+    assert_eq!(read(&engine, "doomed"), None);
+    assert!(engine.sessions().unwrap().is_empty());
+}
+
+/// A staged upload committed with a retry token that already committed for
+/// the same name returns the earlier commit instead of writing twice.
+#[test]
+fn a_staged_retry_with_a_committed_token_does_not_write_twice() {
+    let (_tmp, mut engine) = fresh();
+    let first = engine
+        .put_idempotent("doc", "token-1", &big(5)[..])
+        .unwrap();
+    let stager = engine.begin_put("doc").unwrap();
+    let staged = stager.write(&big(6)[..]).unwrap();
+    let again = engine
+        .commit_put(staged, Vec::new(), Some("token-1"), None, None)
+        .unwrap();
+    assert_eq!(again.version, first.version);
+    assert_eq!(read(&engine, "doc").as_deref(), Some(&big(5)[..]));
+}
+
+/// A resumable chunk is staged under its session's encryption decision, not
+/// whatever key the engine holds now, so one session never mixes schemes.
+#[test]
+fn a_resumable_chunk_follows_its_sessions_scheme() {
+    let (_tmp, mut engine) = fresh();
+    let session = engine.create_upload_session("plain-session").unwrap();
+    let key = lg_core::crypto::MasterKey::from_passphrase("later key", None).unwrap();
+    engine.set_crypto(Some(lg_core::crypto::CryptoSuite::new(key)));
+
+    let data = vec![7u8; 1000];
+    let (_, len) = engine.stage_upload_chunk(&session, 0, &data[..]).unwrap();
+    assert_eq!(
+        len as usize,
+        data.len(),
+        "stored without encryption overhead"
+    );
+    assert_eq!(
+        engine.upload_session_size(&session).unwrap(),
+        data.len() as u64
+    );
+}

@@ -461,6 +461,37 @@ Every write path strictly executes in this deterministic order:
 | **7** | Client Acknowledgment | HTTP `200 OK` / `201 Created` | Returns `Committed` metadata to client |
 | **8** | Index materialization | `index.db` | Applied inside SQLite WAL transaction with `last_applied_lsn` |
 
+Steps 1–4 run **without the engine**. An upload takes the engine only to
+admit itself (open a session, check free space and quota) and again for steps
+5–8. Between them a stager reads the client's bytes, hashes and stores each
+chunk on its own, so a slow or stalled client delays nobody else's writes.
+This is invariant 7 taken literally: no bytes pass through the commit engine.
+
+Staging outside the engine needs three rules, because until a durable
+manifest or a session chunk row references a chunk, nothing in the index
+protects it:
+
+1. **Pin before checking residency.** Each chunk's hash is pinned in a
+   process-local table before the stager decides whether a verified copy
+   (loose or packed) already exists. Pins are never persisted; after a crash
+   nothing was acknowledged and staged chunks are ordinary aged orphans.
+2. **Collection never removes a pinned chunk**, and checks the pin table while
+   holding the same lock it unlinks under, so a stager either sees the chunk
+   gone and stores it again or pinned it first.
+3. **Commit re-checks residency under the engine.** Every chunk the manifest
+   names must still be present, loose or in an indexed pack, before step 5.
+   This closes the window in which a collection decided before a pin was
+   taken but committed after. A failed check refuses the commit
+   (`upload_raced`, retryable) and appends nothing.
+
+Quota and retry-token admission are checked at admission and again at commit,
+against the bytes actually staged. An upload body that delivers nothing for
+120 seconds is abandoned.
+
+A chunk whose verified copy is already resident is not written again: its
+address is computed from the in-memory bytes first, so a deduplicated chunk
+costs no staging write and no fsync.
+
 ---
 
 ## Journal format

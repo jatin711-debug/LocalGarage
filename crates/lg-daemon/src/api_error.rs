@@ -100,6 +100,8 @@ impl From<Error> for ApiError {
             Error::IndexBehind { .. } => (S::SERVICE_UNAVAILABLE, "index_behind"),
             Error::IndexStale { .. } => (S::SERVICE_UNAVAILABLE, "index_stale"),
             Error::JournalUnusable { .. } => (S::SERVICE_UNAVAILABLE, "journal_unusable"),
+            // Nothing was committed; an immediate retry is expected to work.
+            Error::StagedChunkVanished { .. } => (S::SERVICE_UNAVAILABLE, "upload_raced"),
 
             // Damage the caller cannot do anything about, but must not be told
             // is merely "not found".

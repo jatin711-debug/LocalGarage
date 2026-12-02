@@ -25,6 +25,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::blob::{BlobStore, Verification};
@@ -36,6 +37,9 @@ use crate::index::{Index, IndexStats, ObjectVersion, Session};
 use crate::journal::{
     Body, ConfigSet, JournalConfig, JournalWriter, ObjectCommit, ObjectDelete, ObjectId,
     ObjectPurge, ObjectRestore, Record, ReplayOutcome, SecurityEvent, IDEMPOTENCY_META_KEY,
+};
+use crate::upload::{
+    ChunkPins, ChunkStager, SpaceFloor, StagedChunk, StagedUpload, Stager, StagingContext,
 };
 use crate::{Error, Lsn, NodeId, Result};
 
@@ -179,6 +183,8 @@ pub struct GcStats {
     /// Claimed chunks whose blob was already gone. Normal after an interrupted
     /// collection, not a problem.
     pub blobs_absent: u64,
+    /// Claimed chunks left alone because an upload in flight holds them.
+    pub chunks_pinned: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -247,10 +253,13 @@ pub struct Engine<D: Durability + Clone, C: Chunker> {
     config: EngineConfig,
     durability: D,
     journal: JournalWriter<D>,
-    blobs: BlobStore<D>,
-    chunks: ChunkEngine<C>,
+    blobs: Arc<BlobStore<D>>,
+    chunks: Arc<ChunkEngine<C>>,
     index: Index,
     crypto: Option<crate::crypto::CryptoSuite>,
+    /// Chunks held by uploads staging outside the engine. Collection never
+    /// removes a pinned chunk.
+    pins: Arc<ChunkPins>,
     // Dropped last, releasing the data directory.
     _lock: DataDirLock<D>,
 }
@@ -445,10 +454,11 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             config,
             durability: engine_durability,
             journal,
-            blobs,
-            chunks,
+            blobs: Arc::new(blobs),
+            chunks: Arc::new(chunks),
             index,
             crypto: None,
+            pins: Arc::default(),
             _lock: lock,
         };
 
@@ -618,46 +628,153 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         &mut self,
         name: &str,
         reader: R,
-        mut user_meta: Vec<(String, String)>,
+        user_meta: Vec<(String, String)>,
         idempotency_token: Option<&str>,
         quota_scope: Option<&str>,
         quota_max: Option<u64>,
     ) -> Result<Committed> {
-        self.require_current_index()?;
         if user_meta.iter().any(|(key, _)| key == IDEMPOTENCY_META_KEY) {
             return Err(Error::ReservedMetaKey {
                 key: IDEMPOTENCY_META_KEY.to_string(),
             });
         }
-        self.ensure_free_space()?;
-
-        let now = now_unix_ms();
-        let session_id = new_session_id()?;
-        self.index.create_session(&session_id, name, now)?;
-        self.index
-            .set_session_crypto_scheme(&session_id, u8::from(self.crypto.is_some()))?;
-
-        let packs_dir = self.layout.packs();
-        let index = &self.index;
-        let packed = |hash: &Blake3| packed_copy_verifies(index, &packs_dir, hash);
-        let outcome = match self.chunks.write_stream_deduplicated(
-            &self.blobs,
-            &session_id,
-            reader,
-            self.crypto.as_ref(),
-            &packed,
-        ) {
-            Ok(outcome) => outcome,
+        let stager = self.begin_put(name)?;
+        let session_id = stager.session_id().to_string();
+        let staged = match stager.write(reader) {
+            Ok(staged) => staged,
             Err(e) => {
                 self.discard_session(&session_id);
                 return Err(e);
             }
         };
+        self.commit_put(staged, user_meta, idempotency_token, quota_scope, quota_max)
+    }
 
+    /// Open an upload: admit it against the index and free space, and create
+    /// the disposable session its staging lives under.
+    ///
+    /// The returned [`Stager`] streams bytes into the blob store without the
+    /// engine, so callers should release any lock around the engine while it
+    /// runs. Nothing is committed until [`Engine::commit_put`].
+    pub fn begin_put(&mut self, name: &str) -> Result<Stager<D, C>> {
+        self.require_current_index()?;
+        self.ensure_free_space()?;
+        let session_id = new_session_id()?;
+        let scheme = u8::from(self.crypto.is_some());
+        self.index
+            .create_session(&session_id, name, now_unix_ms())?;
+        if let Err(e) = self.index.set_session_crypto_scheme(&session_id, scheme) {
+            self.discard_session(&session_id);
+            return Err(e);
+        }
+        Ok(Stager {
+            blobs: self.blobs.clone(),
+            chunks: self.chunks.clone(),
+            crypto: self.crypto.clone(),
+            context: self.staging_context(),
+            session_id,
+            name: name.to_string(),
+            crypto_scheme: scheme,
+        })
+    }
+
+    /// Abandon a session whose staging failed or will not be committed.
+    /// Nothing was acknowledged; this only tidies up early.
+    pub fn abandon_upload(&mut self, session_id: &str) {
+        self.discard_session(session_id);
+    }
+
+    /// Commit a staged upload.
+    ///
+    /// Durability contract: every chunk was synced into `blobs/` by the
+    /// stager, and is confirmed resident here, under the engine, before the
+    /// commit record is appended. The journal fsync is the commit point;
+    /// nothing before it is acknowledged. The staged chunks stay pinned until
+    /// this returns, by which time the index references them.
+    ///
+    /// The session is discarded on every outcome. A retry token already
+    /// committed for this name returns that commit instead of writing again.
+    pub fn commit_put(
+        &mut self,
+        staged: StagedUpload,
+        mut user_meta: Vec<(String, String)>,
+        idempotency_token: Option<&str>,
+        quota_scope: Option<&str>,
+        quota_max: Option<u64>,
+    ) -> Result<Committed> {
+        let session_id = staged.session_id.clone();
+        let result = (|| {
+            self.require_current_index()?;
+            if user_meta.iter().any(|(key, _)| key == IDEMPOTENCY_META_KEY) {
+                return Err(Error::ReservedMetaKey {
+                    key: IDEMPOTENCY_META_KEY.to_string(),
+                });
+            }
+            if let Some(token) = idempotency_token {
+                if let Some(committed) = self.idempotent_commit(&staged.name, token)? {
+                    return Ok(committed);
+                }
+            }
+            let crypto_now = u8::from(self.crypto.is_some());
+            if staged.crypto_scheme != crypto_now {
+                return Err(Error::Crypto(
+                    "the vault key changed while this upload was staging".to_string(),
+                ));
+            }
+            self.ensure_staged_resident(&staged.outcome.body)?;
+            self.commit_staged_outcome(
+                &staged.name,
+                &staged.outcome,
+                &mut user_meta,
+                idempotency_token,
+                quota_scope,
+                quota_max,
+            )
+        })();
+        // Whatever happened, the session is garbage now. After IndexBehind
+        // the commit is durable and the index catches up on reopen.
+        self.discard_session(&session_id);
+        // Pins are released only now, after the index references the chunks.
+        drop(staged);
+        result
+    }
+
+    /// Every chunk a staged upload names must still be resident before its
+    /// commit record may be appended. Pins keep collection away from them;
+    /// this closes the remaining window in which a collection that decided
+    /// before a pin was taken committed afterwards.
+    fn ensure_staged_resident(&self, body: &Body) -> Result<()> {
+        let Body::Chunked(chunks) = body else {
+            return Ok(());
+        };
+        let packs_dir = self.layout.packs();
+        let mut checked = std::collections::HashSet::new();
+        for chunk in chunks {
+            if !checked.insert(chunk.hash) {
+                continue;
+            }
+            if !crate::upload::chunk_resident(&self.blobs, &self.index, &packs_dir, &chunk.hash)? {
+                return Err(Error::StagedChunkVanished {
+                    hash: chunk.hash.to_hex(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_staged_outcome(
+        &mut self,
+        name: &str,
+        outcome: &crate::chunk::WriteOutcome,
+        user_meta: &mut Vec<(String, String)>,
+        idempotency_token: Option<&str>,
+        quota_scope: Option<&str>,
+        quota_max: Option<u64>,
+    ) -> Result<Committed> {
+        let now = now_unix_ms();
         if let (Some(scope), Some(max)) = (quota_scope, quota_max) {
             let size = self.index.quota_usage(scope)?.saturating_add(outcome.size);
             if size > max {
-                self.discard_session(&session_id);
                 return Err(Error::ObjectTooLarge { size, max });
             }
         }
@@ -678,8 +795,8 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             version,
             size: outcome.size,
             content_hash: outcome.content_hash,
-            body: outcome.body,
-            user_meta,
+            body: outcome.body.clone(),
+            user_meta: std::mem::take(user_meta),
             created_at_unix_ms: now,
             crypto_scheme: if self.crypto.is_some() { 1 } else { 0 },
         });
@@ -705,7 +822,6 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 .index
                 .apply_all(&[(object_lsn, record.clone()), (quota_lsn, quota)])
             {
-                self.discard_session(&session_id);
                 return Err(Error::IndexBehind {
                     lsn: quota_lsn,
                     source: Box::new(source),
@@ -716,7 +832,6 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             let object_lsn = self.journal.commit(&record)?;
             crate::failpoint!("engine.after_commit_point");
             if let Err(source) = self.index.apply(object_lsn, &record) {
-                self.discard_session(&session_id);
                 return Err(Error::IndexBehind {
                     lsn: object_lsn,
                     source: Box::new(source),
@@ -728,7 +843,6 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         // that suggests otherwise.
 
         crate::failpoint!("engine.before_session_cleanup");
-        self.discard_session(&session_id);
 
         Ok(Committed {
             object_id,
@@ -739,6 +853,23 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             lsn,
             deduplicated,
         })
+    }
+
+    fn staging_context(&self) -> StagingContext {
+        StagingContext {
+            pins: self.pins.clone(),
+            index_path: self.layout.index(),
+            packs_dir: self.layout.packs(),
+            space: self.space_floor(),
+        }
+    }
+
+    fn space_floor(&self) -> SpaceFloor {
+        SpaceFloor {
+            root: self.layout.root().to_path_buf(),
+            bytes: self.config.free_bytes_floor,
+            fraction: self.config.free_fraction_floor,
+        }
     }
 
     /// Record a configuration value in the journal.
@@ -1899,61 +2030,96 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         reader: R,
         max_size: u64,
     ) -> Result<(Blake3, u32)> {
+        let stager = self.begin_stage_chunk(session_id, seq, max_size)?;
+        let staged = stager.write(reader)?;
+        self.record_staged_chunk(staged, max_size)
+    }
+
+    /// Admit one resumable chunk for staging outside the engine.
+    ///
+    /// The chunk is stored under the session's own encryption decision, made
+    /// when the session was created, so a key configured or removed since
+    /// cannot mix schemes within one session.
+    pub fn begin_stage_chunk(
+        &mut self,
+        session_id: &str,
+        seq: u32,
+        max_size: u64,
+    ) -> Result<ChunkStager<D>> {
+        self.require_current_index()?;
         self.ensure_free_space()?;
-        let _session = self
+        let scheme = self
             .index
-            .session(session_id)?
+            .session_crypto_scheme(session_id)?
             .ok_or_else(|| Error::SessionNotFound {
                 session_id: session_id.to_string(),
             })?;
-        let mut plain = Vec::new();
-        let max = crate::chunk::CHUNK_SIZE;
-        reader
-            .take((max + 1) as u64)
-            .read_to_end(&mut plain)
-            .map_err(Error::Stream)?;
-        if plain.len() > max {
-            return Err(Error::SessionChunkTooLarge {
-                session_id: session_id.to_string(),
-                max,
-            });
-        }
-
-        let scheme = self.index.session_crypto_scheme(session_id)?.unwrap_or(0);
-        let overhead = crypto_overhead(scheme)?;
-        let chunks = self.index.session_chunks(session_id)?;
-        let previous = match chunks.iter().find(|(sequence, _, _)| *sequence == seq) {
-            Some((_, _, len)) => u64::from(*len).checked_sub(overhead).ok_or_else(|| {
-                Error::Encode("session chunk is shorter than encryption overhead".to_string())
-            })?,
-            None => 0,
+        let crypto = match scheme {
+            0 => None,
+            1 => Some(self.crypto.clone().ok_or(Error::KeyRequired)?),
+            other => {
+                return Err(Error::Crypto(format!(
+                    "upload session uses unknown encryption scheme {other}"
+                )))
+            }
         };
+        let base_size = self.session_size_excluding(session_id, seq, scheme)?;
+        Ok(ChunkStager {
+            blobs: self.blobs.clone(),
+            crypto,
+            context: self.staging_context(),
+            session_id: session_id.to_string(),
+            seq,
+            base_size,
+            max_size,
+            max_chunk: crate::chunk::CHUNK_SIZE,
+        })
+    }
+
+    /// Record a staged chunk in its session, re-checking under the engine
+    /// that the session still exists and the size still fits `max_size`.
+    /// Once recorded, the session row protects the chunk from collection.
+    pub fn record_staged_chunk(
+        &mut self,
+        staged: StagedChunk,
+        max_size: u64,
+    ) -> Result<(Blake3, u32)> {
+        let scheme = self
+            .index
+            .session_crypto_scheme(&staged.session_id)?
+            .ok_or_else(|| Error::SessionNotFound {
+                session_id: staged.session_id.clone(),
+            })?;
         let size = self
-            .upload_session_size(session_id)?
-            .saturating_sub(previous)
-            .saturating_add(plain.len() as u64);
+            .session_size_excluding(&staged.session_id, staged.seq, scheme)?
+            .saturating_add(staged.plain_len);
         if size > max_size {
             return Err(Error::ObjectTooLarge {
                 size,
                 max: max_size,
             });
         }
+        self.index.record_session_chunk(
+            &staged.session_id,
+            staged.seq,
+            &staged.hash,
+            staged.len,
+            now_unix_ms(),
+        )?;
+        Ok((staged.hash, staged.len))
+    }
 
-        let stored = if let Some(crypto) = &self.crypto {
-            let (ciphertext, _) = crypto.encrypt_chunk(&plain)?;
-            ciphertext
-        } else {
-            plain
+    /// Plaintext bytes staged in a session, not counting sequence `seq`.
+    fn session_size_excluding(&self, session_id: &str, seq: u32, scheme: u8) -> Result<u64> {
+        let overhead = crypto_overhead(scheme)?;
+        let total = self.upload_session_size(session_id)?;
+        let previous = match self.index.session_chunk_len(session_id, seq)? {
+            Some(len) => u64::from(len).checked_sub(overhead).ok_or_else(|| {
+                Error::Encode("session chunk is shorter than encryption overhead".to_string())
+            })?,
+            None => 0,
         };
-        let len = stored.len() as u32;
-        let mut staged = self.blobs.stage(session_id, seq)?;
-        staged.write(&stored)?;
-        let sealed = self.blobs.seal(staged)?;
-        let hash = sealed.hash;
-        self.blobs.link(sealed)?;
-        self.index
-            .record_session_chunk(session_id, seq, &hash, len, now_unix_ms())?;
-        Ok((hash, len))
+        Ok(total.saturating_sub(previous))
     }
 
     /// Plaintext bytes currently staged in a disposable session. Encryption
@@ -1966,17 +2132,13 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 session_id: session_id.to_string(),
             })?;
         let overhead = crypto_overhead(scheme)?;
-        self.index
-            .session_chunks(session_id)?
-            .iter()
-            .try_fold(0u64, |total, (_, _, len)| {
-                let plain = u64::from(*len).checked_sub(overhead).ok_or_else(|| {
-                    Error::Encode("session chunk is shorter than encryption overhead".to_string())
-                })?;
-                total
-                    .checked_add(plain)
-                    .ok_or_else(|| Error::Encode("session size overflow".to_string()))
-            })
+        let (count, stored) = self.index.session_chunk_totals(session_id)?;
+        let overheads = count
+            .checked_mul(overhead)
+            .ok_or_else(|| Error::Encode("session size overflow".to_string()))?;
+        stored.checked_sub(overheads).ok_or_else(|| {
+            Error::Encode("session chunk is shorter than encryption overhead".to_string())
+        })
     }
 
     /// Commit a staged upload session into an object version.
@@ -2043,7 +2205,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             let plain_bytes = if let Some(crypto) = &self.crypto {
                 crypto.decrypt_chunk(&chunk_bytes)?
             } else {
-                chunk_bytes.clone()
+                chunk_bytes
             };
             let expected_len = if self.crypto.is_some() {
                 plain_bytes.len() as u64 + crate::crypto::CRYPTO_OVERHEAD as u64
@@ -2155,6 +2317,16 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         };
 
         for hash in collection.hashes().to_vec() {
+            // Hold the pin table across the decision and the removal: an
+            // upload pins before it checks residency, so it either sees the
+            // chunk gone and stores it again, or pinned it first and this
+            // pass leaves it alone.
+            let pins = self.pins.clone();
+            let pinned = pins.lock();
+            if pinned.contains_key(&hash) {
+                stats.chunks_pinned += 1;
+                continue;
+            }
             if collection.is_packed(&hash)? {
                 collection.remove_pack_entry(&hash)?;
                 stats.packed_blobs_removed += 1;
@@ -2657,19 +2829,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// Running a filesystem to zero is a classic corruption trigger, and SQLite
     /// needs headroom to commit at all.
     fn ensure_free_space(&self) -> Result<()> {
-        let stats =
-            fs4::statvfs(self.layout.root()).map_err(|e| Error::io(self.layout.root(), e))?;
-
-        let proportional = (stats.total_space() as f64 * self.config.free_fraction_floor) as u64;
-        let floor = self.config.free_bytes_floor.max(proportional);
-
-        if stats.available_space() < floor {
-            return Err(Error::OutOfSpace {
-                available: stats.available_space(),
-                floor,
-            });
-        }
-        Ok(())
+        self.space_floor().check()
     }
 
     /// Best-effort cleanup of a finished or abandoned session.
@@ -2691,18 +2851,6 @@ fn is_absent(error: &Error) -> bool {
         Error::Io { source, .. } => source.kind() == std::io::ErrorKind::NotFound,
         _ => false,
     }
-}
-
-/// Whether an indexed packed copy of `hash` exists and verifies right now.
-/// A stale or damaged entry answers `false`, so the caller stores the chunk.
-fn packed_copy_verifies(index: &Index, packs_dir: &Path, hash: &Blake3) -> Result<bool> {
-    let Some(entry) = index.pack_entry(hash)? else {
-        return Ok(false);
-    };
-    Ok(
-        crate::pack::read_pack_blob(packs_dir, &entry.pack_id, entry.offset, entry.len, hash)
-            .is_ok(),
-    )
 }
 
 /// A record compaction carries forward: decoded, or an optional kind this

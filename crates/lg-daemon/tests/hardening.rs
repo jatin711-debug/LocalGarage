@@ -322,7 +322,7 @@ async fn rejected_admission_and_completed_retries_do_not_wait_for_body_bytes() {
     );
     for (name, length, key, expected) in [
         ("over", Some(50), None, StatusCode::PAYLOAD_TOO_LARGE),
-        ("unknown", None, None, StatusCode::BAD_REQUEST),
+        ("unknown", None, None, StatusCode::LENGTH_REQUIRED),
         ("retry", Some(60), Some("key"), StatusCode::CREATED),
     ] {
         let (_tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(1);
@@ -651,8 +651,11 @@ async fn cancelling_a_handler_cannot_commit_a_partial_upload() {
     let app = h.app.clone();
     let task = tokio::spawn(async move { send(&app, upload).await });
     let engine = h.state.engine();
+    // Staging runs without the engine lock; the upload's session shows it has
+    // been admitted and is streaming.
+    let open_sessions = || engine.lock().sessions().map(|s| s.len()).unwrap_or(0);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while engine.try_lock().is_some() {
+        while open_sessions() == 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -663,8 +666,9 @@ async fn cancelling_a_handler_cannot_commit_a_partial_upload() {
     tokio::task::yield_now().await;
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
+    // The staging side sees the producer vanish and abandons the session.
     tokio::time::timeout(Duration::from_secs(5), async {
-        while engine.try_lock().is_none() {
+        while open_sessions() != 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -742,4 +746,55 @@ async fn cancelling_a_drop_upload_releases_its_reservation() {
         .0,
         StatusCode::CREATED
     );
+}
+
+/// Upload bytes stream without the engine lock. A client that stalls mid-body
+/// must not delay anybody else's writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_upload_does_not_block_other_writes() {
+    let h = harness(None, 1_000_000, false);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(1);
+    let stalled = request(
+        &h.alice,
+        "PUT",
+        "/v1/objects/stalled",
+        Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
+        None,
+        None,
+    );
+    let app = h.app.clone();
+    let stalled_task = tokio::spawn(async move { send(&app, stalled).await });
+    tx.send(Ok(Bytes::from(vec![1; 9000]))).await.unwrap();
+
+    let engine = h.state.engine();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.lock().sessions().map(|s| s.len()).unwrap_or(0) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // The stalled body is still open; an unrelated write completes anyway.
+    let status = tokio::time::timeout(
+        Duration::from_secs(10),
+        send(
+            &h.app,
+            request(
+                &h.alice,
+                "PUT",
+                "/v1/objects/unblocked",
+                Body::from(vec![2; 9000]),
+                Some(9000),
+                None,
+            ),
+        ),
+    )
+    .await
+    .expect("a concurrent write must not wait for the stalled upload")
+    .0;
+    assert_eq!(status, StatusCode::CREATED);
+
+    drop(tx);
+    let _ = stalled_task.await;
 }

@@ -816,6 +816,29 @@ impl Index {
         Ok(())
     }
 
+    /// Stored length of one session chunk, if staged.
+    pub fn session_chunk_len(&self, session_id: &str, seq: u32) -> Result<Option<u32>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT len FROM session_chunks WHERE session_id = ?1 AND seq = ?2",
+                params![session_id, seq],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// `(chunk count, total stored bytes)` of a session, summed in SQL rather
+    /// than materialized, so per-chunk admission stays proportional.
+    pub fn session_chunk_totals(&self, session_id: &str) -> Result<(u64, u64)> {
+        let (count, total): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(len), 0) FROM session_chunks WHERE session_id = ?1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((count as u64, total as u64))
+    }
+
     pub fn session_chunks(&self, session_id: &str) -> Result<Vec<(u32, Blake3, u32)>> {
         let mut stmt = self.conn.prepare(
             "SELECT seq, hash, len FROM session_chunks

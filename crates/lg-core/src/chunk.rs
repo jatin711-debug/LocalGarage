@@ -86,6 +86,31 @@ pub struct WriteOutcome {
     pub bytes_added: u64,
 }
 
+/// What a chunked write needs to know beyond the loose blob store.
+pub trait ChunkResidency {
+    /// Called with each chunk's address before its residency is checked, so
+    /// the caller can protect it from collection until a manifest references
+    /// it, or refuse to continue (for example when space runs low).
+    fn admit(&self, hash: &Blake3, len: usize) -> Result<()>;
+
+    /// Whether a copy verified against `hash` exists outside the loose store.
+    fn packed(&self, hash: &Blake3) -> Result<bool>;
+}
+
+/// Residency with no packed copies and nothing to protect: the caller holds
+/// whatever excludes collection for the duration of the write.
+pub struct LooseOnly;
+
+impl ChunkResidency for LooseOnly {
+    fn admit(&self, _hash: &Blake3, _len: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn packed(&self, _hash: &Blake3) -> Result<bool> {
+        Ok(false)
+    }
+}
+
 pub struct ChunkEngine<C: Chunker> {
     chunker: C,
     inline_max: usize,
@@ -150,19 +175,19 @@ impl<C: Chunker> ChunkEngine<C> {
         D: Durability,
         R: Read,
     {
-        self.write_stream_deduplicated(store, session_id, reader, crypto, &|_| Ok(false))
+        self.write_stream_deduplicated(store, session_id, reader, crypto, &LooseOnly)
     }
 
-    /// [`Self::write_stream_with_crypto`], also treating chunks for which
-    /// `packed` returns `true` as resident. `packed` must only answer `true`
-    /// after verifying the packed copy against its hash.
+    /// [`Self::write_stream_with_crypto`], consulting `residency` for every
+    /// chunk: it admits the chunk before its residency is checked and may
+    /// report verified copies outside the loose store.
     pub fn write_stream_deduplicated<D, R>(
         &self,
         store: &BlobStore<D>,
         session_id: &str,
         mut reader: R,
         crypto: Option<&crate::crypto::CryptoSuite>,
-        packed: &dyn Fn(&Blake3) -> Result<bool>,
+        residency: &dyn ChunkResidency,
     ) -> Result<WriteOutcome>
     where
         D: Durability,
@@ -218,21 +243,24 @@ impl<C: Chunker> ChunkEngine<C> {
 
                     // Address the stored payload from the in-memory bytes
                     // first, so a verified resident skips the write and fsync.
+                    let packed = |hash: &Blake3| residency.packed(hash);
                     if let Some(c) = crypto {
                         let (cipher_payload, cipher_hash) = c.encrypt_chunk(chunk)?;
                         chunk_len = cipher_payload.len() as u32;
                         hash = cipher_hash;
+                        residency.admit(&hash, cipher_payload.len())?;
                         is_new = store.store_chunk(
                             session_id,
                             seq,
                             &cipher_payload,
                             cipher_hash,
-                            packed,
+                            &packed,
                         )?;
                     } else {
                         chunk_len = len as u32;
                         hash = Blake3::of(chunk);
-                        is_new = store.store_chunk(session_id, seq, chunk, hash, packed)?;
+                        residency.admit(&hash, len)?;
+                        is_new = store.store_chunk(session_id, seq, chunk, hash, &packed)?;
                     }
                 }
 
