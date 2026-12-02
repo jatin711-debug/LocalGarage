@@ -1467,7 +1467,41 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Normalise an administrator-chosen Drop prefix.
+///
+/// Surrounding slashes and whitespace are dropped; inside, the prefix follows
+/// the object-name rules plus a few a path should never need: no backslash,
+/// control character, or empty, `.` or `..` segment. A prefix inside the
+/// account namespace must name the account (`users/<id>`, or below it), so
+/// an uploader can never choose which library a link writes into.
+pub fn normalize_drop_prefix(prefix: &str) -> std::result::Result<String, &'static str> {
+    let prefix = prefix.trim().trim_matches('/');
+    if prefix.len() > 512 {
+        return Err("drop prefixes are limited to 512 bytes");
+    }
+    if prefix.contains('\\') {
+        return Err("drop prefixes may not contain backslashes");
+    }
+    if prefix.chars().any(char::is_control) {
+        return Err("drop prefixes may not contain control characters");
+    }
+    if !prefix.is_empty()
+        && prefix
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err("drop prefixes may not contain empty, '.' or '..' path segments");
+    }
+    if prefix == "users" {
+        return Err("a drop prefix inside users/ must name an account: users/<account id>");
+    }
+    Ok(prefix.to_string())
+}
+
 /// Mint a scoped, time-bounded drop token for mobile web uploads ("Magic Drop").
+///
+/// The prefix is normalised with [`normalize_drop_prefix`]; one that names an
+/// account must name one that exists.
 pub fn mint_drop_token<D, C>(
     engine: &mut Engine<D, C>,
     label: &str,
@@ -1479,6 +1513,19 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
+    let prefix = normalize_drop_prefix(prefix)
+        .map_err(|reason| lg_core::Error::Encode(reason.to_string()))?;
+    if let Some(account) = prefix.strip_prefix("users/") {
+        let account = account.split('/').next().unwrap_or_default();
+        if engine
+            .config(&format!("{ACCOUNT_PREFIX}{account}"))?
+            .is_none()
+        {
+            return Err(lg_core::Error::Encode(format!(
+                "the drop prefix names an account that does not exist: {account}"
+            )));
+        }
+    }
     let rand = random_secret()?;
     let id = format!("drp_{}", &rand[..16]);
     let now_ms = std::time::SystemTime::now()
@@ -1490,7 +1537,7 @@ where
     let token = DropToken {
         id: id.clone(),
         label: label.to_string(),
-        prefix: prefix.trim_matches('/').to_string(),
+        prefix,
         created_at_unix_ms: now_ms,
         expires_at_unix_ms,
         max_bytes,

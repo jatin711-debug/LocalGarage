@@ -966,7 +966,8 @@ heterogeneous links this project targets.
 
 ### 5. Ephemeral Drop Tokens & Upload Confinement
 - **Scoped Drop Tokens**: Mobile browser uploads authenticate via ephemeral capability tokens (`drp_<16 hex bytes>`).
-- **Path Confinement**: Uploads are strictly confined to the token's configured prefix; all names undergo path traversal validation (`..`, control characters, backslashes, absolute paths).
+- **Path Confinement**: Uploads are strictly confined to the token's configured prefix; all names undergo path traversal validation (`..`, control characters, backslashes, absolute paths). The prefix is normalised when the token is minted (surrounding slashes dropped; no backslash, control character, or empty, `.` or `..` segment; `400 invalid_drop_prefix` otherwise).
+- **Account Libraries**: Every account's library lives under `users/<account id>/`. A Drop name chosen by the uploader may never land there (`400 drop_name_reserved`), so a link with an empty or ordinary prefix cannot write into any account. Only an administrator can point a link into an account, by minting it with a prefix inside `users/<id>/` for an account that exists; uploads through it are admitted and rechecked at commit against that account's quota, need a `Content-Length` when the account is bounded, and stop when the account is disabled or deleted (`403 drop_target_unavailable`).
 - **Atomic Quota Reservation**: Active Drop requests reserve capacity separately from committed journal usage in `TokenStore`. Failure or cancellation releases only the capacity that request reserved. The engine also checks cumulative durable usage under the writer lock before the object/quota journal commit; completion reconciliation never lowers committed usage.
 - **Time Bounds**: Expired drop tokens are rejected at the edge before allocating any storage resources.
 

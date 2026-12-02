@@ -1874,21 +1874,63 @@ async fn ensure_session_owner(
     .await
 }
 
+/// The durable account record, read under the engine.
+fn stored_account(
+    engine: &DaemonEngine,
+    account_id: &str,
+) -> ApiResult<Option<crate::auth::Account>> {
+    let Some(stored) = engine.config(&format!("{}{account_id}", crate::auth::ACCOUNT_PREFIX))?
+    else {
+        return Ok(None);
+    };
+    serde_json::from_str(&stored)
+        .map(Some)
+        .map_err(|_| ApiError::engine_unusable())
+}
+
 fn account_quota(engine: &DaemonEngine, principal: &Principal) -> ApiResult<Option<(String, u64)>> {
     let Some(account_id) = &principal.account_id else {
         return Ok(None);
     };
-    let stored = engine
-        .config(&format!("{}{account_id}", crate::auth::ACCOUNT_PREFIX))?
+    let account = stored_account(engine, account_id)?
         .ok_or_else(|| ApiError::unauthorized("account is no longer available"))?;
-    let account: crate::auth::Account =
-        serde_json::from_str(&stored).map_err(|_| ApiError::engine_unusable())?;
     if !account.enabled || account.must_change_password {
         return Err(ApiError::unauthorized("account is not permitted to write"));
     }
     Ok(account
         .quota_bytes
         .map(|quota| (format!("users/{account_id}/"), quota)))
+}
+
+/// The quota of the account a Drop link writes into. The link is the
+/// credential, so the account's own password state does not matter, but a
+/// disabled or deleted account takes no more uploads.
+fn drop_account_quota(engine: &DaemonEngine, account_id: &str) -> ApiResult<Option<(String, u64)>> {
+    match stored_account(engine, account_id)? {
+        Some(account) if account.enabled => Ok(account
+            .quota_bytes
+            .map(|quota| (format!("users/{account_id}/"), quota))),
+        _ => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "drop_target_unavailable",
+            "the account this magic drop link writes into is not available",
+        )),
+    }
+}
+
+/// Bytes `name` may hold within `quota`, crediting the version it replaces.
+fn quota_budget(
+    engine: &DaemonEngine,
+    quota: Option<(String, u64)>,
+    name: &str,
+    maximum: u64,
+) -> ApiResult<u64> {
+    let Some((prefix, quota)) = quota else {
+        return Ok(maximum);
+    };
+    let current = engine.index().logical_usage(&prefix)?;
+    let replaced = engine.head(name)?.map(|version| version.size).unwrap_or(0);
+    Ok(maximum.min(quota.saturating_sub(current.saturating_sub(replaced))))
 }
 
 // Call only with the writer lock held, and retain it through the commit.
@@ -1898,12 +1940,21 @@ fn object_write_budget(
     name: &str,
     maximum: u64,
 ) -> ApiResult<u64> {
-    let Some((prefix, quota)) = account_quota(engine, principal)? else {
-        return Ok(maximum);
-    };
-    let current = engine.index().logical_usage(&prefix)?;
-    let replaced = engine.head(name)?.map(|version| version.size).unwrap_or(0);
-    Ok(maximum.min(quota.saturating_sub(current.saturating_sub(replaced))))
+    quota_budget(engine, account_quota(engine, principal)?, name, maximum)
+}
+
+/// The reserved root under which every account's library lives.
+const ACCOUNT_NAMESPACE: &str = "users/";
+
+/// The account a Drop prefix writes into: `users/<id>` or anything below it.
+/// Only an administrator chooses a prefix, so only an administrator can point
+/// a Drop link into an account.
+fn drop_target_account(prefix: &str) -> Option<&str> {
+    prefix
+        .strip_prefix(ACCOUNT_NAMESPACE)?
+        .split('/')
+        .next()
+        .filter(|id| !id.is_empty())
 }
 
 fn check_upload_budget(size: u64, maximum: u64) -> ApiResult<()> {
@@ -2826,7 +2877,9 @@ pub struct ScrubResponse {
 
 /// Run a read-only integrity scrub, including loose and packed payloads.
 pub async fn scrub(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
-    require_admin(authenticate(&state, &headers)?)?;
+    // A scrub reads every payload in the store. A browser must not be able
+    // to start one on an administrator's behalf from another site.
+    require_admin_mutating(&state, &headers)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let engine = state.engine();
@@ -3147,12 +3200,24 @@ pub async fn drop_upload(
         .unwrap_or_else(|| "drop.dat".to_string());
 
     let clean_name = raw_name.trim().trim_start_matches('/').replace('\\', "/");
-    let full_name = if token.prefix.is_empty() {
+    let prefix = token.prefix.trim_matches('/');
+    let full_name = if prefix.is_empty() {
         clean_name
     } else {
-        format!("{}/{}", token.prefix.trim_end_matches('/'), clean_name)
+        format!("{prefix}/{clean_name}")
     };
     validate_name(&full_name)?;
+    // The uploader chooses the name below the prefix, so a link whose prefix
+    // is not inside an account must not reach into one: every account's
+    // library lives under `users/<id>/`.
+    let target_account = drop_target_account(prefix).map(str::to_owned);
+    if target_account.is_none() && full_name.starts_with(ACCOUNT_NAMESPACE) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "drop_name_reserved",
+            "magic drop uploads may not be named into an account library",
+        ));
+    }
 
     let upfront_len = headers
         .get(header::CONTENT_LENGTH)
@@ -3174,11 +3239,42 @@ pub async fn drop_upload(
     let quota_scope = token_id.clone();
     let quota_max = token.max_bytes;
     let commit = tokio::task::spawn_blocking(move || -> Result<(Committed, u64), ApiError> {
-        let stager = engine_lock(&engine)?.begin_put(&task_name)?;
+        // A link pointed into an account spends that account's quota too,
+        // admitted and rechecked under the engine like the account's own
+        // uploads.
+        let stager = {
+            let mut guard = engine_lock(&engine)?;
+            if let Some(account) = target_account.as_deref() {
+                let quota = drop_account_quota(&guard, account)?;
+                let bounded = quota.is_some();
+                let budget = quota_budget(&guard, quota, &task_name, u64::MAX)?;
+                match upfront_len {
+                    Some(size) => check_upload_budget(size, budget)?,
+                    None if bounded => {
+                        return Err(ApiError::new(
+                            StatusCode::LENGTH_REQUIRED,
+                            "length_required",
+                            "Content-Length is required for uploads to a bounded account",
+                        ))
+                    }
+                    None => {}
+                }
+            }
+            guard.begin_put(&task_name)?
+        };
         let staged = stage_outside_engine(&engine, stager, ChannelReader::new(rx))?;
         // The durable quota is checked and recorded with the commit, under
         // the engine, so concurrent drops cannot both spend the same bytes.
         let mut guard = engine_lock(&engine)?;
+        if let Some(account) = target_account.as_deref() {
+            let admitted = drop_account_quota(&guard, account)
+                .and_then(|quota| quota_budget(&guard, quota, &task_name, u64::MAX))
+                .and_then(|budget| check_upload_budget(staged.size(), budget));
+            if let Err(e) = admitted {
+                guard.abandon_upload(staged.session_id());
+                return Err(e);
+            }
+        }
         let committed =
             guard.commit_put(staged, Vec::new(), None, Some(&quota_scope), quota_max)?;
         let durable_bytes = guard.quota_usage(&quota_scope)?;
@@ -3312,12 +3408,22 @@ pub async fn create_drop_token(
 
     let engine = state.engine();
     let label = req.label;
-    let prefix = req.prefix;
+    let prefix = crate::auth::normalize_drop_prefix(&req.prefix)
+        .map_err(|reason| ApiError::new(StatusCode::BAD_REQUEST, "invalid_drop_prefix", reason))?;
     let expires = req.expires_in_secs;
     let max_bytes = req.max_bytes;
 
     let token = blocking(move || {
         let mut guard = engine_lock(&engine)?;
+        if let Some(account) = drop_target_account(&prefix) {
+            if stored_account(&guard, account)?.is_none() {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_drop_prefix",
+                    "the drop prefix names an account that does not exist",
+                ));
+            }
+        }
         crate::auth::mint_drop_token(&mut *guard, &label, &prefix, expires, max_bytes)
             .map_err(ApiError::from)
     })

@@ -8,16 +8,18 @@ pub fn render_drop_page(
     _total_quota_str: &str,
     remaining_quota_str: &str,
 ) -> String {
-    let title = if token.label.is_empty() {
+    // The label and prefix are an administrator's free text, shown on a page
+    // served from the daemon's own origin: escape them as HTML text.
+    let title = escape_html(if token.label.is_empty() {
         "Magic Drop"
     } else {
         &token.label
-    };
-    let prefix = if token.prefix.is_empty() {
+    });
+    let prefix = escape_html(if token.prefix.is_empty() {
         "Root Directory"
     } else {
         &token.prefix
-    };
+    });
 
     let token_id = &token.id;
 
@@ -729,4 +731,20 @@ pub fn render_drop_page(
         token_id = token_id,
         remaining_quota_str = remaining_quota_str,
     )
+}
+
+/// Escape text for an HTML text or attribute context.
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }

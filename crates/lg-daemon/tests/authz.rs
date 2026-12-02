@@ -1,0 +1,707 @@
+//! Cross-account authorization.
+//!
+//! Every member's library lives under `users/<account id>/`. These tests try
+//! to cross that boundary from every surface a member or a Drop link holder
+//! can reach, and check that administration stays with administrators and
+//! that browser sessions cannot mutate without their CSRF token.
+
+use axum::body::{Body, Bytes};
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use lg_core::durability::PlatformDurability;
+use lg_core::engine::{init, Engine, EngineConfig};
+use lg_daemon::auth::{create_account, mint_drop_token, mint_user_token, TokenStore};
+use lg_daemon::{router, AppState, DaemonConfig};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const ALICE_PASSWORD: &str = "alice-password-123";
+const ADMIN_PASSWORD: &str = "admin-password-123";
+/// Alice's quota, small enough for a Drop test to run into it.
+const ALICE_QUOTA: u64 = 64 * 1024;
+
+struct Harness {
+    _tmp: tempfile::TempDir,
+    app: axum::Router,
+    alice: String,
+    alice_id: String,
+    bob: String,
+    admin: String,
+    /// A Drop link with an empty prefix: names land at the namespace root.
+    open_drop: String,
+    /// A Drop link an administrator pointed into Alice's library.
+    alice_drop: String,
+}
+
+fn harness() -> Harness {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    let config = EngineConfig {
+        free_bytes_floor: 0,
+        free_fraction_floor: 0.0,
+        ..EngineConfig::default()
+    };
+    let (mut engine, _) = Engine::open(tmp.path(), PlatformDurability, config).unwrap();
+    let alice = create_account(
+        &mut engine,
+        "alice",
+        ALICE_PASSWORD,
+        "member",
+        Some(ALICE_QUOTA),
+    )
+    .unwrap();
+    let bob = create_account(&mut engine, "bob", "bob-password-1234", "member", None).unwrap();
+    let admin = create_account(&mut engine, "root", ADMIN_PASSWORD, "admin", None).unwrap();
+    let scopes = vec!["objects:read".to_string(), "objects:write".to_string()];
+    let alice_token = mint_user_token(&mut engine, &alice, "alice", scopes.clone())
+        .unwrap()
+        .secret;
+    let bob_token = mint_user_token(&mut engine, &bob, "bob", scopes.clone())
+        .unwrap()
+        .secret;
+    let admin_token = mint_user_token(&mut engine, &admin, "root", scopes)
+        .unwrap()
+        .secret;
+    let open_drop = mint_drop_token(&mut engine, "open", "", 3600, None).unwrap();
+    let alice_drop = mint_drop_token(
+        &mut engine,
+        "alice inbox",
+        &format!("users/{}/inbox", alice.id),
+        3600,
+        None,
+    )
+    .unwrap();
+    let tokens = TokenStore::load(&engine).unwrap();
+    let state = AppState::new(engine, tokens, DaemonConfig::default());
+    Harness {
+        _tmp: tmp,
+        app: router(state),
+        alice: alice_token,
+        alice_id: alice.id,
+        bob: bob_token,
+        admin: admin_token,
+        open_drop: open_drop.id,
+        alice_drop: alice_drop.id,
+    }
+}
+
+/// Who a request is sent as.
+#[derive(Clone, Copy)]
+enum As<'a> {
+    Bearer(&'a str),
+    /// A browser session: the cookie, and the CSRF token if it is echoed.
+    Browser(&'a str, Option<&'a str>),
+    Nobody,
+}
+
+fn request(who: As<'_>, method: &str, path: &str, body: impl Into<Body>) -> Request<Body> {
+    let body = body.into();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json");
+    match who {
+        As::Bearer(token) => builder = builder.header("authorization", format!("Bearer {token}")),
+        As::Browser(cookie, csrf) => {
+            builder = builder.header("cookie", cookie);
+            if let Some(csrf) = csrf {
+                builder = builder.header("x-csrf-token", csrf);
+            }
+        }
+        As::Nobody => {}
+    }
+    builder.body(body).unwrap()
+}
+
+async fn raw(app: &axum::Router, request: Request<Body>) -> (StatusCode, Bytes) {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    (
+        status,
+        response.into_body().collect().await.unwrap().to_bytes(),
+    )
+}
+
+async fn send(app: &axum::Router, request: Request<Body>) -> (StatusCode, Value) {
+    let (status, bytes) = raw(app, request).await;
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn status(app: &axum::Router, request: Request<Body>) -> StatusCode {
+    raw(app, request).await.0
+}
+
+async fn put(h: &Harness, token: &str, name: &str, bytes: &[u8]) -> StatusCode {
+    let request = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/objects/{name}"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-length", bytes.len())
+        .body(Body::from(bytes.to_vec()))
+        .unwrap();
+    status(&h.app, request).await
+}
+
+async fn get(h: &Harness, token: &str, name: &str) -> (StatusCode, Bytes) {
+    raw(
+        &h.app,
+        request(
+            As::Bearer(token),
+            "GET",
+            &format!("/v1/objects/{name}"),
+            Body::empty(),
+        ),
+    )
+    .await
+}
+
+async fn names(h: &Harness, token: &str, path: &str) -> Vec<String> {
+    let (code, body) = send(
+        &h.app,
+        request(As::Bearer(token), "GET", path, Body::empty()),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{path}: {body}");
+    body["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|object| object["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A real image, so a thumbnail can be produced for its owner.
+fn png() -> Vec<u8> {
+    let image = image::RgbImage::from_pixel(4, 4, image::Rgb([200, 30, 30]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+async fn drop_upload(h: &Harness, drop: &str, name: &str, bytes: &[u8]) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/drop/{drop}/upload"))
+        .header("x-lg-file-name", name)
+        .header("content-length", bytes.len())
+        .body(Body::from(bytes.to_vec()))
+        .unwrap();
+    send(&h.app, request).await
+}
+
+async fn login(h: &Harness, username: &str, password: &str) -> (String, String) {
+    let request = request(
+        As::Nobody,
+        "POST",
+        "/v1/auth/login",
+        json!({ "username": username, "password": password }).to_string(),
+    );
+    let response = h.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    (cookie, body["csrf_token"].as_str().unwrap().to_string())
+}
+
+// ---- objects ----
+
+#[tokio::test]
+async fn a_member_cannot_read_list_delete_or_overwrite_another_members_objects() {
+    let h = harness();
+    let alice_path = format!("users/{}/notes/secret.txt", h.alice_id);
+    assert_eq!(
+        put(&h, &h.alice, "notes/secret.txt", b"alice's secret").await,
+        StatusCode::CREATED
+    );
+
+    for name in ["notes/secret.txt", alice_path.as_str()] {
+        assert_eq!(
+            get(&h, &h.bob, name).await.0,
+            StatusCode::NOT_FOUND,
+            "{name}"
+        );
+        let head = request(
+            As::Bearer(&h.bob),
+            "HEAD",
+            &format!("/v1/objects/{name}"),
+            Body::empty(),
+        );
+        assert_eq!(status(&h.app, head).await, StatusCode::NOT_FOUND, "{name}");
+        let delete = request(
+            As::Bearer(&h.bob),
+            "DELETE",
+            &format!("/v1/objects/{name}"),
+            Body::empty(),
+        );
+        assert_eq!(
+            status(&h.app, delete).await,
+            StatusCode::NOT_FOUND,
+            "{name}"
+        );
+    }
+    assert!(names(&h, &h.bob, "/v1/objects").await.is_empty());
+    assert!(names(&h, &h.bob, "/v1/objects?prefix=notes/")
+        .await
+        .is_empty());
+    assert!(names(&h, &h.bob, "/v1/objects?prefix=users/")
+        .await
+        .is_empty());
+
+    // Bob's writes to the same spellings land in his own library.
+    assert_eq!(
+        put(&h, &h.bob, "notes/secret.txt", b"bob's").await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put(&h, &h.bob, &alice_path, b"bob's again").await,
+        StatusCode::CREATED
+    );
+
+    let (code, bytes) = get(&h, &h.alice, "notes/secret.txt").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(&bytes[..], b"alice's secret");
+    assert_eq!(
+        names(&h, &h.alice, "/v1/objects").await,
+        vec!["notes/secret.txt".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn thumbnails_are_scoped_like_objects() {
+    let h = harness();
+    assert_eq!(
+        put(&h, &h.alice, "photo.png", &png()).await,
+        StatusCode::CREATED
+    );
+    let own = request(
+        As::Bearer(&h.alice),
+        "GET",
+        "/v1/thumbnails/photo.png",
+        Body::empty(),
+    );
+    assert_eq!(status(&h.app, own).await, StatusCode::OK);
+
+    let alice_path = format!("users/{}/photo.png", h.alice_id);
+    for name in ["photo.png", alice_path.as_str()] {
+        let foreign = request(
+            As::Bearer(&h.bob),
+            "GET",
+            &format!("/v1/thumbnails/{name}"),
+            Body::empty(),
+        );
+        assert_eq!(
+            status(&h.app, foreign).await,
+            StatusCode::NOT_FOUND,
+            "{name}"
+        );
+    }
+}
+
+// ---- Trash ----
+
+#[tokio::test]
+async fn trash_actions_stay_inside_the_callers_library() {
+    let h = harness();
+    for name in ["a.txt", "b.txt"] {
+        assert_eq!(put(&h, &h.alice, name, b"alice").await, StatusCode::CREATED);
+        let delete = request(
+            As::Bearer(&h.alice),
+            "DELETE",
+            &format!("/v1/objects/{name}"),
+            Body::empty(),
+        );
+        assert_eq!(status(&h.app, delete).await, StatusCode::NO_CONTENT);
+    }
+
+    assert!(names(&h, &h.bob, "/v1/trash").await.is_empty());
+    let alice_path = format!("users/{}/a.txt", h.alice_id);
+    for action in ["/v1/trash/restore", "/v1/trash/purge"] {
+        for name in ["a.txt", alice_path.as_str()] {
+            let request = request(
+                As::Bearer(&h.bob),
+                "POST",
+                action,
+                json!({ "name": name }).to_string(),
+            );
+            assert_eq!(
+                status(&h.app, request).await,
+                StatusCode::NOT_FOUND,
+                "{action} {name}"
+            );
+        }
+    }
+
+    // Bob's bulk actions act on his own Trash only.
+    for name in ["c.txt", "d.txt"] {
+        assert_eq!(put(&h, &h.bob, name, b"bob").await, StatusCode::CREATED);
+        let delete = request(
+            As::Bearer(&h.bob),
+            "DELETE",
+            &format!("/v1/objects/{name}"),
+            Body::empty(),
+        );
+        assert_eq!(status(&h.app, delete).await, StatusCode::NO_CONTENT);
+    }
+    let restore_all = request(
+        As::Bearer(&h.bob),
+        "POST",
+        "/v1/trash/restore-all",
+        Body::empty(),
+    );
+    assert_eq!(status(&h.app, restore_all).await, StatusCode::NO_CONTENT);
+    let delete = request(
+        As::Bearer(&h.bob),
+        "DELETE",
+        "/v1/objects/c.txt",
+        Body::empty(),
+    );
+    assert_eq!(status(&h.app, delete).await, StatusCode::NO_CONTENT);
+    let empty = request(As::Bearer(&h.bob), "DELETE", "/v1/trash", Body::empty());
+    assert_eq!(status(&h.app, empty).await, StatusCode::NO_CONTENT);
+    let empty_again = request(As::Bearer(&h.bob), "DELETE", "/v1/trash", Body::empty());
+    assert_eq!(status(&h.app, empty_again).await, StatusCode::NOT_FOUND);
+
+    let mut trash = names(&h, &h.alice, "/v1/trash").await;
+    trash.sort();
+    assert_eq!(trash, vec!["a.txt".to_string(), "b.txt".to_string()]);
+    assert!(names(&h, &h.alice, "/v1/objects").await.is_empty());
+    let restore = request(
+        As::Bearer(&h.alice),
+        "POST",
+        "/v1/trash/restore",
+        json!({ "name": "a.txt" }).to_string(),
+    );
+    assert_eq!(status(&h.app, restore).await, StatusCode::NO_CONTENT);
+    assert_eq!(get(&h, &h.alice, "a.txt").await.0, StatusCode::OK);
+}
+
+// ---- upload sessions ----
+
+#[tokio::test]
+async fn an_upload_session_answers_only_to_its_creator() {
+    let h = harness();
+    let (code, body) = send(
+        &h.app,
+        request(
+            As::Bearer(&h.alice),
+            "POST",
+            "/v1/uploads/sessions",
+            json!({ "name": "big.bin" }).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{body}");
+    let id = body["session_id"].as_str().unwrap().to_string();
+    let chunk = |who: &str, seq: u32, bytes: &'static [u8]| {
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/uploads/sessions/{id}/chunks/{seq}"))
+            .header("authorization", format!("Bearer {who}"))
+            .header("content-length", bytes.len())
+            .body(Body::from(bytes))
+            .unwrap()
+    };
+    assert!(status(&h.app, chunk(&h.alice, 0, b"first chunk "))
+        .await
+        .is_success());
+
+    let session = format!("/v1/uploads/sessions/{id}");
+    let commit = format!("/v1/uploads/sessions/{id}/commit");
+    assert_eq!(
+        status(&h.app, chunk(&h.bob, 1, b"bob's bytes")).await,
+        StatusCode::NOT_FOUND
+    );
+    for (method, path) in [("GET", &session), ("POST", &commit), ("DELETE", &session)] {
+        let foreign = request(As::Bearer(&h.bob), method, path, Body::empty());
+        assert_eq!(
+            status(&h.app, foreign).await,
+            StatusCode::NOT_FOUND,
+            "{method} {path}"
+        );
+    }
+
+    assert!(status(&h.app, chunk(&h.alice, 1, b"second chunk"))
+        .await
+        .is_success());
+    let own = request(As::Bearer(&h.alice), "POST", &commit, Body::empty());
+    assert_eq!(status(&h.app, own).await, StatusCode::CREATED);
+    let (code, bytes) = get(&h, &h.alice, "big.bin").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(&bytes[..], b"first chunk second chunk");
+    assert_eq!(get(&h, &h.bob, "big.bin").await.0, StatusCode::NOT_FOUND);
+}
+
+// ---- Drop links ----
+
+#[tokio::test]
+async fn a_drop_link_cannot_name_its_way_into_an_account() {
+    let h = harness();
+    assert_eq!(
+        put(&h, &h.alice, "evil.txt", b"alice's").await,
+        StatusCode::CREATED
+    );
+    let escapes = [
+        format!("users/{}/evil.txt", h.alice_id),
+        format!("/users/{}/evil.txt", h.alice_id),
+        format!("users%2F{}%2Fevil.txt", h.alice_id),
+        format!("users\\{}\\evil.txt", h.alice_id),
+        "users/anyone/evil.txt".to_string(),
+    ];
+    for name in &escapes {
+        let (code, body) = drop_upload(&h, &h.open_drop, name, b"overwritten").await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{name}: {body}");
+        assert_eq!(body["kind"], "drop_name_reserved", "{name}: {body}");
+    }
+    let (code, bytes) = get(&h, &h.alice, "evil.txt").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(&bytes[..], b"alice's");
+
+    // Names outside the account namespace still work.
+    let (code, body) = drop_upload(&h, &h.open_drop, "public/hello.txt", b"hello").await;
+    assert_eq!(code, StatusCode::CREATED, "{body}");
+    assert_eq!(body["name"], "public/hello.txt");
+}
+
+#[tokio::test]
+async fn a_drop_link_pointed_into_an_account_spends_its_quota() {
+    let h = harness();
+    let (code, body) = drop_upload(&h, &h.alice_drop, "scan.pdf", &[7; 1024]).await;
+    assert_eq!(code, StatusCode::CREATED, "{body}");
+    let (code, bytes) = get(&h, &h.alice, "inbox/scan.pdf").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(bytes.len(), 1024);
+
+    // Alice's quota is 64 KiB and 1 KiB is already used.
+    let too_big = vec![7; ALICE_QUOTA as usize];
+    let (code, body) = drop_upload(&h, &h.alice_drop, "huge.bin", &too_big).await;
+    assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert_eq!(
+        get(&h, &h.alice, "inbox/huge.bin").await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // An upload without a declared length cannot be admitted against a
+    // bounded account.
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/drop/{}/upload", h.alice_drop))
+        .header("x-lg-file-name", "streamed.bin")
+        .body(Body::from(vec![1u8; 16]))
+        .unwrap();
+    assert_eq!(status(&h.app, request).await, StatusCode::LENGTH_REQUIRED);
+}
+
+#[tokio::test]
+async fn drop_prefixes_are_validated_when_minted() {
+    let h = harness();
+    let mint = |prefix: String| {
+        request(
+            As::Bearer(&h.admin),
+            "POST",
+            "/v1/drop-tokens",
+            json!({ "label": "test", "prefix": prefix }).to_string(),
+        )
+    };
+    for prefix in [
+        "../escape".to_string(),
+        "drops/../users".to_string(),
+        "drops//x".to_string(),
+        "drops\\x".to_string(),
+        "users".to_string(),
+        "users/usr_doesnotexist/inbox".to_string(),
+    ] {
+        let (code, body) = send(&h.app, mint(prefix.clone())).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{prefix}: {body}");
+        assert_eq!(body["kind"], "invalid_drop_prefix", "{prefix}: {body}");
+    }
+    let (code, body) = send(&h.app, mint(" /drops/ok/ ".to_string())).await;
+    assert_eq!(code, StatusCode::CREATED, "{body}");
+    assert_eq!(body["prefix"], "drops/ok");
+    let (code, body) = send(&h.app, mint(format!("users/{}/inbox", h.alice_id))).await;
+    assert_eq!(code, StatusCode::CREATED, "{body}");
+}
+
+// ---- administration ----
+
+#[tokio::test]
+async fn a_member_cannot_administer_the_node() {
+    let h = harness();
+    let attempts: [(&str, &str, Body); 17] = [
+        ("POST", "/v1/system/pack", Body::from("{}")),
+        ("POST", "/v1/system/scrub", Body::empty()),
+        ("POST", "/v1/system/gc", Body::from("{}")),
+        ("POST", "/v1/system/compact", Body::from("{}")),
+        ("POST", "/v1/system/promote", Body::empty()),
+        (
+            "POST",
+            "/v1/system/backups",
+            Body::from(r#"{"name":"stolen"}"#),
+        ),
+        ("GET", "/v1/system/backups/anything", Body::empty()),
+        ("GET", "/v1/system/diagnostics", Body::empty()),
+        ("GET", "/v1/admin/users", Body::empty()),
+        (
+            "POST",
+            "/v1/admin/users",
+            Body::from(r#"{"username":"eve"}"#),
+        ),
+        (
+            "POST",
+            "/v1/admin/users/alice",
+            Body::from(r#"{"enabled":false}"#),
+        ),
+        ("DELETE", "/v1/admin/users/alice", Body::empty()),
+        (
+            "POST",
+            "/v1/admin/users/alice/password",
+            Body::from(r#"{"password":"replacement-password"}"#),
+        ),
+        ("POST", "/v1/admin/users/alice/tokens/revoke", Body::empty()),
+        ("GET", "/v1/admin/audit", Body::empty()),
+        ("GET", "/v1/drop-tokens", Body::empty()),
+        ("POST", "/v1/drop-tokens", Body::from(r#"{"label":"mine"}"#)),
+    ];
+    for (method, path, body) in attempts {
+        let (code, response) = send(&h.app, request(As::Bearer(&h.bob), method, path, body)).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{method} {path}: {response}");
+    }
+    // Alice was neither disabled nor locked out by any of it.
+    assert_eq!(
+        put(&h, &h.alice, "still-here.txt", b"ok").await,
+        StatusCode::CREATED
+    );
+
+    let me = |token: &str| request(As::Bearer(token), "GET", "/v1/auth/me", Body::empty());
+    let (code, member) = send(&h.app, me(&h.bob)).await;
+    assert_eq!(code, StatusCode::OK);
+    let (_, admin) = send(&h.app, me(&h.admin)).await;
+    for field in [
+        "node_capacity_bytes",
+        "node_used_bytes",
+        "node_available_bytes",
+        "node_logical_usage_bytes",
+    ] {
+        assert!(member[field].is_null(), "{field} leaked to a member");
+        assert!(!admin[field].is_null(), "{field} missing for an admin");
+    }
+}
+
+// ---- browser sessions ----
+
+#[tokio::test]
+async fn browser_mutations_need_the_csrf_token_and_stay_in_their_library() {
+    let h = harness();
+    let (cookie, csrf) = login(&h, "alice", ALICE_PASSWORD).await;
+    // Alice's account is bounded, so uploads declare their length.
+    let put_as = |who: As<'_>| {
+        let mut put = request(who, "PUT", "/v1/objects/web.txt", Body::from("from web"));
+        put.headers_mut()
+            .insert("content-length", "from web".len().into());
+        put
+    };
+
+    let (code, body) = send(&h.app, put_as(As::Browser(&cookie, None))).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["kind"], "csrf_required");
+    let (code, body) = send(&h.app, put_as(As::Browser(&cookie, Some("wrong")))).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
+    let (code, body) = send(&h.app, put_as(As::Browser(&cookie, Some(&csrf)))).await;
+    assert_eq!(code, StatusCode::CREATED, "{body}");
+
+    // Reads need no CSRF token, and see only Alice's library.
+    let read = |name: &str| {
+        request(
+            As::Browser(&cookie, None),
+            "GET",
+            &format!("/v1/objects/{name}"),
+            Body::empty(),
+        )
+    };
+    assert_eq!(status(&h.app, read("web.txt")).await, StatusCode::OK);
+    assert_eq!(
+        put(&h, &h.bob, "bobs.txt", b"bob's").await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        status(&h.app, read("bobs.txt")).await,
+        StatusCode::NOT_FOUND
+    );
+
+    // Cookie deletes need the token too.
+    let delete = request(
+        As::Browser(&cookie, None),
+        "DELETE",
+        "/v1/objects/web.txt",
+        Body::empty(),
+    );
+    assert_eq!(status(&h.app, delete).await, StatusCode::FORBIDDEN);
+    assert_eq!(status(&h.app, read("web.txt")).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_administrators_browser_cannot_be_made_to_scrub_without_csrf() {
+    let h = harness();
+    let (cookie, csrf) = login(&h, "root", ADMIN_PASSWORD).await;
+    let scrub = |csrf: Option<&str>| {
+        request(
+            As::Browser(&cookie, csrf),
+            "POST",
+            "/v1/system/scrub",
+            Body::empty(),
+        )
+    };
+    let (code, body) = send(&h.app, scrub(None)).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["kind"], "csrf_required");
+    let (code, body) = send(&h.app, scrub(Some(&csrf))).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    // Bearer callers (CLI, TUI, SDKs) carry no CSRF token and need none.
+    let bearer = request(
+        As::Bearer(&h.admin),
+        "POST",
+        "/v1/system/scrub",
+        Body::empty(),
+    );
+    assert_eq!(status(&h.app, bearer).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_drop_page_escapes_the_administrators_label() {
+    let h = harness();
+    let (code, body) = send(
+        &h.app,
+        request(
+            As::Bearer(&h.admin),
+            "POST",
+            "/v1/drop-tokens",
+            json!({ "label": "<script>alert(1)</script>", "prefix": "drops/<b>" }).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap();
+    let (code, page) = raw(
+        &h.app,
+        request(As::Nobody, "GET", &format!("/drop/{id}"), Body::empty()),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let page = String::from_utf8(page.to_vec()).unwrap();
+    assert!(!page.contains("<script>alert(1)"), "label was not escaped");
+    assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!page.contains("drops/<b>") && page.contains("drops/&lt;b&gt;"));
+}

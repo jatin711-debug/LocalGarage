@@ -692,3 +692,95 @@ async fn webdav_reports_real_dates_and_streams_ranges() {
         &payload[payload.len() - 10..]
     );
 }
+
+/// A WebDAV bridge acts with one member's token and nothing else: it cannot
+/// list, read, overwrite or delete another member's files, however the path
+/// is spelled.
+#[tokio::test]
+async fn a_webdav_bridge_cannot_reach_another_members_files() {
+    use lg_daemon::auth::{create_account, mint_user_token};
+
+    let dir = tempdir().unwrap();
+    init(dir.path()).unwrap();
+    let config = EngineConfig {
+        free_bytes_floor: 0,
+        free_fraction_floor: 0.0,
+        ..EngineConfig::default()
+    };
+    let (mut engine, _) = Engine::open(dir.path(), PlatformDurability, config).unwrap();
+    let scopes = vec!["objects:read".to_string(), "objects:write".to_string()];
+    let alice = create_account(&mut engine, "alice", "alice-password-123", "member", None).unwrap();
+    let bob = create_account(&mut engine, "bob", "bob-password-1234", "member", None).unwrap();
+    let alice_token = mint_user_token(&mut engine, &alice, "alice", scopes.clone())
+        .unwrap()
+        .secret;
+    let bob_token = mint_user_token(&mut engine, &bob, "bob", scopes)
+        .unwrap()
+        .secret;
+    let tokens = TokenStore::load(&engine).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(
+        engine,
+        tokens,
+        DaemonConfig {
+            bind: addr,
+            scrub_interval: None,
+            gc_interval: None,
+            session_sweep_interval: None,
+            ..DaemonConfig::default()
+        },
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router(state)).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let alice_client = Client::with_token(format!("http://{addr}"), alice_token).unwrap();
+    alice_client
+        .put("docs/secret.txt", &b"alice's secret"[..])
+        .await
+        .unwrap();
+
+    let bob_client = Client::with_token(format!("http://{addr}"), bob_token).unwrap();
+    let vfs = Arc::new(VirtualFileSystem::new(bob_client));
+    let dav = format!(
+        "http://{}",
+        serve_webdav(vfs, "127.0.0.1:0".parse().unwrap(), false)
+            .await
+            .unwrap()
+    );
+    let http = reqwest::Client::new();
+
+    for folder in ["/", "/docs/", &format!("/users/{}/docs/", alice.id)] {
+        let propfind = http
+            .request(method("PROPFIND"), format!("{dav}{folder}"))
+            .header("Depth", "1")
+            .send()
+            .await
+            .unwrap();
+        let listing = propfind.text().await.unwrap();
+        assert!(!listing.contains("secret.txt"), "{folder}: {listing}");
+    }
+
+    let alice_path = format!("/users/{}/docs/secret.txt", alice.id);
+    for path in ["/docs/secret.txt", alice_path.as_str()] {
+        let get = http.get(format!("{dav}{path}")).send().await.unwrap();
+        assert_eq!(get.status(), StatusCode::NOT_FOUND, "GET {path}");
+        let delete = http.delete(format!("{dav}{path}")).send().await.unwrap();
+        assert_eq!(delete.status(), StatusCode::NOT_FOUND, "DELETE {path}");
+        // A write lands in Bob's own library, never on Alice's file.
+        let put = http
+            .put(format!("{dav}{path}"))
+            .body("bob's bytes")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::CREATED, "PUT {path}");
+    }
+
+    assert_eq!(
+        alice_client.get("docs/secret.txt").await.unwrap(),
+        b"alice's secret"
+    );
+}
