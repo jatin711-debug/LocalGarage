@@ -179,6 +179,43 @@ impl DropToken {
     }
 }
 
+/// Re-derive the in-memory credential view after a replicated record that
+/// changes credentials, keeping node-local browser sessions and live drop
+/// reservations. Sessions of accounts that were disabled, removed, or given
+/// a new password are revoked, as the primary does locally.
+///
+/// Call with the engine still held after applying `record`, so authorization
+/// changes in the same order as the durable history.
+pub fn refresh_after_replicated<D, C>(
+    tokens: &parking_lot::RwLock<TokenStore>,
+    record: &lg_core::journal::Record,
+    engine: &Engine<D, C>,
+) -> Result<()>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
+    let lg_core::journal::Record::ConfigSet(set) = record else {
+        return Ok(());
+    };
+    let credential_key = [
+        TOKEN_PREFIX,
+        REPLICATION_TOKEN_PREFIX,
+        ACCOUNT_PREFIX,
+        USER_TOKEN_PREFIX,
+        DROP_TOKEN_PREFIX,
+    ]
+    .iter()
+    .any(|prefix| set.key.starts_with(prefix));
+    if !credential_key {
+        return Ok(());
+    }
+    let fresh = TokenStore::load(engine)?;
+    let mut current = tokens.write();
+    current.replace_credentials(fresh);
+    Ok(())
+}
+
 pub struct TokenStore {
     /// (label, hash of the secret)
     tokens: Vec<(String, Blake3)>,
@@ -363,6 +400,30 @@ impl TokenStore {
             if token.account_id == account_id {
                 token.enabled = false;
             }
+        }
+    }
+
+    /// Adopt freshly loaded durable credentials, keeping node-local sessions
+    /// and reservations, and revoking sessions whose account no longer
+    /// permits them.
+    fn replace_credentials(&mut self, fresh: TokenStore) {
+        let stale_accounts: Vec<String> = self
+            .accounts
+            .iter()
+            .filter(|old| {
+                !fresh.accounts.iter().any(|new| {
+                    new.id == old.id && new.enabled && new.password_hash == old.password_hash
+                })
+            })
+            .map(|account| account.id.clone())
+            .collect();
+        self.tokens = fresh.tokens;
+        self.replication_tokens = fresh.replication_tokens;
+        self.accounts = fresh.accounts;
+        self.user_tokens = fresh.user_tokens;
+        self.drop_tokens = fresh.drop_tokens;
+        for account_id in stale_accounts {
+            self.revoke_account_sessions(&account_id);
         }
     }
 
@@ -1535,6 +1596,32 @@ mod tests {
         // A reset that lands while Argon2 runs makes the check stale.
         store.accounts[0].password_hash = hash_password("new").unwrap();
         assert!(!store.password_check_is_current(&check));
+    }
+
+    #[test]
+    fn replicated_credentials_revoke_sessions_of_changed_accounts_only() {
+        let mut store = store_with(vec![
+            account("ana", "right", true),
+            account("bo", "pw", true),
+            account("cy", "pw", true),
+        ]);
+        let mut secrets = Vec::new();
+        for (name, password) in [("ana", "right"), ("bo", "pw"), ("cy", "pw")] {
+            let principal = store.password_check(name).verify(password).unwrap();
+            secrets.push(store.create_session(&principal).unwrap().0);
+        }
+
+        // The primary disabled bo and reset cy's password; ana is unchanged.
+        let mut fresh_accounts = store.accounts.clone();
+        fresh_accounts[1].enabled = false;
+        fresh_accounts[2].password_hash = hash_password("new").unwrap();
+        store.replace_credentials(store_with(fresh_accounts));
+
+        assert!(store.session_principal(&secrets[0]).is_some());
+        assert!(store.session_principal(&secrets[1]).is_none());
+        assert!(store.session_principal(&secrets[2]).is_none());
+        assert!(store.password_check("bo").verify("pw").is_none());
+        assert!(store.password_check("cy").verify("new").is_some());
     }
 
     #[test]

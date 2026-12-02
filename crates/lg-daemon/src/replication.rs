@@ -172,6 +172,10 @@ pub async fn run_replication_loop(
     let primary_base = cfg.primary_url.trim_end_matches('/').to_string();
     info!(primary = %primary_base, "starting follower replication worker");
 
+    // Transient failures pulling a chunk back off and retry from the follower's
+    // durable position; only protocol violations and divergence stop the loop.
+    let mut retry_delay = MIN_RETRY_DELAY;
+
     'replication: loop {
         tokio::select! {
             _ = shutdown.recv() => {
@@ -331,34 +335,55 @@ pub async fn run_replication_loop(
                             let blob_resp = match blob_req.send().await {
                                 Ok(r) if r.status().is_success() => r,
                                 Ok(r) => {
-                                    error!(hash = %hash.to_hex(), status = %r.status(), "failed to pull missing chunk from primary");
-                                    break 'replication;
+                                    warn!(hash = %hash.to_hex(), status = %r.status(), retry_in = ?retry_delay, "failed to pull missing chunk from primary; retrying");
+                                    if !pause(&mut shutdown, &mut retry_delay).await {
+                                        break 'replication;
+                                    }
+                                    continue 'replication;
                                 }
                                 Err(e) => {
-                                    error!(hash = %hash.to_hex(), error = %e, "network error while pulling chunk from primary");
-                                    break 'replication;
+                                    warn!(hash = %hash.to_hex(), error = %e, retry_in = ?retry_delay, "network error while pulling chunk from primary; retrying");
+                                    if !pause(&mut shutdown, &mut retry_delay).await {
+                                        break 'replication;
+                                    }
+                                    continue 'replication;
                                 }
                             };
 
                             let bytes = match blob_resp.bytes().await {
                                 Ok(b) => b,
                                 Err(e) => {
-                                    error!(hash = %hash.to_hex(), error = %e, "incomplete chunk read from primary");
-                                    break 'replication;
+                                    warn!(hash = %hash.to_hex(), error = %e, retry_in = ?retry_delay, "incomplete chunk read from primary; retrying");
+                                    if !pause(&mut shutdown, &mut retry_delay).await {
+                                        break 'replication;
+                                    }
+                                    continue 'replication;
                                 }
                             };
 
-                            // Verify and store chunk locally
-                            let mut guard = engine.lock();
-                            if let Err(e) = guard.repair_blob(&hash, &bytes) {
-                                error!(hash = %hash.to_hex(), error = %e, "failed to link pulled chunk into local blob store");
-                                break 'replication;
-                            }
-                            match guard.verify_blob(&hash) {
+                            // Verify and store chunk locally. repair_blob
+                            // checks the bytes against their address first.
+                            let stored = {
+                                let mut guard = engine.lock();
+                                guard
+                                    .repair_blob(&hash, &bytes)
+                                    .and_then(|()| guard.verify_blob(&hash))
+                            };
+                            match stored {
                                 Ok(true) => {}
-                                Ok(false) | Err(_) => {
-                                    error!(hash = %hash.to_hex(), "repaired chunk failed local verification");
-                                    break 'replication;
+                                Ok(false) => {
+                                    warn!(hash = %hash.to_hex(), retry_in = ?retry_delay, "pulled chunk failed local verification; retrying");
+                                    if !pause(&mut shutdown, &mut retry_delay).await {
+                                        break 'replication;
+                                    }
+                                    continue 'replication;
+                                }
+                                Err(e) => {
+                                    warn!(hash = %hash.to_hex(), error = %e, retry_in = ?retry_delay, "failed to store pulled chunk; retrying");
+                                    if !pause(&mut shutdown, &mut retry_delay).await {
+                                        break 'replication;
+                                    }
+                                    continue 'replication;
                                 }
                             }
                         }
@@ -373,9 +398,32 @@ pub async fn run_replication_loop(
                     error!(lsn, error = %e, "failed to apply replicated record to follower");
                     break 'replication;
                 }
+                // Authorization follows the replicated history in apply
+                // order; a revocation must not wait for a restart.
+                if let Err(e) =
+                    crate::auth::refresh_after_replicated(state.tokens(), &record, &guard)
+                {
+                    error!(lsn, error = %e, "failed to refresh authorization after replication");
+                    break 'replication;
+                }
             }
 
             state.metrics().requests.fetch_add(1, Relaxed);
+            retry_delay = MIN_RETRY_DELAY;
         }
+    }
+}
+
+const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+/// Wait out one backoff step, doubling the next one. Returns `false` if the
+/// node is shutting down instead.
+async fn pause(shutdown: &mut broadcast::Receiver<()>, delay: &mut Duration) -> bool {
+    let wait = *delay;
+    *delay = (*delay * 2).min(MAX_RETRY_DELAY);
+    tokio::select! {
+        _ = shutdown.recv() => false,
+        _ = tokio::time::sleep(wait) => true,
     }
 }

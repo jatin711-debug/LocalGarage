@@ -342,14 +342,42 @@ fn require_admin_mutating(state: &AppState, headers: &HeaderMap) -> ApiResult<Pr
     Ok(principal)
 }
 
+/// Fast pre-check against the in-memory account view. The authoritative check
+/// is [`ensure_deactivation_allowed_durably`], under the engine.
 fn ensure_account_deactivation_allowed(
     state: &AppState,
     principal: &Principal,
     username: &str,
 ) -> ApiResult<()> {
-    let normalized = crate::auth::normalize_username(username).map_err(ApiError::from)?;
     let tokens = state.tokens().read();
-    let Some(target) = tokens.account_by_username(&normalized) else {
+    deactivation_allowed(tokens.accounts(), principal, username)
+}
+
+/// The last-admin rule against durable account state, called with the engine
+/// held so concurrent deactivations are decided one after another.
+fn ensure_deactivation_allowed_durably(
+    engine: &DaemonEngine,
+    principal: &Principal,
+    username: &str,
+) -> ApiResult<()> {
+    let accounts: Vec<crate::auth::Account> = engine
+        .config_prefix(crate::auth::ACCOUNT_PREFIX)?
+        .into_iter()
+        .filter_map(|(_, value)| serde_json::from_str(&value).ok())
+        .collect();
+    deactivation_allowed(&accounts, principal, username)
+}
+
+fn deactivation_allowed(
+    accounts: &[crate::auth::Account],
+    principal: &Principal,
+    username: &str,
+) -> ApiResult<()> {
+    let normalized = crate::auth::normalize_username(username).map_err(ApiError::from)?;
+    let Some(target) = accounts
+        .iter()
+        .find(|account| account.username == normalized)
+    else {
         return Ok(());
     };
     if principal.account_id.as_deref() == Some(target.id.as_str()) {
@@ -360,8 +388,7 @@ fn ensure_account_deactivation_allowed(
         ));
     }
     if target.enabled && target.role == "admin" {
-        let enabled_admins = tokens
-            .accounts()
+        let enabled_admins = accounts
             .iter()
             .filter(|account| account.enabled && account.role == "admin")
             .count();
@@ -458,32 +485,39 @@ pub async fn set_user_state(
     }
     check_writable(&state)?;
     let engine = state.engine();
+    let tokens = state.tokens().clone();
     let account = blocking(move || {
         let mut guard = engine_lock(&engine)?;
+        if req.enabled == Some(false) {
+            ensure_deactivation_allowed_durably(&guard, &principal, &username)?;
+        }
         let quota_bytes = if req.clear_quota {
             Some(None)
         } else {
             req.quota_bytes
         };
         let actor_account_id = principal.account_id.clone();
-        Ok(crate::auth::update_account_with_actor(
+        let account = crate::auth::update_account_with_actor(
             &mut guard,
             &username,
             req.enabled,
             quota_bytes,
             actor_account_id.as_deref(),
-        )?)
+        )?;
+        // Publish while the engine is still held, so the in-memory view
+        // changes in the same order as the durable records.
+        let mut tokens = tokens.write();
+        tokens.add_account(account.clone());
+        if !account.enabled {
+            tokens.revoke_account_sessions(&account.id);
+            tokens.revoke_account_tokens(&account.id);
+        }
+        Ok(account)
     })
     .await?;
     let reader = state.reader();
     let prefix = format!("users/{}/", account.id);
     let usage_bytes = blocking(move || Ok(reader.logical_usage(&prefix)?)).await?;
-    state.tokens().write().add_account(account.clone());
-    if !account.enabled {
-        let mut tokens = state.tokens().write();
-        tokens.revoke_account_sessions(&account.id);
-        tokens.revoke_account_tokens(&account.id);
-    }
     Ok(Json(json!({
         "id": account.id,
         "username": account.username,
@@ -508,19 +542,22 @@ pub async fn delete_user(
     ensure_account_deactivation_allowed(&state, &principal, &username)?;
     check_writable(&state)?;
     let engine = state.engine();
+    let tokens = state.tokens().clone();
     let account = blocking(move || {
         let mut guard = engine_lock(&engine)?;
-        Ok(crate::auth::delete_account_with_actor(
+        ensure_deactivation_allowed_durably(&guard, &principal, &username)?;
+        let account = crate::auth::delete_account_with_actor(
             &mut guard,
             &username,
             principal.account_id.as_deref(),
-        )?)
+        )?;
+        let mut tokens = tokens.write();
+        tokens.revoke_account_sessions(&account.id);
+        tokens.revoke_account_tokens(&account.id);
+        tokens.add_account(account.clone());
+        Ok(account)
     })
     .await?;
-    let mut tokens = state.tokens().write();
-    tokens.revoke_account_sessions(&account.id);
-    tokens.revoke_account_tokens(&account.id);
-    tokens.add_account(account.clone());
     Ok(Json(json!({
         "id": account.id,
         "username": account.username,
@@ -2232,11 +2269,13 @@ pub async fn receive_sync_commit(
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let engine = state.engine();
+    let tokens = state.tokens().clone();
     blocking(move || {
         let mut guard = engine_lock(&engine)?;
         let record = Record::decode(payload.kind, &payload.payload, payload.lsn)?
             .ok_or_else(|| ApiError::bad_request("unknown record kind in sync commit"))?;
         guard.apply_replicated_record(payload.lsn, &record)?;
+        crate::auth::refresh_after_replicated(&tokens, &record, &guard)?;
         Ok(())
     })
     .await?;
