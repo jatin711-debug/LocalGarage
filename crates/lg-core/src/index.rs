@@ -246,6 +246,40 @@ impl Index {
         Ok(self.last_applied_lsn()?.map_or(0, |lsn| lsn + 1))
     }
 
+    /// Force every committed index transaction to stable storage and return
+    /// the cursor they reach.
+    ///
+    /// The index runs at `synchronous = NORMAL`: a power loss may roll it back
+    /// to an earlier cursor, and replay puts the lost transactions back from
+    /// the journal. That only works while the journal still holds the records
+    /// they applied. Call this before removing anything an index rolled back
+    /// past this point would still need: a compacted journal segment, or a
+    /// pack file whose entries the index has just moved elsewhere.
+    ///
+    /// One transaction is committed at `synchronous = FULL`, which syncs the
+    /// WAL and with it every transaction committed before it. It inserts and
+    /// removes a placeholder row so that it always writes a page; it stores
+    /// nothing.
+    pub fn sync_durable(&mut self) -> Result<Option<Lsn>> {
+        self.conn.pragma_update(None, "synchronous", "FULL")?;
+        let synced = (|| -> Result<Option<Lsn>> {
+            let tx = self.conn.transaction()?;
+            let cursor = cursor_in(&tx)?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('sync_barrier', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )?;
+            tx.execute("DELETE FROM meta WHERE key = 'sync_barrier'", [])?;
+            tx.commit()?;
+            Ok(cursor.map(|cursor| cursor as Lsn))
+        })();
+        let restored = self.conn.pragma_update(None, "synchronous", "NORMAL");
+        let cursor = synced?;
+        restored?;
+        Ok(cursor)
+    }
+
     /// LSN of the most recent checkpoint record, which is what journal retention
     /// is measured against.
     pub fn checkpoint_lsn(&self) -> Result<Option<Lsn>> {
@@ -308,6 +342,7 @@ impl Index {
     /// it does. This is how replay materializes, and how the commit engine
     /// applies a group commit.
     pub fn apply_all(&mut self, records: &[(Lsn, Record)]) -> Result<u64> {
+        crate::failpoint!("index.before_apply");
         let tx = self.conn.transaction()?;
         let mut applied = 0;
         for (lsn, record) in records {
@@ -317,6 +352,7 @@ impl Index {
             }
         }
         tx.commit()?;
+        crate::failpoint!("index.after_apply");
         Ok(applied)
     }
 
@@ -1207,19 +1243,38 @@ fn cursor_in(tx: &Transaction) -> Result<Option<i64>> {
         .optional()?)
 }
 
+/// Whether `lsn` still needs applying. Records at or below the cursor are
+/// already materialized. Above it, only the very next LSN may be applied: a
+/// gap means a durable record was never materialized, and moving the cursor
+/// past it would hide that record from every later replay.
+///
+/// An index that has applied nothing yet starts wherever the retained journal
+/// starts, because compaction may have dropped the oldest segments.
+fn next_in(tx: &Transaction, lsn: Lsn) -> Result<bool> {
+    let Some(cursor) = cursor_in(tx)? else {
+        return Ok(true);
+    };
+    let cursor = cursor as Lsn;
+    if lsn <= cursor {
+        return Ok(false);
+    }
+    if lsn != cursor + 1 {
+        return Err(Error::IndexGap { cursor, lsn });
+    }
+    Ok(true)
+}
+
 /// Advance the cursor past a record that changes no derived state.
 fn skip_in(tx: &Transaction, lsn: Lsn) -> Result<()> {
-    if cursor_in(tx)?.is_none_or(|cursor| lsn > cursor as Lsn) {
+    if next_in(tx, lsn)? {
         set_meta(tx, "last_applied_lsn", &lsn.to_string())?;
     }
     Ok(())
 }
 
 fn apply_in(tx: &Transaction, lsn: Lsn, record: &Record) -> Result<bool> {
-    if let Some(cursor) = cursor_in(tx)? {
-        if lsn <= cursor as Lsn {
-            return Ok(false);
-        }
+    if !next_in(tx, lsn)? {
+        return Ok(false);
     }
 
     match record {

@@ -965,10 +965,10 @@ fn compaction_refuses_a_stale_index_and_keeps_the_durable_commit() {
         matches!(err, Error::IndexBehind { .. }),
         "unexpected error: {err:?}"
     );
-    repair_index_version_inserts(tmp.path());
 
     // Put the unindexed commit in a closed segment so compaction would
-    // otherwise consider it, then compact everything it is allowed to.
+    // otherwise consider it. While the index still cannot take the record,
+    // compaction refuses rather than judge liveness from a stale index.
     engine.roll_journal().unwrap();
     let err = engine.compact(0).unwrap_err();
     assert!(
@@ -978,19 +978,18 @@ fn compaction_refuses_a_stale_index_and_keeps_the_durable_commit() {
     let err = engine.compact_with_retention(0, None).unwrap_err();
     assert!(matches!(err, Error::IndexStale { .. }));
 
-    // Delete test: nothing but the index is lost, so the commit survives a
-    // rebuild from the journal alone.
-    drop(engine);
-    wipe_index(tmp.path());
-    let mut engine = open(tmp.path());
+    // Once the index can take it again, compaction first replays the missing
+    // commit from the journal, then proceeds and keeps it.
+    repair_index_version_inserts(tmp.path());
+    let stats = engine.compact(0).unwrap();
+    assert!(stats.segments_compacted >= 1);
     assert_eq!(
         read(&engine, "durable.txt"),
         Some(b"journaled but not indexed".to_vec())
     );
 
-    // Once the index is current, compaction proceeds and still keeps it.
-    let stats = engine.compact(0).unwrap();
-    assert!(stats.segments_compacted >= 1);
+    // Delete test: nothing but the index is lost, so the commit survives a
+    // rebuild from the compacted journal alone.
     drop(engine);
     wipe_index(tmp.path());
     let engine = open(tmp.path());
@@ -1002,6 +1001,106 @@ fn compaction_refuses_a_stale_index_and_keeps_the_durable_commit() {
         read(&engine, "before.txt"),
         Some(b"indexed normally".to_vec())
     );
+}
+
+#[test]
+fn a_failed_index_apply_is_caught_up_by_the_next_write() {
+    let (tmp, mut engine) = fresh();
+    engine.put("before.txt", &b"indexed normally"[..]).unwrap();
+    break_index_version_inserts(tmp.path());
+    let err = engine
+        .put("durable.txt", &b"journaled but not indexed"[..])
+        .unwrap_err();
+    assert!(matches!(err, Error::IndexBehind { .. }), "{err:?}");
+    assert_eq!(read(&engine, "durable.txt"), None);
+
+    // Writes that do not touch object versions would still apply. They must
+    // neither skip the missing record nor land behind a stale index.
+    let next = engine.next_lsn();
+    let err = engine.set_config("probe", "1").unwrap_err();
+    assert!(matches!(err, Error::IndexStale { .. }), "{err:?}");
+    assert_eq!(engine.next_lsn(), next, "nothing may be appended");
+
+    // The next write after the index recovers replays the missing commit,
+    // without a restart, and lands after it.
+    repair_index_version_inserts(tmp.path());
+    engine.put("after.txt", &b"next write"[..]).unwrap();
+    assert_eq!(
+        read(&engine, "durable.txt"),
+        Some(b"journaled but not indexed".to_vec())
+    );
+    assert_eq!(read(&engine, "after.txt"), Some(b"next write".to_vec()));
+    engine.require_current_index().unwrap();
+
+    drop(engine);
+    wipe_index(tmp.path());
+    let engine = open(tmp.path());
+    assert_eq!(
+        read(&engine, "durable.txt"),
+        Some(b"journaled but not indexed".to_vec())
+    );
+}
+
+#[test]
+fn an_index_older_than_the_retained_journal_is_rebuilt_at_open() {
+    let (tmp, mut engine) = fresh();
+    engine.put("kept.txt", &b"kept"[..]).unwrap();
+    engine.put("gone.txt", &b"deleted"[..]).unwrap();
+    // Snapshot the index as a power loss could leave it after compaction:
+    // durable up to here, missing everything later.
+    engine.checkpoint().unwrap();
+    drop(engine);
+    let saved = tmp.path().join("index.saved");
+    std::fs::copy(tmp.path().join("index.db"), &saved).unwrap();
+
+    let mut engine = open(tmp.path());
+    // Purged history is not copied forward, so only the dropped segment
+    // ever recorded that this object is gone.
+    engine.delete("gone.txt").unwrap();
+    engine.purge_with_lsn("gone.txt").unwrap().unwrap();
+    engine.roll_journal().unwrap();
+    engine.put("later.txt", &b"later"[..]).unwrap();
+    let stats = engine.compact(0).unwrap();
+    assert!(stats.segments_compacted >= 1);
+    drop(engine);
+
+    // Put the old index back. Its cursor is now older than the first record
+    // the journal holds, so replay cannot catch it up.
+    wipe_index(tmp.path());
+    std::fs::copy(&saved, tmp.path().join("index.db")).unwrap();
+    let (engine, recovery) = lg_core::engine::Engine::open(
+        tmp.path(),
+        lg_core::durability::PlatformDurability,
+        config(),
+    )
+    .unwrap();
+    assert!(recovery.index_rebuilt);
+    assert_eq!(read(&engine, "kept.txt"), Some(b"kept".to_vec()));
+    assert_eq!(read(&engine, "later.txt"), Some(b"later".to_vec()));
+    assert_eq!(
+        read(&engine, "gone.txt"),
+        None,
+        "a delete dropped by compaction must not come back"
+    );
+}
+
+#[test]
+fn checkpoints_record_a_durable_index_and_skip_an_idle_journal() {
+    let (_tmp, mut engine) = fresh();
+    assert_eq!(engine.checkpoint().unwrap(), None);
+    engine.put("a.txt", &b"a"[..]).unwrap();
+    let first = engine.checkpoint().unwrap().unwrap();
+    assert_eq!(engine.index().checkpoint_lsn().unwrap(), Some(first));
+    let next = engine.next_lsn();
+    assert_eq!(engine.checkpoint().unwrap(), Some(first));
+    assert_eq!(
+        engine.next_lsn(),
+        next,
+        "an idle checkpoint appends nothing"
+    );
+    engine.put("b.txt", &b"b"[..]).unwrap();
+    let second = engine.checkpoint().unwrap().unwrap();
+    assert!(second > first);
 }
 
 // ---- compaction must not depend on the journal order it rewrites ----
@@ -2031,4 +2130,117 @@ fn compaction_keeps_the_newest_bytes_it_is_asked_to() {
     let stats = engine.compact_with_policy(keep_nothing).unwrap();
     assert!(stats.segments_compacted > 0, "{stats:?}");
     assert_eq!(read(&engine, "same-name").as_deref(), Some(&[2u8; 64][..]));
+}
+
+// ---- replay from any boundary ----
+
+/// Every derived table, rows sorted, as text. Upload sessions and pack
+/// locations are node-local rather than journal-derived, so they are left out.
+fn dump_index(path: &Path) -> Vec<(String, Vec<String>)> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    tables
+        .retain(|t| !t.starts_with("session") && !t.starts_with("pack") && t != "sqlite_sequence");
+    tables
+        .into_iter()
+        .map(|table| {
+            let mut stmt = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+            let columns = stmt.column_count();
+            let mut rows: Vec<String> = stmt
+                .query_map([], |row| {
+                    let mut out = Vec::with_capacity(columns);
+                    for i in 0..columns {
+                        let value: rusqlite::types::Value = row.get(i)?;
+                        out.push(format!("{value:?}"));
+                    }
+                    Ok(out.join("|"))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            rows.sort();
+            (table, rows)
+        })
+        .collect()
+}
+
+/// Replay the journal at `root` resumed after every record, with a restart
+/// and an overlap at the split, and compare each result with one full pass.
+fn assert_replay_resumes_anywhere(root: &Path, node: lg_core::NodeId, min_records: usize) {
+    let mut records = Vec::new();
+    journal::replay::replay(&root.join("journal"), node, 0, |lsn, kind, _, payload| {
+        records.push((lsn, journal::Record::decode(kind, payload, lsn)?));
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        records.len() >= min_records,
+        "too little history to test: {records:?}"
+    );
+
+    let scratch = tempfile::tempdir().unwrap();
+    let reference = scratch.path().join("reference.db");
+    {
+        let mut index = lg_core::index::Index::open(&reference).unwrap();
+        index.apply_entries(&records).unwrap();
+    }
+    let expected = dump_index(&reference);
+
+    for split in 0..=records.len() {
+        let path = scratch.path().join(format!("split-{split}.db"));
+        {
+            let mut index = lg_core::index::Index::open(&path).unwrap();
+            index.apply_entries(&records[..split]).unwrap();
+            // Reopen as a restart would, then replay with an overlap: records
+            // at or below the cursor must be no-ops.
+            drop(index);
+            let mut index = lg_core::index::Index::open(&path).unwrap();
+            index
+                .apply_entries(&records[split.saturating_sub(3)..])
+                .unwrap();
+        }
+        assert_eq!(
+            dump_index(&path),
+            expected,
+            "replay resumed after {split} records diverged"
+        );
+    }
+}
+
+#[test]
+fn replay_resumed_from_any_boundary_matches_one_full_replay() {
+    let (tmp, mut engine) = fresh();
+    engine.put("a.txt", &b"first"[..]).unwrap();
+    engine.put("big.bin", &big(1)[..]).unwrap();
+    engine.put("a.txt", &b"second"[..]).unwrap();
+    engine.set_config("quota.alice", "4096").unwrap();
+    engine
+        .put_with_quota_limit("drops/x", &big(2)[..], "drop", Some(1 << 20))
+        .unwrap();
+    engine.checkpoint().unwrap();
+    engine.delete("big.bin").unwrap();
+    engine.roll_journal().unwrap();
+    engine.restore_with_lsn("big.bin").unwrap();
+    engine.delete("a.txt").unwrap();
+    engine.purge_with_lsn("a.txt").unwrap();
+    engine.put("shared.bin", &big(1)[..]).unwrap();
+    engine.delete("drops/x").unwrap();
+    engine.roll_journal().unwrap();
+    let node = engine.node_id();
+    // Full history: commits, versions, quota, deletes, restore, purge.
+    assert_replay_resumes_anywhere(tmp.path(), node, 12);
+
+    // Compaction copies live history forward past deletes in later segments
+    // and drops the oldest segments, so replay no longer starts at LSN 0.
+    engine.compact(0).unwrap();
+    engine.put("after.txt", &b"after compaction"[..]).unwrap();
+    engine.checkpoint().unwrap();
+    drop(engine);
+    assert_replay_resumes_anywhere(tmp.path(), node, 5);
 }

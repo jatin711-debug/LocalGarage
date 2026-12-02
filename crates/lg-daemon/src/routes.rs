@@ -2170,11 +2170,13 @@ fn idle_upload_error() -> io::Error {
     )
 }
 
+/// Lock the engine for a request that reads or writes through its index.
+/// An index left behind by a failed apply is caught up from the journal first.
 fn engine_lock(
     engine: &Arc<Mutex<DaemonEngine>>,
 ) -> ApiResult<parking_lot::MutexGuard<'_, DaemonEngine>> {
-    let guard = engine.lock();
-    guard.require_current_index()?;
+    let mut guard = engine.lock();
+    guard.ensure_index_current()?;
     Ok(guard)
 }
 

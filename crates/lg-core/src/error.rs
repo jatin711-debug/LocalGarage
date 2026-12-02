@@ -136,8 +136,14 @@ pub enum Error {
         source: Box<Error>,
     },
 
-    #[error("index cursor {index_next} differs from journal cursor {journal_next}; reopen before using the writer. This operation was not committed")]
+    #[error("index cursor {index_next} differs from journal cursor {journal_next}, and the index could not catch up from the journal. This operation was not committed")]
     IndexStale { index_next: u64, journal_next: u64 },
+
+    /// The index was asked to apply a record that does not follow its cursor.
+    /// Applying it would move the cursor past records that were never
+    /// materialized, and no later replay would revisit them.
+    #[error("the index has applied up to lsn {cursor} but was given lsn {lsn}; the records in between were never materialized")]
+    IndexGap { cursor: u64, lsn: u64 },
 
     #[error("the index has applied history up to lsn {index_next} but the journal ends at {journal_next}; durable history is missing from the journal. Restore it from a backup or replica, or run rebuild-index to accept the shorter journal")]
     IndexAhead { index_next: u64, journal_next: u64 },

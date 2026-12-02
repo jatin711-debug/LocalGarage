@@ -550,3 +550,50 @@ fn the_database_passes_its_own_integrity_check() {
     assert_eq!(idx.integrity_check(true).unwrap(), "ok");
     assert_eq!(idx.integrity_check(false).unwrap(), "ok");
 }
+
+#[test]
+fn a_record_that_does_not_follow_the_cursor_is_refused() {
+    let mut idx = index();
+    idx.apply(0, &inline_commit("a", 1, 1, b"a")).unwrap();
+
+    // Applying lsn 2 would move the cursor past lsn 1, and no later replay
+    // would ever revisit it.
+    let err = idx.apply(2, &inline_commit("c", 3, 1, b"c")).unwrap_err();
+    assert!(
+        matches!(err, Error::IndexGap { cursor: 0, lsn: 2 }),
+        "{err:?}"
+    );
+    assert_eq!(idx.last_applied_lsn().unwrap(), Some(0));
+    assert!(idx.head("c").unwrap().is_none());
+
+    // The cursor stayed put, so the missing record still applies in order.
+    idx.apply(1, &inline_commit("b", 2, 1, b"b")).unwrap();
+    idx.apply(2, &inline_commit("c", 3, 1, b"c")).unwrap();
+
+    // Optional records this build ignores advance the cursor by the same rule.
+    let err = idx.apply_entries(&[(4, None)]).unwrap_err();
+    assert!(
+        matches!(err, Error::IndexGap { cursor: 2, lsn: 4 }),
+        "{err:?}"
+    );
+    idx.apply_entries(&[(3, None)]).unwrap();
+    assert_eq!(idx.resume_from().unwrap(), 4);
+}
+
+#[test]
+fn a_fresh_index_starts_wherever_the_retained_journal_starts() {
+    // Compaction may have dropped the oldest segments, so a rebuild's first
+    // record can be anywhere.
+    let mut idx = index();
+    idx.apply(40, &inline_commit("a", 1, 1, b"a")).unwrap();
+    assert_eq!(idx.resume_from().unwrap(), 41);
+}
+
+#[test]
+fn a_durability_barrier_reports_the_cursor_and_stores_nothing() {
+    let mut idx = index();
+    assert_eq!(idx.sync_durable().unwrap(), None);
+    idx.apply(0, &inline_commit("a", 1, 1, b"a")).unwrap();
+    assert_eq!(idx.sync_durable().unwrap(), Some(0));
+    assert_eq!(idx.resume_from().unwrap(), 1);
+}

@@ -73,6 +73,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     sessions_swept = recovery.sessions_swept,
                     staging_swept = recovery.staging_swept,
                     truncated = recovery.journal.truncation.is_some(),
+                    index_rebuilt = recovery.index_rebuilt,
                     "recovered from an unclean shutdown"
                 );
             }

@@ -633,7 +633,7 @@ drop staging dirs with no session row
 drop session rows older than TTL
 ```
 
-Three rules that matter more than they look:
+Rules that matter more than they look:
 
 1. **Stop at the first bad frame and never scan past it.** Some devices retire
    sectors out of order, so a valid-looking record can sit beyond a torn one.
@@ -660,6 +660,23 @@ Three rules that matter more than they look:
    report a later one as successful for pages it dropped. Every later append
    and sync is refused (`journal_unusable`) until reopen, where replay repairs
    the tail.
+7. **The cursor moves one record at a time.** The index applies only the
+   record right after its cursor; a later one is refused (`IndexGap`), because
+   moving the cursor past an unmaterialized record would hide it from every
+   later replay. Only an index that has applied nothing starts wherever the
+   retained journal starts.
+8. **A failed apply is caught up, not waited out.** An index apply can fail
+   after the journal fsync: the record is history and the cursor stays behind
+   it. Before the next write, admission, or maintenance step, the engine
+   replays the records the index lacks from the journal, the same way opening
+   does. Nothing is appended behind a stale index; if the catch-up fails too,
+   the operation is refused (`index_stale`) and nothing is committed.
+9. **An index older than the journal is rebuilt.** If the index cursor is
+   older than the first record the journal still holds, the records it lacks
+   were compacted away and replay cannot catch it up. Opening rebuilds the
+   index from the journal and reports it. Checkpoints (below) make this
+   unreachable unless the device ignored a flush or an old `index.db` was put
+   back by hand.
 
 `rebuild-index` is the same code path with `last_applied_lsn = 0`. It is allowed
 to drop in-flight sessions and then sweep their staging directories — nothing was
@@ -696,9 +713,10 @@ compacted journal identical:
    every commit a dropped delete, restore or purge refers to must be in the
    same run or an earlier one. Segment age alone is not enough, since the clock
    can step backwards.
-4. **Compaction refuses a stale index.** It judges liveness from the index, and
-   a commit whose index apply failed after the journal fsync is durable but
-   invisible there.
+4. **Compaction never judges liveness from a stale index.** A commit whose
+   index apply failed after the journal fsync is durable but invisible there.
+   Compaction first replays it from the journal (replay rule 8) and refuses if
+   it cannot.
 
 No record format changes: the explicit delete is an ordinary `ObjectDelete`.
 Journals compacted by v0.7.2 and earlier may already hold copies ordered after
@@ -709,6 +727,18 @@ be deleted again.
 Retention floor is `min(checkpoint_lsn, oldest_follower_ack_lsn)` with a hard
 minimum of 24 hours or 1 GiB, whichever is larger. A follower that falls behind
 the floor does a full resync rather than an incremental catch-up.
+
+**A checkpoint makes the index durable before history is dropped.** The index
+runs at `synchronous = NORMAL`, so a power loss can roll it back to an earlier
+cursor, and replay can only redo the lost transactions from records the journal
+still holds. A checkpoint commits one index transaction at `synchronous = FULL`,
+which syncs the WAL and every transaction before it, then journals
+`Checkpoint { up_to_lsn }` with the cursor it reached. Every compaction pass
+checkpoints before it chooses segments, so every record in a dropped segment is
+at or below a durable cursor. An idle node appends no new checkpoint. The same
+barrier runs before pack compaction removes a pack: the index has just moved
+that pack's entries, and a rolled-back index must not point into a removed
+file.
 
 A follower acknowledges by asking: a request for records from LSN `n` means it
 holds everything before `n`. The primary keeps the latest position per

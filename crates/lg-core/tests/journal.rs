@@ -406,6 +406,36 @@ fn an_oversized_record_is_refused() {
 }
 
 #[test]
+fn a_batch_with_a_refused_record_writes_none_of_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut w, _, _) = open(tmp.path(), JournalConfig::default());
+    let note = |text: String| Record::Annotation(journal::Annotation { text });
+
+    // The first record is fine; the second is over the frame limit. Writing
+    // the first anyway would let a later sync make it history although the
+    // caller was told the batch failed.
+    let batch = [
+        note("fits".to_string()),
+        note("x".repeat(frame::MAX_RECORD_LEN + 1)),
+    ];
+    assert!(matches!(
+        w.append_all(&batch),
+        Err(Error::RecordTooLarge { .. })
+    ));
+    assert_eq!(w.next_lsn(), 0);
+    assert_eq!(w.unsynced(), 0);
+    w.sync().unwrap();
+    drop(w);
+
+    let (w, seen, _) = open(tmp.path(), JournalConfig::default());
+    assert!(
+        seen.is_empty(),
+        "nothing of a refused batch may be replayed"
+    );
+    assert_eq!(w.next_lsn(), 0);
+}
+
+#[test]
 fn unknown_optional_kinds_are_skipped_and_unknown_critical_kinds_abort() {
     // Optional: a build that does not understand it carries on.
     assert!(matches!(Record::decode(200, &[], 0), Ok(None)));

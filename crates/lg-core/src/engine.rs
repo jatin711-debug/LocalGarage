@@ -35,8 +35,9 @@ use crate::durability::Durability;
 use crate::hash::Blake3;
 use crate::index::{Index, IndexStats, ObjectVersion, Session};
 use crate::journal::{
-    Body, ConfigSet, JournalConfig, JournalWriter, ObjectCommit, ObjectDelete, ObjectId,
-    ObjectPurge, ObjectRestore, Record, ReplayOutcome, SecurityEvent, IDEMPOTENCY_META_KEY,
+    Body, Checkpoint, ConfigSet, JournalConfig, JournalWriter, ObjectCommit, ObjectDelete,
+    ObjectId, ObjectPurge, ObjectRestore, Record, ReplayOutcome, SecurityEvent,
+    IDEMPOTENCY_META_KEY,
 };
 use crate::upload::{
     ChunkPins, ChunkStager, SpaceFloor, StagedChunk, StagedUpload, Stager, StagingContext,
@@ -143,6 +144,9 @@ impl Default for EngineConfig {
 #[derive(Debug, Clone)]
 pub struct Recovery {
     pub journal: ReplayOutcome,
+    /// The index was older than the oldest retained journal record and was
+    /// rebuilt from the journal. In-flight upload sessions were dropped.
+    pub index_rebuilt: bool,
     pub records_applied: u64,
     pub sessions_swept: u64,
     pub staging_swept: u64,
@@ -159,6 +163,7 @@ impl Recovery {
             || self.records_applied > 0
             || self.sessions_swept > 0
             || self.staging_swept > 0
+            || self.index_rebuilt
     }
 }
 
@@ -472,6 +477,21 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             });
         }
 
+        // An index whose cursor is older than the oldest retained journal
+        // record cannot catch up: the records it lacks were compacted away.
+        // Compaction makes the index durable before it drops a segment, so
+        // this needs the index to have lost synced transactions (a device
+        // that ignores flushes) or an old index.db restored by hand. The
+        // index is derived, so rebuilding it from the journal loses nothing
+        // but in-flight upload sessions.
+        let index_rebuilt = index_predates_journal(&index, &layout.journal())?;
+        if index_rebuilt {
+            drop(index);
+            remove_index_files(&layout)?;
+            index = Index::open(&layout.index())?;
+            index.bind_node(node_id)?;
+        }
+
         let blobs = BlobStore::open(&layout.blobs(), &layout.staging(), durability.clone())?;
         let engine_durability = durability.clone();
 
@@ -547,6 +567,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
 
         let recovery = Recovery {
             journal: replay,
+            index_rebuilt,
             records_applied,
             sessions_swept,
             staging_swept,
@@ -567,18 +588,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         // Take the lock first: a running node must never have its index
         // removed underneath it.
         let (layout, lock) = Self::lock_data_dir(root, &durability)?;
-        let index_path = layout.index();
-        let wal_path = layout.root().join("index.db-wal");
-        let shm_path = layout.root().join("index.db-shm");
-        for path in [&index_path, &wal_path, &shm_path] {
-            match std::fs::remove_file(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                // Reusing a database we failed to remove would not be a rebuild.
-                Err(e) => return Err(Error::io(path, e)),
-            }
-        }
-
+        remove_index_files(&layout)?;
         Self::open_locked(layout, lock, durability, chunks, config)
     }
 
@@ -598,9 +608,142 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         self.journal.next_lsn()
     }
 
+    /// Bring the index up to the journal, replaying any durable records it
+    /// has not materialized, then require it to be current.
+    ///
+    /// An index apply can fail after its record's fsync. The commit point has
+    /// passed, so the record is history, and the index cursor stays behind it.
+    /// The next caller replays the missing records from the journal here,
+    /// exactly as opening the data directory would, instead of every write
+    /// failing until a restart. Nothing is replayed while appended records
+    /// are still unsynced or after the writer has failed: those records are
+    /// not known to be history yet.
+    ///
+    /// An index with no cursor at all is never caught up here: a running
+    /// engine always has one once anything is journaled, so its absence means
+    /// the index was changed underneath the engine.
+    pub fn ensure_index_current(&mut self) -> Result<()> {
+        let cursor = self.index.last_applied_lsn()?;
+        let index_next = cursor.map_or(0, |lsn| lsn + 1);
+        let journal_next = self.journal.next_lsn();
+        if cursor.is_some()
+            && index_next < journal_next
+            && self.journal.durable_next_lsn() == journal_next
+            && !self.journal.is_failed()
+            && self.catch_up_index(index_next, journal_next).is_err()
+        {
+            // The records stay in the journal; the next caller or a reopen
+            // tries again. This operation must not proceed either way.
+            return Err(Error::IndexStale {
+                index_next,
+                journal_next,
+            });
+        }
+        self.require_current_index()
+    }
+
+    /// Make the index durable through its cursor and record that in the
+    /// journal as a [`Checkpoint`]. Returns the checkpointed LSN.
+    ///
+    /// A checkpoint is what makes journal retention safe: compaction may only
+    /// drop records an index can never roll back past, because a power loss
+    /// can undo index transactions committed at `synchronous = NORMAL`, and
+    /// replay can only redo them from records the journal still holds. No
+    /// record is appended when nothing but the previous checkpoint has been
+    /// applied since it, so an idle node does not grow its journal.
+    pub fn checkpoint(&mut self) -> Result<Option<Lsn>> {
+        self.ensure_index_current()?;
+        let Some(up_to_lsn) = self.index.sync_durable()? else {
+            return Ok(None);
+        };
+        let previous = self.index.checkpoint_lsn()?;
+        if previous.is_some_and(|previous| up_to_lsn <= previous.saturating_add(1)) {
+            return Ok(previous);
+        }
+        let record = Record::Checkpoint(Checkpoint {
+            up_to_lsn,
+            created_at_unix_ms: now_unix_ms(),
+        });
+        self.commit_record(&record, None)?;
+        Ok(Some(up_to_lsn))
+    }
+
+    /// Replay durable records `from..to` from the journal into the index.
+    fn catch_up_index(&mut self, from: Lsn, to: Lsn) -> Result<u64> {
+        let mut pending: Vec<(Lsn, Option<Record>)> = Vec::new();
+        let outcome = crate::journal::replay::replay(
+            &self.layout.journal(),
+            self.node_id,
+            from,
+            |lsn, kind, _flags, payload| {
+                if lsn < to {
+                    pending.push((lsn, Record::decode(kind, payload, lsn)?));
+                }
+                Ok(())
+            },
+        )?;
+        // Every record below `to` was synced by this writer, so a live journal
+        // has no torn tail to find. If replay sees one anyway, trust nothing
+        // and leave recovery to a reopen.
+        if outcome.truncation.is_some() || outcome.next_lsn != to {
+            return Err(Error::IndexStale {
+                index_next: from,
+                journal_next: to,
+            });
+        }
+        let mut applied = 0;
+        for batch in pending.chunks(REPLAY_BATCH) {
+            applied += self.index.apply_entries(batch)?;
+        }
+        Ok(applied)
+    }
+
+    /// Journal `records` as one durable unit, then materialize them.
+    ///
+    /// The index must be current first: records appended behind a stale index
+    /// could only be applied by skipping the ones it lacks. Every record is
+    /// encoded before any is written, one fsync covers them all (the commit
+    /// point), and one index transaction applies them all. `failpoint` names
+    /// the crash point between the two, for callers the harness targets.
+    fn commit_records(
+        &mut self,
+        records: &[Record],
+        failpoint: Option<&'static str>,
+    ) -> Result<Vec<Lsn>> {
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_index_current()?;
+        let lsns = self.journal.append_all(records)?;
+
+        // ------------------------- COMMIT POINT -------------------------
+        self.journal.sync()?;
+        if let Some(name) = failpoint {
+            crate::failpoint::eval(name);
+        }
+
+        let pairs: Vec<(Lsn, Record)> = lsns.iter().copied().zip(records.iter().cloned()).collect();
+        if let Err(source) = self.index.apply_all(&pairs) {
+            return Err(Error::IndexBehind {
+                lsn: lsns.last().copied().unwrap_or_default(),
+                source: Box::new(source),
+            });
+        }
+        Ok(lsns)
+    }
+
+    /// [`Self::commit_records`] for a single record.
+    fn commit_record(&mut self, record: &Record, failpoint: Option<&'static str>) -> Result<Lsn> {
+        let lsns = self.commit_records(std::slice::from_ref(record), failpoint)?;
+        lsns.first().copied().ok_or(Error::IndexStale {
+            index_next: self.journal.next_lsn(),
+            journal_next: self.journal.next_lsn(),
+        })
+    }
+
     /// Refuse admission or collection using an index that has not materialized
     /// all durable journal records. This check never commits an operation;
-    /// reopening replays the journal before the writer can be used again.
+    /// see [`Self::ensure_index_current`] for catching the index up.
     pub fn require_current_index(&self) -> Result<()> {
         let index_next = self.index.resume_from()?;
         let journal_next = self.journal.next_lsn();
@@ -738,7 +881,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// engine, so callers should release any lock around the engine while it
     /// runs. Nothing is committed until [`Engine::commit_put`].
     pub fn begin_put(&mut self, name: &str) -> Result<Stager<D, C>> {
-        self.require_current_index()?;
+        self.ensure_index_current()?;
         self.ensure_free_space()?;
         let session_id = new_session_id()?;
         let scheme = u8::from(self.crypto.is_some());
@@ -785,7 +928,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     ) -> Result<Committed> {
         let session_id = staged.session_id.clone();
         let result = (|| {
-            self.require_current_index()?;
+            self.ensure_index_current()?;
             if user_meta.iter().any(|(key, _)| key == IDEMPOTENCY_META_KEY) {
                 return Err(Error::ReservedMetaKey {
                     key: IDEMPOTENCY_META_KEY.to_string(),
@@ -895,30 +1038,10 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                     .saturating_add(outcome.size),
                 committed_at_unix_ms: now,
             });
-            let object_lsn = self.journal.append_record(&record)?;
-            let quota_lsn = self.journal.append_record(&quota)?;
-            self.journal.sync()?;
-            crate::failpoint!("engine.after_commit_point");
-            if let Err(source) = self
-                .index
-                .apply_all(&[(object_lsn, record.clone()), (quota_lsn, quota)])
-            {
-                return Err(Error::IndexBehind {
-                    lsn: quota_lsn,
-                    source: Box::new(source),
-                });
-            }
-            object_lsn
+            let lsns = self.commit_records(&[record, quota], Some("engine.after_commit_point"))?;
+            lsns.first().copied().unwrap_or_default()
         } else {
-            let object_lsn = self.journal.commit(&record)?;
-            crate::failpoint!("engine.after_commit_point");
-            if let Err(source) = self.index.apply(object_lsn, &record) {
-                return Err(Error::IndexBehind {
-                    lsn: object_lsn,
-                    source: Box::new(source),
-                });
-            }
-            object_lsn
+            self.commit_record(&record, Some("engine.after_commit_point"))?
         };
         // Past this line the object exists. Nothing below may report a failure
         // that suggests otherwise.
@@ -963,13 +1086,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             value: value.to_string(),
             set_at_unix_ms: now_unix_ms(),
         });
-        let lsn = self.journal.commit(&record)?;
-        if let Err(source) = self.index.apply(lsn, &record) {
-            return Err(Error::IndexBehind {
-                lsn,
-                source: Box::new(source),
-            });
-        }
+        let lsn = self.commit_record(&record, None)?;
         Ok(lsn)
     }
 
@@ -1060,13 +1177,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             deleted_at_unix_ms: now_unix_ms(),
         });
 
-        let lsn = self.journal.commit(&record)?;
-        if let Err(source) = self.index.apply(lsn, &record) {
-            return Err(Error::IndexBehind {
-                lsn,
-                source: Box::new(source),
-            });
-        }
+        let lsn = self.commit_record(&record, None)?;
         Ok(Some(lsn))
     }
 
@@ -1215,26 +1326,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// The group commit primitive. The async layer batches concurrent requests
     /// through this rather than paying one fsync per request.
     pub fn commit_batch(&mut self, records: &[Record]) -> Result<Vec<Lsn>> {
-        if records.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut lsns = Vec::with_capacity(records.len());
-        for record in records {
-            lsns.push(self.journal.append_record(record)?);
-        }
-
-        // ------------------------- COMMIT POINT -------------------------
-        self.journal.sync()?;
-
-        let pairs: Vec<(Lsn, Record)> = lsns.iter().copied().zip(records.iter().cloned()).collect();
-        if let Err(source) = self.index.apply_all(&pairs) {
-            return Err(Error::IndexBehind {
-                lsn: *lsns.last().unwrap_or(&0),
-                source: Box::new(source),
-            });
-        }
-        Ok(lsns)
+        self.commit_records(records, None)
     }
 }
 
@@ -2092,6 +2184,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
 
         crate::failpoint!("replication.after_chunk_link");
 
+        self.ensure_index_current()?;
         let written_lsn = self.journal.append_replicated_record(lsn, record)?;
         self.journal.sync()?;
 
@@ -2188,7 +2281,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         seq: u32,
         max_size: u64,
     ) -> Result<ChunkStager<D>> {
-        self.require_current_index()?;
+        self.ensure_index_current()?;
         self.ensure_free_space()?;
         let scheme = self
             .index
@@ -2289,7 +2382,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         session_id: &str,
         user_meta: Vec<(String, String)>,
     ) -> Result<Committed> {
-        self.require_current_index()?;
+        self.ensure_index_current()?;
         if user_meta.iter().any(|(key, _)| key == IDEMPOTENCY_META_KEY) {
             return Err(Error::ReservedMetaKey {
                 key: IDEMPOTENCY_META_KEY.to_string(),
@@ -2384,16 +2477,14 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         });
 
         // ------------------------- COMMIT POINT -------------------------
-        let lsn = self.journal.commit(&record)?;
-        crate::failpoint!("engine.after_commit_point");
-
-        if let Err(source) = self.index.apply(lsn, &record) {
-            self.discard_session(session_id);
-            return Err(Error::IndexBehind {
-                lsn,
-                source: Box::new(source),
-            });
-        }
+        let lsn = match self.commit_record(&record, Some("engine.after_commit_point")) {
+            Ok(lsn) => lsn,
+            Err(error @ Error::IndexBehind { .. }) => {
+                self.discard_session(session_id);
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
 
         crate::failpoint!("engine.before_session_cleanup");
         self.discard_session(session_id);
@@ -2424,7 +2515,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// rolls back and the chunks stay collectable.
     pub fn collect_garbage(&mut self, now_ms: u64) -> Result<GcStats> {
         self.ensure_maintenance_allowed("garbage collection")?;
-        self.require_current_index()?;
+        self.ensure_index_current()?;
         let grace_ms = self.config.gc_grace.as_millis().min(u128::from(u64::MAX)) as u64;
         let cutoff = now_ms.saturating_sub(grace_ms);
         // Disk candidates stay transient: index.db must not acquire reference
@@ -2502,6 +2593,10 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         self.ensure_maintenance_allowed("pack compaction")?;
         let packs_dir = self.layout.packs();
         let mut packs_compacted = 0;
+        // A pack with no live entries lost them to collections whose index
+        // transactions a power loss could still undo. Make them durable before
+        // removing any pack, or the index could come back pointing into one.
+        self.index.sync_durable()?;
 
         // Dead space is decided from sizes alone: the index lists every live
         // entry of a pack, so a file larger than its live entries holds dead
@@ -2560,6 +2655,9 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 crate::failpoint!("pack.compact.after_write");
                 self.index.insert_pack_entries(&new_index_entries)?;
                 crate::failpoint!("pack.compact.after_index_insert");
+                // The old pack is only safe to remove once no index rolled
+                // back by a power loss can still point into it.
+                self.index.sync_durable()?;
 
                 // Remove old pack file now that the new pack is durable and indexed
                 let old_pack_path = packs_dir.join(format!("{pack_id}.pack"));
@@ -2689,7 +2787,9 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             retain_newest_bytes,
         } = policy;
         self.ensure_maintenance_allowed("journal compaction")?;
-        self.require_current_index()?;
+        // Every record in a segment this pass may drop is at or below the
+        // checkpoint, so no index rolled back by a power loss can need one.
+        self.checkpoint()?;
         let all_segments = crate::journal::replay::list_segments(&self.layout.journal())?;
         let now = now_unix_ms();
         let cutoff = now.saturating_sub(older_than_ms);
@@ -3209,6 +3309,35 @@ pub(crate) fn read_node_id(path: &Path) -> Result<NodeId> {
         })?;
     }
     Ok(NodeId::from_bytes(bytes))
+}
+
+/// Whether the index cursor is older than the first record the journal still
+/// holds. A fresh index has no cursor and starts wherever the journal does.
+fn index_predates_journal(index: &Index, journal_dir: &Path) -> Result<bool> {
+    let Some(cursor) = index.last_applied_lsn()? else {
+        return Ok(false);
+    };
+    let segments = crate::journal::replay::list_segments(journal_dir)?;
+    Ok(segments
+        .first()
+        .is_some_and(|first| first.first_lsn > cursor.saturating_add(1)))
+}
+
+/// Remove `index.db` and its WAL files. Only ever called under the data
+/// directory lock, with no connection open.
+fn remove_index_files(layout: &Layout) -> Result<()> {
+    let index_path = layout.index();
+    let wal_path = layout.root().join("index.db-wal");
+    let shm_path = layout.root().join("index.db-shm");
+    for path in [&index_path, &wal_path, &shm_path] {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // Reusing a database we failed to remove would not be a rebuild.
+            Err(e) => return Err(Error::io(path, e)),
+        }
+    }
+    Ok(())
 }
 
 fn new_session_id() -> Result<String> {

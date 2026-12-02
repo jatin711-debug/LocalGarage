@@ -197,6 +197,32 @@ impl<D: Durability> JournalWriter<D> {
         self.append(record.kind(), 0, &payload)
     }
 
+    /// Encode and append several records. Still not durable.
+    ///
+    /// Every record is encoded and checked against the frame limit before the
+    /// first byte is written, so a record this writer would refuse cannot leave
+    /// the ones before it in the file. Unsynced frames that reach the disk
+    /// become history on the next sync or reopen whatever the caller was told,
+    /// so a batch must be written whole or not at all.
+    pub fn append_all(&mut self, records: &[Record]) -> Result<Vec<Lsn>> {
+        let mut encoded = Vec::with_capacity(records.len());
+        for record in records {
+            let payload = record.encode()?;
+            if payload.len() > frame::MAX_RECORD_LEN {
+                return Err(Error::RecordTooLarge {
+                    len: payload.len(),
+                    max: frame::MAX_RECORD_LEN,
+                });
+            }
+            encoded.push((record.kind(), payload));
+        }
+        let mut lsns = Vec::with_capacity(encoded.len());
+        for (kind, payload) in &encoded {
+            lsns.push(self.append(*kind, 0, payload)?);
+        }
+        Ok(lsns)
+    }
+
     /// Append a replicated record with an explicit expected LSN.
     ///
     /// Enforces 1:1 primary-to-follower LSN continuity. Returns `Error::LsnGap`
@@ -253,6 +279,11 @@ impl<D: Durability> JournalWriter<D> {
     /// Records written but not yet forced to stable storage.
     pub fn unsynced(&self) -> usize {
         self.unsynced
+    }
+
+    /// LSN after the last record known to be on stable storage.
+    pub fn durable_next_lsn(&self) -> Lsn {
+        self.next_lsn - self.unsynced as Lsn
     }
 
     pub fn current_segment(&self) -> &Path {
