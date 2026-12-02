@@ -1844,3 +1844,74 @@ fn a_new_blob_flushes_every_fanout_directory_it_created() {
         );
     }
 }
+
+// ---- format compatibility ----
+
+/// An inline `ObjectCommit` payload in the first release's layout (commit
+/// 1ff30fe): postcard fields in declaration order, ending at
+/// `created_at_unix_ms`, with no `crypto_scheme`. Written byte by byte so the
+/// fixture cannot drift with the current struct.
+fn layout1_commit(name: &str, body: &[u8]) -> Vec<u8> {
+    assert!(name.len() < 128 && body.len() < 128);
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x22; 16]); // object_id
+    out.push(name.len() as u8);
+    out.extend_from_slice(name.as_bytes());
+    out.push(1); // version
+    out.push(body.len() as u8); // size
+    out.extend_from_slice(Blake3::of(body).as_bytes()); // content_hash
+    out.push(0); // Body::Inline
+    out.push(body.len() as u8);
+    out.extend_from_slice(body);
+    out.push(0); // user_meta: empty
+    out.push(7); // created_at_unix_ms
+    out
+}
+
+#[test]
+fn a_journal_written_by_the_first_release_still_replays() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    // Open once so the active segment and its header exist, then append the
+    // old-layout commit as the first record.
+    drop(open(tmp.path()));
+    let segment = journal::list_segments(&tmp.path().join("journal"))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .path;
+    let mut frame = Vec::new();
+    journal::frame::encode_into(
+        &mut frame,
+        journal::KIND_OBJECT_COMMIT,
+        0,
+        &layout1_commit("legacy.txt", b"legacy body"),
+    )
+    .unwrap();
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&segment)
+            .unwrap();
+        file.write_all(&frame).unwrap();
+    }
+
+    {
+        let mut engine = open(tmp.path());
+        assert_eq!(
+            read(&engine, "legacy.txt").as_deref(),
+            Some(&b"legacy body"[..])
+        );
+        // New history appends after the old record and both survive.
+        engine.put("modern.txt", &b"modern"[..]).unwrap();
+    }
+
+    wipe_index(tmp.path());
+    let engine = open(tmp.path());
+    assert_eq!(
+        read(&engine, "legacy.txt").as_deref(),
+        Some(&b"legacy body"[..])
+    );
+    assert_eq!(read(&engine, "modern.txt").as_deref(), Some(&b"modern"[..]));
+}

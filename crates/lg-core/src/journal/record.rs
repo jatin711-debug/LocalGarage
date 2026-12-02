@@ -52,6 +52,11 @@ pub enum Body {
 }
 
 /// The only record that creates data.
+///
+/// Layouts are append-only: a newer build may add fields only at the end, and
+/// [`decode_object_commit`] reads every layout ever written. Postcard is not
+/// self-describing, so `#[serde(default)]` alone does not make a shorter
+/// payload decode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectCommit {
     pub object_id: ObjectId,
@@ -62,8 +67,50 @@ pub struct ObjectCommit {
     pub body: Body,
     pub user_meta: Vec<(String, String)>,
     pub created_at_unix_ms: u64,
+    /// Absent from layout 1 (the first release), which only stored plaintext.
     #[serde(default)]
     pub crypto_scheme: u8,
+}
+
+/// Layout 1 of [`ObjectCommit`], as the first release wrote it. Every later
+/// layout extends this one, so it is also the common prefix every commit
+/// payload starts with.
+#[derive(Deserialize)]
+struct ObjectCommitLayout1 {
+    object_id: ObjectId,
+    name: String,
+    version: u64,
+    size: u64,
+    content_hash: Blake3,
+    body: Body,
+    user_meta: Vec<(String, String)>,
+    created_at_unix_ms: u64,
+}
+
+/// Decode any [`ObjectCommit`] layout.
+///
+/// The layout 1 prefix is read first. Nothing after it means a payload from
+/// before encryption existed, whose bodies are plaintext (scheme 0).
+/// Otherwise the next byte is `crypto_scheme` (layout 2). Bytes after the
+/// newest known field are ignored, as plain postcard decoding always did.
+fn decode_object_commit(payload: &[u8]) -> postcard::Result<ObjectCommit> {
+    let (prefix, rest): (ObjectCommitLayout1, &[u8]) = postcard::take_from_bytes(payload)?;
+    let crypto_scheme = if rest.is_empty() {
+        0
+    } else {
+        postcard::take_from_bytes::<u8>(rest)?.0
+    };
+    Ok(ObjectCommit {
+        object_id: prefix.object_id,
+        name: prefix.name,
+        version: prefix.version,
+        size: prefix.size,
+        content_hash: prefix.content_hash,
+        body: prefix.body,
+        user_meta: prefix.user_meta,
+        created_at_unix_ms: prefix.created_at_unix_ms,
+        crypto_scheme,
+    })
 }
 
 impl ObjectCommit {
@@ -283,7 +330,7 @@ impl Record {
 
         let record = match kind {
             KIND_OBJECT_COMMIT => {
-                Record::ObjectCommit(postcard::from_bytes(payload).map_err(decode_error)?)
+                Record::ObjectCommit(decode_object_commit(payload).map_err(decode_error)?)
             }
             KIND_OBJECT_DELETE => {
                 Record::ObjectDelete(postcard::from_bytes(payload).map_err(decode_error)?)
@@ -336,7 +383,87 @@ impl Record {
 
 #[cfg(test)]
 mod tests {
-    use super::{Record, SecurityEvent, KIND_SECURITY_EVENT};
+    use super::{
+        Body, ObjectCommit, ObjectId, Record, SecurityEvent, KIND_OBJECT_COMMIT,
+        KIND_SECURITY_EVENT,
+    };
+    use crate::hash::Blake3;
+
+    /// An inline `ObjectCommit` in layout 1, the first release's format
+    /// (commit 1ff30fe), encoded byte by byte rather than through serde so
+    /// the fixture cannot drift with the current struct.
+    pub(crate) fn layout1_commit(name: &str, body: &[u8], created_at: u8) -> Vec<u8> {
+        assert!(name.len() < 128 && body.len() < 128 && created_at < 128);
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0x11; 16]); // object_id: [u8; 16]
+        out.push(name.len() as u8); // name: varint length, then UTF-8
+        out.extend_from_slice(name.as_bytes());
+        out.push(1); // version: varint
+        out.push(body.len() as u8); // size: varint
+        out.extend_from_slice(Blake3::of(body).as_bytes()); // content_hash: [u8; 32]
+        out.push(0); // body: Body::Inline variant
+        out.push(body.len() as u8); // inline bytes: varint length, then bytes
+        out.extend_from_slice(body);
+        out.push(0); // user_meta: empty
+        out.push(created_at); // created_at_unix_ms: varint; no crypto_scheme
+        out
+    }
+
+    #[test]
+    fn layout1_commit_decodes_as_plaintext() {
+        let payload = layout1_commit("legacy.txt", b"legacy", 42);
+        let decoded = Record::decode(KIND_OBJECT_COMMIT, &payload, 0)
+            .expect("decode layout 1")
+            .expect("critical record");
+        assert_eq!(
+            decoded,
+            Record::ObjectCommit(ObjectCommit {
+                object_id: ObjectId([0x11; 16]),
+                name: "legacy.txt".to_string(),
+                version: 1,
+                size: 6,
+                content_hash: Blake3::of(b"legacy"),
+                body: Body::Inline(b"legacy".to_vec()),
+                user_meta: Vec::new(),
+                created_at_unix_ms: 42,
+                crypto_scheme: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn current_commit_layout_round_trips_and_extends_layout1() {
+        let commit = ObjectCommit {
+            object_id: ObjectId([0x11; 16]),
+            name: "legacy.txt".to_string(),
+            version: 1,
+            size: 6,
+            content_hash: Blake3::of(b"legacy"),
+            body: Body::Inline(b"legacy".to_vec()),
+            user_meta: Vec::new(),
+            created_at_unix_ms: 42,
+            crypto_scheme: 0,
+        };
+        let encoded = Record::ObjectCommit(commit.clone())
+            .encode()
+            .expect("encode");
+        // The current layout is layout 1 plus one trailing scheme byte.
+        let layout1 = layout1_commit("legacy.txt", b"legacy", 42);
+        assert_eq!(&encoded[..layout1.len()], layout1.as_slice());
+        assert_eq!(&encoded[layout1.len()..], &[0]);
+        let decoded = Record::decode(KIND_OBJECT_COMMIT, &encoded, 0)
+            .expect("decode")
+            .expect("critical record");
+        assert_eq!(decoded, Record::ObjectCommit(commit));
+    }
+
+    #[test]
+    fn truncated_commit_is_still_refused() {
+        let payload = layout1_commit("legacy.txt", b"legacy", 42);
+        let error = Record::decode(KIND_OBJECT_COMMIT, &payload[..payload.len() - 2], 0)
+            .expect_err("a commit cut inside layout 1 is not a valid record");
+        assert!(matches!(error, crate::Error::Decode { .. }));
+    }
 
     #[test]
     fn security_event_round_trips_and_rejects_unbounded_detail() {

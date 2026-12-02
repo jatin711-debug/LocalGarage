@@ -537,6 +537,14 @@ struct SegmentHeader {
 unknown one aborts replay with a clear error. `128..=255` are optional — an
 unknown one is skipped. One convention now, one avoided format break later.
 
+**Record layouts are append-only.** Postcard is not self-describing, so a field
+added to a record cannot be read back by `#[serde(default)]` from a payload
+written before it existed. A new field may only be appended, and the decoder
+reads every layout ever written: `ObjectCommit` is decoded as its first-release
+layout followed by an optional `crypto_scheme` byte, absent meaning plaintext
+(scheme 0). A byte-level fixture of the first-release layout is kept in the
+tests and replayed through a real journal, including after an index rebuild.
+
 ### Record kinds
 
 | Kind | Name | Purpose |
