@@ -157,6 +157,9 @@ pub enum Error {
     #[error("{operation} is deferred while a backup or scrub reads the data directory")]
     MaintenanceHeld { operation: &'static str },
 
+    #[error("{operation} cannot run inside a group commit")]
+    InsideGroup { operation: &'static str },
+
     #[error("could not obtain randomness: {detail}")]
     Entropy { detail: String },
 

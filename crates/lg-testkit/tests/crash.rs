@@ -96,7 +96,7 @@ fn an_uninterrupted_run_is_fully_durable() {
         verdict.attempts, verdict.completed,
         "an uninterrupted run leaves nothing in flight"
     );
-    assert!(verdict.indeterminate.is_none());
+    assert!(verdict.indeterminate.is_empty());
     assert!(verdict.objects_in_store > 0);
 }
 
@@ -128,6 +128,76 @@ const COMPACTION_FAILPOINTS: &[&str] = &[
     "compact.after_index_apply",
     "compact.before_segment_remove",
 ];
+
+/// Reached only by the group-commit workload.
+const GROUP_FAILPOINTS: &[&str] = &[
+    "group.before_sync",
+    "group.after_sync",
+    "group.after_index_commit",
+];
+
+fn run_group_workload(failpoints: &str) -> Case {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    let ack = tmp.path().join("acks.log");
+    init(&root).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+        .arg("--group")
+        .arg(&root)
+        .arg(&ack)
+        .env("LG_FAILPOINTS", failpoints)
+        .status()
+        .expect("the group commit victim should spawn");
+    Case {
+        _tmp: tmp,
+        root,
+        ack,
+        child_exited_cleanly: status.success(),
+    }
+}
+
+/// Commits that share one fsync are acknowledged together, after it. A kill
+/// before the shared sync, between it and the index commit, after the index
+/// commit, or at any journal, index or blob boundary inside a group must leave
+/// every earlier group exactly as acknowledged and the current one either
+/// whole or absent, on recovery and after a rebuild from the journal.
+#[test]
+fn group_commit_failpoints_never_acknowledge_before_the_shared_fsync() {
+    let clean = run_group_workload("");
+    assert!(clean.child_exited_cleanly, "group workload must succeed");
+    let verdict = check(&clean, "group commit clean run");
+    assert_eq!(verdict.attempts, verdict.completed);
+    assert!(verdict.objects_in_store > 0);
+
+    for point in GROUP_FAILPOINTS {
+        for nth in [1u32, 4, 9] {
+            let spec = format!("{point}=abort:{nth}");
+            let case = run_group_workload(&spec);
+            assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
+            let verdict = check(&case, &spec);
+            assert!(
+                verdict.indeterminate.len() >= 5,
+                "{spec}: the whole group should be in flight, got {:?}",
+                verdict.indeterminate
+            );
+        }
+    }
+    // Boundaries a group shares with single commits, landing mid-group:
+    // between two appends, before and after one commit's apply into the
+    // group's transaction, and between staging a blob and linking it.
+    for spec in [
+        "journal.after_append=abort:3",
+        "journal.after_append=abort:13",
+        "index.before_apply=abort:8",
+        "index.after_apply=abort:8",
+        "blob.after_link=abort:6",
+        "journal.after_sync=abort:4",
+    ] {
+        let case = run_group_workload(spec);
+        assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
+        check(&case, spec);
+    }
+}
 
 fn run_compaction_workload(failpoints: &str) -> Case {
     let tmp = tempfile::tempdir().unwrap();
@@ -172,14 +242,15 @@ fn compaction_failpoints_survive_being_killed_and_rebuilt() {
         }
     }
     // Journal boundaries that compaction shares with ordinary writes. The
-    // first pass appends its copies as records 15-26 and syncs them as the
-    // 15th sync, so these land mid-copy, at the copy's commit point, and in
-    // the writes that follow it.
+    // first pass journals its checkpoint as record 15 (the 15th sync), then
+    // appends its copies as records 16-27 and syncs them as the 16th sync, so
+    // these land mid-copy, at the copy's commit point, and in the writes that
+    // follow it.
     for spec in [
-        "journal.after_append=abort:20",
-        "journal.after_append=abort:26",
-        "journal.after_sync=abort:15",
-        "journal.after_sync=abort:17",
+        "journal.after_append=abort:21",
+        "journal.after_append=abort:27",
+        "journal.after_sync=abort:16",
+        "journal.after_sync=abort:18",
     ] {
         let case = run_compaction_workload(spec);
         assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
@@ -323,6 +394,7 @@ fn every_failpoint_survives_being_killed() {
             || BACKUP_FAILPOINTS.contains(point)
             || GC_FAILPOINTS.contains(point)
             || COMPACTION_FAILPOINTS.contains(point)
+            || GROUP_FAILPOINTS.contains(point)
         {
             continue;
         }
@@ -662,6 +734,9 @@ fn the_harness_declares_a_failpoint_for_every_durability_boundary() {
         "engine.before_session_cleanup",
         "index.before_apply",
         "index.after_apply",
+        "group.before_sync",
+        "group.after_sync",
+        "group.after_index_commit",
         "gc.after_orphan_discovery",
         "gc.before_unlink",
         "gc.after_unlink",

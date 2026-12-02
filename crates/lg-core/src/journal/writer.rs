@@ -131,7 +131,8 @@ impl<D: Durability> JournalWriter<D> {
     }
 
     /// Refuse work once an I/O failure has made the tail position unknown.
-    fn ensure_usable(&self) -> Result<()> {
+    /// Refuse with `JournalUnusable` once an I/O failure has stopped the writer.
+    pub fn ensure_usable(&self) -> Result<()> {
         match &self.failed {
             Some(detail) => Err(Error::JournalUnusable {
                 detail: detail.clone(),

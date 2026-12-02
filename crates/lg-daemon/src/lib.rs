@@ -26,6 +26,7 @@ pub mod cache;
 pub mod diagnostics;
 pub mod discovery;
 pub mod drop_ui;
+pub mod group;
 pub mod metrics;
 pub mod nat;
 pub mod p2p;
@@ -128,6 +129,8 @@ impl Default for DaemonConfig {
 #[derive(Clone)]
 pub struct AppState {
     engine: Arc<Mutex<DaemonEngine>>,
+    /// Write commits go through here so concurrent ones share an fsync.
+    committer: Arc<group::GroupCommitter>,
     reader: lg_core::EngineReader,
     tokens: Arc<RwLock<TokenStore>>,
     config: Arc<DaemonConfig>,
@@ -172,8 +175,10 @@ impl AppState {
             }
             replication.mark_promoted();
         }
+        let engine = Arc::new(Mutex::new(engine));
         AppState {
-            engine: Arc::new(Mutex::new(engine)),
+            committer: Arc::new(group::GroupCommitter::new(engine.clone())),
+            engine,
             reader,
             tokens: Arc::new(RwLock::new(tokens)),
             config: Arc::new(config),
@@ -192,6 +197,11 @@ impl AppState {
 
     pub fn engine(&self) -> Arc<Mutex<DaemonEngine>> {
         self.engine.clone()
+    }
+
+    /// The group committer every write path commits through.
+    pub fn committer(&self) -> Arc<group::GroupCommitter> {
+        self.committer.clone()
     }
 
     pub fn reader(&self) -> lg_core::EngineReader {

@@ -1111,6 +1111,7 @@ pub async fn put_object(
         .and_then(|value| value.parse::<u64>().ok());
     let (tx, rx) = mpsc::channel::<UploadMessage>(CHANNEL_DEPTH);
     let engine = state.engine();
+    let committer = state.committer();
     let task_name = internal_name;
     let max_object_bytes = state.config().max_object_bytes;
 
@@ -1141,17 +1142,19 @@ pub async fn put_object(
         // Streaming, without the engine: a slow client delays only itself.
         let staged = stage_outside_engine(&engine, stager, ChannelReader::new(rx))?;
 
-        // Commit, briefly under the engine. Other writes may have committed
-        // while this one streamed, so the budget is checked again against
-        // the bytes actually staged.
-        let mut guard = engine_lock(&engine)?;
-        let admitted = object_write_budget(&guard, &principal, &task_name, max_object_bytes)
-            .and_then(|budget| check_upload_budget(staged.size(), budget));
-        if let Err(e) = admitted {
-            guard.abandon_upload(staged.session_id());
-            return Err(e);
-        }
-        Ok(guard.commit_put(staged, Vec::new(), token.as_deref(), None, None)?)
+        // Commit, briefly under the engine and sharing an fsync with
+        // concurrent commits. Other writes may have committed while this one
+        // streamed, so the budget is checked again against the bytes
+        // actually staged.
+        committer.run(move |engine| {
+            let admitted = object_write_budget(engine, &principal, &task_name, max_object_bytes)
+                .and_then(|budget| check_upload_budget(staged.size(), budget));
+            if let Err(e) = admitted {
+                engine.abandon_upload(staged.session_id());
+                return Err(e);
+            }
+            Ok(engine.commit_put(staged, Vec::new(), token.as_deref(), None, None)?)
+        })
     });
 
     let bytes_in = forward_upload(body, tx, declared_len).await;
@@ -1433,12 +1436,10 @@ pub async fn delete_object(
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let internal_name = scoped_name(&principal, &name)?;
-    let engine = state.engine();
-    let maybe_lsn = blocking(move || {
-        let mut guard = engine_lock(&engine)?;
-        Ok(guard.delete_with_lsn(&internal_name)?)
-    })
-    .await?;
+    let committer = state.committer();
+    let maybe_lsn =
+        blocking(move || committer.run(move |engine| Ok(engine.delete_with_lsn(&internal_name)?)))
+            .await?;
 
     if let Some(lsn) = maybe_lsn {
         push_sync_replication(&state, lsn).await?;
@@ -1607,18 +1608,20 @@ pub async fn commit_session(
 
     ensure_session_owner(&state, &session_id, &principal).await?;
 
-    let engine = state.engine();
+    let committer = state.committer();
     let id = session_id.clone();
     let max_object_bytes = state.config().max_object_bytes;
     let task_principal = principal.clone();
     let committed = blocking(move || {
-        let mut guard = engine_lock(&engine)?;
-        let session = guard
-            .session(&id)?
-            .ok_or_else(|| ApiError::not_found("upload session not found"))?;
-        let budget = object_write_budget(&guard, &task_principal, &session.name, max_object_bytes)?;
-        check_upload_budget(guard.upload_session_size(&id)?, budget)?;
-        Ok(guard.commit_upload_session(&id, Vec::new())?)
+        committer.run(move |engine| {
+            let session = engine
+                .session(&id)?
+                .ok_or_else(|| ApiError::not_found("upload session not found"))?;
+            let budget =
+                object_write_budget(engine, &task_principal, &session.name, max_object_bytes)?;
+            check_upload_budget(engine.upload_session_size(&id)?, budget)?;
+            Ok(engine.commit_upload_session(&id, Vec::new())?)
+        })
     })
     .await?;
 
@@ -3238,6 +3241,7 @@ pub async fn drop_upload(
 
     let quota_scope = token_id.clone();
     let quota_max = token.max_bytes;
+    let committer = state.committer();
     let commit = tokio::task::spawn_blocking(move || -> Result<(Committed, u64), ApiError> {
         // A link pointed into an account spends that account's quota too,
         // admitted and rechecked under the engine like the account's own
@@ -3265,20 +3269,21 @@ pub async fn drop_upload(
         let staged = stage_outside_engine(&engine, stager, ChannelReader::new(rx))?;
         // The durable quota is checked and recorded with the commit, under
         // the engine, so concurrent drops cannot both spend the same bytes.
-        let mut guard = engine_lock(&engine)?;
-        if let Some(account) = target_account.as_deref() {
-            let admitted = drop_account_quota(&guard, account)
-                .and_then(|quota| quota_budget(&guard, quota, &task_name, u64::MAX))
-                .and_then(|budget| check_upload_budget(staged.size(), budget));
-            if let Err(e) = admitted {
-                guard.abandon_upload(staged.session_id());
-                return Err(e);
+        committer.run(move |engine| {
+            if let Some(account) = target_account.as_deref() {
+                let admitted = drop_account_quota(engine, account)
+                    .and_then(|quota| quota_budget(engine, quota, &task_name, u64::MAX))
+                    .and_then(|budget| check_upload_budget(staged.size(), budget));
+                if let Err(e) = admitted {
+                    engine.abandon_upload(staged.session_id());
+                    return Err(e);
+                }
             }
-        }
-        let committed =
-            guard.commit_put(staged, Vec::new(), None, Some(&quota_scope), quota_max)?;
-        let durable_bytes = guard.quota_usage(&quota_scope)?;
-        Ok((committed, durable_bytes))
+            let committed =
+                engine.commit_put(staged, Vec::new(), None, Some(&quota_scope), quota_max)?;
+            let durable_bytes = engine.quota_usage(&quota_scope)?;
+            Ok((committed, durable_bytes))
+        })
     });
 
     let mut body = body;

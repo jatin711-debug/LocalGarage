@@ -293,6 +293,8 @@ pub struct Engine<D: Durability + Clone, C: Chunker> {
     /// Backups still copying and scrubs still reading. Destructive
     /// maintenance refuses while any is held.
     maintenance_holds: Arc<std::sync::atomic::AtomicUsize>,
+    /// The open group commit, if any: the LSN its first record received.
+    group: Option<Lsn>,
     // Dropped last, releasing the data directory.
     _lock: DataDirLock<D>,
 }
@@ -417,6 +419,9 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     }
 
     fn ensure_maintenance_allowed(&self, operation: &'static str) -> Result<()> {
+        if self.group.is_some() {
+            return Err(Error::InsideGroup { operation });
+        }
         if self.maintenance_held() {
             return Err(Error::MaintenanceHeld { operation });
         }
@@ -560,6 +565,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             crypto: None,
             pins: Arc::default(),
             maintenance_holds: Arc::default(),
+            group: None,
             _lock: lock,
         };
 
@@ -623,13 +629,15 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// engine always has one once anything is journaled, so its absence means
     /// the index was changed underneath the engine.
     pub fn ensure_index_current(&mut self) -> Result<()> {
+        // A stopped writer accepts nothing until reopen; say so rather than
+        // report the index it left behind as merely stale.
+        self.journal.ensure_usable()?;
         let cursor = self.index.last_applied_lsn()?;
         let index_next = cursor.map_or(0, |lsn| lsn + 1);
         let journal_next = self.journal.next_lsn();
         if cursor.is_some()
             && index_next < journal_next
             && self.journal.durable_next_lsn() == journal_next
-            && !self.journal.is_failed()
             && self.catch_up_index(index_next, journal_next).is_err()
         {
             // The records stay in the journal; the next caller or a reopen
@@ -652,6 +660,11 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// record is appended when nothing but the previous checkpoint has been
     /// applied since it, so an idle node does not grow its journal.
     pub fn checkpoint(&mut self) -> Result<Option<Lsn>> {
+        if self.group.is_some() {
+            return Err(Error::InsideGroup {
+                operation: "checkpoint",
+            });
+        }
         self.ensure_index_current()?;
         let Some(up_to_lsn) = self.index.sync_durable()? else {
             return Ok(None);
@@ -698,6 +711,64 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         Ok(applied)
     }
 
+    /// Start a group commit: several commits sharing one journal fsync.
+    ///
+    /// Until [`Self::finish_group`], every commit is appended to the journal
+    /// without a sync and applied inside one index transaction, so each sees
+    /// the commits before it (version numbers, idempotency keys, quotas)
+    /// while readers see none of them. A commit made inside a group returns
+    /// before it is durable: **nothing it returns may be acknowledged until
+    /// `finish_group` succeeds.** Maintenance and checkpoints refuse to run
+    /// inside a group.
+    ///
+    /// A group left open by a caller that never finished it is finished
+    /// first. Its records are whole; they may become history although nobody
+    /// was told so, which replay allows for any unacknowledged write.
+    pub fn begin_group(&mut self) -> Result<()> {
+        if self.group.is_some() {
+            self.finish_group()?;
+        }
+        self.ensure_index_current()?;
+        self.index.begin_group()?;
+        self.group = Some(self.journal.next_lsn());
+        Ok(())
+    }
+
+    /// Whether a group commit is open.
+    pub fn in_group(&self) -> bool {
+        self.group.is_some()
+    }
+
+    /// Make the open group durable, then visible. This is its commit point.
+    ///
+    /// - `Ok`: every commit the group made is durable and materialized.
+    /// - `Err(IndexBehind)`: the journal sync passed, so every record is
+    ///   history, but the index transaction did not commit; the next write
+    ///   replays them into the index. Report them as durable.
+    /// - Any other error: the sync failed, the index transaction is rolled
+    ///   back, and nothing the group made may be acknowledged. The journal
+    ///   writer refuses all work until the data directory is reopened.
+    pub fn finish_group(&mut self) -> Result<()> {
+        let Some(first_lsn) = self.group.take() else {
+            return Ok(());
+        };
+        crate::failpoint!("group.before_sync");
+        // ------------------------- COMMIT POINT -------------------------
+        if let Err(error) = self.journal.sync() {
+            self.index.rollback_group();
+            return Err(error);
+        }
+        crate::failpoint!("group.after_sync");
+        if let Err(source) = self.index.commit_group() {
+            return Err(Error::IndexBehind {
+                lsn: self.journal.next_lsn().saturating_sub(1).max(first_lsn),
+                source: Box::new(source),
+            });
+        }
+        crate::failpoint!("group.after_index_commit");
+        Ok(())
+    }
+
     /// Journal `records` as one durable unit, then materialize them.
     ///
     /// The index must be current first: records appended behind a stale index
@@ -705,6 +776,12 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// encoded before any is written, one fsync covers them all (the commit
     /// point), and one index transaction applies them all. `failpoint` names
     /// the crash point between the two, for callers the harness targets.
+    ///
+    /// Inside a group the sync is left to [`Self::finish_group`] and the
+    /// apply lands in the group's transaction. A failed apply there still
+    /// reports `IndexBehind`, because the record will be made durable with
+    /// the group; later commits in the group are then refused as stale
+    /// rather than applied past it.
     fn commit_records(
         &mut self,
         records: &[Record],
@@ -715,6 +792,18 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         }
         self.ensure_index_current()?;
         let lsns = self.journal.append_all(records)?;
+
+        if self.group.is_some() {
+            let pairs: Vec<(Lsn, Record)> =
+                lsns.iter().copied().zip(records.iter().cloned()).collect();
+            if let Err(source) = self.index.apply_all(&pairs) {
+                return Err(Error::IndexBehind {
+                    lsn: lsns.last().copied().unwrap_or_default(),
+                    source: Box::new(source),
+                });
+            }
+            return Ok(lsns);
+        }
 
         // ------------------------- COMMIT POINT -------------------------
         self.journal.sync()?;
@@ -1321,10 +1410,9 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         Ok(())
     }
 
-    /// Append several records and force them all with a single fsync.
-    ///
-    /// The group commit primitive. The async layer batches concurrent requests
-    /// through this rather than paying one fsync per request.
+    /// Append several records of one operation and force them all with a
+    /// single fsync. Concurrent requests share fsyncs through
+    /// [`Self::begin_group`] instead.
     pub fn commit_batch(&mut self, records: &[Record]) -> Result<Vec<Lsn>> {
         self.commit_records(records, None)
     }

@@ -280,6 +280,35 @@ impl Index {
         Ok(cursor)
     }
 
+    /// Open one write transaction that a group of commits shares.
+    ///
+    /// Every apply until [`Self::commit_group`] runs in a savepoint inside it,
+    /// so each commit in the group sees the ones before it (version numbers,
+    /// idempotency keys, quota usage) while no other connection sees any of
+    /// them. The engine commits it only after the journal sync that makes the
+    /// whole group durable.
+    pub fn begin_group(&mut self) -> Result<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(())
+    }
+
+    /// Commit the group's transaction. On failure it is rolled back, so the
+    /// cursor stays where it was before the group.
+    pub fn commit_group(&mut self) -> Result<()> {
+        if let Err(error) = self.conn.execute_batch("COMMIT") {
+            self.rollback_group();
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Discard the group's transaction, if one is open.
+    pub fn rollback_group(&mut self) {
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+
     /// LSN of the most recent checkpoint record, which is what journal retention
     /// is measured against.
     pub fn checkpoint_lsn(&self) -> Result<Option<Lsn>> {
@@ -328,7 +357,7 @@ impl Index {
         crate::failpoint!("index.before_apply");
         record.validate_at(lsn)?;
 
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let applied = apply_in(&tx, lsn, record)?;
         tx.commit()?;
 
@@ -343,7 +372,7 @@ impl Index {
     /// applies a group commit.
     pub fn apply_all(&mut self, records: &[(Lsn, Record)]) -> Result<u64> {
         crate::failpoint!("index.before_apply");
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let mut applied = 0;
         for (lsn, record) in records {
             record.validate_at(*lsn)?;
@@ -362,7 +391,7 @@ impl Index {
     /// so the index stays current with the journal and replay stays
     /// idempotent.
     pub fn apply_entries(&mut self, entries: &[(Lsn, Option<Record>)]) -> Result<u64> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let mut applied = 0;
         for (lsn, record) in entries {
             match record {
@@ -1233,7 +1262,7 @@ fn planned_body_in(
 
 // ---- record application ----
 
-fn cursor_in(tx: &Transaction) -> Result<Option<i64>> {
+fn cursor_in(tx: &Connection) -> Result<Option<i64>> {
     Ok(tx
         .query_row(
             "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'last_applied_lsn'",
@@ -1250,7 +1279,7 @@ fn cursor_in(tx: &Transaction) -> Result<Option<i64>> {
 ///
 /// An index that has applied nothing yet starts wherever the retained journal
 /// starts, because compaction may have dropped the oldest segments.
-fn next_in(tx: &Transaction, lsn: Lsn) -> Result<bool> {
+fn next_in(tx: &Connection, lsn: Lsn) -> Result<bool> {
     let Some(cursor) = cursor_in(tx)? else {
         return Ok(true);
     };
@@ -1265,14 +1294,14 @@ fn next_in(tx: &Transaction, lsn: Lsn) -> Result<bool> {
 }
 
 /// Advance the cursor past a record that changes no derived state.
-fn skip_in(tx: &Transaction, lsn: Lsn) -> Result<()> {
+fn skip_in(tx: &Connection, lsn: Lsn) -> Result<()> {
     if next_in(tx, lsn)? {
         set_meta(tx, "last_applied_lsn", &lsn.to_string())?;
     }
     Ok(())
 }
 
-fn apply_in(tx: &Transaction, lsn: Lsn, record: &Record) -> Result<bool> {
+fn apply_in(tx: &Connection, lsn: Lsn, record: &Record) -> Result<bool> {
     if !next_in(tx, lsn)? {
         return Ok(false);
     }
@@ -1337,7 +1366,7 @@ fn apply_in(tx: &Transaction, lsn: Lsn, record: &Record) -> Result<bool> {
     Ok(true)
 }
 
-fn apply_commit(tx: &Transaction, lsn: Lsn, commit: &ObjectCommit) -> Result<()> {
+fn apply_commit(tx: &Connection, lsn: Lsn, commit: &ObjectCommit) -> Result<()> {
     let inline = match &commit.body {
         Body::Inline(bytes) => Some(bytes.as_slice()),
         Body::Chunked(_) => None,
@@ -1423,7 +1452,7 @@ fn apply_commit(tx: &Transaction, lsn: Lsn, commit: &ObjectCommit) -> Result<()>
     Ok(())
 }
 
-fn apply_delete(tx: &Transaction, delete: &ObjectDelete) -> Result<()> {
+fn apply_delete(tx: &Connection, delete: &ObjectDelete) -> Result<()> {
     // A delete naming no version tombstones every live version of the object.
     let versions: Vec<i64> = match delete.version {
         Some(version) => {
@@ -1483,7 +1512,7 @@ fn apply_delete(tx: &Transaction, delete: &ObjectDelete) -> Result<()> {
     Ok(())
 }
 
-fn apply_restore(tx: &Transaction, restore: &ObjectRestore) -> Result<()> {
+fn apply_restore(tx: &Connection, restore: &ObjectRestore) -> Result<()> {
     let changed = tx.execute(
         "UPDATE object_versions SET deleted_at = NULL
          WHERE object_id = ?1 AND version = ?2 AND deleted_at IS NOT NULL",
@@ -1509,7 +1538,7 @@ fn apply_restore(tx: &Transaction, restore: &ObjectRestore) -> Result<()> {
     Ok(())
 }
 
-fn apply_purge(tx: &Transaction, purge: &ObjectPurge) -> Result<()> {
+fn apply_purge(tx: &Connection, purge: &ObjectPurge) -> Result<()> {
     let deleted_at: Option<Option<i64>> = tx
         .query_row(
             "SELECT deleted_at FROM object_versions
@@ -1545,7 +1574,7 @@ fn apply_purge(tx: &Transaction, purge: &ObjectPurge) -> Result<()> {
 ///
 /// This is the atomic resurrection rule: a chunk cannot be both referenced and
 /// awaiting collection, and the transition happens without a window.
-fn take_reference(tx: &Transaction, hash: &Blake3) -> Result<()> {
+fn take_reference(tx: &Connection, hash: &Blake3) -> Result<()> {
     tx.execute(
         "INSERT INTO chunk_refs (hash, refcount, tombstoned_at) VALUES (?1, 1, NULL)
          ON CONFLICT(hash) DO UPDATE SET
@@ -1557,7 +1586,7 @@ fn take_reference(tx: &Transaction, hash: &Blake3) -> Result<()> {
 }
 
 /// Release a reference, starting the grace period if it was the last one.
-fn release_reference(tx: &Transaction, hash: &Blake3, now_ms: u64) -> Result<()> {
+fn release_reference(tx: &Connection, hash: &Blake3, now_ms: u64) -> Result<()> {
     tx.execute(
         "UPDATE chunk_refs SET refcount = refcount - 1 WHERE hash = ?1",
         params![&hash.as_bytes()[..]],
@@ -1576,7 +1605,7 @@ fn release_reference(tx: &Transaction, hash: &Blake3, now_ms: u64) -> Result<()>
 /// leave the head disagreeing with the versions behind it. Ordered by version,
 /// never by LSN: compaction re-appends old commits at new LSNs, and a rebuilt
 /// index must choose the same head as the live one.
-fn refresh_head(tx: &Transaction, name: &str) -> Result<()> {
+fn refresh_head(tx: &Connection, name: &str) -> Result<()> {
     tx.execute("DELETE FROM names WHERE name = ?1", params![name])?;
     tx.execute(
         "INSERT INTO names (name, object_id, version)
@@ -1588,7 +1617,7 @@ fn refresh_head(tx: &Transaction, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn set_meta(tx: &Transaction, key: &str, value: &str) -> Result<()> {
+fn set_meta(tx: &Connection, key: &str, value: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",

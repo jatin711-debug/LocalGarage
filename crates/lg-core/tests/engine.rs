@@ -2244,3 +2244,96 @@ fn replay_resumed_from_any_boundary_matches_one_full_replay() {
     drop(engine);
     assert_replay_resumes_anywhere(tmp.path(), node, 5);
 }
+
+// ---- group commit ----
+
+#[test]
+fn a_group_shares_one_commit_point_and_is_invisible_until_it() {
+    let (tmp, mut engine) = fresh();
+    let reader = engine.reader();
+    engine.begin_group().unwrap();
+    assert!(engine.in_group());
+    let first = engine.put("same.txt", &b"one"[..]).unwrap();
+    // A later commit in the group sees the earlier one.
+    let second = engine.put("same.txt", &b"two"[..]).unwrap();
+    assert_eq!(second.version, first.version + 1);
+    engine.put("big.bin", &big(3)[..]).unwrap();
+    assert!(engine.delete("big.bin").unwrap());
+
+    // Nothing is visible to readers before the group's commit point.
+    assert!(reader.head("same.txt").unwrap().is_none());
+    engine.finish_group().unwrap();
+    assert!(!engine.in_group());
+    assert_eq!(
+        reader.head("same.txt").unwrap().map(|h| h.version),
+        Some(second.version)
+    );
+    assert!(reader.head("big.bin").unwrap().is_none());
+
+    // The delete test: the group is in the journal, whole.
+    drop(engine);
+    wipe_index(tmp.path());
+    let engine = open(tmp.path());
+    assert_eq!(read(&engine, "same.txt"), Some(b"two".to_vec()));
+    assert_eq!(read(&engine, "big.bin"), None);
+}
+
+#[test]
+fn maintenance_and_checkpoints_refuse_to_run_inside_a_group() {
+    let (_tmp, mut engine) = fresh();
+    engine.put("a.txt", &b"a"[..]).unwrap();
+    engine.begin_group().unwrap();
+    engine.put("b.txt", &b"b"[..]).unwrap();
+    assert!(matches!(
+        engine.collect_garbage(u64::MAX),
+        Err(Error::InsideGroup { .. })
+    ));
+    assert!(matches!(engine.compact(0), Err(Error::InsideGroup { .. })));
+    assert!(matches!(
+        engine.checkpoint(),
+        Err(Error::InsideGroup { .. })
+    ));
+    engine.finish_group().unwrap();
+    engine.checkpoint().unwrap();
+    assert_eq!(read(&engine, "b.txt"), Some(b"b".to_vec()));
+}
+
+#[test]
+fn a_failed_apply_inside_a_group_stops_the_group_without_skipping_it() {
+    let (tmp, mut engine) = fresh();
+    engine.put("before.txt", &b"indexed normally"[..]).unwrap();
+    break_index_version_inserts(tmp.path());
+
+    engine.begin_group().unwrap();
+    let err = engine.put("durable.txt", &b"journaled"[..]).unwrap_err();
+    assert!(matches!(err, Error::IndexBehind { .. }), "{err:?}");
+    // Its record is appended and goes down with the group's sync, so later
+    // commits in the group are refused rather than applied past it.
+    let next = engine.next_lsn();
+    let err = engine.set_config("probe", "1").unwrap_err();
+    assert!(matches!(err, Error::IndexStale { .. }), "{err:?}");
+    assert_eq!(engine.next_lsn(), next);
+    engine.finish_group().unwrap();
+
+    repair_index_version_inserts(tmp.path());
+    engine.put("after.txt", &b"next"[..]).unwrap();
+    assert_eq!(read(&engine, "durable.txt"), Some(b"journaled".to_vec()));
+    assert_eq!(read(&engine, "after.txt"), Some(b"next".to_vec()));
+}
+
+#[test]
+fn a_group_left_open_is_finished_before_the_next_begins() {
+    let (tmp, mut engine) = fresh();
+    engine.begin_group().unwrap();
+    engine.put("left.txt", &b"open"[..]).unwrap();
+    // A caller that never finished: the next group finishes it first.
+    engine.begin_group().unwrap();
+    engine.put("next.txt", &b"next"[..]).unwrap();
+    engine.finish_group().unwrap();
+    assert_eq!(read(&engine, "left.txt"), Some(b"open".to_vec()));
+    drop(engine);
+    wipe_index(tmp.path());
+    let engine = open(tmp.path());
+    assert_eq!(read(&engine, "left.txt"), Some(b"open".to_vec()));
+    assert_eq!(read(&engine, "next.txt"), Some(b"next".to_vec()));
+}

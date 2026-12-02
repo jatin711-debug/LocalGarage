@@ -33,6 +33,14 @@ fn main() -> ExitCode {
                 ExitCode::from(70)
             }
         }
+    } else if args.len() == 4 && args[1] == "--group" {
+        match lg_testkit::workload::run_group_commit(Path::new(&args[2]), Path::new(&args[3])) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("group commit victim failed: {e}");
+                ExitCode::from(70)
+            }
+        }
     } else if args.len() == 4 && args[1] == "--compaction" {
         match lg_testkit::workload::run_compaction(Path::new(&args[2]), Path::new(&args[3])) {
             Ok(()) => ExitCode::SUCCESS,
@@ -75,6 +83,7 @@ fn main() -> ExitCode {
         eprintln!("   or: lg-crash-victim --backup <data-dir> <backup-root>");
         eprintln!("   or: lg-crash-victim --hardening <data-dir> <ack-log>");
         eprintln!("   or: lg-crash-victim --compaction <data-dir> <ack-log>");
+        eprintln!("   or: lg-crash-victim --group <data-dir> <ack-log>");
         ExitCode::from(64)
     }
 }

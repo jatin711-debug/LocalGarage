@@ -29,9 +29,11 @@ pub struct Verdict {
     /// Names held to an exact expected state.
     pub enforced: usize,
     pub objects_in_store: usize,
-    /// The operation that was in flight when the process died, if any. Its
-    /// outcome is unknowable, so its name is exempt from enforcement.
-    pub indeterminate: Option<String>,
+    /// Names of the operations in flight when the process died. Their
+    /// outcome is unknowable, so they are exempt from enforcement, though what
+    /// the store holds for them must still be whole. A sequential workload
+    /// leaves at most one; a group commit leaves every operation of the group.
+    pub indeterminate: Vec<String>,
     pub violations: Vec<String>,
 }
 
@@ -42,7 +44,7 @@ impl Verdict {
 
     /// True when the run actually died mid-operation, rather than finishing.
     pub fn crashed_mid_operation(&self) -> bool {
-        self.indeterminate.is_some()
+        !self.indeterminate.is_empty()
     }
 }
 
@@ -64,12 +66,19 @@ pub fn verify(root: &Path, ack_path: &Path) -> Result<Verdict> {
         ..Verdict::default()
     };
 
-    // Only the final operation can be in flight, because the workload is
-    // sequential. Its name is exempt: both outcomes are legitimate.
-    if let Some(last) = attempts.last() {
-        if !last.completed {
-            verdict.indeterminate = Some(last.op.name().to_string());
-        }
+    // Only a trailing run of operations can be in flight: one for a
+    // sequential workload, a whole group for a group commit. Their names are
+    // exempt: both outcomes are legitimate. An unfinished operation followed
+    // by a finished one means the workload carried on past a failure.
+    let in_flight = attempts.iter().rev().take_while(|a| !a.completed).count();
+    let settled = attempts.len() - in_flight;
+    for attempt in &attempts[settled..] {
+        verdict.indeterminate.push(attempt.op.name().to_string());
+    }
+    if attempts[..settled].iter().any(|a| !a.completed) {
+        verdict
+            .violations
+            .push("an operation never completed, yet later ones were attempted".to_string());
     }
 
     let mut expected: BTreeMap<String, Expected> = BTreeMap::new();
@@ -89,7 +98,7 @@ pub fn verify(root: &Path, ack_path: &Path) -> Result<Verdict> {
             }
         }
     }
-    if let Some(name) = &verdict.indeterminate {
+    for name in &verdict.indeterminate {
         expected.remove(name);
     }
     verdict.enforced = expected.len();

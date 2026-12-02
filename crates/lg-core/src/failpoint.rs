@@ -31,6 +31,10 @@ pub const ALL: &[&str] = &[
     // The window that matters most: the object exists, the index does not know.
     "engine.after_commit_point",
     "engine.before_session_cleanup",
+    // Group commit: appended but not synced, synced but not visible, visible.
+    "group.before_sync",
+    "group.after_sync",
+    "group.after_index_commit",
     // Index materialization.
     "index.before_apply",
     "index.after_apply",

@@ -509,6 +509,48 @@ A chunk whose verified copy is already resident is not written again: its
 address is computed from the in-memory bytes first, so a deduplicated chunk
 costs no staging write and no fsync.
 
+### Group commit
+
+Concurrent commits share one journal fsync; the commit point does not move.
+The daemon's write paths (object PUT, upload-session commit, delete, Drop
+upload) hand their commit step to a group committer. A committer queues its
+commit and either waits or, when no batch is running, leads one:
+
+1. Take the commits queued at that moment (at most 64), and the engine.
+2. `begin_group`: catch the index up if needed, then open one SQLite write
+   transaction (`BEGIN IMMEDIATE`) that the whole batch shares.
+3. Run each commit through the ordinary engine methods. Inside a group, each
+   one appends its records without a sync and applies them in a savepoint of
+   the shared transaction, so later commits see earlier ones (version
+   numbers, idempotency keys, quota usage) while no reader sees any of them.
+   A commit that fails before journaling keeps its own error and does not
+   affect the rest.
+4. `finish_group`: one journal fsync, **the commit point for every record in
+   the batch**, then commit the index transaction.
+5. Only then settle each commit's result; the next leader takes whatever
+   queued meanwhile.
+
+Failure handling follows from where the commit point is:
+
+- **The fsync fails.** The index transaction is rolled back and every commit
+  that journaled is told it failed (`journal_unusable`); the writer refuses
+  all work until reopen, where replay keeps or truncates the unsynced tail.
+- **The index commit fails after the fsync.** Every record is history, so
+  every commit that journaled gets `index_behind` (durable, not yet visible),
+  and the next write catches the index up from the journal.
+- **One commit's apply fails inside the group.** Its record is already
+  appended and goes down with the group's fsync, so it reports
+  `index_behind`. Later commits in the batch find the index stale and are
+  refused before appending (`index_stale`); nothing is applied past it.
+- **A commit panics.** It is reported as `engine_unusable`; whatever it
+  appended is whole and is synced with the group, which replay permits for
+  any unacknowledged write. The batch carries on.
+
+Maintenance and checkpoints refuse to run inside a group (`InsideGroup`), and
+a group never outlives the engine lock its leader holds. Crash cases kill the
+process before the shared fsync, between it and the index commit, after the
+index commit, and at journal, index and blob boundaries inside a group.
+
 ---
 
 ## Journal format
