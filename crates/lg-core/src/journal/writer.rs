@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use crate::durability::Durability;
 use crate::journal::frame;
 use crate::journal::record::Record;
-use crate::journal::replay::{self, ReplayOutcome};
+use crate::journal::replay::{self, ReplayOutcome, ReplayPolicy};
 use crate::journal::segment::{self, SegmentHeader, SEGMENT_HEADER_LEN};
 use crate::{Error, Lsn, NodeId, Result};
 
@@ -22,6 +22,10 @@ use crate::{Error, Lsn, NodeId, Result};
 pub struct JournalConfig {
     pub max_segment_bytes: u64,
     pub roll_interval: Duration,
+    /// What recovery may do with damage before the tail segment. Anything
+    /// other than [`ReplayPolicy::Strict`] can discard acknowledged history and
+    /// is reserved for explicit operator salvage.
+    pub replay_policy: ReplayPolicy,
 }
 
 impl Default for JournalConfig {
@@ -29,6 +33,7 @@ impl Default for JournalConfig {
         JournalConfig {
             max_segment_bytes: 64 * 1024 * 1024,
             roll_interval: Duration::from_secs(60 * 60),
+            replay_policy: ReplayPolicy::Strict,
         }
     }
 }
@@ -45,6 +50,13 @@ pub struct JournalWriter<D: Durability> {
     next_lsn: Lsn,
     unsynced: usize,
     scratch: Vec<u8>,
+    /// Set by the first append, sync, or roll that fails. After that the
+    /// on-disk tail is unknown: a short write may have left a partial frame,
+    /// and after a failed fsync the kernel may have dropped dirty pages while
+    /// reporting a later fsync as successful. Any further append would land
+    /// behind bytes that recovery truncates, so the writer refuses all work
+    /// until the journal is reopened and replay repairs the tail.
+    failed: Option<String>,
 }
 
 impl<D: Durability> JournalWriter<D> {
@@ -79,7 +91,7 @@ impl<D: Durability> JournalWriter<D> {
     {
         std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
 
-        let outcome = replay::replay(dir, node_id, from_lsn, visit)?;
+        let outcome = replay::replay_with(dir, node_id, from_lsn, config.replay_policy, visit)?;
         if let Some(truncation) = &outcome.truncation {
             replay::apply_truncation(dir, truncation, &outcome.superseded, &durability)?;
         }
@@ -112,13 +124,41 @@ impl<D: Durability> JournalWriter<D> {
             next_lsn: outcome.next_lsn,
             unsynced: 0,
             scratch: Vec::new(),
+            failed: None,
         };
 
         Ok((writer, outcome))
     }
 
+    /// Refuse work once an I/O failure has made the tail position unknown.
+    fn ensure_usable(&self) -> Result<()> {
+        match &self.failed {
+            Some(detail) => Err(Error::JournalUnusable {
+                detail: detail.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Record a failure that leaves the on-disk tail in an unknown state.
+    fn fail(&mut self, error: Error) -> Error {
+        if self.failed.is_none() {
+            self.failed = Some(error.to_string());
+        }
+        error
+    }
+
+    /// Whether an earlier I/O failure has made this writer refuse all work.
+    pub fn is_failed(&self) -> bool {
+        self.failed.is_some()
+    }
+
     /// Write a framed record. Does **not** make it durable.
+    ///
+    /// Any I/O failure here, including one while rolling to a new segment,
+    /// leaves the writer refusing all further work until it is reopened.
     pub fn append(&mut self, kind: u8, flags: u8, payload: &[u8]) -> Result<Lsn> {
+        self.ensure_usable()?;
         if payload.len() > frame::MAX_RECORD_LEN {
             return Err(Error::RecordTooLarge {
                 len: payload.len(),
@@ -128,16 +168,19 @@ impl<D: Durability> JournalWriter<D> {
 
         let needed = frame::frame_len(payload.len()) as u64;
         if self.should_roll(needed) {
-            self.roll()?;
+            if let Err(e) = self.roll() {
+                return Err(self.fail(e));
+            }
         }
 
         crate::failpoint!("journal.before_append");
 
         self.scratch.clear();
         frame::encode_into(&mut self.scratch, kind, flags, payload)?;
-        self.file
-            .write_all(&self.scratch)
-            .map_err(|e| Error::io(&self.path, e))?;
+        if let Err(e) = self.file.write_all(&self.scratch) {
+            let error = Error::io(&self.path, e);
+            return Err(self.fail(error));
+        }
 
         crate::failpoint!("journal.after_append");
 
@@ -172,13 +215,19 @@ impl<D: Durability> JournalWriter<D> {
     ///
     /// This is the commit point. Nothing before this call may be acknowledged to
     /// a client.
+    ///
+    /// A failed sync is never retried: after one, the kernel may already have
+    /// discarded the dirty pages, and a later sync could report success for
+    /// data that is gone. The writer refuses all work until it is reopened.
     pub fn sync(&mut self) -> Result<()> {
+        self.ensure_usable()?;
         if self.unsynced == 0 {
             return Ok(());
         }
-        self.durability
-            .sync_file(&self.file)
-            .map_err(|e| Error::io(&self.path, e))?;
+        if let Err(e) = self.durability.sync_file(&self.file) {
+            let error = Error::io(&self.path, e);
+            return Err(self.fail(error));
+        }
 
         // The commit point has just passed: everything appended is durable.
         crate::failpoint!("journal.after_sync");
@@ -219,8 +268,11 @@ impl<D: Durability> JournalWriter<D> {
     }
 
     pub fn force_roll(&mut self) -> Result<()> {
+        self.ensure_usable()?;
         if self.segment_bytes > SEGMENT_HEADER_LEN as u64 {
-            self.roll()?;
+            if let Err(e) = self.roll() {
+                return Err(self.fail(e));
+            }
         }
         Ok(())
     }

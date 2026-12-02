@@ -10,6 +10,14 @@
 //!    garbage and permanently embeds it.
 //! 3. The caller applies records and advances its cursor in one transaction,
 //!    which is what lets this run on every boot instead of only after a crash.
+//!
+//! Automatic repair is confined to the **tail** segment. The writer syncs a
+//! segment before it creates the next one, so a closed segment can never hold
+//! an unsynced, torn tail: damage there is media corruption or tampering, and
+//! everything after it was acknowledged. Truncating it would discard durable
+//! history from every later segment, so strict replay refuses instead and
+//! leaves the evidence untouched. Salvaging the valid prefix is an explicit
+//! operator decision ([`ReplayPolicy::SalvagePrefix`]).
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read};
@@ -52,6 +60,20 @@ pub struct ReplayOutcome {
     pub superseded: Vec<PathBuf>,
 }
 
+/// What replay may do when it finds damage before the tail segment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReplayPolicy {
+    /// Repair only a torn tail in the newest segment. Damage in any closed
+    /// segment is reported as [`JournalIntegrity::DamagedHistory`] and nothing
+    /// on disk is changed.
+    #[default]
+    Strict,
+    /// Keep the valid prefix: truncate at the first damaged frame wherever it
+    /// is and set every later segment aside. This discards acknowledged
+    /// history and must only run on an explicit operator request.
+    SalvagePrefix,
+}
+
 /// Segment files in LSN order. Anything else in the directory is left alone.
 pub fn list_segments(dir: &Path) -> Result<Vec<SegmentInfo>> {
     let mut out = Vec::new();
@@ -72,10 +94,19 @@ pub fn list_segments(dir: &Path) -> Result<Vec<SegmentInfo>> {
 ///
 /// This function does not modify anything. Apply the returned truncation with
 /// [`apply_truncation`].
-pub fn replay<F>(
+pub fn replay<F>(dir: &Path, expect_node: NodeId, from_lsn: Lsn, visit: F) -> Result<ReplayOutcome>
+where
+    F: FnMut(Lsn, u8, u8, &[u8]) -> Result<()>,
+{
+    replay_with(dir, expect_node, from_lsn, ReplayPolicy::Strict, visit)
+}
+
+/// [`replay`] with an explicit policy for damage before the tail segment.
+pub fn replay_with<F>(
     dir: &Path,
     expect_node: NodeId,
     from_lsn: Lsn,
+    policy: ReplayPolicy,
     mut visit: F,
 ) -> Result<ReplayOutcome>
 where
@@ -85,8 +116,25 @@ where
     let mut outcome = ReplayOutcome::default();
     let mut scratch: Vec<u8> = Vec::new();
     let mut expected_first_lsn: Option<Lsn> = None;
+    let tail_index = segments.len().saturating_sub(1);
 
-    for info in &segments {
+    // Damage in the tail is a torn append and is repaired. Damage anywhere
+    // else is refused unless the operator asked to salvage.
+    let damaged = |index: usize, truncation: Truncation| -> Result<Truncation> {
+        if index == tail_index || policy == ReplayPolicy::SalvagePrefix {
+            Ok(truncation)
+        } else {
+            Err(JournalIntegrity::DamagedHistory {
+                path: truncation.path,
+                offset: truncation.offset,
+                reason: truncation.reason,
+                later_segments: tail_index - index,
+            }
+            .into())
+        }
+    };
+
+    for (index, info) in segments.iter().enumerate() {
         if outcome.truncation.is_some() {
             outcome.superseded.push(info.path.clone());
             continue;
@@ -96,11 +144,14 @@ where
         let file_len = file.metadata().map_err(|e| Error::io(&info.path, e))?.len();
 
         if file_len < SEGMENT_HEADER_LEN as u64 {
-            outcome.truncation = Some(Truncation {
-                path: info.path.clone(),
-                offset: 0,
-                reason: "segment header never finished being written",
-            });
+            outcome.truncation = Some(damaged(
+                index,
+                Truncation {
+                    path: info.path.clone(),
+                    offset: 0,
+                    reason: "segment header never finished being written",
+                },
+            )?);
             continue;
         }
 
@@ -158,20 +209,26 @@ where
                     // Landing exactly on the end of the file is the normal way a
                     // segment ends. Landing short of it is a torn tail.
                     if offset < file_len {
-                        outcome.truncation = Some(Truncation {
-                            path: info.path.clone(),
-                            offset,
-                            reason: "torn record at segment tail",
-                        });
+                        outcome.truncation = Some(damaged(
+                            index,
+                            Truncation {
+                                path: info.path.clone(),
+                                offset,
+                                reason: "torn record at segment tail",
+                            },
+                        )?);
                     }
                     break;
                 }
                 FrameOutcome::Corrupt(reason) => {
-                    outcome.truncation = Some(Truncation {
-                        path: info.path.clone(),
-                        offset,
-                        reason,
-                    });
+                    outcome.truncation = Some(damaged(
+                        index,
+                        Truncation {
+                            path: info.path.clone(),
+                            offset,
+                            reason,
+                        },
+                    )?);
                     break;
                 }
             }

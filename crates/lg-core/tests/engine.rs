@@ -1389,3 +1389,88 @@ fn compaction_does_not_leak_chunk_refcounts() {
         );
     }
 }
+
+// ---- journal history missing beneath a populated index ----
+
+/// The index only applies records after their journal sync. If the journal on
+/// disk ends before the index cursor, acknowledged history has vanished: the
+/// engine must refuse to open rather than hand those LSNs to new records.
+/// Rebuilding the index is the explicit way to accept the shorter journal.
+#[test]
+fn an_index_ahead_of_the_journal_refuses_to_open_until_rebuilt() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    let first_len;
+    let segment;
+    {
+        let mut engine = open(tmp.path());
+        engine.put("kept", &b"first"[..]).unwrap();
+        segment = journal::list_segments(&tmp.path().join("journal"))
+            .unwrap()
+            .pop()
+            .unwrap()
+            .path;
+        first_len = std::fs::metadata(&segment).unwrap().len();
+        engine.put("lost", &b"second"[..]).unwrap();
+    }
+
+    // Simulate storage that lost a synced record: cut the journal back to the
+    // first commit while the index still remembers the second.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&segment)
+        .unwrap()
+        .set_len(first_len)
+        .unwrap();
+
+    match Engine::<PlatformDurability, lg_core::chunk::FixedChunker>::open(
+        tmp.path(),
+        PlatformDurability,
+        config(),
+    ) {
+        Err(Error::IndexAhead {
+            index_next,
+            journal_next,
+        }) => {
+            assert_eq!(index_next, 2);
+            assert_eq!(journal_next, 1);
+        }
+        Err(other) => panic!("expected IndexAhead, got {other}"),
+        Ok(_) => panic!("an index ahead of the journal must not open"),
+    }
+
+    let (engine, _) = Engine::<PlatformDurability, lg_core::chunk::FixedChunker>::rebuild_index(
+        tmp.path(),
+        PlatformDurability,
+        config(),
+    )
+    .unwrap();
+    assert_eq!(read(&engine, "kept").as_deref(), Some(&b"first"[..]));
+    assert_eq!(read(&engine, "lost"), None);
+    assert_eq!(engine.next_lsn(), 1);
+}
+
+/// Rebuilding must take the data directory lock before it removes anything:
+/// on platforms that allow unlinking open files, a rebuild aimed at a running
+/// node would otherwise delete its index underneath it.
+#[test]
+fn rebuild_index_never_touches_a_locked_directory() {
+    let (tmp, mut engine) = fresh();
+    engine.put("present", &b"still here"[..]).unwrap();
+    let index = tmp.path().join("index.db");
+    let before = std::fs::metadata(&index).unwrap().len();
+
+    let rebuilt = Engine::<PlatformDurability, lg_core::chunk::FixedChunker>::rebuild_index(
+        tmp.path(),
+        PlatformDurability,
+        config(),
+    );
+    assert!(matches!(rebuilt, Err(Error::DataDirLocked { .. })));
+    assert!(index.exists(), "the running node's index was not removed");
+    assert!(std::fs::metadata(&index).unwrap().len() >= before);
+    assert_eq!(
+        read(&engine, "present").as_deref(),
+        Some(&b"still here"[..])
+    );
+    engine.put("after", &b"writes continue"[..]).unwrap();
+}

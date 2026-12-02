@@ -23,7 +23,8 @@ pub use record::{
     KIND_SECURITY_EVENT,
 };
 pub use replay::{
-    apply_truncation, list_segments, replay, ReplayOutcome, SegmentInfo, Truncation, ORPHAN_EXT,
+    apply_truncation, list_segments, replay, replay_with, ReplayOutcome, ReplayPolicy, SegmentInfo,
+    Truncation, ORPHAN_EXT,
 };
 pub use segment::{
     parse_segment_file_name, segment_file_name, SegmentHeader, FORMAT_VERSION, SEGMENT_EXT,

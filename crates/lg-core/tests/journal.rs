@@ -236,16 +236,10 @@ fn segments_roll_and_lsns_stay_contiguous() {
     }
 }
 
-#[test]
-fn a_segment_beyond_a_truncation_is_set_aside_not_deleted() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-
-    let config = JournalConfig {
-        max_segment_bytes: SEGMENT_HEADER_LEN as u64 + 40,
-        ..JournalConfig::default()
-    };
-
+/// Build a journal that rolled into several segments, then flip the last byte
+/// of the first (closed) one. Returns the segment paths and their contents
+/// after the damage.
+fn damaged_first_segment(dir: &Path, config: &JournalConfig) -> Vec<(PathBuf, Vec<u8>)> {
     {
         let (mut w, _, _) = open(dir, config.clone());
         for i in 0..6u32 {
@@ -257,15 +251,92 @@ fn a_segment_beyond_a_truncation_is_set_aside_not_deleted() {
     let segments = journal::list_segments(dir).unwrap();
     assert!(segments.len() >= 2);
     let first = segments[0].path.clone();
-    let later_count = segments.len() - 1;
-
-    // Damage the first segment, leaving the later ones intact.
     {
         let mut bytes = std::fs::read(&first).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 0xff;
         std::fs::write(&first, &bytes).unwrap();
     }
+    segments
+        .into_iter()
+        .map(|s| {
+            let bytes = std::fs::read(&s.path).unwrap();
+            (s.path, bytes)
+        })
+        .collect()
+}
+
+/// A closed segment was synced before its successor existed, so damage there
+/// is not a torn append. Later segments hold acknowledged history: strict
+/// recovery refuses and changes nothing on disk.
+#[test]
+fn damage_in_a_closed_segment_is_refused_and_left_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = JournalConfig {
+        max_segment_bytes: SEGMENT_HEADER_LEN as u64 + 40,
+        ..JournalConfig::default()
+    };
+    let before = damaged_first_segment(dir, &config);
+
+    let result = JournalWriter::open_with(
+        dir,
+        NODE,
+        PlatformDurability,
+        config,
+        0,
+        |_, _, _, _| Ok(()),
+    );
+    match result {
+        Err(Error::Journal(lg_core::error::JournalIntegrity::DamagedHistory {
+            path,
+            later_segments,
+            ..
+        })) => {
+            assert_eq!(path, before[0].0);
+            assert_eq!(later_segments, before.len() - 1);
+        }
+        Err(other) => panic!("expected DamagedHistory, got {other}"),
+        Ok(_) => panic!("damaged closed history must not open"),
+    }
+
+    for (path, bytes) in &before {
+        assert_eq!(
+            &std::fs::read(path).unwrap(),
+            bytes,
+            "strict recovery must not modify {}",
+            path.display()
+        );
+    }
+    let orphans = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with(journal::ORPHAN_EXT))
+        })
+        .count();
+    assert_eq!(
+        orphans, 0,
+        "nothing is set aside without an explicit salvage"
+    );
+}
+
+/// Salvage is the explicit operator path: keep the valid prefix and set the
+/// unreachable segments aside for forensics rather than destroying them.
+#[test]
+fn salvage_sets_segments_beyond_the_damage_aside_not_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = JournalConfig {
+        max_segment_bytes: SEGMENT_HEADER_LEN as u64 + 40,
+        replay_policy: journal::ReplayPolicy::SalvagePrefix,
+        ..JournalConfig::default()
+    };
+    let before = damaged_first_segment(dir, &config);
+    let later_count = before.len() - 1;
 
     let (_w, _seen, outcome) = open(dir, config);
     assert_eq!(outcome.superseded.len(), later_count);
@@ -285,6 +356,37 @@ fn a_segment_beyond_a_truncation_is_set_aside_not_deleted() {
         later_count,
         "unreachable segments are renamed, not destroyed"
     );
+}
+
+/// A torn tail in the newest segment is still repaired automatically even
+/// when older segments exist.
+#[test]
+fn a_torn_tail_after_a_roll_is_still_repaired() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = JournalConfig {
+        max_segment_bytes: SEGMENT_HEADER_LEN as u64 + 40,
+        ..JournalConfig::default()
+    };
+    {
+        let (mut w, _, _) = open(dir, config.clone());
+        for i in 0..6u32 {
+            w.append(1, 0, &i.to_le_bytes()).unwrap();
+        }
+        w.sync().unwrap();
+    }
+    let segments = journal::list_segments(dir).unwrap();
+    assert!(segments.len() >= 2);
+    let tail = tail_segment(dir);
+    let good_len = len_of(&tail);
+    append_raw(&tail, &[0xff, 0x00, 0x00]);
+
+    let (w, seen, outcome) = open(dir, config);
+    assert_eq!(seen.len(), 6, "every synced record survives");
+    assert_eq!(w.next_lsn(), 6);
+    assert!(outcome.truncation.is_some());
+    assert!(outcome.superseded.is_empty());
+    assert_eq!(len_of(&tail), good_len);
 }
 
 #[test]
@@ -400,4 +502,79 @@ fn a_journal_written_by_another_node_is_refused() {
     let other = NodeId::from_bytes([8u8; 16]);
     let result = journal::replay(dir, other, 0, |_, _, _, _| Ok(()));
     assert!(matches!(result, Err(Error::ForeignSegment { .. })));
+}
+
+/// Durability that can be told to fail its next file syncs.
+#[derive(Clone, Default)]
+struct FlakyDurability {
+    fail_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl lg_core::durability::Durability for FlakyDurability {
+    fn sync_file(&self, file: &std::fs::File) -> std::io::Result<()> {
+        if self.fail_sync.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected fsync failure"));
+        }
+        PlatformDurability.sync_file(file)
+    }
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        PlatformDurability.sync_dir(dir)
+    }
+    fn atomic_replace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        PlatformDurability.atomic_replace(from, to)
+    }
+    fn try_lock_file(&self, file: &std::fs::File) -> std::io::Result<bool> {
+        PlatformDurability.try_lock_file(file)
+    }
+    fn unlock_file(&self, file: &std::fs::File) -> std::io::Result<()> {
+        PlatformDurability.unlock_file(file)
+    }
+    fn describe(&self) -> &str {
+        "flaky test durability"
+    }
+}
+
+/// After a failed fsync the kernel may have dropped the dirty pages and a
+/// retried fsync can report success for data that is gone. The writer must
+/// refuse every later append and sync until it is reopened, so no later
+/// acknowledgement can sit behind lost bytes.
+#[test]
+fn a_failed_sync_stops_the_writer_until_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let durability = FlakyDurability::default();
+
+    let (mut w, _) =
+        JournalWriter::open(dir, NODE, durability.clone(), JournalConfig::default()).unwrap();
+    w.append(1, 0, b"acknowledged").unwrap();
+    w.sync().unwrap();
+
+    durability
+        .fail_sync
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    w.append(1, 0, b"never acknowledged").unwrap();
+    assert!(w.sync().is_err(), "the injected failure surfaces");
+    assert!(w.is_failed());
+
+    // The device recovers, but the writer must not trust it again.
+    durability
+        .fail_sync
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        w.append(1, 0, b"later"),
+        Err(Error::JournalUnusable { .. })
+    ));
+    assert!(matches!(w.sync(), Err(Error::JournalUnusable { .. })));
+    assert!(matches!(w.force_roll(), Err(Error::JournalUnusable { .. })));
+    drop(w);
+
+    // Reopening replays the journal: the acknowledged record is intact and the
+    // writer is usable again. The unacknowledged one may or may not be there,
+    // but it is either whole or absent.
+    let (mut w, seen, _) = open(dir, JournalConfig::default());
+    assert_eq!(seen[0].2, b"acknowledged".to_vec());
+    assert!(seen.len() <= 2);
+    assert!(!seen.iter().any(|(_, _, p)| p == b"later"));
+    w.append(1, 0, b"after reopen").unwrap();
+    w.sync().unwrap();
 }

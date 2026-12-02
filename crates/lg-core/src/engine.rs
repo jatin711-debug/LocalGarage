@@ -326,6 +326,13 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         chunks: ChunkEngine<C>,
         config: EngineConfig,
     ) -> Result<(Self, Recovery)> {
+        let (layout, lock) = Self::lock_data_dir(root, &durability)?;
+        Self::open_locked(layout, lock, durability, chunks, config)
+    }
+
+    /// Check the directory is initialized and take its exclusive lock. Nothing
+    /// in the data directory may be touched before this succeeds.
+    fn lock_data_dir(root: &Path, durability: &D) -> Result<(Layout, DataDirLock<D>)> {
         let layout = Layout::new(root);
         if !layout.node_file().exists() {
             return Err(Error::NotInitialized {
@@ -335,7 +342,16 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
 
         // Before anything else: no two daemons may share a data directory.
         let lock = DataDirLock::acquire(&layout.lock(), durability.clone())?;
+        Ok((layout, lock))
+    }
 
+    fn open_locked(
+        layout: Layout,
+        lock: DataDirLock<D>,
+        durability: D,
+        chunks: ChunkEngine<C>,
+        config: EngineConfig,
+    ) -> Result<(Self, Recovery)> {
         let node_id = read_node_id(&layout.node_file())?;
 
         let mut index = Index::open(&layout.index())?;
@@ -378,6 +394,18 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             records_applied += index.apply_all(&pending)?;
         }
 
+        // The index only ever applies records after their journal sync, so an
+        // index cursor beyond the recovered journal means acknowledged history
+        // has gone missing from disk. Opening anyway would reuse those LSNs for
+        // new records. Rebuilding the index is the explicit way to accept it.
+        let index_next = index.resume_from()?;
+        if index_next > journal.next_lsn() {
+            return Err(Error::IndexAhead {
+                index_next,
+                journal_next: journal.next_lsn(),
+            });
+        }
+
         // Recover all packfile entries directly from self-describing blobs/packs/*.pack
         let pack_entries = crate::pack::scan_pack_dir(&layout.packs())?;
         if !pack_entries.is_empty() {
@@ -417,15 +445,22 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         chunks: ChunkEngine<C>,
         config: EngineConfig,
     ) -> Result<(Self, Recovery)> {
-        let layout = Layout::new(root);
+        // Take the lock first: a running node must never have its index
+        // removed underneath it.
+        let (layout, lock) = Self::lock_data_dir(root, &durability)?;
         let index_path = layout.index();
         let wal_path = layout.root().join("index.db-wal");
         let shm_path = layout.root().join("index.db-shm");
-        let _ = std::fs::remove_file(&index_path);
-        let _ = std::fs::remove_file(&wal_path);
-        let _ = std::fs::remove_file(&shm_path);
+        for path in [&index_path, &wal_path, &shm_path] {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // Reusing a database we failed to remove would not be a rebuild.
+                Err(e) => return Err(Error::io(path, e)),
+            }
+        }
 
-        Self::open_with_chunker(root, durability, chunks, config)
+        Self::open_locked(layout, lock, durability, chunks, config)
     }
 
     pub fn node_id(&self) -> NodeId {

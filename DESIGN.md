@@ -564,10 +564,15 @@ for each segment with last_lsn >= last_applied_lsn:
     verify header, node_id, format_version
     for each frame:
         len implausible, or short read, or crc mismatch
-            → truncate segment at last good offset, stop replay entirely
+            in the tail segment
+                → truncate segment at last good offset, stop replay entirely
+            in any closed segment
+                → refuse to open; change nothing on disk
         lsn <= last_applied_lsn → skip
+        unknown optional kind → advance last_applied_lsn only
         apply to index in a transaction, with last_applied_lsn set
           in the same transaction
+index cursor beyond the recovered journal → refuse to open
 drop staging dirs with no session row
 drop session rows older than TTL
 ```
@@ -581,6 +586,24 @@ Three rules that matter more than they look:
    writes past the garbage and permanently embeds it.
 3. **Apply and advance `last_applied_lsn` in the same index transaction.** That
    is what makes replay idempotent.
+4. **Only the tail can be torn.** The writer syncs a segment before creating
+   its successor, so a closed segment never holds an unsynced append. Damage
+   there is media corruption or tampering, and every later segment holds
+   acknowledged history; truncating would silently discard it. Replay refuses
+   with the damaged path and offset and leaves the evidence untouched.
+   Keeping the valid prefix anyway is an explicit operator decision:
+   `lg rebuild-index --salvage-journal`, which sets later segments aside as
+   `*.orphan` rather than deleting them.
+5. **An index ahead of the journal is missing history.** The index only
+   applies records after their journal sync, so a cursor beyond the recovered
+   journal means synced records vanished. Opening anyway would reuse those
+   LSNs. The engine refuses; `rebuild-index` is the explicit way to accept the
+   shorter journal.
+6. **A writer that saw an I/O error stops.** After a failed append, roll, or
+   fsync the on-disk tail is unknown, and after a failed fsync the kernel may
+   report a later one as successful for pages it dropped. Every later append
+   and sync is refused (`journal_unusable`) until reopen, where replay repairs
+   the tail.
 
 `rebuild-index` is the same code path with `last_applied_lsn = 0`. It is allowed
 to drop in-flight sessions and then sweep their staging directories — nothing was

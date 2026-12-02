@@ -139,6 +139,12 @@ pub enum Error {
     #[error("index cursor {index_next} differs from journal cursor {journal_next}; reopen before using the writer. This operation was not committed")]
     IndexStale { index_next: u64, journal_next: u64 },
 
+    #[error("the index has applied history up to lsn {index_next} but the journal ends at {journal_next}; durable history is missing from the journal. Restore it from a backup or replica, or run rebuild-index to accept the shorter journal")]
+    IndexAhead { index_next: u64, journal_next: u64 },
+
+    #[error("the journal writer stopped after an I/O failure ({detail}); nothing further can be committed until the data directory is reopened")]
+    JournalUnusable { detail: String },
+
     #[error("could not obtain randomness: {detail}")]
     Entropy { detail: String },
 
@@ -181,6 +187,16 @@ pub enum JournalIntegrity {
         path: PathBuf,
         expected: u64,
         found: u64,
+    },
+
+    #[error(
+        "{path} is damaged at byte {offset} ({reason}) and {later_segments} later segment(s) hold acknowledged history; refusing to truncate. Restore the journal from a backup or replica, or salvage the valid prefix explicitly"
+    )]
+    DamagedHistory {
+        path: PathBuf,
+        offset: u64,
+        reason: &'static str,
+        later_segments: usize,
     },
 
     #[error("{path} is named for lsn {name_lsn} but its header says {header_lsn}")]

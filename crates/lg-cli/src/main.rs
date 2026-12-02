@@ -156,6 +156,12 @@ enum Commands {
     RebuildIndex {
         /// Path to the data directory.
         path: PathBuf,
+        /// If an older, closed journal segment is damaged, keep only the
+        /// history before the damage and set every later segment aside.
+        /// This discards acknowledged writes; use it only when no backup or
+        /// replica can restore the journal.
+        #[arg(long)]
+        salvage_journal: bool,
     },
     /// Copy live records forward and reclaim completed old journal segments.
     Compact {
@@ -1351,13 +1357,34 @@ Start-Service -Name "LocalGarage""#,
             }
             Ok(())
         }
-        Commands::RebuildIndex { path } => {
+        Commands::RebuildIndex {
+            path,
+            salvage_journal,
+        } => {
             println!(
                 "Rebuilding index for {} from journal history...",
                 path.display()
             );
-            let (engine, recovery) =
-                Engine::rebuild_index(&path, PlatformDurability, EngineConfig::default())?;
+            let mut config = EngineConfig::default();
+            if salvage_journal {
+                println!(
+                    "WARNING: salvaging the journal. History after any damaged segment is set aside \
+                     (renamed *.orphan) and acknowledged writes in it will be lost."
+                );
+                config.journal.replay_policy = lg_core::journal::ReplayPolicy::SalvagePrefix;
+            }
+            let (engine, recovery) = Engine::rebuild_index(&path, PlatformDurability, config)?;
+            if let Some(truncation) = &recovery.journal.truncation {
+                println!(
+                    "Journal truncated:   {} at byte {} ({})",
+                    truncation.path.display(),
+                    truncation.offset,
+                    truncation.reason
+                );
+                for path in &recovery.journal.superseded {
+                    println!("Set aside:           {}", path.display());
+                }
+            }
             println!("Index rebuild complete!");
             println!("Replayed records:    {}", recovery.records_applied);
             println!("Next LSN:            {}", engine.next_lsn());

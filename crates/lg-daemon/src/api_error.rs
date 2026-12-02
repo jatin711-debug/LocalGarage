@@ -99,6 +99,7 @@ impl From<Error> for ApiError {
             // The write landed. Saying otherwise would be a lie about durability.
             Error::IndexBehind { .. } => (S::SERVICE_UNAVAILABLE, "index_behind"),
             Error::IndexStale { .. } => (S::SERVICE_UNAVAILABLE, "index_stale"),
+            Error::JournalUnusable { .. } => (S::SERVICE_UNAVAILABLE, "journal_unusable"),
 
             // Damage the caller cannot do anything about, but must not be told
             // is merely "not found".
