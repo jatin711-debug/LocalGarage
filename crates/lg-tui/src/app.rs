@@ -418,6 +418,7 @@ pub async fn list_explorer_objects(
                     mime_type: object.mime_type,
                     lsn: 0,
                     deduplicated: false,
+                    created_at_unix_ms: object.created_at_unix_ms,
                 }),
             }));
         } else {

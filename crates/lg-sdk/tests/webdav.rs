@@ -500,3 +500,195 @@ async fn webdav_reports_upstream_failures() {
         .unwrap()
         .contains("source could not be removed"));
 }
+
+#[tokio::test]
+async fn webdav_moves_and_copies_whole_folders() {
+    let bridge = spawn_bounded_bridge().await;
+    let http = reqwest::Client::new();
+    for (name, body) in [
+        ("album/one.txt", "first"),
+        ("album/nested/two.txt", "second"),
+        ("albumish.txt", "not inside the folder"),
+    ] {
+        bridge
+            .client
+            .put(name, body.as_bytes().to_vec())
+            .await
+            .unwrap();
+    }
+
+    let copy = http
+        .request(method("COPY"), format!("{}/album", bridge.dav))
+        .header("Destination", format!("{}/backup", bridge.dav))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(copy.status(), StatusCode::CREATED);
+    assert_eq!(bridge.client.get("backup/one.txt").await.unwrap(), b"first");
+    assert_eq!(
+        bridge.client.get("backup/nested/two.txt").await.unwrap(),
+        b"second"
+    );
+    assert!(bridge.client.head("album/one.txt").await.unwrap().is_some());
+    assert!(bridge.client.head("backupish.txt").await.unwrap().is_none());
+
+    let moved = http
+        .request(method("MOVE"), format!("{}/album", bridge.dav))
+        .header("Destination", format!("{}/renamed", bridge.dav))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(moved.status(), StatusCode::CREATED);
+    assert_eq!(
+        bridge.client.get("renamed/one.txt").await.unwrap(),
+        b"first"
+    );
+    assert_eq!(
+        bridge.client.get("renamed/nested/two.txt").await.unwrap(),
+        b"second"
+    );
+    for gone in ["album/one.txt", "album/nested/two.txt"] {
+        assert!(bridge.client.head(gone).await.unwrap().is_none(), "{gone}");
+    }
+    // A sibling that merely shares the prefix is untouched.
+    assert_eq!(
+        bridge.client.get("albumish.txt").await.unwrap(),
+        b"not inside the folder"
+    );
+
+    // A folder cannot be moved into itself.
+    let into_itself = http
+        .request(method("MOVE"), format!("{}/renamed", bridge.dav))
+        .header("Destination", format!("{}/renamed/inner", bridge.dav))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(into_itself.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn webdav_honours_the_overwrite_header() {
+    let bridge = spawn_bounded_bridge().await;
+    let http = reqwest::Client::new();
+    bridge
+        .client
+        .put("a.txt", b"source".to_vec())
+        .await
+        .unwrap();
+    bridge
+        .client
+        .put("b.txt", b"destination".to_vec())
+        .await
+        .unwrap();
+
+    let refused = http
+        .request(method("COPY"), format!("{}/a.txt", bridge.dav))
+        .header("Destination", format!("{}/b.txt", bridge.dav))
+        .header("Overwrite", "F")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(bridge.client.get("b.txt").await.unwrap(), b"destination");
+
+    let replaced = http
+        .request(method("MOVE"), format!("{}/a.txt", bridge.dav))
+        .header("Destination", format!("{}/b.txt", bridge.dav))
+        .header("Overwrite", "T")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replaced.status(), StatusCode::NO_CONTENT);
+    assert_eq!(bridge.client.get("b.txt").await.unwrap(), b"source");
+    assert!(bridge.client.head("a.txt").await.unwrap().is_none());
+
+    // Replacing a folder leaves exactly the source's contents behind.
+    bridge
+        .client
+        .put("src/keep.txt", b"new".to_vec())
+        .await
+        .unwrap();
+    bridge
+        .client
+        .put("dst/keep.txt", b"old".to_vec())
+        .await
+        .unwrap();
+    bridge
+        .client
+        .put("dst/stale.txt", b"old".to_vec())
+        .await
+        .unwrap();
+    let folder = http
+        .request(method("MOVE"), format!("{}/src", bridge.dav))
+        .header("Destination", format!("{}/dst", bridge.dav))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(folder.status(), StatusCode::NO_CONTENT);
+    assert_eq!(bridge.client.get("dst/keep.txt").await.unwrap(), b"new");
+    assert!(bridge.client.head("dst/stale.txt").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn webdav_reports_real_dates_and_streams_ranges() {
+    let bridge = spawn_bounded_bridge().await;
+    let http = reqwest::Client::new();
+    let payload: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect();
+    bridge
+        .client
+        .put("clip.bin", payload.clone())
+        .await
+        .unwrap();
+
+    let listing = http
+        .request(method("PROPFIND"), format!("{}/", bridge.dav))
+        .header("Depth", "1")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let modified = listing
+        .split("<D:getlastmodified>")
+        .nth(1)
+        .and_then(|rest| rest.split('<').next())
+        .unwrap();
+    assert!(modified.ends_with(" GMT"), "{modified}");
+    assert!(!modified.contains("1970"), "{modified}");
+    let created = listing
+        .split("<D:creationdate>")
+        .nth(1)
+        .and_then(|rest| rest.split('<').next())
+        .unwrap();
+    assert!(
+        created.len() == 20 && created.ends_with('Z') && created.as_bytes()[10] == b'T',
+        "{created}"
+    );
+
+    let range = http
+        .get(format!("{}/clip.bin", bridge.dav))
+        .header("Range", "bytes=1000-1999")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        range.headers()["content-range"],
+        format!("bytes 1000-1999/{}", payload.len())
+    );
+    assert_eq!(range.headers()["content-length"], "1000");
+    assert_eq!(range.bytes().await.unwrap().as_ref(), &payload[1000..2000]);
+
+    let tail = http
+        .get(format!("{}/clip.bin", bridge.dav))
+        .header("Range", "bytes=-10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tail.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        tail.bytes().await.unwrap().as_ref(),
+        &payload[payload.len() - 10..]
+    );
+}

@@ -925,7 +925,9 @@ heterogeneous links this project targets.
 
 ### 3. WebDAV Virtual Filesystem & Native OS Mount
 - **Loopback Bridge**: Embedded HTTP/1.1 WebDAV server mapping `lg-sdk::VirtualFileSystem` to native OS drive letters (`lg mount Z:`).
-- **Streaming Range Reads**: Dynamic 16 MiB window streaming with `206 Partial Content` allowing instant media playback in Windows Media Player and VLC without full-file RAM buffering.
+- **Streaming Range Reads**: Dynamic 16 MiB window streaming with `206 Partial Content` allowing instant media playback in Windows Media Player and VLC without full-file RAM buffering. The window bounds how much one response covers, never how much it buffers: bytes stream through as the daemon verifies them, and `Content-Range` comes from the daemon's live response rather than the cached listing.
+- **MOVE and COPY**: Files and whole folders, with `Overwrite` honoured (`F` and an existing destination is `412`; a replaced destination is `204`, a new one `201`). Folders are name prefixes, so a transfer copies object by object and is not atomic: a failure leaves every source in place, and a MOVE removes its sources only after every copy committed. With `Overwrite: T` objects at the destination that the transfer did not write are removed after the copy, reaching the state RFC 4918 describes without deleting the destination before the copy is known to have succeeded.
+- **Timestamps**: `getlastmodified` (RFC 7231 date) and `creationdate` (RFC 3339) are the version's commit time; folders, which exist only as prefixes, report the listing time.
 - **Windows WebClient Registry Notice**: WebDAV on Windows defaults to 50 MB; `lg mount` automatically inspects `FileSizeLimitInBytes` and guides operators to configure 4 GB limits.
 
 ### 4. Blind Follower Replication & Self-Healing

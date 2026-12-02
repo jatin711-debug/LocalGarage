@@ -1991,6 +1991,11 @@ fn apply_object_headers(headers: &mut HeaderMap, head: &lg_core::index::ObjectVe
     set_header(headers, "x-lg-version", head.version.to_string());
     set_header(headers, "x-lg-object-id", hex16(&head.object_id.0));
     set_header(headers, "x-lg-lsn", head.lsn.to_string());
+    set_header(
+        headers,
+        "x-lg-created-at-ms",
+        head.created_at_unix_ms.to_string(),
+    );
     set_header(headers, "accept-ranges", "bytes".to_string());
 }
 

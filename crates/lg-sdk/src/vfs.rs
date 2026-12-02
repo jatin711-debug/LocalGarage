@@ -300,7 +300,15 @@ impl VirtualFileSystem {
     /// Reflect a committed write in the cached tree. The write is already
     /// durable, so a failure to populate the cache is not reported: the next
     /// refresh retries the listing.
-    async fn record_write(&self, clean: &str, meta: ObjectMeta) {
+    async fn record_write(&self, clean: &str, mut meta: ObjectMeta) {
+        if meta.created_at_unix_ms == 0 {
+            // The write committed just now; an upload receipt carries no
+            // timestamp.
+            meta.created_at_unix_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
+                .unwrap_or(0);
+        }
         let _gate = self.refresh_gate.lock().await;
         if self.tree.read().await.listed_at.is_none() {
             let _ = self.refresh_locked().await;
@@ -330,6 +338,7 @@ fn listed_meta(object: ListedObject) -> ObjectMeta {
         mime_type: object.mime_type,
         lsn: 0,
         deduplicated: false,
+        created_at_unix_ms: object.created_at_unix_ms,
     }
 }
 
@@ -446,6 +455,7 @@ mod tests {
             mime_type: String::new(),
             lsn: 0,
             deduplicated: false,
+            created_at_unix_ms: 0,
         }
     }
 

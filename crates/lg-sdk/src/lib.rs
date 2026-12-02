@@ -355,6 +355,22 @@ impl Client {
         Ok((content_len, res.bytes_stream()))
     }
 
+    /// Open a streaming, length-verified download of bytes `start..=end`.
+    ///
+    /// The server may answer with fewer bytes than asked for when the object
+    /// is shorter; [`ObjectDownload::content_range`] reports what it sent.
+    pub async fn get_range_download(
+        &self,
+        name: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<ObjectDownload> {
+        let res = self
+            .send_object_get(name, Some(format!("bytes={start}-{end}")))
+            .await?;
+        Ok(ObjectDownload::new(res))
+    }
+
     /// Open a streaming, length-verified download of a whole object.
     ///
     /// Use this to write large objects to disk without holding them in
@@ -431,6 +447,11 @@ impl Client {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_string();
+        let created_at_unix_ms = headers
+            .get("x-lg-created-at-ms")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
 
         Ok(Some(ObjectMeta {
             name: name.to_string(),
@@ -441,6 +462,7 @@ impl Client {
             mime_type,
             lsn,
             deduplicated: false,
+            created_at_unix_ms,
         }))
     }
 
@@ -1131,6 +1153,17 @@ where
     )
 }
 
+/// Parse `bytes first-last/total` from a Content-Range header.
+fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let spec = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = spec.split_once('/')?;
+    let (first, last) = range.split_once('-')?;
+    let first = first.trim().parse().ok()?;
+    let last = last.trim().parse().ok()?;
+    let total = total.trim().parse().ok()?;
+    (first <= last && last < total).then_some((first, last, total))
+}
+
 /// A streaming object download that verifies the body length.
 ///
 /// Bytes are handed out as they arrive. [`ObjectDownload::chunk`] returns
@@ -1146,6 +1179,7 @@ pub struct ObjectDownload {
     response: reqwest::Response,
     content_length: Option<u64>,
     content_hash: Option<String>,
+    content_range: Option<(u64, u64, u64)>,
     received: u64,
 }
 
@@ -1153,12 +1187,23 @@ impl ObjectDownload {
     fn new(response: reqwest::Response) -> Self {
         let content_length = content_length(response.headers());
         let content_hash = etag_hash(response.headers());
+        let content_range = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_content_range);
         ObjectDownload {
             response,
             content_length,
             content_hash,
+            content_range,
             received: 0,
         }
+    }
+
+    /// For a partial response, the `(first, last, total)` bytes it carries.
+    pub fn content_range(&self) -> Option<(u64, u64, u64)> {
+        self.content_range
     }
 
     /// The advertised body length, if the server declared one.

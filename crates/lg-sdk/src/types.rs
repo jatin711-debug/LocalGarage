@@ -12,6 +12,10 @@ pub struct ObjectMeta {
     pub lsn: u64,
     #[serde(default)]
     pub deduplicated: bool,
+    /// When this version was committed, in Unix milliseconds; 0 if the server
+    /// did not say.
+    #[serde(default)]
+    pub created_at_unix_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -196,16 +196,19 @@ async fn handle_propfind(state: &WebDavState, clean_path: &str, headers: &Header
         state.vfs.lookup(clean_path).await
     };
 
+    // Folders exist only as name prefixes and carry no timestamp of their own;
+    // they are reported as of this listing.
+    let listed_at = unix_now_secs();
     match target {
         Ok(Some(VfsNode::Directory { path, name, .. })) => {
-            xml.push_str(&render_dir_xml(&path, &name, 0));
+            xml.push_str(&render_dir_xml(&path, &name, listed_at));
             if depth != "0" {
                 match state.vfs.readdir(&path).await {
                     Ok(entries) => {
                         for node in entries {
                             match node {
                                 VfsNode::Directory { path, name, .. } => {
-                                    xml.push_str(&render_dir_xml(&path, &name, 0));
+                                    xml.push_str(&render_dir_xml(&path, &name, listed_at));
                                 }
                                 VfsNode::File { path, name, meta } => {
                                     xml.push_str(&render_file_xml(&path, &name, &meta));
@@ -257,24 +260,29 @@ fn href_for(path: &str, collection: bool) -> String {
 fn render_dir_xml(path: &str, name: &str, unix_ts: u64) -> String {
     let href = href_for(path, true);
     let name = xml_escape(name);
-    let time_str = format_http_date(unix_ts);
+    let modified = format_http_date(unix_ts);
+    let created = format_rfc3339(unix_ts);
     format!(
-        "  <D:response>\n    <D:href>{href}</D:href>\n    <D:propstat>\n      <D:prop>\n        <D:displayname>{name}</D:displayname>\n        <D:resourcetype><D:collection/></D:resourcetype>\n        <D:getlastmodified>{time_str}</D:getlastmodified>\n        <D:creationdate>{time_str}</D:creationdate>\n      </D:prop>\n      <D:status>HTTP/1.1 200 OK</D:status>\n    </D:propstat>\n  </D:response>\n"
+        "  <D:response>\n    <D:href>{href}</D:href>\n    <D:propstat>\n      <D:prop>\n        <D:displayname>{name}</D:displayname>\n        <D:resourcetype><D:collection/></D:resourcetype>\n        <D:getlastmodified>{modified}</D:getlastmodified>\n        <D:creationdate>{created}</D:creationdate>\n      </D:prop>\n      <D:status>HTTP/1.1 200 OK</D:status>\n    </D:propstat>\n  </D:response>\n"
     )
 }
 
 fn render_file_xml(path: &str, name: &str, meta: &ObjectMeta) -> String {
     let href = href_for(path, false);
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let time_str = format_http_date(now_secs);
+    // Each version is immutable, so the time it was committed is both when
+    // this content was created and when the name last changed.
+    let committed = if meta.created_at_unix_ms == 0 {
+        unix_now_secs()
+    } else {
+        meta.created_at_unix_ms / 1000
+    };
+    let modified = format_http_date(committed);
+    let created = format_rfc3339(committed);
     let mime = guess_mime_type(name);
     let name = xml_escape(name);
     let etag = xml_escape(&meta.content_hash);
     format!(
-        "  <D:response>\n    <D:href>{href}</D:href>\n    <D:propstat>\n      <D:prop>\n        <D:displayname>{name}</D:displayname>\n        <D:resourcetype/>\n        <D:getcontentlength>{}</D:getcontentlength>\n        <D:getcontenttype>{mime}</D:getcontenttype>\n        <D:getlastmodified>{time_str}</D:getlastmodified>\n        <D:creationdate>{time_str}</D:creationdate>\n        <D:getetag>\"{etag}\"</D:getetag>\n      </D:prop>\n      <D:status>HTTP/1.1 200 OK</D:status>\n    </D:propstat>\n  </D:response>\n",
+        "  <D:response>\n    <D:href>{href}</D:href>\n    <D:propstat>\n      <D:prop>\n        <D:displayname>{name}</D:displayname>\n        <D:resourcetype/>\n        <D:getcontentlength>{}</D:getcontentlength>\n        <D:getcontenttype>{mime}</D:getcontenttype>\n        <D:getlastmodified>{modified}</D:getlastmodified>\n        <D:creationdate>{created}</D:creationdate>\n        <D:getetag>\"{etag}\"</D:getetag>\n      </D:prop>\n      <D:status>HTTP/1.1 200 OK</D:status>\n    </D:propstat>\n  </D:response>\n",
         meta.size
     )
 }
@@ -320,30 +328,41 @@ async fn handle_get(state: &WebDavState, clean_path: &str, headers: &HeaderMap) 
                 end = (start + max_chunk - 1).min(total_size.saturating_sub(1));
             }
 
-            let length = (end - start + 1) as usize;
-            match state.vfs.read(clean_path, start, length).await {
-                Ok(data) => {
-                    let mut resp_headers = HeaderMap::new();
-                    resp_headers.insert(
-                        "Content-Type",
-                        HeaderValue::from_str(mime)
-                            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
-                    );
-                    resp_headers.insert("Accept-Ranges", HeaderValue::from_static("bytes"));
-                    if let Ok(value) =
-                        HeaderValue::from_str(&format!("bytes {start}-{end}/{total_size}"))
-                    {
-                        resp_headers.insert("Content-Range", value);
-                    }
-                    if let Ok(value) = HeaderValue::from_str(&data.len().to_string()) {
-                        resp_headers.insert("Content-Length", value);
-                    }
-
-                    return (StatusCode::PARTIAL_CONTENT, resp_headers, Body::from(data))
-                        .into_response();
-                }
+            // Streamed through, not buffered: the window bounds how much one
+            // request asks for, never how much memory it holds.
+            let download = match state
+                .vfs
+                .client()
+                .get_range_download(clean_path, start, end)
+                .await
+            {
+                Ok(download) => download,
                 Err(error) => return upstream_failure("Failed to stream range", &error),
+            };
+            // The live response is authoritative: the listing may predate a
+            // newer, shorter version.
+            let (first, last, total) = download.content_range().unwrap_or((start, end, total_size));
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(
+                "Content-Type",
+                HeaderValue::from_str(mime)
+                    .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+            );
+            resp_headers.insert("Accept-Ranges", HeaderValue::from_static("bytes"));
+            if let Ok(value) = HeaderValue::from_str(&format!("bytes {first}-{last}/{total}")) {
+                resp_headers.insert("Content-Range", value);
             }
+            if let Some(len) = download.content_length() {
+                resp_headers.insert("Content-Length", HeaderValue::from(len));
+            }
+            // A short upstream body ends this response with an error, so the
+            // client sees the truncation rather than a clean short range.
+            return (
+                StatusCode::PARTIAL_CONTENT,
+                resp_headers,
+                Body::from_stream(download.into_stream()),
+            )
+                .into_response();
         }
     }
 
@@ -530,44 +549,69 @@ async fn copy_object(
     }
 }
 
-async fn handle_move(state: &WebDavState, clean_path: &str, headers: &HeaderMap) -> Response {
-    if state.read_only {
-        return read_only_response();
-    }
-    let dest_clean = match destination_path(headers) {
-        Ok(path) => path,
-        Err(failure) => return failure.into_response(),
-    };
-    if clean_path.is_empty() || dest_clean.is_empty() || dest_clean == clean_path {
-        return (StatusCode::BAD_REQUEST, "Invalid destination path").into_response();
-    }
-    let tokens = submitted_tokens(headers);
-    if !state.locks.permits(clean_path, &tokens).await {
-        return locked_response(clean_path);
-    }
-    if !state.locks.permits(&dest_clean, &tokens).await {
-        return locked_response(&dest_clean);
-    }
+/// Whether a MOVE or COPY may replace an existing destination. RFC 4918
+/// section 10.6: an absent header means `T`.
+fn overwrite_allowed(headers: &HeaderMap) -> bool {
+    !headers
+        .get("Overwrite")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("F"))
+}
 
-    if let Err(failure) = copy_object(state, clean_path, &dest_clean).await {
-        return failure.into_response();
-    }
-
-    // The destination is committed; the move is complete only once the
-    // source is gone. A source that has already disappeared counts.
-    match state.vfs.remove(clean_path).await {
-        Ok(_) => {
-            state.locks.clear(clean_path).await;
-            (StatusCode::CREATED, ()).into_response()
+/// Every object name under a folder, walking the paginated listing. The
+/// cached tree is not authoritative enough to decide what a transfer moves.
+async fn names_under(state: &WebDavState, folder: &str) -> Result<Vec<String>, Error> {
+    let prefix = format!("{folder}/");
+    let mut names = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = state
+            .vfs
+            .client()
+            .list(&prefix, after.as_deref(), Some(1000))
+            .await?;
+        let page_names: Vec<String> = if page.objects.is_empty() {
+            page.names
+        } else {
+            page.objects.into_iter().map(|object| object.name).collect()
+        };
+        names.extend(page_names);
+        match page.next_after {
+            Some(next) if after.as_deref() != Some(next.as_str()) => after = Some(next),
+            _ => break,
         }
-        Err(error) => upstream_failure(
-            "Destination was written but the source could not be removed",
-            &error,
-        ),
+    }
+    Ok(names)
+}
+
+/// What exists at a path: a file, the objects of a folder, or nothing.
+async fn resolve(state: &WebDavState, path: &str) -> Result<Option<(bool, Vec<String>)>, Error> {
+    match state.vfs.lookup(path).await? {
+        Some(VfsNode::File { .. }) => Ok(Some((false, vec![path.to_string()]))),
+        Some(VfsNode::Directory { .. }) => Ok(Some((true, names_under(state, path).await?))),
+        None => {
+            // The cache may not know a folder created elsewhere.
+            let names = names_under(state, path).await?;
+            Ok((!names.is_empty()).then_some((true, names)))
+        }
     }
 }
 
-async fn handle_copy(state: &WebDavState, clean_path: &str, headers: &HeaderMap) -> Response {
+/// MOVE and COPY of a file or a whole folder.
+///
+/// Objects are copied one by one, so the transfer is not atomic: a failure
+/// part way leaves every source in place and reports the error, with any
+/// destination objects already written kept. With `Overwrite: T` the
+/// destination ends up exactly the source: objects there that the transfer
+/// did not write are removed after the copy, the outcome RFC 4918 describes
+/// as deleting the destination first, without destroying it before the copy
+/// is known to have succeeded. A MOVE removes its sources last.
+async fn transfer(
+    state: &WebDavState,
+    clean_path: &str,
+    headers: &HeaderMap,
+    remove_source: bool,
+) -> Response {
     if state.read_only {
         return read_only_response();
     }
@@ -575,21 +619,114 @@ async fn handle_copy(state: &WebDavState, clean_path: &str, headers: &HeaderMap)
         Ok(path) => path,
         Err(failure) => return failure.into_response(),
     };
-    if clean_path.is_empty() || dest_clean.is_empty() || dest_clean == clean_path {
+    if clean_path.is_empty() || dest_clean.is_empty() {
         return (StatusCode::BAD_REQUEST, "Invalid destination path").into_response();
     }
-    if !state
-        .locks
-        .permits(&dest_clean, &submitted_tokens(headers))
-        .await
-    {
-        return locked_response(&dest_clean);
+    if dest_clean == clean_path || dest_clean.starts_with(&format!("{clean_path}/")) {
+        return (
+            StatusCode::FORBIDDEN,
+            "The destination is the source or inside it",
+        )
+            .into_response();
     }
 
-    match copy_object(state, clean_path, &dest_clean).await {
-        Ok(()) => (StatusCode::CREATED, ()).into_response(),
-        Err(failure) => failure.into_response(),
+    let (source_is_folder, sources) = match resolve(state, clean_path).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return (StatusCode::NOT_FOUND, "Source not found").into_response(),
+        Err(error) => return upstream_failure("Lookup failed", &error),
+    };
+    let existing = match resolve(state, &dest_clean).await {
+        Ok(found) => found.map(|(_, names)| names),
+        Err(error) => return upstream_failure("Lookup failed", &error),
+    };
+    let destination_existed = existing.is_some();
+    if destination_existed && !overwrite_allowed(headers) {
+        return (
+            StatusCode::PRECONDITION_FAILED,
+            "The destination exists and Overwrite is F",
+        )
+            .into_response();
     }
+
+    let pairs: Vec<(String, String)> = sources
+        .into_iter()
+        .map(|source| {
+            let dest = if source_is_folder {
+                let suffix = source
+                    .strip_prefix(clean_path)
+                    .unwrap_or(&source)
+                    .trim_start_matches('/');
+                format!("{dest_clean}/{suffix}")
+            } else {
+                dest_clean.clone()
+            };
+            (source, dest)
+        })
+        .collect();
+    let stale: Vec<String> = existing
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|name| !pairs.iter().any(|(_, dest)| dest == name))
+        .collect();
+
+    let tokens = submitted_tokens(headers);
+    let mut guarded: Vec<String> = Vec::with_capacity(pairs.len() * 2 + stale.len());
+    for (source, dest) in &pairs {
+        if remove_source {
+            guarded.push(source.clone());
+        }
+        guarded.push(dest.clone());
+    }
+    guarded.extend(stale.iter().cloned());
+    for path in &guarded {
+        if !state.locks.permits(path, &tokens).await {
+            return locked_response(path);
+        }
+    }
+
+    for (source, dest) in &pairs {
+        if let Err(failure) = copy_object(state, source, dest).await {
+            return failure.into_response();
+        }
+    }
+    for name in &stale {
+        if let Err(error) = state.vfs.remove(name).await {
+            return upstream_failure(
+                "The destination was written but its old contents could not be removed",
+                &error,
+            );
+        }
+        state.locks.clear(name).await;
+    }
+    if remove_source {
+        // The destination is committed; the move is complete only once every
+        // source is gone. A source that has already disappeared counts.
+        for (source, _) in &pairs {
+            if let Err(error) = state.vfs.remove(source).await {
+                return upstream_failure(
+                    "Destination was written but the source could not be removed",
+                    &error,
+                );
+            }
+            state.locks.clear(source).await;
+        }
+    }
+
+    // RFC 4918 sections 9.8.5 and 9.9.4: a new resource is 201, a replaced
+    // one 204.
+    if destination_existed {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::CREATED.into_response()
+    }
+}
+
+async fn handle_move(state: &WebDavState, clean_path: &str, headers: &HeaderMap) -> Response {
+    transfer(state, clean_path, headers, true).await
+}
+
+async fn handle_copy(state: &WebDavState, clean_path: &str, headers: &HeaderMap) -> Response {
+    transfer(state, clean_path, headers, false).await
 }
 
 // ---- locking ----
@@ -922,17 +1059,55 @@ fn parse_range_header(range_str: &str, total_size: u64) -> Option<(u64, u64)> {
     }
 }
 
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Proleptic Gregorian `(year, month, day)` for days since 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+fn split_unix(unix_secs: u64) -> (i64, (i64, u32, u32), u64, u64, u64) {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    (
+        days,
+        civil_from_days(days),
+        rem / 3_600,
+        (rem % 3_600) / 60,
+        rem % 60,
+    )
+}
+
+/// RFC 7231 IMF-fixdate, as `getlastmodified` requires.
 fn format_http_date(unix_secs: u64) -> String {
-    let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    let months = [
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let d = unix_secs / 86400;
-    let day_of_week = days[((d + 4) % 7) as usize];
-    let day = (d % 31) + 1;
-    let month = months[((d / 31) % 12) as usize];
-    let year = 1970 + (d / 365);
-    format!("{day_of_week}, {day:02} {month} {year} 00:00:00 GMT")
+    let (days, (year, month, day), hour, minute, second) = split_unix(unix_secs);
+    let weekday = DAYS[days.rem_euclid(7) as usize];
+    let month = MONTHS[(month - 1) as usize];
+    format!("{weekday}, {day:02} {month} {year} {hour:02}:{minute:02}:{second:02} GMT")
+}
+
+/// RFC 3339 date-time, as `creationdate` requires.
+fn format_rfc3339(unix_secs: u64) -> String {
+    let (_, (year, month, day), hour, minute, second) = split_unix(unix_secs);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 fn guess_mime_type(filename: &str) -> &'static str {
@@ -987,5 +1162,27 @@ fn guess_mime_type(filename: &str) -> &'static str {
         "application/gzip"
     } else {
         "application/octet-stream"
+    }
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::{format_http_date, format_rfc3339};
+
+    #[test]
+    fn dates_are_formatted_per_their_rfcs() {
+        // The example date of RFC 7231 section 7.1.1.1.
+        assert_eq!(
+            format_http_date(784_111_777),
+            "Sun, 06 Nov 1994 08:49:37 GMT"
+        );
+        assert_eq!(format_rfc3339(784_111_777), "1994-11-06T08:49:37Z");
+        assert_eq!(format_http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+        // A leap day, and the turn of a century that is a leap year.
+        assert_eq!(format_rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(
+            format_http_date(1_709_164_800),
+            "Thu, 29 Feb 2024 00:00:00 GMT"
+        );
     }
 }
