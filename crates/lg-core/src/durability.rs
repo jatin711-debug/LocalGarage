@@ -288,3 +288,250 @@ impl Durability for NoSyncDurability {
         "no-sync (tests only)"
     }
 }
+
+// ---- filesystem capability probe ----
+
+/// What the filesystem holding a data directory can be trusted with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesystemClass {
+    /// A local filesystem with atomic rename-over-existing and hard links.
+    Local,
+    /// Mounted from another machine (SMB/CIFS, NFS, ...). Its flush and
+    /// rename guarantees are the server's, and the daemon must own its
+    /// storage. `init` refuses it.
+    Network,
+    /// FAT32 or exFAT: no atomic rename-over-existing and no hard links, so
+    /// a crash can leave a replaced file missing. `init` refuses it unless
+    /// the operator accepts the risk.
+    Fat,
+    /// Not recognised: FUSE, an unlisted type, or a platform this probe does
+    /// not cover. Reported, never refused.
+    Unknown,
+}
+
+impl FilesystemClass {
+    /// Short machine-readable name, for diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FilesystemClass::Local => "local",
+            FilesystemClass::Network => "network",
+            FilesystemClass::Fat => "fat",
+            FilesystemClass::Unknown => "unknown",
+        }
+    }
+}
+
+/// The filesystem a path lives on, as far as the platform will say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesystemProbe {
+    /// The type as the platform names it, lower case: `ntfs`, `ext4`,
+    /// `apfs`, `nfs`, `exfat`. `unknown` when it could not be read.
+    pub fs_type: String,
+    pub class: FilesystemClass,
+}
+
+impl FilesystemProbe {
+    fn unknown() -> Self {
+        FilesystemProbe {
+            fs_type: "unknown".to_string(),
+            class: FilesystemClass::Unknown,
+        }
+    }
+
+    /// Limitations an operator should know about, empty for a local
+    /// filesystem the engine was built for.
+    pub fn warnings(&self) -> Vec<String> {
+        match self.class {
+            FilesystemClass::Local => Vec::new(),
+            FilesystemClass::Network => vec![format!(
+                "the data directory is on a network filesystem ({}); its flush and rename \
+                 guarantees are the server's, and acknowledged writes may not survive a \
+                 server or network failure",
+                self.fs_type
+            )],
+            FilesystemClass::Fat => vec![format!(
+                "the data directory is on {}, which has no atomic rename-over-existing and \
+                 no hard links; a crash while a file is replaced can lose it",
+                self.fs_type
+            )],
+            FilesystemClass::Unknown => vec![format!(
+                "the data directory's filesystem ({}) is not recognised; its rename, \
+                 hard-link and flush behaviour is unverified",
+                self.fs_type
+            )],
+        }
+    }
+}
+
+/// Classify the filesystem holding `path`, or its nearest existing ancestor
+/// when `path` does not exist yet.
+///
+/// This only reads metadata and never fails: anything the platform will not
+/// say is [`FilesystemClass::Unknown`].
+pub fn probe_filesystem(path: &Path) -> FilesystemProbe {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut probe_at = absolute.as_path();
+    while !probe_at.exists() {
+        match probe_at.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => probe_at = parent,
+            _ => return FilesystemProbe::unknown(),
+        }
+    }
+    probe_platform(probe_at)
+}
+
+/// Classify a Linux `statfs` magic number. Pure, so it is tested everywhere.
+pub fn classify_linux_magic(magic: u32) -> (&'static str, FilesystemClass) {
+    use FilesystemClass::{Fat, Local, Network, Unknown};
+    match magic {
+        0xEF53 => ("ext4", Local),
+        0x5846_5342 => ("xfs", Local),
+        0x9123_683E => ("btrfs", Local),
+        0xF2F5_2010 => ("f2fs", Local),
+        0x2FC1_2FC1 => ("zfs", Local),
+        0x0102_1994 => ("tmpfs", Local),
+        0x794C_7630 => ("overlayfs", Local),
+        0x7366_746E => ("ntfs3", Local),
+        0x3153_464A => ("jfs", Local),
+        0x5265_4973 => ("reiserfs", Local),
+        0x6969 => ("nfs", Network),
+        0x517B => ("smb", Network),
+        0xFF53_4D42 => ("cifs", Network),
+        0xFE53_4D42 => ("smb2", Network),
+        0x00C3_6400 => ("ceph", Network),
+        0x5346_414F => ("afs", Network),
+        0x564C => ("ncp", Network),
+        0x4D44 => ("vfat", Fat),
+        0x2011_BAB0 => ("exfat", Fat),
+        0x6573_5546 => ("fuse", Unknown),
+        // 9p: how WSL and some virtual machines expose host directories.
+        0x0102_1997 => ("9p", Unknown),
+        // sdcardfs: Android's emulated shared storage.
+        0x5DCA_2DF5 => ("sdcardfs", Unknown),
+        _ => ("unknown", Unknown),
+    }
+}
+
+/// Classify a filesystem type name as macOS (`f_fstypename`) or Windows
+/// (`GetVolumeInformationW`) reports it. Pure, so it is tested everywhere.
+pub fn classify_fs_name(name: &str) -> FilesystemClass {
+    match name.to_ascii_lowercase().as_str() {
+        "ntfs" | "refs" | "apfs" | "hfs" | "ext4" | "ext3" | "xfs" | "btrfs" | "zfs" | "ufs" => {
+            FilesystemClass::Local
+        }
+        "fat" | "fat12" | "fat16" | "fat32" | "vfat" | "msdos" | "exfat" => FilesystemClass::Fat,
+        "smbfs" | "nfs" | "afpfs" | "webdav" | "cifs" | "smb" | "smb2" => FilesystemClass::Network,
+        _ => FilesystemClass::Unknown,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn probe_platform(path: &Path) -> FilesystemProbe {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return FilesystemProbe::unknown();
+    };
+    // SAFETY: `statfs` writes only into `buf`, a plain C struct for which
+    // all-zero bytes are a valid value.
+    let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut buf) } != 0 {
+        return FilesystemProbe::unknown();
+    }
+    // `f_type` is a different integer type on different architectures; the
+    // magic numbers are all 32-bit.
+    let magic = buf.f_type as u32;
+    let (name, class) = classify_linux_magic(magic);
+    let fs_type = if name == "unknown" {
+        format!("0x{magic:08x}")
+    } else {
+        name.to_string()
+    };
+    FilesystemProbe { fs_type, class }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn probe_platform(path: &Path) -> FilesystemProbe {
+    use std::os::unix::ffi::OsStrExt;
+    /// `MNT_LOCAL` from `<sys/mount.h>`: the filesystem is stored locally.
+    const MNT_LOCAL: u32 = 0x0000_1000;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return FilesystemProbe::unknown();
+    };
+    // SAFETY: as above; `statfs` only writes into `buf`.
+    let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut buf) } != 0 {
+        return FilesystemProbe::unknown();
+    }
+    let name: Vec<u8> = buf
+        .f_fstypename
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    let fs_type = String::from_utf8_lossy(&name).to_ascii_lowercase();
+    let class = if buf.f_flags & MNT_LOCAL == 0 {
+        FilesystemClass::Network
+    } else {
+        classify_fs_name(&fs_type)
+    };
+    FilesystemProbe { fs_type, class }
+}
+
+#[cfg(windows)]
+fn probe_platform(path: &Path) -> FilesystemProbe {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW,
+    };
+    /// `DRIVE_REMOTE` from `GetDriveTypeW`: a mapped network drive or share.
+    const DRIVE_REMOTE: u32 = 4;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut root = [0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated and `root` is writable for the length
+    // passed with it.
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        return FilesystemProbe::unknown();
+    }
+    // SAFETY: `root` now holds a NUL-terminated volume path.
+    let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
+
+    let mut name = [0u16; 261];
+    // SAFETY: the optional outputs are null; `name` is writable for its
+    // length.
+    let named = unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    let fs_type = if named == 0 {
+        "unknown".to_string()
+    } else {
+        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        String::from_utf16_lossy(&name[..len]).to_ascii_lowercase()
+    };
+    let class = if drive_type == DRIVE_REMOTE {
+        FilesystemClass::Network
+    } else {
+        classify_fs_name(&fs_type)
+    };
+    FilesystemProbe { fs_type, class }
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+fn probe_platform(_path: &Path) -> FilesystemProbe {
+    FilesystemProbe::unknown()
+}

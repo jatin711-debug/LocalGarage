@@ -235,6 +235,7 @@ and the first administrator account. Secure bootstrap credentials are required.
 * `<PATH>`: Path to the data directory to create.
 * `--admin-username <NAME>`: Initial administrator username.
 * `--admin-password-stdin`: Read the initial administrator password without exposing it in process arguments.
+* `--allow-unsafe-filesystem`: Initialize on FAT32 or exFAT anyway. Without it, `init` refuses those filesystems (no atomic rename-over-existing, no hard links). A network mount (SMB/CIFS, NFS, a mapped drive or UNC share) is always refused: the daemon must own local storage.
 
 #### `lg serve <PATH> [OPTIONS]`
 Start the LocalGarage storage daemon (HTTP/HTTPS REST engine and background workers).

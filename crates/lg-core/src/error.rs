@@ -117,6 +117,15 @@ pub enum Error {
     #[error("{root} is already a LocalGarage data directory")]
     AlreadyInitialized { root: PathBuf },
 
+    /// `init` found the directory on a filesystem the engine cannot keep its
+    /// durability promises on. Nothing was written.
+    #[error("refusing to initialize {root}: it is on {fs_type}, {reason}")]
+    UnsuitableFilesystem {
+        root: PathBuf,
+        fs_type: String,
+        reason: &'static str,
+    },
+
     #[error("{path} could not be read as a node identity")]
     BadNodeFile { path: PathBuf },
 

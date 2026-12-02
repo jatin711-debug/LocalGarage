@@ -4,8 +4,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use lg_core::durability::PlatformDurability;
-use lg_core::engine::{init, Engine, EngineConfig};
+use lg_core::durability::{probe_filesystem, PlatformDurability};
+use lg_core::engine::{init_with_options, Engine, EngineConfig, InitOptions};
 use lg_daemon::auth::{mint, mint_replication, TokenStore};
 use lg_daemon::{serve, AppState, DaemonConfig};
 
@@ -33,7 +33,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     if root.as_os_str().is_empty() {
         eprintln!("usage:");
-        eprintln!("  lgd init  <data-dir>");
+        eprintln!("  lgd init  <data-dir> [--allow-unsafe-filesystem]");
         eprintln!("  lgd serve <data-dir> [bind-addr]");
         eprintln!("  lgd token <data-dir> <label>");
         return Err("a data directory is required".into());
@@ -41,7 +41,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     match command.as_str() {
         "init" => {
-            let node_id = init(&root)?;
+            let allow_unsafe_filesystem = match args.next().as_deref() {
+                None => false,
+                Some("--allow-unsafe-filesystem") => true,
+                Some(other) => return Err(format!("unknown init option: {other}").into()),
+            };
+            let node_id = init_with_options(
+                &root,
+                &PlatformDurability,
+                InitOptions {
+                    allow_unsafe_filesystem,
+                },
+            )?;
+            for warning in probe_filesystem(&root).warnings() {
+                eprintln!("warning: {warning}");
+            }
             println!("initialized {} as node {node_id}", root.display());
             Ok(())
         }
@@ -76,6 +90,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     index_rebuilt = recovery.index_rebuilt,
                     "recovered from an unclean shutdown"
                 );
+            }
+            // An existing data directory keeps working wherever it is, but
+            // its limitations are said on every start.
+            for warning in probe_filesystem(&root).warnings() {
+                tracing::warn!("{warning}");
             }
 
             let tokens = TokenStore::load(&engine)?;

@@ -321,12 +321,62 @@ impl<D: Durability + Clone> Engine<D, FixedChunker> {
     }
 }
 
+/// Choices `init` leaves to the operator.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InitOptions {
+    /// Initialize on FAT32 or exFAT anyway. Those filesystems have no atomic
+    /// rename-over-existing and no hard links, so a crash while a file is
+    /// replaced can lose it. Network filesystems are refused regardless.
+    pub allow_unsafe_filesystem: bool,
+}
+
 /// Prepare a fresh data directory and mint its node identity and unique cryptographic salt.
+///
+/// Refuses a directory on a network or FAT filesystem; see
+/// [`init_with_options`].
 pub fn init(root: &Path) -> Result<NodeId> {
-    init_with(root, &crate::durability::PlatformDurability)
+    init_with_options(
+        root,
+        &crate::durability::PlatformDurability,
+        InitOptions::default(),
+    )
+}
+
+/// Why `init` refuses a filesystem of this class, or `None` to proceed.
+///
+/// Network filesystems are always refused; FAT32 and exFAT unless the
+/// operator accepted the risk; anything unrecognised is accepted.
+pub fn filesystem_refusal(
+    class: crate::durability::FilesystemClass,
+    options: InitOptions,
+) -> Option<&'static str> {
+    match class {
+        crate::durability::FilesystemClass::Network => Some(
+            "a network filesystem. The daemon must own local storage: a network mount's \
+             flush and rename guarantees are the server's. Use a local disk",
+        ),
+        crate::durability::FilesystemClass::Fat if !options.allow_unsafe_filesystem => Some(
+            "which has no atomic rename-over-existing and no hard links, so a crash while \
+             a file is replaced can lose it. Use a local NTFS, ext4, or APFS volume, or \
+             pass --allow-unsafe-filesystem to accept the risk",
+        ),
+        _ => None,
+    }
 }
 
 /// [`init`] with an explicit durability policy.
+pub fn init_with<D: Durability>(root: &Path, durability: &D) -> Result<NodeId> {
+    init_with_options(root, durability, InitOptions::default())
+}
+
+/// [`init`] with an explicit durability policy and operator choices.
+///
+/// The filesystem is probed before anything is created. A network
+/// filesystem is refused: the daemon must own local storage, and a network
+/// mount's flush and rename guarantees are the server's. FAT32 and exFAT
+/// are refused unless `options.allow_unsafe_filesystem` accepts the risk. A
+/// filesystem the probe does not recognise is accepted; diagnostics report
+/// it.
 ///
 /// Durability contract: when this returns, the directory layout, `SALT`, and
 /// `node_id` are on stable storage. `node_id` is written last and marks a
@@ -334,7 +384,20 @@ pub fn init(root: &Path) -> Result<NodeId> {
 /// again, and a crash after it can never leave `node_id` without its `SALT`
 /// (which would silently derive keys from the legacy global salt) or either
 /// file half-written.
-pub fn init_with<D: Durability>(root: &Path, durability: &D) -> Result<NodeId> {
+pub fn init_with_options<D: Durability>(
+    root: &Path,
+    durability: &D,
+    options: InitOptions,
+) -> Result<NodeId> {
+    let probe = crate::durability::probe_filesystem(root);
+    if let Some(reason) = filesystem_refusal(probe.class, options) {
+        return Err(Error::UnsuitableFilesystem {
+            root: root.to_path_buf(),
+            fs_type: probe.fs_type,
+            reason,
+        });
+    }
+
     durability
         .create_dir_all(root)
         .map_err(|e| Error::io(root, e))?;

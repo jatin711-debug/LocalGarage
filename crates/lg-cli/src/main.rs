@@ -37,6 +37,11 @@ enum Commands {
         /// Read the initial administrator password from stdin.
         #[arg(long)]
         admin_password_stdin: bool,
+        /// Initialize on FAT32 or exFAT anyway. They have no atomic
+        /// rename-over-existing and no hard links, so a crash while a file is
+        /// replaced can lose it. Network filesystems are refused regardless.
+        #[arg(long)]
+        allow_unsafe_filesystem: bool,
     },
     /// Start the LocalGarage storage daemon.
     Serve {
@@ -576,6 +581,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             path,
             admin_username,
             admin_password_stdin,
+            allow_unsafe_filesystem,
         } => {
             let username =
                 admin_username.ok_or("--admin-username is required for a fresh v0.7 vault")?;
@@ -585,7 +591,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             let password = read_stdin_password()?;
-            let node_id = init(&path)?;
+            let node_id = init(
+                &path,
+                lg_core::engine::InitOptions {
+                    allow_unsafe_filesystem,
+                },
+            )?;
             let (mut engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
             let account =
                 lg_daemon::auth::create_account(&mut engine, &username, &password, "admin", None)?;
@@ -677,6 +688,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     index_rebuilt = recovery.index_rebuilt,
                     "recovered from an unclean shutdown"
                 );
+            }
+            // An existing data directory keeps working wherever it is, but
+            // its limitations are said on every start.
+            for warning in lg_core::durability::probe_filesystem(&path).warnings() {
+                tracing::warn!("{warning}");
             }
 
             let tokens = TokenStore::load(&engine)?;
@@ -1375,6 +1391,13 @@ Start-Service -Name "LocalGarage""#,
                 );
                 println!("Payload corruption:   {}", snapshot.corrupt_payloads);
                 println!("Durability:           {}", snapshot.durability);
+                println!(
+                    "Filesystem:           {} ({})",
+                    snapshot.filesystem_type, snapshot.filesystem_class
+                );
+                for warning in &snapshot.filesystem_warnings {
+                    println!("  warning: {warning}");
+                }
             }
             Ok(())
         }
@@ -2009,8 +2032,20 @@ async fn write_verified(
     Ok(download.received())
 }
 
-fn init(path: &std::path::Path) -> Result<lg_core::NodeId, Box<dyn std::error::Error>> {
-    let node_id = lg_core::engine::init(path)?;
+fn init(
+    path: &std::path::Path,
+    options: lg_core::engine::InitOptions,
+) -> Result<lg_core::NodeId, Box<dyn std::error::Error>> {
+    let node_id = lg_core::engine::init_with_options(
+        path,
+        &lg_core::durability::PlatformDurability,
+        options,
+    )?;
+    // Init refuses what it must; anything it accepted with a limitation is
+    // said once here.
+    for warning in lg_core::durability::probe_filesystem(path).warnings() {
+        eprintln!("warning: {warning}");
+    }
     Ok(node_id)
 }
 

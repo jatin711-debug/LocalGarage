@@ -43,6 +43,14 @@ pub struct DiagnosticSnapshot {
     pub staging_entries: u64,
     pub encrypted: bool,
     pub durability: String,
+    /// The data directory's filesystem as the platform names it (`ntfs`,
+    /// `ext4`, `apfs`, `nfs`, `exfat`, or `unknown`).
+    pub filesystem_type: String,
+    /// `local`, `network`, `fat`, or `unknown`. Only `local` is a filesystem
+    /// the engine's durability guarantees were designed for.
+    pub filesystem_class: String,
+    /// Limitations of that filesystem, empty when there are none.
+    pub filesystem_warnings: Vec<String>,
     pub lock_status: String,
     pub backup_root_same_filesystem: bool,
     /// Records this node is behind its primary (on a follower), or the
@@ -90,6 +98,7 @@ pub fn collect_fresh(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
             guard.durability().describe().to_string(),
         )
     };
+    let filesystem = lg_core::durability::probe_filesystem(&data_root);
     let segments = journal_stats(&data_root.join("journal"))?;
     let staging_entries = count_entries(&data_root.join("staging"))?;
     let recovery = state.recovery();
@@ -173,6 +182,9 @@ pub fn collect_fresh(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
         staging_entries,
         encrypted,
         durability,
+        filesystem_warnings: filesystem.warnings(),
+        filesystem_class: filesystem.class.as_str().to_string(),
+        filesystem_type: filesystem.fs_type,
         lock_status: "held by daemon".to_string(),
         backup_root_same_filesystem: same_filesystem(&data_root, &backup_root),
         replication_lag_lsn,

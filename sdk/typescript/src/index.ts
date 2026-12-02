@@ -179,6 +179,12 @@ export interface DiagnosticSnapshot {
   staging_entries: number;
   encrypted: boolean;
   durability: string;
+  /** The data directory's filesystem, e.g. `ntfs`, `ext4`, `apfs`, `nfs`, `exfat`, or `unknown`. */
+  filesystem_type: string;
+  /** `local`, `network`, `fat`, or `unknown`. */
+  filesystem_class: string;
+  /** Limitations of that filesystem; empty when there are none. */
+  filesystem_warnings: string[];
   lock_status: string;
   backup_root_same_filesystem: boolean;
   replication_lag_lsn?: number | null;

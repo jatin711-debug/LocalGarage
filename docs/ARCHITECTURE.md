@@ -844,7 +844,13 @@ across operating systems:
 
 Filesystems that cannot provide the required advisory locking are rejected with
 a clear durability error rather than silently degrading to unsafe multi-writer
-behavior. Network/remote filesystems should be treated with the same caution.
+behavior. `init` also probes the filesystem before creating anything: a
+network mount (SMB/CIFS, NFS, mapped drives and UNC shares) is refused, FAT32
+and exFAT are refused unless the operator passes `--allow-unsafe-filesystem`,
+and an unrecognised filesystem is accepted with a warning. Existing data
+directories are never refused at open; `serve` logs the limitations and
+diagnostics report `filesystem_type`, `filesystem_class`, and
+`filesystem_warnings`. See DESIGN.md, "Filesystem capability probe".
 
 ## Recovery and operations
 
