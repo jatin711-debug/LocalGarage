@@ -264,7 +264,7 @@ impl AppState {
         }
 
         if let Some(session_id) = cookie.and_then(parse_session_cookie) {
-            if let Some((principal, _)) = self.tokens.write().session_principal(session_id) {
+            if let Some((principal, _)) = self.tokens.read().session_principal(session_id) {
                 return Ok(principal);
             }
         }
@@ -276,7 +276,7 @@ impl AppState {
 
     pub fn session(&self, cookie: Option<&str>) -> Option<(Principal, String)> {
         let session_id = cookie.and_then(parse_session_cookie)?;
-        self.tokens.write().session_principal(session_id)
+        self.tokens.read().session_principal(session_id)
     }
 
     pub fn revoke_session(&self, cookie: Option<&str>) {

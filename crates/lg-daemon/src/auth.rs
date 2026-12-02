@@ -79,7 +79,6 @@ impl Principal {
 
 #[derive(Debug, Clone)]
 struct Session {
-    id_hash: Blake3,
     csrf: String,
     account_id: String,
     expires_at_unix_ms: u64,
@@ -186,7 +185,10 @@ pub struct TokenStore {
     replication_tokens: Vec<(String, Blake3)>,
     accounts: Vec<Account>,
     user_tokens: Vec<UserToken>,
-    sessions: Vec<Session>,
+    /// Browser sessions keyed by the BLAKE3 digest of their secret, so the
+    /// per-request lookup is a read-only map probe rather than a scan under
+    /// the write lock.
+    sessions: HashMap<Blake3, Session>,
     /// Active drop tokens
     drop_tokens: Vec<DropToken>,
     /// Bytes admitted by live requests, separate from committed journal usage.
@@ -244,7 +246,7 @@ impl TokenStore {
             replication_tokens,
             accounts,
             user_tokens,
-            sessions: Vec::new(),
+            sessions: HashMap::new(),
             drop_tokens,
             drop_reservations: HashMap::new(),
         })
@@ -365,16 +367,43 @@ impl TokenStore {
     }
 
     pub fn verify_password(&self, username: &str, password: &str) -> Option<Principal> {
-        let account = self.account_by_username(username)?;
-        if !account.enabled || !verify_password_hash(&account.password_hash, password) {
-            return None;
+        self.password_check(username).verify(password)
+    }
+
+    /// Capture what a password check needs, so the expensive Argon2 work can
+    /// run after the store's lock is released. Unknown and disabled accounts
+    /// are checked against a dummy hash, so response time does not reveal
+    /// which usernames exist.
+    pub fn password_check(&self, username: &str) -> PasswordCheck {
+        match self.account_by_username(username) {
+            Some(account) if account.enabled => PasswordCheck {
+                encoded: account.password_hash.clone(),
+                principal: Some(Principal {
+                    account_id: Some(account.id.clone()),
+                    username: account.username.clone(),
+                    role: account.role.clone(),
+                    scopes: vec!["objects:read".to_string(), "objects:write".to_string()],
+                    must_change_password: account.must_change_password,
+                }),
+            },
+            _ => PasswordCheck {
+                encoded: dummy_password_hash().to_string(),
+                principal: None,
+            },
         }
-        Some(Principal {
-            account_id: Some(account.id.clone()),
-            username: account.username.clone(),
-            role: account.role.clone(),
-            scopes: vec!["objects:read".to_string(), "objects:write".to_string()],
-            must_change_password: account.must_change_password,
+    }
+
+    /// Whether the account behind a verified check is still enabled with the
+    /// same password hash. A disable or reset that landed while Argon2 ran
+    /// must not be followed by a fresh session.
+    pub fn password_check_is_current(&self, check: &PasswordCheck) -> bool {
+        let Some(principal) = &check.principal else {
+            return false;
+        };
+        self.accounts.iter().any(|account| {
+            Some(&account.id) == principal.account_id.as_ref()
+                && account.enabled
+                && account.password_hash == check.encoded
         })
     }
 
@@ -385,25 +414,34 @@ impl TokenStore {
             .ok_or_else(|| lg_core::Error::Encode("sessions require an account".to_string()))?;
         let session_secret = random_secret()?;
         let csrf = random_secret()?;
-        let expires_at_unix_ms = now_ms().saturating_add(SESSION_TTL_MS);
-        self.sessions.push(Session {
-            id_hash: Blake3::of(session_secret.as_bytes()),
-            csrf: csrf.clone(),
-            account_id,
-            expires_at_unix_ms,
-        });
+        let now = now_ms();
+        let expires_at_unix_ms = now.saturating_add(SESSION_TTL_MS);
+        // Expired sessions are refused on lookup; they are dropped here, in
+        // amortized batches, rather than on every request.
+        if self.sessions.len() >= SESSION_PRUNE_THRESHOLD {
+            self.sessions.retain(|_, s| s.expires_at_unix_ms > now);
+        }
+        let id_hash = Blake3::of(session_secret.as_bytes());
+        self.sessions.insert(
+            id_hash,
+            Session {
+                csrf: csrf.clone(),
+                account_id,
+                expires_at_unix_ms,
+            },
+        );
         Ok((session_secret, csrf, expires_at_unix_ms))
     }
 
-    pub fn session_principal(&mut self, session_secret: &str) -> Option<(Principal, String)> {
+    /// Resolve a browser session. Read-only, so request authentication only
+    /// needs the store's shared lock.
+    pub fn session_principal(&self, session_secret: &str) -> Option<(Principal, String)> {
         let hash = Blake3::of(session_secret.as_bytes());
-        let now = now_ms();
-        self.sessions.retain(|s| s.expires_at_unix_ms > now);
-        let session = self
-            .sessions
-            .iter()
-            .find(|s| constant_time_eq(hash.as_bytes(), s.id_hash.as_bytes()))?
-            .clone();
+        let session = self.sessions.get(&hash)?;
+        if session.expires_at_unix_ms <= now_ms() {
+            return None;
+        }
+        let session = session.clone();
         let account = self
             .accounts
             .iter()
@@ -422,15 +460,14 @@ impl TokenStore {
 
     pub fn remove_session(&mut self, session_secret: &str) {
         let hash = Blake3::of(session_secret.as_bytes());
-        self.sessions
-            .retain(|s| !constant_time_eq(hash.as_bytes(), s.id_hash.as_bytes()));
+        self.sessions.remove(&hash);
     }
 
     /// Invalidate all browser sessions belonging to an account after an
     /// administrative disable or password reset.
     pub fn revoke_account_sessions(&mut self, account_id: &str) {
         self.sessions
-            .retain(|session| session.account_id != account_id);
+            .retain(|_, session| session.account_id != account_id);
     }
 
     /// Verify a credential reserved for replication control-plane mutation.
@@ -1227,6 +1264,44 @@ fn hash_password(password: &str) -> Result<String> {
     ))
 }
 
+/// Sessions held before expired ones are pruned on the next login.
+const SESSION_PRUNE_THRESHOLD: usize = 256;
+
+/// The inputs of one password check, detached from the token store.
+#[derive(Clone)]
+pub struct PasswordCheck {
+    encoded: String,
+    principal: Option<Principal>,
+}
+
+impl PasswordCheck {
+    /// Run Argon2. Expensive by design: call it off the async executor and
+    /// without holding the token store lock.
+    pub fn verify(&self, password: &str) -> Option<Principal> {
+        let matches = verify_password_hash(&self.encoded, password);
+        match &self.principal {
+            Some(principal) if matches => Some(principal.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// A valid hash no password produces in practice, so checks against unknown
+/// accounts spend the same Argon2 work as checks against real ones.
+fn dummy_password_hash() -> &'static str {
+    static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DUMMY.get_or_init(|| {
+        let salt = [0x5a_u8; 16];
+        let mut digest = [0u8; 32];
+        let _ = argon2::Argon2::default().hash_password_into(
+            b"localgarage-unknown-account",
+            &salt,
+            &mut digest,
+        );
+        format!("argon2id$v1${}${}", hex_encode(&salt), hex_encode(&digest))
+    })
+}
+
 fn verify_password_hash(encoded: &str, password: &str) -> bool {
     let mut parts = encoded.split('$');
     if parts.next() != Some("argon2id") || parts.next() != Some("v1") {
@@ -1357,7 +1432,7 @@ mod tests {
             replication_tokens: Vec::new(),
             accounts: Vec::new(),
             user_tokens: Vec::new(),
-            sessions: Vec::new(),
+            sessions: HashMap::new(),
             drop_tokens: Vec::new(),
             drop_reservations: HashMap::new(),
         };
@@ -1372,7 +1447,7 @@ mod tests {
             replication_tokens: Vec::new(),
             accounts: Vec::new(),
             user_tokens: Vec::new(),
-            sessions: Vec::new(),
+            sessions: HashMap::new(),
             drop_tokens: Vec::new(),
             drop_reservations: HashMap::new(),
         };
@@ -1388,7 +1463,7 @@ mod tests {
             replication_tokens: Vec::new(),
             accounts: Vec::new(),
             user_tokens: Vec::new(),
-            sessions: Vec::new(),
+            sessions: HashMap::new(),
             drop_reservations: HashMap::new(),
             drop_tokens: vec![DropToken {
                 id: "drop".to_string(),
@@ -1411,5 +1486,74 @@ mod tests {
         assert_eq!(store.get_drop_token("drop").unwrap().bytes_uploaded, 60);
         assert!(store.try_reserve_quota("drop", 41).is_err());
         store.try_reserve_quota("drop", 40).unwrap();
+    }
+
+    fn store_with(accounts: Vec<Account>) -> TokenStore {
+        TokenStore {
+            tokens: Vec::new(),
+            replication_tokens: Vec::new(),
+            accounts,
+            user_tokens: Vec::new(),
+            sessions: HashMap::new(),
+            drop_tokens: Vec::new(),
+            drop_reservations: HashMap::new(),
+        }
+    }
+
+    fn account(id: &str, password: &str, enabled: bool) -> Account {
+        Account {
+            id: id.to_string(),
+            username: id.to_string(),
+            password_hash: hash_password(password).unwrap(),
+            role: "user".to_string(),
+            enabled,
+            quota_bytes: None,
+            must_change_password: false,
+        }
+    }
+
+    #[test]
+    fn detached_password_checks_refuse_unknown_disabled_and_stale_accounts() {
+        let mut store = store_with(vec![
+            account("ana", "right", true),
+            account("bo", "pw", false),
+        ]);
+
+        let check = store.password_check("ana");
+        assert!(check.verify("wrong").is_none());
+        assert_eq!(
+            check.verify("right").and_then(|p| p.account_id),
+            Some("ana".to_string())
+        );
+        assert!(store.password_check_is_current(&check));
+
+        // Unknown and disabled accounts still run a real Argon2 check against
+        // the dummy hash, and never verify.
+        assert!(store.password_check("nobody").verify("right").is_none());
+        assert!(store.password_check("bo").verify("pw").is_none());
+
+        // A reset that lands while Argon2 runs makes the check stale.
+        store.accounts[0].password_hash = hash_password("new").unwrap();
+        assert!(!store.password_check_is_current(&check));
+    }
+
+    #[test]
+    fn sessions_resolve_by_digest_and_expire_without_a_write() {
+        let mut store = store_with(vec![account("ana", "right", true)]);
+        let principal = store.password_check("ana").verify("right").unwrap();
+        let (secret, csrf, _) = store.create_session(&principal).unwrap();
+        let (found, found_csrf) = store.session_principal(&secret).unwrap();
+        assert_eq!(found.account_id.as_deref(), Some("ana"));
+        assert_eq!(found_csrf, csrf);
+        assert!(store.session_principal("not-a-session").is_none());
+
+        for session in store.sessions.values_mut() {
+            session.expires_at_unix_ms = 0;
+        }
+        assert!(store.session_principal(&secret).is_none(), "expired");
+
+        let (again, _, _) = store.create_session(&principal).unwrap();
+        store.revoke_account_sessions("ana");
+        assert!(store.session_principal(&again).is_none(), "revoked");
     }
 }

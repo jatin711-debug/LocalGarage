@@ -140,6 +140,13 @@ pub struct LoginResponse {
     pub node_logical_usage_bytes: Option<u64>,
 }
 
+/// Concurrent Argon2 password checks. Each holds about 19 MiB while it runs.
+const PASSWORD_CHECK_SLOTS: usize = 2;
+static PASSWORD_CHECKS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(PASSWORD_CHECK_SLOTS);
+/// How long a sign-in waits for a free check slot before being told to retry.
+const PASSWORD_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Establish a node-local browser session. The session secret is returned only
 /// as an HttpOnly cookie; the CSRF token is returned in the JSON body so the
 /// frontend can echo it on mutating requests.
@@ -156,24 +163,38 @@ pub async fn login(
             "too many login failures; try again later",
         ));
     }
-    let principal = {
-        let tokens = state.tokens().read();
-        match tokens.verify_password(&username, &req.password) {
-            Some(principal) => principal,
-            None => {
-                state.rate_limiter().record_login_failure(&username);
-                Metrics::incr(&state.metrics().auth_failures, 1);
-                return Err(ApiError::unauthorized("invalid username or password"));
-            }
+    // Argon2 runs on the blocking pool, outside the token store lock, and at
+    // most PASSWORD_CHECK_SLOTS at a time: each check is deliberately slow and
+    // memory-hard, and must neither stall the async executor nor let a burst
+    // of logins exhaust memory.
+    let check = state.tokens().read().password_check(&username);
+    let permit = tokio::time::timeout(PASSWORD_QUEUE_TIMEOUT, PASSWORD_CHECKS.acquire())
+        .await
+        .map_err(|_| ApiError::rate_limited(1, "too many sign-ins in progress; try again shortly"))?
+        .map_err(|_| ApiError::engine_unusable())?;
+    let password = req.password;
+    let verifying = check.clone();
+    let verified = tokio::task::spawn_blocking(move || verifying.verify(&password))
+        .await
+        .map_err(|_| ApiError::engine_unusable())?;
+    drop(permit);
+    let Some(principal) = verified else {
+        state.rate_limiter().record_login_failure(&username);
+        Metrics::incr(&state.metrics().auth_failures, 1);
+        return Err(ApiError::unauthorized("invalid username or password"));
+    };
+    let (session, csrf, expires_at_unix_ms) = {
+        let mut tokens = state.tokens().write();
+        // The account may have been disabled or reset while Argon2 ran.
+        if !tokens.password_check_is_current(&check) {
+            state.rate_limiter().record_login_failure(&username);
+            Metrics::incr(&state.metrics().auth_failures, 1);
+            return Err(ApiError::unauthorized("invalid username or password"));
         }
+        tokens.create_session(&principal).map_err(ApiError::from)?
     };
     state.rate_limiter().record_login_success(&username);
     Metrics::incr(&state.metrics().auth_successes, 1);
-    let (session, csrf, expires_at_unix_ms) = state
-        .tokens()
-        .write()
-        .create_session(&principal)
-        .map_err(ApiError::from)?;
     let account_id = principal.account_id.clone();
     let storage = account_storage(&state, account_id.as_deref()).await?;
     let is_admin = principal.is_admin();
