@@ -1100,7 +1100,7 @@ pub async fn put_object(
     let (tx, rx) = mpsc::channel::<UploadMessage>(CHANNEL_DEPTH);
     let engine = state.engine();
     let task_name = internal_name;
-    let max_object_bytes = state.config().max_object_bytes as u64;
+    let max_object_bytes = state.config().max_object_bytes;
 
     // Start the consumer first: the channel is bounded, so the producer below
     // needs somebody draining it.
@@ -1511,7 +1511,7 @@ pub async fn stage_chunk(
     let (tx, rx) = mpsc::channel::<UploadMessage>(CHANNEL_DEPTH);
     let engine = state.engine();
     let id = session_id.clone();
-    let max_object_bytes = state.config().max_object_bytes as u64;
+    let max_object_bytes = state.config().max_object_bytes;
     let declared_len = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
@@ -1597,7 +1597,7 @@ pub async fn commit_session(
 
     let engine = state.engine();
     let id = session_id.clone();
-    let max_object_bytes = state.config().max_object_bytes as u64;
+    let max_object_bytes = state.config().max_object_bytes;
     let task_principal = principal.clone();
     let committed = blocking(move || {
         let mut guard = engine_lock(&engine)?;

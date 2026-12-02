@@ -71,7 +71,12 @@ pub struct DaemonConfig {
     pub bind: SocketAddr,
     /// Largest object body accepted. Not a quota; a guard against a runaway
     /// client filling the volume in one request.
-    pub max_object_bytes: usize,
+    ///
+    /// A logical object length, so `u64` on every target: the 64 GiB default
+    /// does not fit a 32-bit `usize`. Where it exceeds the platform's address
+    /// size, a single request body is further capped at `usize::MAX` by the
+    /// transport layer; larger objects use resumable uploads.
+    pub max_object_bytes: u64,
     /// Serve without credentials. Only ever appropriate for tests and for a
     /// first run before any token has been minted.
     pub allow_anonymous: bool,
@@ -346,7 +351,8 @@ pub fn router(state: AppState) -> axum::Router {
     use axum::routing::{get, post, put};
     use tower_http::limit::RequestBodyLimitLayer;
 
-    let max = state.config.max_object_bytes;
+    // Bounded conversion at the transport interface; see `max_object_bytes`.
+    let max = usize::try_from(state.config.max_object_bytes).unwrap_or(usize::MAX);
 
     axum::Router::new()
         .route("/", get(routes::dashboard))

@@ -21,7 +21,7 @@ struct Harness {
     drop_id: String,
 }
 
-fn harness(quota: Option<u64>, max_object: usize, encrypted: bool) -> Harness {
+fn harness(quota: Option<u64>, max_object: u64, encrypted: bool) -> Harness {
     let tmp = tempfile::tempdir().unwrap();
     init(tmp.path()).unwrap();
     let key = encrypted.then(|| lg_core::crypto::MasterKey::from_raw([17; 32]));
