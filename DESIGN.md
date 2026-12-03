@@ -386,6 +386,14 @@ Idempotency keys are hashed together with the exact owner-scoped object name
 in the existing journal metadata field. Rebuild retains that scope. Legacy
 unscoped keys resolve only when their recorded object name matches the request.
 
+A write whose record is durable but whose index apply failed answers
+`503 index_behind` with `"committed": true` and `durable_through_lsn`, never a
+plain failure. Retrying with the same key is the way back: the retry's own
+commit catches the index up from the journal before it looks the key up, then
+returns the original result. The SDKs therefore send a generated key with every
+buffered put and re-send it, a bounded number of times, after `index_behind`,
+`index_stale`, or `upload_raced`.
+
 The web layer has two explicitly selectable clients over the same API. The
 embedded `/app` client is local Preact with shadcn-inspired CSS primitives; it
 is the low-memory, offline-safe fallback embedded in the daemon for Termux,

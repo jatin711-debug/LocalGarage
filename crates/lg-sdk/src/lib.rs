@@ -210,12 +210,21 @@ impl Client {
     /// Put an object from an in-memory buffer.
     ///
     /// Success means the daemon's journal commit for the new version is
-    /// durable.
+    /// durable. See [`Client::put_with_idempotency`] for retries.
     pub async fn put(&self, name: &str, data: impl Into<Bytes>) -> Result<ObjectMeta> {
         self.put_with_idempotency(name, data, None).await
     }
 
-    /// Put an object with an optional idempotency key.
+    /// Put an object from an in-memory buffer under an idempotency key.
+    ///
+    /// Every buffered put carries a key; one is generated when `None` is
+    /// given. A write the node reports as committed but not yet visible
+    /// (`index_behind`), or refused while its index catches up
+    /// (`index_stale`, `upload_raced`), is re-sent with the same key up to
+    /// [`WRITE_RETRIES`] times. The daemon applies a key once, so a re-sent
+    /// write returns the original result (`deduplicated` set) rather than a
+    /// second version. When retries run out the error is returned; check
+    /// [`Error::is_committed`] before treating the write as lost.
     pub async fn put_with_idempotency(
         &self,
         name: &str,
@@ -227,8 +236,25 @@ impl Client {
         // do not declare one.
         let data = data.into();
         let len = data.len() as u64;
-        self.put_body(name, reqwest::Body::from(data), Some(len), idempotency_key)
-            .await
+        let generated;
+        let key = match idempotency_key {
+            Some(key) => key,
+            None => {
+                generated = new_idempotency_key()?;
+                generated.as_str()
+            }
+        };
+        let mut attempt = 0;
+        loop {
+            let body = reqwest::Body::from(data.clone());
+            match self.put_body(name, body, Some(len), Some(key)).await {
+                Err(error) if error.is_retryable_write() && attempt < WRITE_RETRIES => {
+                    tokio::time::sleep(write_retry_delay(attempt)).await;
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
     }
 
     /// Stream an object's payload to the daemon without buffering it in
@@ -480,13 +506,7 @@ impl Client {
         } else if res.status() == StatusCode::NOT_FOUND {
             Ok(false)
         } else {
-            let status = res.status();
-            let text = res.text().await.unwrap_or_default();
-            Err(Error::Api {
-                status,
-                kind: "error".to_string(),
-                message: text,
-            })
+            Err(api_error(res, "error").await)
         }
     }
 
@@ -510,11 +530,7 @@ impl Client {
         }
         let res = req.send().await?;
         if !res.status().is_success() {
-            return Err(Error::Api {
-                status: res.status(),
-                kind: "error".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            });
+            return Err(api_error(res, "error").await);
         }
         Ok(res.json().await?)
     }
@@ -534,11 +550,7 @@ impl Client {
         } else if res.status() == StatusCode::NOT_FOUND {
             Ok(false)
         } else {
-            Err(Error::Api {
-                status: res.status(),
-                kind: "error".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            })
+            Err(api_error(res, "error").await)
         }
     }
 
@@ -555,11 +567,7 @@ impl Client {
         } else if res.status() == StatusCode::NOT_FOUND {
             Ok(false)
         } else {
-            Err(Error::Api {
-                status: res.status(),
-                kind: "error".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            })
+            Err(api_error(res, "error").await)
         }
     }
 
@@ -577,11 +585,7 @@ impl Client {
         } else if res.status() == StatusCode::NOT_FOUND {
             Ok(false)
         } else {
-            Err(Error::Api {
-                status: res.status(),
-                kind: "error".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            })
+            Err(api_error(res, "error").await)
         }
     }
 
@@ -599,11 +603,7 @@ impl Client {
         } else if res.status() == StatusCode::NOT_FOUND {
             Ok(false)
         } else {
-            Err(Error::Api {
-                status: res.status(),
-                kind: "error".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            })
+            Err(api_error(res, "error").await)
         }
     }
 
@@ -629,13 +629,7 @@ impl Client {
 
         let res = req.send().await?;
         if !res.status().is_success() {
-            let status = res.status();
-            let text = res.text().await.unwrap_or_default();
-            return Err(Error::Api {
-                status,
-                kind: "error".to_string(),
-                message: text,
-            });
+            return Err(api_error(res, "error").await);
         }
 
         Ok(res.json().await?)
@@ -681,12 +675,7 @@ impl Client {
         }
         let res = req.send().await?;
         if !res.status().is_success() {
-            let status = res.status();
-            return Err(Error::Api {
-                status,
-                kind: "error".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            });
+            return Err(api_error(res, "error").await);
         }
         Ok(res.json().await?)
     }
@@ -695,11 +684,7 @@ impl Client {
     pub async fn health(&self) -> Result<HealthResponse> {
         let res = self.http.get(self.url("/v1/health")).send().await?;
         if !res.status().is_success() {
-            return Err(Error::Api {
-                status: res.status(),
-                kind: "error".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            });
+            return Err(api_error(res, "error").await);
         }
         Ok(res.json().await?)
     }
@@ -708,11 +693,7 @@ impl Client {
     pub async fn metrics(&self) -> Result<String> {
         let res = self.http.get(self.url("/v1/metrics")).send().await?;
         if !res.status().is_success() {
-            return Err(Error::Api {
-                status: res.status(),
-                kind: "error".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            });
+            return Err(api_error(res, "error").await);
         }
         Ok(res.text().await?)
     }
@@ -727,11 +708,7 @@ impl Client {
             .send()
             .await?;
         if !res.status().is_success() {
-            return Err(Error::Api {
-                status: res.status(),
-                kind: "backup_failed".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            });
+            return Err(api_error(res, "backup_failed").await);
         }
         Ok(res.json().await?)
     }
@@ -748,11 +725,7 @@ impl Client {
             .send()
             .await?;
         if !res.status().is_success() {
-            return Err(Error::Api {
-                status: res.status(),
-                kind: "backup_status_failed".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            });
+            return Err(api_error(res, "backup_status_failed").await);
         }
         Ok(res.json().await?)
     }
@@ -766,11 +739,7 @@ impl Client {
             .send()
             .await?;
         if !res.status().is_success() {
-            return Err(Error::Api {
-                status: res.status(),
-                kind: "diagnostics_failed".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            });
+            return Err(api_error(res, "diagnostics_failed").await);
         }
         Ok(res.json().await?)
     }
@@ -787,11 +756,7 @@ impl Client {
         }
         let res = req.send().await?;
         if !res.status().is_success() {
-            return Err(Error::Api {
-                status: res.status(),
-                kind: "audit_failed".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            });
+            return Err(api_error(res, "audit_failed").await);
         }
         Ok(res.json().await?)
     }
@@ -809,11 +774,7 @@ impl Client {
             .await?;
 
         if !res.status().is_success() {
-            return Err(Error::Api {
-                status: res.status(),
-                kind: "error".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            });
+            return Err(api_error(res, "error").await);
         }
 
         let body: serde_json::Value = res.json().await?;
@@ -856,11 +817,7 @@ impl Client {
             .await?;
 
         if !res.status().is_success() {
-            return Err(Error::Api {
-                status: res.status(),
-                kind: "error".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            });
+            return Err(api_error(res, "error").await);
         }
 
         Ok(res.json().await?)
@@ -913,11 +870,7 @@ impl Client {
             });
         }
         if !res.status().is_success() {
-            return Err(Error::Api {
-                status: res.status(),
-                kind: "error".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            });
+            return Err(api_error(res, "error").await);
         }
 
         Ok(res.json().await?)
@@ -936,11 +889,7 @@ impl Client {
             .await?;
 
         if !res.status().is_success() {
-            return Err(Error::Api {
-                status: res.status(),
-                kind: "error".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            });
+            return Err(api_error(res, "error").await);
         }
 
         Ok(res.json().await?)
@@ -963,11 +912,7 @@ impl Client {
         } else if res.status() == StatusCode::NOT_FOUND {
             Ok(false)
         } else {
-            Err(Error::Api {
-                status: res.status(),
-                kind: "error".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            })
+            Err(api_error(res, "error").await)
         }
     }
 
@@ -995,11 +940,7 @@ impl Client {
             .await?;
 
         if !res.status().is_success() {
-            return Err(Error::Api {
-                status: res.status(),
-                kind: "error".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            });
+            return Err(api_error(res, "error").await);
         }
 
         Ok(res.json().await?)
@@ -1015,11 +956,7 @@ impl Client {
             .await?;
 
         if !res.status().is_success() {
-            return Err(Error::Api {
-                status: res.status(),
-                kind: "error".to_string(),
-                message: res.text().await.unwrap_or_default(),
-            });
+            return Err(api_error(res, "error").await);
         }
 
         Ok(res.json().await?)
@@ -1036,6 +973,53 @@ pub struct DropTokenInfo {
     pub expires_at_unix_ms: u64,
     pub max_bytes: Option<u64>,
     pub bytes_uploaded: u64,
+}
+
+/// Re-sends of a buffered write after a retryable failure
+/// ([`Error::is_retryable_write`]) before the error is returned.
+pub const WRITE_RETRIES: u32 = 3;
+
+/// The wait before re-send number `attempt` (from 0): 200 ms, doubling,
+/// capped at 2 s. Long enough for the node's next write to catch its index
+/// up, short enough not to stall a caller.
+fn write_retry_delay(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_millis((200u64 << attempt.min(4)).min(2_000))
+}
+
+/// A fresh random idempotency key: 128 bits, hex.
+fn new_idempotency_key() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| Error::Configuration(format!("no randomness for an idempotency key: {e}")))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The error a failed response carries. The daemon answers failures with
+/// `{"error": message, "kind": slug}`; both are kept so callers can branch on
+/// the slug. Any other body keeps `fallback_kind` and the raw text.
+async fn api_error(res: reqwest::Response, fallback_kind: &str) -> Error {
+    #[derive(serde::Deserialize)]
+    struct Body {
+        error: Option<String>,
+        kind: Option<String>,
+    }
+    let status = res.status();
+    let text = res.text().await.unwrap_or_default();
+    match serde_json::from_str::<Body>(&text) {
+        Ok(Body {
+            kind: Some(kind),
+            error,
+        }) => Error::Api {
+            status,
+            kind,
+            message: error.unwrap_or(text),
+        },
+        _ => Error::Api {
+            status,
+            kind: fallback_kind.to_string(),
+            message: text,
+        },
+    }
 }
 
 async fn handle_error(
@@ -1056,12 +1040,7 @@ async fn handle_error(
             message: "unauthorized".to_string(),
         });
     }
-    let text = res.text().await.unwrap_or_default();
-    Err(Error::Api {
-        status,
-        kind: "error".to_string(),
-        message: text,
-    })
+    Err(api_error(res, "error").await)
 }
 
 /// Map a non-success object GET response to the SDK error it represents.
@@ -1087,12 +1066,7 @@ async fn check_object_response(name: &str, res: reqwest::Response) -> Result<req
             message: "requested byte range not satisfiable".to_string(),
         });
     }
-    let text = res.text().await.unwrap_or_default();
-    Err(Error::Api {
-        status,
-        kind: "error".to_string(),
-        message: text,
-    })
+    Err(api_error(res, "error").await)
 }
 
 fn content_length(headers: &HeaderMap) -> Option<u64> {

@@ -506,11 +506,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 All requests accept `Authorization: Bearer <TOKEN>` header unless `--allow-anonymous` is enabled on the server.
 
 ### Objects
-* `PUT /v1/objects/{*name}` — Upload binary payload. Returns `201 Created` with JSON metadata (`size`, `content_hash`, `version`, `lsn`, `deduplicated`). Supports optional `Idempotency-Key` header.
+* `PUT /v1/objects/{*name}` — Upload binary payload. Returns `201 Created` with JSON metadata (`size`, `content_hash`, `version`, `lsn`, `deduplicated`). Supports an optional `x-lg-idempotency-key` header: a write re-sent with the same key returns the first result (`deduplicated: true`) instead of a second version. The Rust, Python, and TypeScript SDKs send a generated key on every buffered put.
 * `GET /v1/objects/{*name}` — Stream object payload. Supports `Range: bytes=start-end` returning `206 Partial Content`.
 * `HEAD /v1/objects/{*name}` — Retrieve metadata headers (`Content-Length`, `ETag`, `X-Lg-Version`, `X-Lg-Object-Id`, `X-Lg-Lsn`) without reading body.
 * `DELETE /v1/objects/{*name}` — Tombstone object. Returns `204 No Content`.
 * `GET /v1/objects?prefix=&after=&limit=` — List live object names.
+
+### Errors and retries
+Failures are JSON: `{"error": "<message>", "kind": "<stable slug>"}`. Branch on `kind`, not on the message.
+
+* `503 index_behind` — the write **is committed**: the journal took it, but the index did not, so the node cannot show it yet. The body adds `"committed": true` and `"durable_through_lsn"`, with `Retry-After: 1`. The node replays the write into its index on its next write or restart. Re-send it with the same idempotency key to get its result; never treat it as lost.
+* `503 index_stale` — nothing was committed: the index is behind the journal and could not catch up. `Retry-After: 1`; retry the same request.
+* `503 upload_raced` — nothing was committed: a staged chunk moved during the upload. Retry immediately.
+* `409 maintenance_deferred`, `429 rate_limited` (with `Retry-After`), `413 too_large`, `507 out_of_space` — refused, nothing committed.
+
+The SDKs re-send buffered puts after `index_behind`, `index_stale`, and `upload_raced` with the same key, up to three times. A delete or upload-session commit answered `index_behind` is durable too, but is not re-sent: repeating it would answer `404`.
 
 ### Resumable Upload Sessions
 * `POST /v1/uploads/sessions` — Open upload session: `{"name": "dataset.tar"}`.

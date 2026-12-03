@@ -1,10 +1,22 @@
 //! Turning engine failures into honest HTTP.
 //!
 //! The mapping that matters most is [`lg_core::Error::IndexBehind`]. It means
-//! the commit point was passed and the object is durable, but this node cannot
-//! serve it until it restarts. Reporting that as a plain failure would tell the
-//! client its write was lost when it was not, so the response says exactly what
-//! happened and carries the LSN.
+//! the commit point was passed and the write is durable, but the index did not
+//! take it, so the node cannot show it yet; its next write (or a restart)
+//! replays it from the journal. Reporting that as a plain failure would tell
+//! the client its write was lost when it was not, so the response says
+//! exactly what happened:
+//!
+//! ```text
+//! 503 Service Unavailable
+//! Retry-After: 1
+//! { "kind": "index_behind", "committed": true, "durable_through_lsn": 42, "error": "..." }
+//! ```
+//!
+//! A client re-sends the write with the same idempotency key. The retry
+//! catches the index up first and then finds the key, so it returns the
+//! original result instead of writing twice. `index_stale` (nothing was
+//! committed; the index could not catch up) takes the same retry.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -19,6 +31,10 @@ pub struct ApiError {
     pub kind: &'static str,
     pub message: String,
     pub retry_after_secs: Option<u64>,
+    /// Set when the write this error answers is nevertheless durable: the
+    /// journal position it is durable through. The body then says
+    /// `"committed": true`.
+    pub durable_through_lsn: Option<u64>,
 }
 
 impl ApiError {
@@ -28,6 +44,7 @@ impl ApiError {
             kind,
             message: message.into(),
             retry_after_secs: None,
+            durable_through_lsn: None,
         }
     }
 
@@ -77,10 +94,15 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let body = Json(json!({
+        let mut body = json!({
             "error": self.message,
             "kind": self.kind,
-        }));
+        });
+        if let Some(lsn) = self.durable_through_lsn {
+            body["committed"] = json!(true);
+            body["durable_through_lsn"] = json!(lsn);
+        }
+        let body = Json(body);
         let mut response = (self.status, body).into_response();
         if let Some(seconds) = self.retry_after_secs {
             if let Ok(value) = seconds.to_string().parse() {
@@ -93,9 +115,15 @@ impl IntoResponse for ApiError {
 
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
+        ApiError::from(&error)
+    }
+}
+
+impl From<&Error> for ApiError {
+    fn from(error: &Error) -> Self {
         use StatusCode as S;
 
-        let (status, kind) = match &error {
+        let (status, kind) = match error {
             // The write landed. Saying otherwise would be a lie about durability.
             Error::IndexBehind { .. } => (S::SERVICE_UNAVAILABLE, "index_behind"),
             Error::IndexStale { .. } | Error::IndexGap { .. } => {
@@ -133,19 +161,66 @@ impl From<Error> for ApiError {
             _ => (S::INTERNAL_SERVER_ERROR, "internal"),
         };
 
-        let message = if matches!(error, Error::IndexBehind { .. }) {
-            format!("{error}")
-        } else {
-            error.to_string()
+        let (retry_after_secs, durable_through_lsn) = match error {
+            // The index catches up from the journal on the next write, which
+            // the retry itself is.
+            Error::IndexBehind { lsn, .. } => (Some(1), Some(*lsn)),
+            Error::IndexStale { .. } | Error::IndexGap { .. } => (Some(1), None),
+            _ => (None, None),
         };
 
         ApiError {
             status,
             kind,
-            message,
-            retry_after_secs: None,
+            message: error.to_string(),
+            retry_after_secs,
+            durable_through_lsn,
         }
     }
 }
 
 pub type ApiResult<T> = std::result::Result<T, ApiError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn body(response: Response) -> (StatusCode, Option<String>, serde_json::Value) {
+        use http_body_util::BodyExt;
+        let status = response.status();
+        let retry = response
+            .headers()
+            .get("retry-after")
+            .map(|v| v.to_str().unwrap().to_string());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, retry, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_durable_write_the_index_missed_is_reported_as_committed() {
+        let behind = Error::IndexBehind {
+            lsn: 42,
+            source: Box::new(Error::Encode("injected".into())),
+        };
+        let (status, retry, json) = body(ApiError::from(behind).into_response()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(retry.as_deref(), Some("1"));
+        assert_eq!(json["kind"], "index_behind");
+        assert_eq!(json["committed"], true);
+        assert_eq!(json["durable_through_lsn"], 42);
+
+        let stale = Error::IndexStale {
+            index_next: 3,
+            journal_next: 5,
+        };
+        let (status, retry, json) = body(ApiError::from(stale).into_response()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(retry.as_deref(), Some("1"));
+        assert_eq!(json["kind"], "index_stale");
+        assert!(json.get("committed").is_none());
+
+        let (_, retry, json) = body(ApiError::not_found("gone").into_response()).await;
+        assert_eq!(retry, None);
+        assert!(json.get("committed").is_none());
+    }
+}

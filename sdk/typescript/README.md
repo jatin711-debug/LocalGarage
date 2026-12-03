@@ -23,6 +23,11 @@ maintenance operations, Drop tokens, and replication record helpers.
 Errors are thrown as `LocalGarageError`. Branch on `error.kind` and
 `error.status`; rate-limited errors expose `error.retryAfter`.
 
+Every `put` carries an idempotency key (generated unless you pass one) and is
+re-sent up to `WRITE_RETRIES` (3) times after `index_behind`, `index_stale`, or
+`upload_raced`, so a write the node committed is applied once. When retries
+run out, `error.committed` says whether the write is nevertheless durable.
+
 For browser sessions, use the default `credentials: "include"` behavior and
 keep the daemon's CSRF token handling enabled. Bearer tokens remain the
 recommended option for scripts and service clients. The SDK uses the platform

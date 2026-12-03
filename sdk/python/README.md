@@ -22,7 +22,11 @@ The client includes:
   maintenance helpers; and replication record/blob transfer helpers for
   replication-scoped credentials;
 - structured `LocalGarageError` values with HTTP status, stable error kind, and
-  `Retry-After` information.
+  `Retry-After` information;
+- an idempotency key on every `put` (generated unless you pass one), re-sent up
+  to `write_retries` (3) times after `index_behind`, `index_stale`, or
+  `upload_raced`, so a write the node committed is applied once. When retries
+  run out, `error.committed` says whether the write is nevertheless durable.
 
 `verify_tls=True` is the default. Use `ca_file` for a private CA. Disabling TLS
 verification is only suitable for local development. The client rejects

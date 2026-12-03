@@ -189,14 +189,20 @@ fn is_durable(failure: &lg_core::Error) -> bool {
 /// One commit's copy of a group failure. Errors are not `Clone`, and each
 /// committer needs its own.
 fn group_error(error: &lg_core::Error) -> ApiError {
-    let kind = match error {
+    match error {
         // The fsync passed: every record is history, the index catches up.
-        lg_core::Error::IndexBehind { .. } => "index_behind",
-        lg_core::Error::IndexStale { .. } | lg_core::Error::IndexGap { .. } => "index_stale",
-        lg_core::Error::JournalUnusable { .. } => "journal_unusable",
-        _ => "journal_unusable",
-    };
-    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, kind, error.to_string())
+        // Reported as committed, through the group's last record.
+        lg_core::Error::IndexBehind { .. }
+        | lg_core::Error::IndexStale { .. }
+        | lg_core::Error::IndexGap { .. }
+        | lg_core::Error::JournalUnusable { .. } => ApiError::from(error),
+        // Anything else failed the shared sync, which stops the writer.
+        _ => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "journal_unusable",
+            error.to_string(),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -295,10 +301,9 @@ mod tests {
         let own = ApiError::not_found("x");
 
         assert_eq!(settle(Ok(()), None).map(|_| "ok").unwrap(), "ok");
-        assert_eq!(
-            settle(Ok(()), Some(&durable)).unwrap_err().kind,
-            "index_behind"
-        );
+        let reported = settle(Ok(()), Some(&durable)).unwrap_err();
+        assert_eq!(reported.kind, "index_behind");
+        assert_eq!(reported.durable_through_lsn, Some(7));
         assert_eq!(
             settle(Ok(()), Some(&lost)).unwrap_err().kind,
             "journal_unusable"

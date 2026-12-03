@@ -10,24 +10,37 @@ from __future__ import annotations
 
 import json
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Union
+import uuid
 
 
 SESSION_CHUNK_MAX = 4 * 1024 * 1024
 _UNSET = object()
+
+# Error kinds after which re-sending the same write with the same idempotency
+# key is safe and expected to succeed: the node is catching its index up from
+# the journal (``index_behind``, ``index_stale``) or a staged chunk was
+# relocated under the upload (``upload_raced``).
+RETRYABLE_WRITE_KINDS = frozenset({"index_behind", "index_stale", "upload_raced"})
 
 
 class LocalGarageError(RuntimeError):
     """An HTTP or transport error returned by a LocalGarage node.
 
     ``kind`` is the stable machine-readable daemon error code. Callers should
-    branch on it rather than parsing ``message``. ``retry_after`` is populated
-    for rate-limited requests.
+    branch on it rather than parsing ``message``. ``retry_after`` is the
+    daemon's ``Retry-After`` in seconds, when it sent one.
+
+    ``committed`` is true for ``index_behind``: the write reached the journal
+    and is durable, but the node has not made it visible yet. Re-send it with
+    the same idempotency key to receive its result; do not treat it as lost.
+    ``durable_through_lsn`` then names the journal position it is durable at.
     """
 
     def __init__(
@@ -37,11 +50,26 @@ class LocalGarageError(RuntimeError):
         status: Optional[int] = None,
         kind: str = "client_error",
         retry_after: Optional[int] = None,
+        durable_through_lsn: Optional[int] = None,
     ) -> None:
         super().__init__(message)
         self.status = status
         self.kind = kind
         self.retry_after = retry_after
+        self.durable_through_lsn = durable_through_lsn
+
+    @property
+    def committed(self) -> bool:
+        """Whether the failed write is nevertheless durable."""
+        return self.kind == "index_behind"
+
+
+def _retry_delay(error: LocalGarageError, attempt: int) -> float:
+    """Seconds to wait before re-sending a write: the daemon's Retry-After,
+    else a short exponential backoff."""
+    if error.retry_after is not None:
+        return float(min(error.retry_after, 30))
+    return min(0.2 * (2 ** attempt), 5.0)
 
 
 @dataclass
@@ -291,17 +319,24 @@ class LocalGarageClient:
             raw = error.read()
             message = str(error.reason or f"HTTP {error.code}")
             kind = "http_error"
+            durable_through_lsn = None
             try:
                 payload = json.loads(raw.decode("utf-8"))
                 message = str(payload.get("error", message))
                 kind = str(payload.get("kind", kind))
+                lsn = payload.get("durable_through_lsn")
+                durable_through_lsn = lsn if isinstance(lsn, int) else None
             except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
                 if raw:
                     message = raw.decode("utf-8", errors="replace")
             retry_after = error.headers.get("Retry-After")
             retry = int(retry_after) if retry_after and retry_after.isdigit() else None
             raise LocalGarageError(
-                message, status=error.code, kind=kind, retry_after=retry
+                message,
+                status=error.code,
+                kind=kind,
+                retry_after=retry,
+                durable_through_lsn=durable_through_lsn,
             ) from error
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             raise LocalGarageError(str(error), kind="transport_error") from error
@@ -381,25 +416,46 @@ class LocalGarageClient:
             self._csrf_token = value["csrf_token"]
         return LoginResponse(**value)
 
+    #: Re-sends of a write after a retryable failure (see
+    #: ``RETRYABLE_WRITE_KINDS``) before the error is raised to the caller.
+    write_retries = 3
+
     def put(
         self,
         name: str,
         data: Union[bytes, bytearray, memoryview],
         idempotency_key: Optional[str] = None,
     ) -> ObjectMeta:
-        """Upload bytes; acknowledgement means the journal commit is durable."""
-        headers = {"Content-Type": "application/octet-stream"}
-        if idempotency_key:
-            headers["x-lg-idempotency-key"] = idempotency_key
-        request = self._request(
-            "PUT",
-            f"/v1/objects/{self._object_path(name)}",
-            data=bytes(data),
-            headers=headers,
-            mutating=True,
-        )
-        with self._open(request) as response:
-            return _object_meta(json.loads(response.read().decode("utf-8")))
+        """Upload bytes; acknowledgement means the journal commit is durable.
+
+        Every upload carries an idempotency key; one is generated when the
+        caller gives none. A write the node reports as committed but not yet
+        visible, or refused while its index catches up, is re-sent with the
+        same key up to ``write_retries`` times, so it is applied exactly once
+        and its original result is returned (``deduplicated`` set).
+        """
+        key = idempotency_key or uuid.uuid4().hex
+        body = bytes(data)
+        attempt = 0
+        while True:
+            request = self._request(
+                "PUT",
+                f"/v1/objects/{self._object_path(name)}",
+                data=body,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "x-lg-idempotency-key": key,
+                },
+                mutating=True,
+            )
+            try:
+                with self._open(request) as response:
+                    return _object_meta(json.loads(response.read().decode("utf-8")))
+            except LocalGarageError as error:
+                if error.kind not in RETRYABLE_WRITE_KINDS or attempt >= self.write_retries:
+                    raise
+                time.sleep(_retry_delay(error, attempt))
+                attempt += 1
 
     def put_file(
         self, name: str, path: Union[str, Path], idempotency_key: Optional[str] = None

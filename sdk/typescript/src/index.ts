@@ -233,19 +233,66 @@ export interface ResumableUploadOptions {
   onProgress?: (uploadedBytes: number, totalBytes: number) => void;
 }
 
-/** Stable daemon error with machine-readable kind and optional retry delay. */
+/**
+ * Error kinds after which re-sending the same write with the same idempotency
+ * key is safe and expected to succeed: the node is catching its index up from
+ * the journal (`index_behind`, `index_stale`) or a staged chunk moved under
+ * the upload (`upload_raced`).
+ */
+export const RETRYABLE_WRITE_KINDS: ReadonlySet<string> = new Set([
+  "index_behind",
+  "index_stale",
+  "upload_raced",
+]);
+
+/** Re-sends of a buffered write after a retryable failure before it is thrown. */
+export const WRITE_RETRIES = 3;
+
+/**
+ * Stable daemon error with machine-readable kind and optional retry delay.
+ *
+ * `committed` is true for `index_behind`: the write reached the journal and is
+ * durable, but the node has not made it visible yet. Re-send it with the same
+ * idempotency key to receive its result; never treat it as lost.
+ * `durableThroughLsn` names the journal position it is durable at.
+ */
 export class LocalGarageError extends Error {
   readonly status: number;
   readonly kind: string;
   readonly retryAfter?: number;
+  readonly durableThroughLsn?: number;
 
-  constructor(message: string, status: number, kind = "http_error", retryAfter?: number) {
+  constructor(
+    message: string,
+    status: number,
+    kind = "http_error",
+    retryAfter?: number,
+    durableThroughLsn?: number,
+  ) {
     super(message);
     this.name = "LocalGarageError";
     this.status = status;
     this.kind = kind;
     this.retryAfter = retryAfter;
+    this.durableThroughLsn = durableThroughLsn;
   }
+
+  /** Whether the failed write is nevertheless durable. */
+  get committed(): boolean {
+    return this.kind === "index_behind";
+  }
+}
+
+/** A fresh random idempotency key: 128 bits, hex. Works outside secure contexts. */
+function newIdempotencyKey(): string {
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Milliseconds before re-send `attempt` (from 0): Retry-After, else 200 ms doubling, capped. */
+function writeRetryDelay(error: LocalGarageError, attempt: number): number {
+  if (error.retryAfter !== undefined) return Math.min(error.retryAfter, 30) * 1000;
+  return Math.min(200 * 2 ** attempt, 2000);
 }
 
 type JsonRecord = Record<string, unknown>;
@@ -328,15 +375,19 @@ export class LocalGarageClient {
     const retryAfter = retryRaw && /^\d+$/.test(retryRaw) ? Number(retryRaw) : undefined;
     let message = `${response.status} ${response.statusText}`;
     let kind = "http_error";
+    let durableThroughLsn: number | undefined;
     try {
       const payload = (await response.clone().json()) as JsonRecord;
       if (typeof payload.error === "string") message = payload.error;
       if (typeof payload.kind === "string") kind = payload.kind;
+      if (typeof payload.durable_through_lsn === "number") {
+        durableThroughLsn = payload.durable_through_lsn;
+      }
     } catch {
       const text = await response.text();
       if (text) message = text;
     }
-    throw new LocalGarageError(message, response.status, kind, retryAfter);
+    throw new LocalGarageError(message, response.status, kind, retryAfter, durableThroughLsn);
   }
 
   private async json<T>(path: string, init: RequestInit = {}, mutating = false): Promise<T> {
@@ -388,18 +439,43 @@ export class LocalGarageClient {
     return value;
   }
 
+  /**
+   * Upload bytes; success means the journal commit is durable.
+   *
+   * Every upload carries an idempotency key; one is generated when the caller
+   * gives none. A write the node reports as committed but not yet visible, or
+   * refused while its index catches up, is re-sent with the same key up to
+   * `WRITE_RETRIES` times, so it is applied once and its original result is
+   * returned (`deduplicated` set). When retries run out the error is thrown;
+   * check `committed` before treating the write as lost.
+   */
   async put(
     name: string,
     data: Uint8Array | ArrayBuffer | Blob | string,
     idempotencyKey?: string,
   ): Promise<ObjectMeta> {
-    const headers: Record<string, string> = { "Content-Type": "application/octet-stream" };
-    if (idempotencyKey) headers["x-lg-idempotency-key"] = idempotencyKey;
-    return this.json<ObjectMeta>(
-      `/v1/objects/${this.objectPath(name)}`,
-      { method: "PUT", headers, body: data as unknown as BodyInit },
-      true,
-    );
+    const headers: Record<string, string> = {
+      "Content-Type": "application/octet-stream",
+      "x-lg-idempotency-key": idempotencyKey ?? newIdempotencyKey(),
+    };
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.json<ObjectMeta>(
+          `/v1/objects/${this.objectPath(name)}`,
+          { method: "PUT", headers, body: data as unknown as BodyInit },
+          true,
+        );
+      } catch (error) {
+        if (
+          !(error instanceof LocalGarageError) ||
+          !RETRYABLE_WRITE_KINDS.has(error.kind) ||
+          attempt >= WRITE_RETRIES
+        ) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, writeRetryDelay(error, attempt)));
+      }
+    }
   }
 
   async getResponse(name: string, range?: { start: number; end?: number }): Promise<Response> {

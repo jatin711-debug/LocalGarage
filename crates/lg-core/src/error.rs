@@ -138,7 +138,7 @@ pub enum Error {
     #[error("{key} is reserved and may not be set by a caller")]
     ReservedMetaKey { key: String },
 
-    #[error("committed at lsn {lsn}, but the index could not be updated: {source}. The object is durable; reopening the data directory will materialize it")]
+    #[error("committed at lsn {lsn}, but the index could not be updated: {source}. The write is durable; the next write or a restart replays it into the index")]
     IndexBehind {
         lsn: u64,
         #[source]
