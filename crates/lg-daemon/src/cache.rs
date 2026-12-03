@@ -82,6 +82,10 @@ impl ThumbnailEntry {
 pub struct CacheManager {
     thumbnails: Cache<ThumbnailKey, Arc<ThumbnailEntry>>,
     diagnostics: Cache<(), Arc<DiagnosticSnapshot>>,
+    /// Held for the length of a full diagnostic scan, so scans never stack.
+    diagnostics_scan: parking_lot::Mutex<()>,
+    /// Bumped each time a scan stores its snapshot.
+    diagnostics_generation: std::sync::atomic::AtomicU64,
     metrics: Arc<Metrics>,
 }
 
@@ -100,6 +104,8 @@ impl CacheManager {
         Self {
             thumbnails,
             diagnostics,
+            diagnostics_scan: parking_lot::Mutex::new(()),
+            diagnostics_generation: std::sync::atomic::AtomicU64::new(0),
             metrics,
         }
     }
@@ -167,6 +173,20 @@ impl CacheManager {
     pub fn store_diagnostics(&self, snapshot: Arc<DiagnosticSnapshot>) {
         self.diagnostics.insert((), snapshot);
         self.diagnostics.run_pending_tasks();
+        self.diagnostics_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Wait for the right to run a full diagnostic scan; only one runs at a
+    /// time. Also reports whether another scan stored a snapshot while this
+    /// caller waited: that snapshot started no earlier than this call, so it
+    /// is as fresh as a new scan would be.
+    pub fn begin_diagnostics_scan(&self) -> (parking_lot::MutexGuard<'_, ()>, bool) {
+        use std::sync::atomic::Ordering;
+        let seen = self.diagnostics_generation.load(Ordering::Acquire);
+        let scan = self.diagnostics_scan.lock();
+        let finished_meanwhile = self.diagnostics_generation.load(Ordering::Acquire) != seen;
+        (scan, finished_meanwhile)
     }
 
     pub fn invalidate_diagnostics(&self) {

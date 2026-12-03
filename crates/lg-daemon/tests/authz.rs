@@ -679,6 +679,155 @@ async fn an_administrators_browser_cannot_be_made_to_scrub_without_csrf() {
     assert_eq!(status(&h.app, bearer).await, StatusCode::OK);
 }
 
+/// `?fresh=true` forces a full scrub. A cross-site page can make an
+/// administrator's browser navigate there with its cookie, so from a browser
+/// session it needs the CSRF token, as the scrub route does.
+#[tokio::test]
+async fn an_administrators_browser_cannot_be_made_to_run_a_fresh_diagnostic_scan() {
+    let h = harness();
+    let (cookie, csrf) = login(&h, "root", ADMIN_PASSWORD).await;
+    let fresh = |who: As<'_>| {
+        request(
+            who,
+            "GET",
+            "/v1/system/diagnostics?fresh=true",
+            Body::empty(),
+        )
+    };
+
+    let (code, body) = send(&h.app, fresh(As::Browser(&cookie, None))).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["kind"], "csrf_required");
+    let (code, body) = send(&h.app, fresh(As::Browser(&cookie, Some(&csrf)))).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        status(&h.app, fresh(As::Bearer(&h.admin))).await,
+        StatusCode::OK
+    );
+
+    // The cached view stays a plain read.
+    let cached = request(
+        As::Browser(&cookie, None),
+        "GET",
+        "/v1/system/diagnostics",
+        Body::empty(),
+    );
+    assert_eq!(status(&h.app, cached).await, StatusCode::OK);
+}
+
+/// Only a bearer credential exempts a mutation from the CSRF check. A
+/// browser behind a proxy that adds Basic credentials still authenticates by
+/// its cookie, and a cross-site request carries that cookie.
+#[tokio::test]
+async fn a_non_bearer_authorization_header_does_not_skip_the_csrf_check() {
+    let h = harness();
+    let (cookie, csrf) = login(&h, "alice", ALICE_PASSWORD).await;
+    let delete = |csrf: Option<&str>| {
+        let mut delete = request(
+            As::Browser(&cookie, csrf),
+            "DELETE",
+            "/v1/objects/kept.txt",
+            Body::empty(),
+        );
+        delete
+            .headers_mut()
+            .insert("authorization", "Basic cHJveHk6cHJveHk=".parse().unwrap());
+        delete
+    };
+    assert_eq!(
+        put(&h, &h.alice, "kept.txt", b"kept").await,
+        StatusCode::CREATED
+    );
+
+    let (code, body) = send(&h.app, delete(None)).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["kind"], "csrf_required");
+    assert_eq!(get(&h, &h.alice, "kept.txt").await.0, StatusCode::OK);
+    assert_eq!(
+        status(&h.app, delete(Some(&csrf))).await,
+        StatusCode::NO_CONTENT
+    );
+}
+
+/// Whoever else signed in with a temporary password loses that session when
+/// the account holder replaces the password; the session that replaced it
+/// stays signed in.
+#[tokio::test]
+async fn replacing_a_temporary_password_signs_out_every_other_session() {
+    let h = harness();
+    let (code, body) = send(
+        &h.app,
+        request(
+            As::Bearer(&h.admin),
+            "POST",
+            "/v1/admin/users",
+            json!({ "username": "carol" }).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{body}");
+    assert_eq!(body["must_change_password"], true);
+    let temporary = body["temporary_password"].as_str().unwrap().to_string();
+
+    // Someone who learned the temporary password signs in first.
+    let (intruder, _) = login(&h, "carol", &temporary).await;
+    let (cookie, csrf) = login(&h, "carol", &temporary).await;
+    let (code, body) = send(
+        &h.app,
+        request(
+            As::Browser(&cookie, Some(&csrf)),
+            "POST",
+            "/v1/auth/password",
+            json!({ "password": "carol-chosen-password-1" }).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["must_change_password"], false);
+
+    let me = |cookie: &str| {
+        request(
+            As::Browser(cookie, None),
+            "GET",
+            "/v1/auth/me",
+            Body::empty(),
+        )
+    };
+    assert_eq!(
+        status(&h.app, me(&intruder)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let listing = request(
+        As::Browser(&intruder, None),
+        "GET",
+        "/v1/objects",
+        Body::empty(),
+    );
+    assert_eq!(status(&h.app, listing).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status(&h.app, me(&cookie)).await, StatusCode::OK);
+}
+
+/// File names come from the uploader's disk, and the Drop page lists them on
+/// the daemon's origin: they must be inserted as text, not markup.
+#[tokio::test]
+async fn the_drop_page_inserts_file_names_as_text() {
+    let h = harness();
+    let (code, page) = raw(
+        &h.app,
+        request(
+            As::Nobody,
+            "GET",
+            &format!("/drop/{}", h.open_drop),
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let page = String::from_utf8(page.to_vec()).unwrap();
+    assert!(page.contains("${escapeHtml(file.name)}"));
+    assert!(!page.contains("${file.name}</span>"));
+}
+
 #[tokio::test]
 async fn the_drop_page_escapes_the_administrators_label() {
     let h = harness();

@@ -77,6 +77,14 @@ pub fn collect(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
 
 /// Run the complete diagnostic scan and replace the short-lived cached view.
 pub fn collect_fresh(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
+    // One full scan at a time. Callers that queue behind a scan share its
+    // result instead of stacking scrubs on the same disk.
+    let (_scan, finished_meanwhile) = state.cache().begin_diagnostics_scan();
+    if finished_meanwhile {
+        if let Some(snapshot) = state.cache().diagnostics() {
+            return Ok((*snapshot).clone());
+        }
+    }
     let reader = state.reader();
     let data_root = state.data_root().to_path_buf();
     let backup_root = state.backups().root().to_path_buf();

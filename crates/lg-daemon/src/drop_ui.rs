@@ -592,6 +592,13 @@ pub fn render_drop_page(
       return p !== -1 ? name.substring(p + 1).toUpperCase().slice(0, 4) : 'FILE';
     }}
 
+    // File names come from the uploader's disk; never parse them as HTML.
+    function escapeHtml(text) {{
+      return String(text).replace(/[&<>"']/g, (c) => ({{
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }})[c]);
+    }}
+
     function renderQueue() {{
       queueList.innerHTML = '';
       if (selectedFiles.length === 0) {{
@@ -613,9 +620,9 @@ pub fn render_drop_page(
         item.id = `file-item-${{idx}}`;
         item.innerHTML = `
           <div class="file-info">
-            <div class="file-icon">${{getExt(file.name)}}</div>
+            <div class="file-icon">${{escapeHtml(getExt(file.name))}}</div>
             <div class="file-details">
-              <span class="file-name">${{file.name}}</span>
+              <span class="file-name">${{escapeHtml(file.name)}}</span>
               <span class="file-size">${{formatBytes(file.size)}}</span>
             </div>
           </div>

@@ -708,8 +708,15 @@ pub async fn reset_password(
     })
     .await?;
     {
+        // Whoever else signed in with the temporary password is signed out;
+        // only the session that replaced it stays.
+        let current = headers
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(crate::parse_session_cookie);
         let mut tokens = state.tokens().write();
         tokens.revoke_account_tokens(&account.id);
+        tokens.revoke_other_account_sessions(&account.id, current);
         tokens.add_account(account.clone());
     }
     let storage = account_storage(&state, Some(account.id.as_str())).await?;
@@ -1789,10 +1796,13 @@ fn authenticate_mutating(state: &AppState, headers: &HeaderMap) -> ApiResult<Pri
     if state.config().allow_anonymous {
         return Ok(principal);
     }
+    // Only a bearer credential exempts the request: any other Authorization
+    // header (Basic from a proxy, say) leaves the cookie as the credential,
+    // and a browser attaches cookies to cross-site requests.
     let has_bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .is_some();
+        .is_some_and(|value| value.starts_with("Bearer "));
     if has_bearer {
         return Ok(principal);
     }
@@ -2994,7 +3004,14 @@ pub async fn diagnostics(
     headers: HeaderMap,
     Query(query): Query<DiagnosticsQuery>,
 ) -> ApiResult<Response> {
-    let _principal = require_admin(authenticate(&state, &headers)?)?;
+    // `fresh` forces a full scrub of the store. A browser sends cookies with a
+    // cross-site navigation, so from a browser session it takes the CSRF
+    // check (and the mutation rate limit) like any other expensive action.
+    let _principal = if query.fresh {
+        require_admin_mutating(&state, &headers)?
+    } else {
+        require_admin(authenticate(&state, &headers)?)?
+    };
     let snapshot = blocking(move || {
         if query.fresh {
             crate::diagnostics::collect_fresh(&state).map_err(ApiError::from)

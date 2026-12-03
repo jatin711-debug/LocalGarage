@@ -549,6 +549,16 @@ impl TokenStore {
             .retain(|_, session| session.account_id != account_id);
     }
 
+    /// Invalidate every browser session of an account except `keep`, the
+    /// secret of the session that changed the account's password. A session
+    /// opened elsewhere with the old password must not outlive it.
+    pub fn revoke_other_account_sessions(&mut self, account_id: &str, keep: Option<&str>) {
+        let keep = keep.map(|secret| Blake3::of(secret.as_bytes()));
+        self.sessions.retain(|hash, session| {
+            session.account_id != account_id || keep.as_ref() == Some(hash)
+        });
+    }
+
     /// Verify a credential that may read replication history and chunks.
     pub fn verify_replication(&self, presented: &str) -> Option<&str> {
         self.verify_replication_kind(presented, false)
