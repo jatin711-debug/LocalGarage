@@ -157,6 +157,8 @@ impl From<&Error> for ApiError {
             }
 
             Error::Stream(_) => (S::BAD_REQUEST, "stream_failed"),
+            Error::InvalidInput(_) => (S::BAD_REQUEST, "invalid_input"),
+            Error::NotFound(_) => (S::NOT_FOUND, "not_found"),
 
             _ => (S::INTERNAL_SERVER_ERROR, "internal"),
         };

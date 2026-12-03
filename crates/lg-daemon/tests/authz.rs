@@ -828,6 +828,46 @@ async fn the_drop_page_inserts_file_names_as_text() {
     assert!(!page.contains("${file.name}</span>"));
 }
 
+/// Refused account input is the caller's mistake (400), and an unknown
+/// account is 404: neither is a server failure.
+#[tokio::test]
+async fn account_mistakes_are_client_errors() {
+    let h = harness();
+    let admin = |method: &str, path: &str, body: serde_json::Value| {
+        request(As::Bearer(&h.admin), method, path, body.to_string())
+    };
+    for (body, why) in [
+        (json!({ "username": "alice" }), "duplicate username"),
+        (
+            json!({ "username": "dave", "password": "short" }),
+            "short password",
+        ),
+        (
+            json!({ "username": "dave", "role": "owner" }),
+            "unknown role",
+        ),
+        (
+            json!({ "username": "no spaces allowed" }),
+            "malformed username",
+        ),
+    ] {
+        let (code, body) = send(&h.app, admin("POST", "/v1/admin/users", body)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{why}: {body}");
+        assert_eq!(body["kind"], "invalid_input", "{why}");
+    }
+    let (code, body) = send(
+        &h.app,
+        admin(
+            "POST",
+            "/v1/admin/users/nobody/password",
+            json!({ "password": "long-enough-password" }),
+        ),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["kind"], "not_found");
+}
+
 #[tokio::test]
 async fn the_drop_page_escapes_the_administrators_label() {
     let h = harness();

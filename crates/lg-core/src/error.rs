@@ -45,6 +45,16 @@ pub enum Error {
     #[error("could not encode record: {0}")]
     Encode(String),
 
+    /// A caller-supplied value was refused before anything was written: a
+    /// password too short, a malformed name, an unknown role.
+    #[error("{0}")]
+    InvalidInput(String),
+
+    /// A named account, token or similar record does not exist. Objects are
+    /// reported as `None`, not with this.
+    #[error("{0}")]
+    NotFound(String),
+
     #[error("inline body of {len} bytes exceeds the {max} byte inline threshold")]
     InlineTooLarge { len: usize, max: usize },
 

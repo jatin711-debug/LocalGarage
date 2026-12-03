@@ -898,14 +898,25 @@ where
 {
     let username = normalize_username(username)?;
     if password.len() < 12 {
-        return Err(lg_core::Error::Encode(
+        return Err(lg_core::Error::InvalidInput(
             "password must be at least 12 bytes".to_string(),
         ));
     }
     if role != "admin" && role != "member" {
-        return Err(lg_core::Error::Encode(
+        return Err(lg_core::Error::InvalidInput(
             "account role must be admin or member".to_string(),
         ));
+    }
+    // Sign-in resolves a username to one account; a second account under
+    // the same name would make which one answers arbitrary. A deleted
+    // account is disabled, not removed, and keeps its name.
+    if TokenStore::load(engine)?
+        .account_by_username(&username)
+        .is_some()
+    {
+        return Err(lg_core::Error::InvalidInput(format!(
+            "an account named {username} already exists"
+        )));
     }
     let id = format!("usr_{}", &random_secret()?[..24]);
     let account = Account {
@@ -1094,7 +1105,9 @@ where
             return Ok(());
         }
     }
-    Err(lg_core::Error::Encode(format!("token not found: {label}")))
+    Err(lg_core::Error::NotFound(format!(
+        "token not found: {label}"
+    )))
 }
 
 pub fn set_account_enabled_with_actor<D, C>(
@@ -1127,7 +1140,7 @@ where
     let account = store
         .account_by_username(&normalized)
         .cloned()
-        .ok_or_else(|| lg_core::Error::Encode(format!("account not found: {normalized}")))?;
+        .ok_or_else(|| lg_core::Error::NotFound(format!("account not found: {normalized}")))?;
     let updated = Account {
         enabled: false,
         ..account
@@ -1190,7 +1203,7 @@ where
     let account = store
         .account_by_username(&normalized)
         .cloned()
-        .ok_or_else(|| lg_core::Error::Encode(format!("account not found: {normalized}")))?;
+        .ok_or_else(|| lg_core::Error::NotFound(format!("account not found: {normalized}")))?;
     let updated = Account {
         enabled: enabled.unwrap_or(account.enabled),
         quota_bytes: quota_bytes.unwrap_or(account.quota_bytes),
@@ -1261,7 +1274,7 @@ where
     C: lg_core::chunk::Chunker,
 {
     if password.len() < 12 {
-        return Err(lg_core::Error::Encode(
+        return Err(lg_core::Error::InvalidInput(
             "password must be at least 12 bytes".to_string(),
         ));
     }
@@ -1270,7 +1283,7 @@ where
     let account = store
         .account_by_username(&normalized)
         .cloned()
-        .ok_or_else(|| lg_core::Error::Encode(format!("account not found: {normalized}")))?;
+        .ok_or_else(|| lg_core::Error::NotFound(format!("account not found: {normalized}")))?;
     let updated = Account {
         password_hash: hash_password(password)?,
         must_change_password: false,
@@ -1326,7 +1339,7 @@ where
     C: lg_core::chunk::Chunker,
 {
     if password.len() < 12 {
-        return Err(lg_core::Error::Encode(
+        return Err(lg_core::Error::InvalidInput(
             "password must be at least 12 bytes".to_string(),
         ));
     }
@@ -1336,7 +1349,7 @@ where
         .iter()
         .find(|account| account.id == account_id)
         .cloned()
-        .ok_or_else(|| lg_core::Error::Encode("account not found".to_string()))?;
+        .ok_or_else(|| lg_core::Error::NotFound("account not found".to_string()))?;
     let updated = Account {
         password_hash: hash_password(password)?,
         must_change_password: false,
@@ -1376,7 +1389,7 @@ pub fn normalize_username(username: &str) -> Result<String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
     {
-        return Err(lg_core::Error::Encode(
+        return Err(lg_core::Error::InvalidInput(
             "username must contain 1-64 ASCII letters, digits, '.', '_' or '-'".to_string(),
         ));
     }
@@ -1524,14 +1537,14 @@ where
     C: lg_core::chunk::Chunker,
 {
     let prefix = normalize_drop_prefix(prefix)
-        .map_err(|reason| lg_core::Error::Encode(reason.to_string()))?;
+        .map_err(|reason| lg_core::Error::InvalidInput(reason.to_string()))?;
     if let Some(account) = prefix.strip_prefix("users/") {
         let account = account.split('/').next().unwrap_or_default();
         if engine
             .config(&format!("{ACCOUNT_PREFIX}{account}"))?
             .is_none()
         {
-            return Err(lg_core::Error::Encode(format!(
+            return Err(lg_core::Error::InvalidInput(format!(
                 "the drop prefix names an account that does not exist: {account}"
             )));
         }
