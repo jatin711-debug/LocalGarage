@@ -837,27 +837,26 @@ pub const CLI_DOCS: &[CliDocItem] = &[
     CliDocItem {
         name: "get",
         summary: "Download and stream an object from the node",
-        syntax: "lg get <ENDPOINT> <OBJECT_KEY> [OPTIONS]",
-        description: "Fetches chunk payloads, verifies every chunk hash against corruption, and reconstructs the original file stream.",
+        syntax: "lg get <ENDPOINT> <OBJECT_KEY> <LOCAL_FILE> [OPTIONS]",
+        description: "Downloads an object to a hidden sibling file, checks its length and BLAKE3 hash, and only then renames it over the destination. A failed download never touches the destination.",
         flags: &[
-            ("-o, --output <PATH>", "Local destination file path (default: stdout)"),
-            ("--range <START-END>", "HTTP 206 partial byte range (e.g. 0-1048575 for first 1MB)"),
             ("--token <TOKEN>", "Bearer authentication token"),
+            ("--insecure", "Accept self-signed TLS certificates without validation"),
+            ("--ca-cert <PATH>", "Trust a private CA certificate (PEM)"),
         ],
         examples: &[
-            "lg get http://127.0.0.1:7700 docs/readme.md -o ./downloaded.md",
-            "lg get http://127.0.0.1:7700 videos/movie.mp4 --range 0-1048575 -o part1.mp4",
+            "lg get http://127.0.0.1:7700 docs/readme.md ./downloaded.md",
         ],
     },
     CliDocItem {
         name: "list",
         summary: "List stored objects with prefix filtering and pagination",
         syntax: "lg list <ENDPOINT> [OPTIONS]",
-        description: "Queries the materialized SQLite index for object metadata, versions, sizes, and content hashes.",
+        description: "Lists live object names, following the daemon's pagination cursor to the end.",
         flags: &[
             ("--prefix <PREFIX>", "Filter keys starting with prefix (e.g. 'docs/')"),
-            ("--limit <N>", "Maximum number of object keys to return (default: 1000)"),
-            ("--after <KEY>", "Cursor for keyset pagination"),
+            ("--token <TOKEN>", "Bearer authentication token"),
+            ("--insecure", "Accept self-signed TLS certificates without validation"),
         ],
         examples: &[
             "lg list http://127.0.0.1:7700",
@@ -867,11 +866,10 @@ pub const CLI_DOCS: &[CliDocItem] = &[
     CliDocItem {
         name: "pack",
         summary: "Consolidate small blobs into packfiles to save inodes",
-        syntax: "lg pack <ENDPOINT> [OPTIONS]",
-        description: "Scans for unreferenced or loose chunk blobs smaller than 256KB and appends them into consolidated .pack files, freeing filesystem inodes.",
+        syntax: "lg pack <DATA_DIR> [OPTIONS]",
+        description: "Moves loose chunk blobs smaller than the threshold into append-only .pack files, freeing filesystem inodes. Run it with the daemon stopped, or use the TUI's [P] action against a running node.",
         flags: &[
             ("--max-size <BYTES>", "Maximum blob size threshold in bytes (default: 262144)"),
-            ("--token <TOKEN>", "Admin bearer authentication token"),
         ],
         examples: &[
             "lg pack http://127.0.0.1:7700",
@@ -882,50 +880,47 @@ pub const CLI_DOCS: &[CliDocItem] = &[
         name: "scrub",
         summary: "Cryptographic bitrot verification across all disk chunks",
         syntax: "lg scrub <DATA_DIR> [OPTIONS]",
-        description: "Reads every immutable chunk in blobs/, computes its BLAKE3 hash, and flags or self-heals corrupted payloads.",
-        flags: &[
-            ("--repair-from <URL>", "Primary node URL to stream missing/corrupt chunks from"),
-        ],
+        description: "Reads every loose and packed chunk and inline body, checks each against its BLAKE3 hash, and reports missing, damaged and stray payloads. It repairs nothing, and exits non-zero when it finds a problem.",
+        flags: &[],
         examples: &[
             "lg scrub ./my-storage",
-            "lg scrub ./replica-storage --repair-from http://192.168.1.10:7700",
         ],
     },
     CliDocItem {
         name: "gc",
         summary: "Reclaim unreferenced tombstoned chunk payloads",
         syntax: "lg gc <DATA_DIR> [OPTIONS]",
-        description: "Scans the tombstone table for deleted objects past their grace retention window and atomically unlinks chunk blobs.",
+        description: "Reports the unreferenced chunks past their grace period (30 days by default) that a collection would remove. Nothing is removed without --apply.",
         flags: &[
-            ("--grace-period-secs <SECS>", "Minimum tombstone age before unlinking (default: 86400)"),
-            ("--dry-run", "Preview reclaimed bytes without deleting files"),
+            ("--apply", "Remove what the preview reports"),
         ],
         examples: &[
             "lg gc ./my-storage",
-            "lg gc ./my-storage --grace-period-secs 3600 --dry-run",
+            "lg gc ./my-storage --apply",
         ],
     },
     CliDocItem {
         name: "compact",
         summary: "Copy-forward live journal records and reclaim space",
         syntax: "lg compact <DATA_DIR> [OPTIONS]",
-        description: "Iterates through closed journal segments, copies live object manifests into new segments, and deletes obsolete log segments.",
+        description: "Copies the live records of old closed journal segments forward into new segments, then removes the old segments. A checkpoint is written first, and the retention floor keeps the newest history.",
         flags: &[
-            ("--dry-run", "Report estimated space savings without compacting"),
+            ("--older-than-secs <SECS>", "Only compact segments older than this (default: 86400)"),
         ],
         examples: &[
             "lg compact ./my-storage",
+            "lg compact ./my-storage --older-than-secs 604800",
         ],
     },
     CliDocItem {
         name: "token",
         summary: "Mint and manage cryptographic bearer access tokens",
         syntax: "lg token <SUBCOMMAND> <DATA_DIR> [ARGS]",
-        description: "Creates, lists, or revokes HMAC-SHA256 authenticated bearer tokens stored in the node's SQLite database.",
+        description: "Mints, lists, or revokes node bearer tokens. Only a token's hash is kept, in the journal; the secret is shown once. These commands open the data directory, so run them with the daemon stopped.",
         flags: &[
-            ("mint <PATH> <LABEL>", "Mint a new token with label"),
-            ("list <PATH>", "List all active tokens and creation dates"),
-            ("revoke <PATH> <ID>", "Revoke a token by ID"),
+            ("mint <PATH> <LABEL>", "Mint a new token with a label (--replication, --replication-push for replication credentials)"),
+            ("list <PATH>", "List active token labels"),
+            ("revoke <PATH> <LABEL>", "Revoke a token by its label"),
         ],
         examples: &[
             "lg token mint ./my-storage \"backup-agent\"",
@@ -938,12 +933,12 @@ pub const CLI_DOCS: &[CliDocItem] = &[
         syntax: "lg p2p <SUBCOMMAND> [ARGS]",
         description: "Generates self-contained lg-ticket:// tokens and synchronizes databases directly across the Internet without static IP configuration.",
         flags: &[
-            ("ticket <URL>", "Generate a portable WAN ticket for this node"),
-            ("sync <LOCAL_URL> <TICKET>", "Replicate all objects from remote ticket peer"),
+            ("ticket <DATA_DIR>", "Generate a portable WAN ticket for this node (--endpoint, --token)"),
+            ("sync <DATA_DIR> <TICKET>", "Replicate from the peer named in a ticket"),
         ],
         examples: &[
-            "lg p2p ticket http://127.0.0.1:7700",
-            "lg p2p sync http://127.0.0.1:7701 lg-ticket://node-a@198.51.100.2:7700",
+            "lg p2p ticket ./my-storage --endpoint 198.51.100.2:7700 --token <REPLICATION_TOKEN>",
+            "lg p2p sync ./replica-storage lg-ticket://...",
         ],
     },
     CliDocItem {
@@ -968,17 +963,16 @@ pub const CLI_DOCS: &[CliDocItem] = &[
         syntax: "lg drop <SUBCOMMAND> [OPTIONS]",
         description: "Mints an ephemeral Magic Drop capability link that recipients can open on mobile browsers (iOS/Android) or desktop to pick and stream gallery photos directly into your vault.",
         flags: &[
-            ("create [ENDPOINT]", "Mint a new Magic Drop link (defaults to 24h expiration)"),
+            ("create <ENDPOINT>", "Mint a new Magic Drop link (defaults to 24h expiration)"),
             ("--label <NAME>", "Human-readable album title (e.g. 'Vacation Photos')"),
             ("--prefix <DIR>", "Target destination folder inside vault (default: 'drops/')"),
             ("--expires-hours <N>", "Expiration time in hours (default: 24)"),
             ("--max-gb <GB>", "Optional upload quota limit in gigabytes"),
-            ("list [ENDPOINT]", "List all active Magic Drop links"),
+            ("list <ENDPOINT>", "List all active Magic Drop links"),
         ],
         examples: &[
-            "lg drop create --label \"Wedding Photos\" --prefix \"drops/wedding/\" --expires-hours 48",
-            "lg drop create --max-gb 10.0",
-            "lg drop list",
+            "lg drop create http://127.0.0.1:7700 --label \"Wedding Photos\" --prefix \"drops/wedding/\" --expires-hours 48 --token <ADMIN_TOKEN>",
+            "lg drop list http://127.0.0.1:7700 --token <ADMIN_TOKEN>",
         ],
     },
     CliDocItem {
