@@ -257,7 +257,7 @@ The administrator-only maintenance routes are explicit control-plane operations:
 |---|---|---|
 | `POST /v1/system/pack` | Pack eligible loose chunks after durable creation and index update. | Reject (`read_only_replica`) |
 | `POST /v1/system/scrub` | Verify loose and packed payload CRC/BLAKE3 integrity; read-only. | Allowed |
-| `POST /v1/system/gc` | Reclaim expired tombstones and compact dead pack entries. | Reject |
+| `POST /v1/system/gc` | Preview by default; with `"apply": true`, reclaim expired tombstones and compact dead pack entries. | Reject |
 | `POST /v1/system/compact` | Copy-forward journal records and reclaim old segments. | Reject |
 
 The response from scrub is a complete report, not a boolean. Clients must
@@ -918,7 +918,11 @@ Filesystem capability probe at `init`:
    every content-addressed store ever built. The specific race: uploader sees
    chunk X already exists and skips writing it; GC deletes X; uploader commits a
    manifest pointing at a deleted chunk. Mitigation is the grace-period plus
-   atomic-resurrect rule, and `--dry-run` GC as the default for the first year.
+   atomic-resurrect rule, and previewing as the default for every
+   operator-started collection: `lg gc`, `POST /v1/system/gc` and the TUI
+   report what they would remove, from the collection's own selection rolled
+   back, until told to apply. The daemon's hourly background collection still
+   applies, with the 30-day grace period.
 3. **fsync lies.** Consumer SSDs, USB-SATA bridges, SD cards, some NAS firmware.
    Unfixable; probe and report, and never claim durability we do not have.
 4. **ENOSPC mid-write.** Free-space floor of `max(1 GiB, 2% of volume)`. Running
@@ -993,7 +997,7 @@ heterogeneous links this project targets.
 | Segment roll interval | 1 hour | Retention math |
 | Retention floor | max(24h, 1 GiB) | **The replication protocol** |
 | Follower position expiry | 7 days | How long an offline follower can rejoin incrementally before it needs a full resync |
-| GC grace period | > max upload duration; start at 24h | Correctness of the resurrect rule |
+| GC grace period | > max upload duration; ships at 30 days, the Trash retention (`gc_grace` defaults to `TRASH_RETENTION`) | Correctness of the resurrect rule |
 | Session TTL | 24 h | Client resume expectations |
 | Free-space floor | max(1 GiB, 2%) | Nothing; safe to tune |
 | Scrub rate | 10 MB/s default | Nothing; safe to tune |

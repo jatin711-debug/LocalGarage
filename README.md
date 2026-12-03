@@ -281,9 +281,12 @@ Copy live records forward into fresh segments and reclaim completed old journal 
 Run an immediate cryptographic BLAKE3 integrity check across all stored chunk payloads.
 * `<PATH>`: Path to the data directory.
 
-#### `lg gc <PATH>`
-Run garbage collection to reclaim unreferenced tombstoned chunks past their grace period.
+#### `lg gc <PATH> [--apply]`
+Report the unreferenced chunks past their grace period (30 days) that a collection would remove. Nothing is removed unless `--apply` is given.
 * `<PATH>`: Path to the data directory.
+* `--apply`: Collect what the preview reports.
+
+A running daemon also collects on its own every hour, with the same 30-day grace period.
 
 #### `lg rebuild-index <PATH>`
 Rebuild `index.db` from scratch by replaying the append-only journal from LSN 0.
@@ -537,7 +540,7 @@ The SDKs re-send buffered puts after `index_behind`, `index_stale`, and `upload_
 * `GET /v1/admin/audit?after=&limit=` — Admin-only keyset security-event history, capped at 200 entries.
 * `POST /v1/system/pack` — Administrator-only packfile maintenance on a writable node.
 * `POST /v1/system/scrub` — Administrator-only read-only CRC/BLAKE3 verification for loose and packed blobs.
-* `POST /v1/system/gc` — Administrator-only tombstone and pack-entry reclamation on a writable node.
+* `POST /v1/system/gc` — Administrator-only garbage collection on a writable node. A bare request is a preview (`"dry_run": true`) that reports what would be removed; send `{"apply": true}` to collect.
 * `POST /v1/system/compact` — Administrator-only journal copy-forward compaction on a writable node.
 
 Verified backup and recovery commands:

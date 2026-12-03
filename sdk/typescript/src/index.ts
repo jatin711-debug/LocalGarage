@@ -740,8 +740,12 @@ export class LocalGarageClient {
     return this.json<JsonRecord>("/v1/system/scrub", { method: "POST" }, true);
   }
 
-  async gc(nowUnixMs?: number): Promise<JsonRecord> {
-    return this.json<JsonRecord>("/v1/system/gc", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ now_unix_ms: nowUnixMs }) }, true);
+  /**
+   * Preview garbage collection, or collect with `apply`. A preview (`dry_run`
+   * in the result) reports what a collection would remove and changes nothing.
+   */
+  async gc(nowUnixMs?: number, apply = false): Promise<JsonRecord> {
+    return this.json<JsonRecord>("/v1/system/gc", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ now_unix_ms: nowUnixMs, apply }) }, true);
   }
 
   async promote(): Promise<JsonRecord> {

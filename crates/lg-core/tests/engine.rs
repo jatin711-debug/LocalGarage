@@ -2337,3 +2337,45 @@ fn a_group_left_open_is_finished_before_the_next_begins() {
     assert_eq!(read(&engine, "left.txt"), Some(b"open".to_vec()));
     assert_eq!(read(&engine, "next.txt"), Some(b"next".to_vec()));
 }
+
+/// A preview runs the collection's own selection and changes nothing: the
+/// same chunks stay collectable, every blob stays on disk, and a collection
+/// afterwards does exactly what the preview reported.
+#[test]
+fn a_garbage_preview_reports_the_collection_and_changes_nothing() {
+    fn blob_files(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().path())
+                    .map(|path| if path.is_dir() { blob_files(&path) } else { 1 })
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+    let (tmp, mut engine) = fresh();
+    let blobs = tmp.path().join("blobs");
+    engine.put("doomed", &big(71)[..]).unwrap();
+    engine.put("kept", &big(72)[..]).unwrap();
+    engine.delete("doomed").unwrap();
+    engine.purge_with_lsn("doomed").unwrap();
+    let before = blob_files(&blobs);
+
+    let preview = engine.preview_garbage(u64::MAX).unwrap();
+    assert!(preview.dry_run);
+    assert!(preview.chunks_claimed > 0);
+    assert_eq!(preview.blobs_removed, preview.chunks_claimed);
+    assert_eq!(blob_files(&blobs), before, "a preview unlinked a blob");
+    assert_eq!(engine.preview_garbage(u64::MAX).unwrap(), preview);
+
+    let collected = engine.collect_garbage(u64::MAX).unwrap();
+    assert!(!collected.dry_run);
+    assert_eq!(collected.chunks_claimed, preview.chunks_claimed);
+    assert_eq!(collected.blobs_removed, preview.blobs_removed);
+    assert_eq!(
+        blob_files(&blobs),
+        before - collected.blobs_removed as usize
+    );
+    assert_eq!(engine.preview_garbage(u64::MAX).unwrap().chunks_claimed, 0);
+    assert_eq!(read(&engine, "kept"), Some(big(72)));
+}

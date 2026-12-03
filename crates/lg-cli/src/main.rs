@@ -186,10 +186,14 @@ enum Commands {
         /// Path to the data directory.
         path: PathBuf,
     },
-    /// Run garbage collection to reclaim unreferenced tombstoned chunks.
+    /// Report, or with --apply reclaim, unreferenced chunks past their grace
+    /// period. Without --apply nothing is removed.
     Gc {
         /// Path to the data directory.
         path: PathBuf,
+        /// Remove what the preview reports. Without it, `gc` only previews.
+        #[arg(long)]
+        apply: bool,
     },
     /// Pack loose small blobs into append-only .pack files to reclaim filesystem inodes.
     Pack {
@@ -1493,17 +1497,28 @@ Start-Service -Name "LocalGarage""#,
                 Err("integrity scrub found problems; see the report above".into())
             }
         }
-        Commands::Gc { path } => {
+        Commands::Gc { path, apply } => {
             let (mut engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64;
-            let stats = engine.collect_garbage(now)?;
-            println!("Garbage Collection completed.");
-            println!("Chunks claimed:        {}", stats.chunks_claimed);
-            println!("Blobs removed:         {}", stats.blobs_removed);
-            println!("Packed blobs removed:  {}", stats.packed_blobs_removed);
+            if apply {
+                let stats = engine.collect_garbage(now)?;
+                println!("Garbage collection completed.");
+                println!("Chunks claimed:        {}", stats.chunks_claimed);
+                println!("Blobs removed:         {}", stats.blobs_removed);
+                println!("Packed blobs removed:  {}", stats.packed_blobs_removed);
+                println!("Held by uploads:       {}", stats.chunks_pinned);
+            } else {
+                let stats = engine.preview_garbage(now)?;
+                println!("Garbage collection preview (nothing was removed).");
+                println!("Chunks to claim:       {}", stats.chunks_claimed);
+                println!("Blobs to remove:       {}", stats.blobs_removed);
+                println!("Packed blobs to remove: {}", stats.packed_blobs_removed);
+                println!("Held by uploads:       {}", stats.chunks_pinned);
+                println!("Run `lg gc {} --apply` to collect.", path.display());
+            }
             Ok(())
         }
         Commands::Pack { path, max_size } => {

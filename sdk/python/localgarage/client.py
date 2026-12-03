@@ -834,9 +834,19 @@ class LocalGarageClient:
     def scrub(self) -> Dict[str, Any]:
         return self._json("POST", "/v1/system/scrub", mutating=True)
 
-    def gc(self, now_unix_ms: Optional[int] = None) -> Dict[str, Any]:
+    def gc(
+        self, now_unix_ms: Optional[int] = None, apply: bool = False
+    ) -> Dict[str, Any]:
+        """Preview garbage collection, or collect with ``apply=True``.
+
+        A preview (``dry_run`` in the result) reports what a collection would
+        remove and changes nothing.
+        """
         return self._json(
-            "POST", "/v1/system/gc", {"now_unix_ms": now_unix_ms}, mutating=True
+            "POST",
+            "/v1/system/gc",
+            {"now_unix_ms": now_unix_ms, "apply": apply},
+            mutating=True,
         )
 
     def promote(self) -> Dict[str, Any]:

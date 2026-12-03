@@ -182,6 +182,9 @@ pub struct Committed {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GcStats {
+    /// A preview ([`Engine::preview_garbage`]): the counts below are what a
+    /// collection would have done, and nothing was changed.
+    pub dry_run: bool,
     pub chunks_claimed: u64,
     pub blobs_removed: u64,
     pub packed_blobs_removed: u64,
@@ -2665,6 +2668,22 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// reference on a chunk being collected. If this fails partway the claim
     /// rolls back and the chunks stay collectable.
     pub fn collect_garbage(&mut self, now_ms: u64) -> Result<GcStats> {
+        self.garbage_pass(now_ms, true)
+    }
+
+    /// Report what [`Self::collect_garbage`] would reclaim at `now_ms`,
+    /// changing nothing.
+    ///
+    /// It runs the same selection inside the same claim transaction and then
+    /// rolls the claim back instead of unlinking, so the report is exactly
+    /// what a collection started at this moment would do. Writes that land
+    /// before a later collection can still change the outcome. Operator
+    /// surfaces (API, CLI, TUI) preview by default.
+    pub fn preview_garbage(&mut self, now_ms: u64) -> Result<GcStats> {
+        self.garbage_pass(now_ms, false)
+    }
+
+    fn garbage_pass(&mut self, now_ms: u64, apply: bool) -> Result<GcStats> {
         self.ensure_maintenance_allowed("garbage collection")?;
         self.ensure_index_current()?;
         let grace_ms = self.config.gc_grace.as_millis().min(u128::from(u64::MAX)) as u64;
@@ -2697,6 +2716,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
 
         let mut collection = self.index.begin_collection_with_orphans(cutoff, &orphans)?;
         let mut stats = GcStats {
+            dry_run: !apply,
             chunks_claimed: collection.hashes().len() as u64,
             ..GcStats::default()
         };
@@ -2713,8 +2733,16 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 continue;
             }
             if collection.is_packed(&hash)? {
-                collection.remove_pack_entry(&hash)?;
+                if apply {
+                    collection.remove_pack_entry(&hash)?;
+                }
                 stats.packed_blobs_removed += 1;
+            } else if !apply {
+                if self.blobs.contains(&hash) {
+                    stats.blobs_removed += 1;
+                } else {
+                    stats.blobs_absent += 1;
+                }
             } else {
                 crate::failpoint!("gc.before_unlink");
                 match self.blobs.remove(&hash) {
@@ -2729,6 +2757,11 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             }
         }
 
+        if !apply {
+            // Nothing was unlinked or removed: release the claim unchanged.
+            collection.abort()?;
+            return Ok(stats);
+        }
         collection.commit()?;
 
         if stats.packed_blobs_removed > 0 {

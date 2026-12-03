@@ -119,7 +119,12 @@ impl Drop for TerminalGuard {
 }
 
 enum AppEvent {
-    Status { message: String, is_error: bool },
+    Status {
+        message: String,
+        is_error: bool,
+    },
+    /// A GC preview succeeded; a second [G] within the window collects.
+    GcPreviewed,
     RefreshRequested,
     DataRefreshed(Box<app::FreshData>),
     SystemStats(app::SystemStats),
@@ -201,6 +206,9 @@ async fn run_app(
                     app.set_status(message, is_error);
                     request_refresh(app, &task_tx);
                     dirty = true;
+                }
+                AppEvent::GcPreviewed => {
+                    app.gc_confirm_until = Some(Instant::now() + app::GC_CONFIRM_WINDOW);
                 }
                 AppEvent::RefreshRequested => {
                     request_refresh(app, &task_tx);
@@ -725,10 +733,17 @@ fn handle_tab_keys(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::Se
 }
 
 fn trigger_tool(app: &mut App, idx: usize, task_tx: &tokio::sync::mpsc::Sender<AppEvent>) {
+    // Garbage collection previews first; only a second [G] soon after a
+    // successful preview removes anything.
+    let gc_confirmed = app
+        .gc_confirm_until
+        .is_some_and(|until| Instant::now() < until);
     if let Some(operation) = match idx {
         0 => Some(app::AdminOperation::Pack),
         1 => Some(app::AdminOperation::Scrub),
-        2 => Some(app::AdminOperation::Gc),
+        2 => Some(app::AdminOperation::Gc {
+            apply: gc_confirmed,
+        }),
         3 => Some(app::AdminOperation::Compact),
         _ => None,
     } {
@@ -736,6 +751,7 @@ fn trigger_tool(app: &mut App, idx: usize, task_tx: &tokio::sync::mpsc::Sender<A
             app.set_status("An admin operation is already running.", true);
             return;
         }
+        app.gc_confirm_until = None;
         app.operation_in_flight = true;
         app.set_status(format!("Running {}…", operation.label()), false);
         let endpoint = app.endpoint.clone();
@@ -745,6 +761,9 @@ fn trigger_tool(app: &mut App, idx: usize, task_tx: &tokio::sync::mpsc::Sender<A
         tokio::spawn(async move {
             let result =
                 app::run_admin_operation(&http, &endpoint, token.as_deref(), operation).await;
+            if result.is_ok() && matches!(operation, app::AdminOperation::Gc { apply: false }) {
+                let _ = tx.send(AppEvent::GcPreviewed).await;
+            }
             let (message, is_error) = match result {
                 Ok(message) => (message, false),
                 Err(error) => (error.to_string(), true),

@@ -2944,17 +2944,26 @@ pub async fn scrub(State(state): State<AppState>, headers: HeaderMap) -> ApiResu
 #[derive(Debug, Deserialize, Default)]
 pub struct GcRequest {
     pub now_unix_ms: Option<u64>,
+    /// Collect. Without it the request is a preview: the same selection is
+    /// made and reported, and nothing is removed.
+    #[serde(default)]
+    pub apply: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct GcResponse {
+    /// True for a preview: the counts are what a collection would do.
+    pub dry_run: bool,
     pub chunks_claimed: u64,
     pub blobs_removed: u64,
     pub packed_blobs_removed: u64,
     pub blobs_absent: u64,
+    pub chunks_pinned: u64,
 }
 
-/// Collect expired tombstones using the durable engine path.
+/// Preview, or with `"apply": true` run, garbage collection through the
+/// durable engine path. Previewing is the default so an operator sees what a
+/// collection would remove before anything is.
 pub async fn gc(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2975,19 +2984,28 @@ pub async fn gc(
                 .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
         })
         .unwrap_or(0);
+    let apply = req.as_ref().is_some_and(|Json(body)| body.apply);
     let engine = state.engine();
     let stats = blocking(move || {
         let mut guard = engine_lock(&engine)?;
-        Ok(guard.collect_garbage(now_ms)?)
+        if apply {
+            Ok(guard.collect_garbage(now_ms)?)
+        } else {
+            Ok(guard.preview_garbage(now_ms)?)
+        }
     })
     .await?;
-    Metrics::incr(&state.metrics().gc_outcomes, 1);
+    if apply {
+        Metrics::incr(&state.metrics().gc_outcomes, 1);
+    }
 
     Ok(Json(GcResponse {
+        dry_run: stats.dry_run,
         chunks_claimed: stats.chunks_claimed,
         blobs_removed: stats.blobs_removed,
         packed_blobs_removed: stats.packed_blobs_removed,
         blobs_absent: stats.blobs_absent,
+        chunks_pinned: stats.chunks_pinned,
     })
     .into_response())
 }

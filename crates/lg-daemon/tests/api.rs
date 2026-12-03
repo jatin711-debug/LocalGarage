@@ -419,6 +419,7 @@ async fn maintenance_routes_return_structured_reports() {
     assert_eq!(status, StatusCode::OK);
     assert!(json(&body).get("blobs_packed").is_some());
 
+    // A bare request previews; collecting takes an explicit "apply".
     let gc = h
         .request("POST", "/v1/system/gc")
         .header("content-type", "application/json")
@@ -426,7 +427,16 @@ async fn maintenance_routes_return_structured_reports() {
         .build();
     let (status, body, _) = h.send(gc).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body)["dry_run"], true);
     assert!(json(&body).get("chunks_claimed").is_some());
+    let gc = h
+        .request("POST", "/v1/system/gc")
+        .header("content-type", "application/json")
+        .body(br#"{"apply": true}"#.to_vec())
+        .build();
+    let (status, body, _) = h.send(gc).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body)["dry_run"], false);
 
     let compact = h
         .request("POST", "/v1/system/compact")

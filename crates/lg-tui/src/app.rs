@@ -228,6 +228,8 @@ pub struct App {
     pub is_loading: bool,
     pub refresh_in_flight: bool,
     pub operation_in_flight: bool,
+    /// Until when a second [G] collects: set by a successful GC preview.
+    pub gc_confirm_until: Option<Instant>,
     pub last_success: Option<Instant>,
     pub last_error: Option<String>,
     pub consecutive_failures: u32,
@@ -274,6 +276,7 @@ impl App {
             is_loading: false,
             refresh_in_flight: false,
             operation_in_flight: false,
+            gc_confirm_until: None,
             last_success: None,
             last_error: None,
             consecutive_failures: 0,
@@ -638,7 +641,10 @@ fn trim_history(history: &mut VecDeque<u64>) {
 pub enum AdminOperation {
     Pack,
     Scrub,
-    Gc,
+    /// Garbage collection: a preview unless `apply`.
+    Gc {
+        apply: bool,
+    },
     Compact,
 }
 
@@ -647,11 +653,14 @@ impl AdminOperation {
         match self {
             Self::Pack => "pack",
             Self::Scrub => "scrub",
-            Self::Gc => "gc",
+            Self::Gc { .. } => "gc",
             Self::Compact => "compact",
         }
     }
 }
+
+/// How long after a garbage-collection preview a second [G] collects.
+pub const GC_CONFIRM_WINDOW: Duration = Duration::from_secs(60);
 
 /// Execute one authenticated maintenance operation through the shared TUI
 /// transport. Errors include the daemon response body so operators can act on
@@ -671,8 +680,12 @@ pub async fn run_admin_operation(
     if let Some(token) = token {
         request = request.bearer_auth(token);
     }
-    if !matches!(operation, AdminOperation::Scrub) {
-        request = request.json(&serde_json::json!({}));
+    match operation {
+        AdminOperation::Scrub => {}
+        AdminOperation::Gc { apply } => {
+            request = request.json(&serde_json::json!({ "apply": apply }))
+        }
+        _ => request = request.json(&serde_json::json!({})),
     }
     let response = request.send().await?;
     let status = response.status();
@@ -728,7 +741,23 @@ fn summarize_admin_result(operation: AdminOperation, body: &str) -> String {
                 .and_then(|v| v.as_array())
                 .map_or(0, Vec::len)
         ),
-        AdminOperation::Gc => format!(
+        AdminOperation::Gc { apply: false } => format!(
+            "GC preview: would claim {} chunks and remove {} loose + {} packed blobs. Press [G] again within {}s to collect",
+            value
+                .get("chunks_claimed")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            value
+                .get("blobs_removed")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            value
+                .get("packed_blobs_removed")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            GC_CONFIRM_WINDOW.as_secs()
+        ),
+        AdminOperation::Gc { apply: true } => format!(
             "GC claimed {} chunks; removed {} loose + {} packed blobs",
             value
                 .get("chunks_claimed")
