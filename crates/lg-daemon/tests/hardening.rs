@@ -208,42 +208,59 @@ async fn replacement_and_retries_fit_a_full_quota_but_restores_cannot_exceed_it(
     assert_eq!(usage(&h), 100);
 }
 
+/// Two uploads admitted at the same time, each within the quota but not
+/// both, cannot both commit. Admission happens before the body streams and
+/// without the engine held during it, so both are admitted; the commit,
+/// under the engine, rechecks against what has committed by then and refuses
+/// whichever comes second.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_uploads_share_one_atomic_quota_admission() {
     let h = harness(Some(100), 1_000_000, false);
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(1);
-    let first_request = request(
-        &h.alice,
-        "PUT",
-        "/v1/objects/first",
-        Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
-        Some(60),
-        None,
-    );
-    let app = h.app.clone();
-    let first = tokio::spawn(async move { send(&app, first_request).await });
-    let engine = h.state.engine();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while engine.try_lock().is_some() {
-            tokio::task::yield_now().await;
+    let mut bodies = Vec::new();
+    let mut uploads = Vec::new();
+    for name in ["first", "second"] {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(1);
+        let upload = request(
+            &h.alice,
+            "PUT",
+            &format!("/v1/objects/{name}"),
+            Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
+            Some(60),
+            None,
+        );
+        let app = h.app.clone();
+        uploads.push(tokio::spawn(async move { send(&app, upload).await }));
+        bodies.push(tx);
+    }
+
+    // Both are admitted, and waiting for their bytes, before either commits.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let health = request("", "GET", "/v1/health", Body::empty(), None, None);
+            if send(&h.app, health).await.1["uploads_in_flight"] == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .unwrap();
-    let second_request = request(
-        &h.alice,
-        "PUT",
-        "/v1/objects/second",
-        Body::from(vec![5; 60]),
-        Some(60),
-        None,
+    .expect("both uploads should be admitted");
+
+    for (byte, tx) in bodies.into_iter().enumerate() {
+        tx.send(Ok(Bytes::from(vec![byte as u8; 60])))
+            .await
+            .unwrap();
+    }
+    let mut statuses = Vec::new();
+    for upload in uploads {
+        statuses.push(upload.await.unwrap().0);
+    }
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::CREATED, StatusCode::PAYLOAD_TOO_LARGE],
+        "exactly one of two uploads that together exceed the quota commits"
     );
-    let app = h.app.clone();
-    let second = tokio::spawn(async move { send(&app, second_request).await });
-    tx.send(Ok(Bytes::from(vec![4; 60]))).await.unwrap();
-    drop(tx);
-    assert_eq!(first.await.unwrap().0, StatusCode::CREATED);
-    assert_eq!(second.await.unwrap().0, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(usage(&h), 60);
 }
 
