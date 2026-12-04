@@ -63,7 +63,7 @@ fn check(case: &Case, context: &str) -> Verdict {
     // crash case so a test cannot pass merely because recovery reused a stale
     // SQLite view.
     let index = case.root.join("index.db");
-    let _ = std::fs::remove_file(&index);
+    std::fs::remove_file(&index).expect("remove the derived index before testing replay");
     let _ = std::fs::remove_file(case.root.join("index.db-wal"));
     let _ = std::fs::remove_file(case.root.join("index.db-shm"));
     let staging = case.root.join("staging");
@@ -74,6 +74,10 @@ fn check(case: &Case, context: &str) -> Verdict {
     }
     let rebuilt = lg_testkit::verify::verify(&case.root, &case.ack)
         .unwrap_or_else(|e| panic!("{context}: rebuild verification failed: {e}"));
+    assert_eq!(
+        verdict.account_usage, rebuilt.account_usage,
+        "{context}: account usage changed on rebuild"
+    );
     assert!(
         rebuilt.is_clean(),
         "{context}: rebuilt index has {} violation(s)\n  {}",

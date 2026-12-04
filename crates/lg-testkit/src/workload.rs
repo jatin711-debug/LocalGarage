@@ -337,6 +337,11 @@ pub fn run_compaction(root: &Path, ack_path: &Path) -> Result<()> {
 /// objects, writes one of them a second time (the second version must see the
 /// first), and deletes an object an earlier group acknowledged.
 pub fn run_group_commit(root: &Path, ack_path: &Path) -> Result<()> {
+    fn account_object(i: u32) -> String {
+        let account = if i.is_multiple_of(2) { "alice" } else { "bob" };
+        format!("users/{account}/{}", object_name(i))
+    }
+
     let mut engine = open(root)?;
     let mut log = AckLog::create(ack_path).map_err(|e| lg_core::Error::io(ack_path, e))?;
     let io = |e| lg_core::Error::io(ack_path, e);
@@ -346,7 +351,7 @@ pub fn run_group_commit(root: &Path, ack_path: &Path) -> Result<()> {
         let mut in_flight = Vec::new();
 
         let mut put = |engine: &mut HarnessEngine, i: u32, seed: u32| -> Result<()> {
-            let name = object_name(i);
+            let name = account_object(i);
             let data = content(seed);
             let id = log
                 .begin(&Op::Put {
@@ -362,10 +367,12 @@ pub fn run_group_commit(root: &Path, ack_path: &Path) -> Result<()> {
         for j in 0..4u32 {
             put(&mut engine, group * 3 + j, group * 3 + j)?;
         }
-        put(&mut engine, group * 3, group * 3 + 500)?;
+        // Change the size as well as the bytes so charging both versions or
+        // retaining the old size is visible in the recovered account usage.
+        put(&mut engine, group * 3, group * 3 + 503)?;
 
         if group >= 2 {
-            let name = object_name((group - 2) * 3 + 1);
+            let name = account_object((group - 2) * 3 + 1);
             let id = log.begin(&Op::Delete { name: name.clone() }).map_err(io)?;
             engine.delete(&name)?;
             in_flight.push(id);

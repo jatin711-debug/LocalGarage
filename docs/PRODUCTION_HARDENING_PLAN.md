@@ -81,9 +81,10 @@ did it; an open item that is partly done says what is left.
       object size, and reserve quota atomically across concurrent uploads.
       (de9d334; the budget is rechecked at commit under the engine, and inside
       a group commit each commit sees the usage of the ones before it)
-- [ ] Add quota/replacement/concurrency crash tests proving journal replay
-      reconstructs the same usage. The crash workload writes quota-limited
-      objects; the checker does not yet compare usage after a rebuild.
+- [x] Exercise competing replacements at the daemon quota boundary. The
+      group-commit crash workload replaces differently sized objects across
+      two owners. The verifier compares per-owner logical usage to readable
+      bytes and checks that a journal-only rebuild returns the same totals.
 - [ ] Add scheduled external backup retention, restore drills, and explicit
       same-disk warnings. The restore drill exists as a test (f3d07fc), not as
       an operator command.

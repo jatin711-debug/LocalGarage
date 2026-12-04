@@ -29,6 +29,8 @@ pub struct Verdict {
     /// Names held to an exact expected state.
     pub enforced: usize,
     pub objects_in_store: usize,
+    /// Recovered logical usage, including accounts whose last file was deleted.
+    pub account_usage: BTreeMap<String, u64>,
     /// Names of the operations in flight when the process died. Their
     /// outcome is unknowable, so they are exempt from enforcement, though what
     /// the store holds for them must still be whole. A sequential workload
@@ -104,6 +106,16 @@ pub fn verify(root: &Path, ack_path: &Path) -> Result<Verdict> {
     verdict.enforced = expected.len();
 
     let engine = workload::open(root)?;
+    let owner = |name: &str| {
+        name.strip_prefix("users/")?
+            .split_once('/')
+            .map(|(id, _)| id.to_owned())
+    };
+    let mut bytes_by_owner: BTreeMap<String, u64> = attempts
+        .iter()
+        .filter_map(|attempt| owner(attempt.op.name()))
+        .map(|id| (id, 0))
+        .collect();
 
     // 1. Everything acknowledged is exactly where it was left.
     for (name, want) in &expected {
@@ -167,6 +179,9 @@ pub fn verify(root: &Path, ack_path: &Path) -> Result<Verdict> {
             let mut got = Vec::new();
             match engine.get(name, &mut got) {
                 Ok(Some(_)) => {
+                    if let Some(id) = owner(name) {
+                        *bytes_by_owner.entry(id).or_default() += got.len() as u64;
+                    }
                     if got.len() as u64 != head.size {
                         verdict.violations.push(format!(
                             "{name}: manifest says {} bytes, read back {}",
@@ -189,6 +204,16 @@ pub fn verify(root: &Path, ack_path: &Path) -> Result<Verdict> {
             }
         }
         cursor = page.last().cloned();
+    }
+
+    for (id, expected) in bytes_by_owner {
+        let actual = engine.index().logical_usage(&format!("users/{id}/"))?;
+        if actual != expected {
+            verdict.violations.push(format!(
+                "{id}: quota counts {actual} bytes, live objects contain {expected}"
+            ));
+        }
+        verdict.account_usage.insert(id, actual);
     }
 
     // 3. Nothing on disk is quietly damaged.
