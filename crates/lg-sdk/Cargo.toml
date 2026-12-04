@@ -17,6 +17,9 @@ thiserror = { workspace = true }
 tokio = { version = "1", features = ["sync", "net", "rt", "time"] }
 axum = "0.8.9"
 getrandom = "0.4.3"
+base64 = "0.22"
+digest_auth = "0.3.1"
+subtle = "2"
 ring = "0.17"
 rustls = { version = "0.23", features = ["ring"] }
 rustls-pki-types = "1"

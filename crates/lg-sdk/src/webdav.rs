@@ -25,6 +25,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
+mod auth;
+use auth::MountAuth;
 
 use crate::encoding::{encode_path_segment, percent_decode_path, xml_escape};
 use crate::error::Error;
@@ -58,26 +60,47 @@ impl WebDavState {
     }
 }
 
-/// Start an embedded WebDAV server bound to `bind_addr`.
+/// Local connection details for one running bridge. The password grants access
+/// only to this mount and is discarded when the process exits.
+pub struct WebDavMount {
+    pub addr: SocketAddr,
+    pub password: String,
+}
+
+/// Username paired with the per-mount password.
+pub const MOUNT_USER: &str = "lgmount";
+
+/// Start a loopback-only bridge and return the credentials required by its clients.
 pub async fn serve_webdav(
     vfs: Arc<VirtualFileSystem>,
     bind_addr: SocketAddr,
     read_only: bool,
-) -> Result<SocketAddr, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<WebDavMount, Box<dyn std::error::Error + Send + Sync>> {
+    if !bind_addr.ip().is_loopback() {
+        return Err("the WebDAV bridge requires a loopback address".into());
+    }
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let auth = MountAuth::new(local_addr)?;
+    let mount = WebDavMount {
+        addr: local_addr,
+        password: auth.password.clone(),
+    };
     let state = WebDavState::new(vfs, read_only);
 
     let app = axum::Router::new()
         .fallback(handle_webdav_request)
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::new(auth),
+            auth::authorize,
+        ))
         .with_state(state);
-
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    let local_addr = listener.local_addr()?;
 
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
 
-    Ok(local_addr)
+    Ok(mount)
 }
 
 /// Catch-all dispatcher for WebDAV HTTP methods.

@@ -1560,7 +1560,7 @@ Start-Service -Name "LocalGarage""#,
                 .map_err(|e| format!("Failed to initialize VFS index: {e}"))?;
 
             // 2. Start embedded WebDAV loopback server
-            let dav_addr = lg_sdk::webdav::serve_webdav(
+            let mount = lg_sdk::webdav::serve_webdav(
                 vfs.clone(),
                 "127.0.0.1:0".parse().unwrap(),
                 read_only,
@@ -1568,41 +1568,20 @@ Start-Service -Name "LocalGarage""#,
             .await
             .map_err(|e| format!("Failed to bind WebDAV loopback server: {e}"))?;
 
-            let mount_str = mount_path.to_string_lossy().trim().to_string();
-            let is_windows_drive = cfg!(windows)
-                && mount_str.len() <= 3
-                && mount_str
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic())
-                && mount_str.contains(':');
-
+            let dav_addr = mount.addr;
             let mode_str = if read_only { "Read-Only" } else { "Read-Write" };
 
-            if is_windows_drive {
-                let drive_letter = format!("{}:", mount_str[0..1].to_uppercase());
+            #[cfg(windows)]
+            if let Some(drive_letter) = windows_mount::drive_letter(&mount_path) {
                 println!("Mapping native Windows Drive {drive_letter}...");
-
-                // Clean up any stale mapping first
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", "net", "use", &drive_letter, "/delete", "/y"])
-                    .output();
-
-                let net_use_url = format!("http://{dav_addr}/");
-                let output = std::process::Command::new("cmd")
-                    .args([
-                        "/C",
-                        "net",
-                        "use",
-                        &drive_letter,
-                        &net_use_url,
-                        "/persistent:no",
-                    ])
-                    .output();
-
-                match output {
-                    Ok(out) if out.status.success() => {
-                        let _guard = WindowsDriveGuard::new(drive_letter.clone());
+                let drive = drive_letter.clone();
+                let password = mount.password.clone();
+                match tokio::task::spawn_blocking(move || {
+                    windows_mount::connect(&drive, dav_addr, &password)
+                })
+                .await?
+                {
+                    Ok(_guard) => {
                         println!("\n========================================================================");
                         println!("💽 NATIVE OS MOUNT ACTIVE: {drive_letter}\\");
                         println!("------------------------------------------------------------------------");
@@ -1642,15 +1621,19 @@ Start-Service -Name "LocalGarage""#,
 
                         println!("\nUnmounting Windows Drive {drive_letter}...");
                     }
-                    _ => {
-                        println!("⚠️ Could not automatically map drive letter via `net use`.");
+                    Err(error) => {
+                        println!("Could not map drive {drive_letter}: {error}");
+                        println!("WebDAV username: {}", lg_sdk::webdav::MOUNT_USER);
+                        println!("WebDAV password for this mount: {}", mount.password);
                         println!("   You can still access the mounted WebDAV share at: http://{dav_addr}/");
                         println!("   Or map manually in Windows Explorer: Map Network Drive -> http://{dav_addr}/\n");
                         println!("Ready! Press Ctrl+C to stop.");
                         tokio::signal::ctrl_c().await?;
                     }
                 }
-            } else {
+                return Ok(());
+            }
+            {
                 println!(
                     "\n========================================================================"
                 );
@@ -1660,6 +1643,8 @@ Start-Service -Name "LocalGarage""#,
                 );
                 println!("Remote Endpoint:   {endpoint}");
                 println!("WebDAV URL:        http://{dav_addr}/");
+                println!("WebDAV username:   {}", lg_sdk::webdav::MOUNT_USER);
+                println!("WebDAV password for this mount: {}", mount.password);
                 println!("Target Mount:      {}", mount_path.display());
                 println!("Access Mode:       {mode_str}");
                 println!("\nPlatform Mount Instructions:");
@@ -2134,30 +2119,8 @@ fn delete_account(
     Ok(())
 }
 
-/// RAII Guard ensuring Windows drive letter is cleanly unmounted on normal exit, signal, or panic.
-struct WindowsDriveGuard {
-    drive_letter: String,
-    active: bool,
-}
-
-impl WindowsDriveGuard {
-    fn new(drive_letter: String) -> Self {
-        Self {
-            drive_letter,
-            active: true,
-        }
-    }
-}
-
-impl Drop for WindowsDriveGuard {
-    fn drop(&mut self) {
-        if self.active && cfg!(windows) {
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "net", "use", &self.drive_letter, "/delete", "/y"])
-                .output();
-        }
-    }
-}
+#[cfg(windows)]
+mod windows_mount;
 
 #[cfg(test)]
 mod tests {
@@ -2231,6 +2194,36 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires the Windows WebClient redirector and a free drive letter"]
+    async fn native_drive_reads_through_the_authenticated_bridge() {
+        let node = spawn_node().await;
+        let client = Client::with_token(&node.endpoint, &node.bounded).unwrap();
+        client
+            .put("probe.txt", b"mounted".as_slice())
+            .await
+            .unwrap();
+        let vfs = std::sync::Arc::new(lg_sdk::VirtualFileSystem::new(client));
+        let mount = lg_sdk::webdav::serve_webdav(vfs, ([127, 0, 0, 1], 0).into(), false)
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || {
+            let letter = ('D'..='Z')
+                .rev()
+                .map(|c| format!("{c}:"))
+                .find(|drive| !Path::new(&format!("{drive}\\")).exists())
+                .unwrap();
+            let _guard = windows_mount::connect(&letter, mount.addr, &mount.password).unwrap();
+            assert_eq!(
+                std::fs::read(format!("{letter}\\probe.txt")).unwrap(),
+                b"mounted"
+            );
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

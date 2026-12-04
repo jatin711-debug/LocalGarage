@@ -16,7 +16,7 @@ pub use types::{
     TrashObject, TrashResponse,
 };
 pub use vfs::{VfsNode, VirtualFileSystem};
-pub use webdav::{serve_webdav, WebDavState};
+pub use webdav::{serve_webdav, WebDavMount, WebDavState};
 
 /// Maximum plaintext payload accepted for one resumable session chunk. The
 /// daemon encrypts each session chunk independently, so splitting must happen

@@ -299,6 +299,10 @@ Rebuild `index.db` from scratch by replaying the append-only journal from LSN 0.
 
 #### `lg mount <ENDPOINT> <MOUNT_PATH> [OPTIONS]`
 Mount a remote LocalGarage endpoint as a virtual filesystem for streaming reads and atomic writes.
+The client starts a private loopback WebDAV bridge. Windows drive mapping uses
+a generated mount password automatically. For a manual mount, enter the
+username and password printed by `lg mount` when the WebDAV client prompts.
+The password expires when the bridge stops.
 * `<ENDPOINT>`: Remote endpoint URL (e.g. `http://127.0.0.1:7700` or `https://...`).
 * `<MOUNT_PATH>`: Local mount directory path or drive letter (e.g. `./mnt` or `Z:`).
 * `--token <TOKEN>`: Bearer authentication token.

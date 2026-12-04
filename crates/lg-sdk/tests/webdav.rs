@@ -3,12 +3,25 @@ use lg_core::durability::PlatformDurability;
 use lg_core::engine::{init, Engine, EngineConfig};
 use lg_daemon::auth::{mint, TokenStore};
 use lg_daemon::{router, AppState, DaemonConfig};
-use lg_sdk::webdav::serve_webdav;
+use lg_sdk::webdav::{serve_webdav, WebDavMount, MOUNT_USER};
 use lg_sdk::{Client, VirtualFileSystem};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
+
+fn authenticated_http(mount: &WebDavMount) -> reqwest::Client {
+    let url = format!("http://{}/", mount.addr);
+    let request = reqwest::Client::new()
+        .get(url)
+        .basic_auth(MOUNT_USER, Some(&mount.password))
+        .build()
+        .unwrap();
+    reqwest::Client::builder()
+        .default_headers(request.headers().clone())
+        .build()
+        .unwrap()
+}
 
 #[tokio::test]
 async fn test_webdav_loopback_bridge_operations() {
@@ -43,14 +56,75 @@ async fn test_webdav_loopback_bridge_operations() {
     let vfs = Arc::new(VirtualFileSystem::new(client));
 
     // Start WebDAV Server
-    let dav_addr = serve_webdav(vfs.clone(), "127.0.0.1:0".parse().unwrap(), false)
+    let mount = serve_webdav(vfs.clone(), "127.0.0.1:0".parse().unwrap(), false)
         .await
         .unwrap();
 
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let http_client = reqwest::Client::new();
-    let dav_url = format!("http://{dav_addr}");
+    let http_client = authenticated_http(&mount);
+    let dav_url = format!("http://{}", mount.addr);
+    let anonymous = reqwest::Client::new();
+    let challenge = anonymous.get(&dav_url).send().await.unwrap();
+    assert_eq!(challenge.status(), StatusCode::UNAUTHORIZED);
+    let digest = challenge.headers()["www-authenticate"].to_str().unwrap();
+    let mut prompt = digest_auth::parse(digest).unwrap();
+    let context = digest_auth::AuthContext::new(MOUNT_USER, &mount.password[..], "/");
+    let answer = prompt.respond(&context).unwrap().to_string();
+    let second = prompt.respond(&context).unwrap().to_string();
+    assert_eq!(
+        anonymous
+            .get(&dav_url)
+            .header("authorization", second)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        anonymous
+            .get(&dav_url)
+            .header("authorization", &answer)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        anonymous
+            .get(&dav_url)
+            .header("authorization", &answer)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        anonymous
+            .get(&dav_url)
+            .basic_auth(MOUNT_USER, Some("invalid"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http_client
+            .get(&dav_url)
+            .header("host", "example.invalid")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
+    assert!(serve_webdav(vfs, "0.0.0.0:0".parse().unwrap(), false)
+        .await
+        .is_err());
 
     // 1. Test OPTIONS
     let resp = http_client
@@ -129,6 +203,7 @@ async fn test_webdav_loopback_bridge_operations() {
 struct Bridge {
     _tmp: tempfile::TempDir,
     dav: String,
+    http: reqwest::Client,
     client: Client,
 }
 
@@ -178,12 +253,13 @@ async fn spawn_bounded_bridge() -> Bridge {
 
     let client = Client::with_token(format!("http://{addr}"), token).unwrap();
     let vfs = Arc::new(VirtualFileSystem::new(client.clone()));
-    let dav_addr = serve_webdav(vfs, "127.0.0.1:0".parse().unwrap(), false)
+    let mount = serve_webdav(vfs, "127.0.0.1:0".parse().unwrap(), false)
         .await
         .unwrap();
     Bridge {
         _tmp: dir,
-        dav: format!("http://{dav_addr}"),
+        dav: format!("http://{}", mount.addr),
+        http: authenticated_http(&mount),
         client,
     }
 }
@@ -195,7 +271,7 @@ fn method(name: &str) -> reqwest::Method {
 #[tokio::test]
 async fn webdav_names_are_decoded_and_escaped_in_propfind() {
     let bridge = spawn_bounded_bridge().await;
-    let http = reqwest::Client::new();
+    let http = &bridge.http;
 
     // "a&b <c>#1.txt" as a client puts it on the wire.
     let put = http
@@ -241,7 +317,7 @@ async fn webdav_names_are_decoded_and_escaped_in_propfind() {
 #[tokio::test]
 async fn webdav_put_copy_move_stream_with_length_for_bounded_accounts() {
     let bridge = spawn_bounded_bridge().await;
-    let http = reqwest::Client::new();
+    let http = &bridge.http;
     let payload: Vec<u8> = (0..(3u32 << 20)).map(|i| (i % 253) as u8).collect();
 
     let put = http
@@ -317,7 +393,7 @@ fn lock_body(owner: &str) -> String {
 #[tokio::test]
 async fn webdav_locks_are_enforced() {
     let bridge = spawn_bounded_bridge().await;
-    let http = reqwest::Client::new();
+    let http = &bridge.http;
     let target = format!("{}/locked/file.txt", bridge.dav);
     let put = http.put(&target).body("v1").send().await.unwrap();
     assert_eq!(put.status(), StatusCode::CREATED);
@@ -474,11 +550,11 @@ async fn webdav_reports_upstream_failures() {
     let vfs = Arc::new(VirtualFileSystem::new(
         Client::new(format!("http://{daemon}")).unwrap(),
     ));
-    let dav_addr = serve_webdav(vfs, "127.0.0.1:0".parse().unwrap(), false)
+    let mount = serve_webdav(vfs, "127.0.0.1:0".parse().unwrap(), false)
         .await
         .unwrap();
-    let dav = format!("http://{dav_addr}");
-    let http = reqwest::Client::new();
+    let dav = format!("http://{}", mount.addr);
+    let http = authenticated_http(&mount);
 
     let mkcol = http
         .request(method("MKCOL"), format!("{dav}/folder"))
@@ -504,7 +580,7 @@ async fn webdav_reports_upstream_failures() {
 #[tokio::test]
 async fn webdav_moves_and_copies_whole_folders() {
     let bridge = spawn_bounded_bridge().await;
-    let http = reqwest::Client::new();
+    let http = &bridge.http;
     for (name, body) in [
         ("album/one.txt", "first"),
         ("album/nested/two.txt", "second"),
@@ -569,7 +645,7 @@ async fn webdav_moves_and_copies_whole_folders() {
 #[tokio::test]
 async fn webdav_honours_the_overwrite_header() {
     let bridge = spawn_bounded_bridge().await;
-    let http = reqwest::Client::new();
+    let http = &bridge.http;
     bridge
         .client
         .put("a.txt", b"source".to_vec())
@@ -632,7 +708,7 @@ async fn webdav_honours_the_overwrite_header() {
 #[tokio::test]
 async fn webdav_reports_real_dates_and_streams_ranges() {
     let bridge = spawn_bounded_bridge().await;
-    let http = reqwest::Client::new();
+    let http = &bridge.http;
     let payload: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect();
     bridge
         .client
@@ -744,13 +820,11 @@ async fn a_webdav_bridge_cannot_reach_another_members_files() {
 
     let bob_client = Client::with_token(format!("http://{addr}"), bob_token).unwrap();
     let vfs = Arc::new(VirtualFileSystem::new(bob_client));
-    let dav = format!(
-        "http://{}",
-        serve_webdav(vfs, "127.0.0.1:0".parse().unwrap(), false)
-            .await
-            .unwrap()
-    );
-    let http = reqwest::Client::new();
+    let mount = serve_webdav(vfs, "127.0.0.1:0".parse().unwrap(), false)
+        .await
+        .unwrap();
+    let dav = format!("http://{}", mount.addr);
+    let http = authenticated_http(&mount);
 
     for folder in ["/", "/docs/", &format!("/users/{}/docs/", alice.id)] {
         let propfind = http
