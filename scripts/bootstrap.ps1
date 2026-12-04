@@ -12,6 +12,7 @@ param(
     [ValidateSet("auto", "0", "1")][string]$Desktop = $(if ($env:LG_DESKTOP) { $env:LG_DESKTOP } else { "auto" }),
     [string]$Bin = $(if ($env:LG_BIN) { $env:LG_BIN } else { "" }),
     [switch]$Tls,
+    [switch]$AllowInsecureCookies = ($env:LG_ALLOW_INSECURE_COOKIES -eq "1"),
     [switch]$SetupOnly,
     [switch]$TokenOnly,
     [switch]$StartOnly,
@@ -210,6 +211,7 @@ if ($env:LG_PASSPHRASE_FILE) {
 
 $ServeArgs = @("serve", $DataDir, "--bind", $Bind, "--backup-root", $BackupRoot)
 if ($Tls) { $ServeArgs += "--tls" }
+if ($AllowInsecureCookies) { $ServeArgs += "--allow-insecure-cookies" }
 if ($env:LG_KEY_FILE) { $ServeArgs += @("--key-file", $env:LG_KEY_FILE) }
 
 try {

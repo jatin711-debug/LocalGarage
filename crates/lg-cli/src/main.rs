@@ -56,6 +56,9 @@ enum Commands {
         /// Enable TLS / HTTPS serving with local self-signed certificate.
         #[arg(long)]
         tls: bool,
+        /// Allow browser session cookies over plain HTTP on a trusted LAN.
+        #[arg(long, conflicts_with = "tls")]
+        allow_insecure_cookies: bool,
         /// Inspect UPnP/STUN connectivity and print a safe LAN connection URI.
         #[arg(long)]
         auto_remote: bool,
@@ -614,6 +617,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             bind,
             allow_anonymous,
             tls,
+            allow_insecure_cookies,
             auto_remote,
             follow,
             follow_token,
@@ -792,6 +796,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 bind,
                 allow_anonymous,
                 tls: tls_config,
+                allow_insecure_cookies,
                 follow: follow_config,
                 sync_follower: sync_follower_config,
                 accept_sync_replication,

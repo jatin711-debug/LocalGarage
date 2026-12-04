@@ -34,7 +34,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if root.as_os_str().is_empty() {
         eprintln!("usage:");
         eprintln!("  lgd init  <data-dir> [--allow-unsafe-filesystem]");
-        eprintln!("  lgd serve <data-dir> [bind-addr]");
+        eprintln!("  lgd serve <data-dir> [bind-addr] [--allow-insecure-cookies]");
         eprintln!("  lgd token <data-dir> <label>");
         return Err("a data directory is required".into());
     }
@@ -74,10 +74,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         "serve" => {
-            let bind: SocketAddr = args
-                .next()
-                .unwrap_or_else(|| "127.0.0.1:7700".to_string())
-                .parse()?;
+            let mut bind = None::<SocketAddr>;
+            let mut allow_insecure_cookies = false;
+            for arg in args {
+                match arg.as_str() {
+                    "--allow-insecure-cookies" => allow_insecure_cookies = true,
+                    addr if bind.is_none() => bind = Some(addr.parse()?),
+                    other => return Err(format!("unknown serve option: {other}").into()),
+                }
+            }
 
             let (engine, recovery) =
                 Engine::open(&root, PlatformDurability, EngineConfig::default())?;
@@ -106,7 +111,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!(tokens = tokens.len(), "authentication enabled");
 
             let config = DaemonConfig {
-                bind,
+                bind: bind.unwrap_or_else(|| ([127, 0, 0, 1], 7700).into()),
+                allow_insecure_cookies,
                 backup_root: root.join("backups"),
                 ..DaemonConfig::default()
             };

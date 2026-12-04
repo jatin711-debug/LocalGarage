@@ -13,6 +13,7 @@ admin_username=${LG_ADMIN_USERNAME:-admin}
 token_label=${LG_TOKEN_LABEL:-admin-local}
 desktop_mode=${LG_DESKTOP:-auto}
 tls=0
+allow_insecure_cookies=${LG_ALLOW_INSECURE_COOKIES:-0}
 mode=start
 bin_path=${LG_BIN:-$repo_root/target/release/lg}
 admin_password_file=${LG_ADMIN_PASSWORD_FILE:-}
@@ -29,6 +30,7 @@ Usage: scripts/bootstrap.sh [options]
   --token-label LABEL      Label for the generated admin token
   --desktop auto|0|1       PC dashboard mode (default: auto)
   --tls                    Enable daemon TLS
+  --allow-insecure-cookies Allow browser sign-in over HTTP on a trusted LAN
   --bin PATH               Release lg binary path
   --setup-only             Initialize/mint credentials, then exit
   --token-only             Mint a token for an existing admin account
@@ -54,6 +56,7 @@ while [ "$#" -gt 0 ]; do
     --token-label) token_label=$2; shift 2 ;;
     --desktop) desktop_mode=$2; shift 2 ;;
     --tls) tls=1; shift ;;
+    --allow-insecure-cookies) allow_insecure_cookies=1; shift ;;
     --bin) bin_path=$2; shift 2 ;;
     --setup-only) mode=setup; shift ;;
     --token-only) mode=token; shift ;;
@@ -232,6 +235,7 @@ fi
 
 set -- serve "$data_dir_abs" --bind "$bind_addr" --backup-root "$backup_root"
 if [ "$tls" -eq 1 ]; then set -- "$@" --tls; fi
+if [ "$allow_insecure_cookies" = 1 ]; then set -- "$@" --allow-insecure-cookies; fi
 if [ -n "${LG_KEY_FILE:-}" ]; then set -- "$@" --key-file "$LG_KEY_FILE"; fi
 if [ -n "${LG_PASSPHRASE_FILE:-}" ]; then
   if [ ! -f "$LG_PASSPHRASE_FILE" ]; then

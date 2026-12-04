@@ -5,7 +5,7 @@ Tunnel:
 
 ```text
 dashboard.example.com    -> http://127.0.0.1:3001  (PC React dashboard)
-storage.example.com      -> http://127.0.0.1:7700  (daemon API / SDK / WebDAV)
+storage.example.com      -> http://127.0.0.1:7700  (daemon API / SDK)
 ```
 
 This keeps the browser experience separate from the storage daemon while both
@@ -56,7 +56,7 @@ certificate verification or a private network path instead of disabling TLS
 verification.
 
 If only the dashboard is needed, remove the direct daemon hostname. Keeping the
-API route is useful for `lg mount`, WebDAV, the Rust SDK, and other bearer-token
+API route is useful for `lg mount`, the Rust SDK, and other bearer-token
 clients, but it increases the public attack surface.
 
 ## Cloudflare dashboard rules
@@ -64,7 +64,8 @@ clients, but it increases the public attack surface.
 Apply these rules after adding the published applications:
 
 1. Enable Always Use HTTPS. Enable HSTS only after confirming every client,
-   including WebDAV and SDK clients, uses HTTPS.
+   including the SDK and `lg mount` upstream connections, uses HTTPS. Keep
+   the daemon's default `Secure` session cookies on the loopback origin.
 2. Add a Cache Rule with `Bypass cache` for the entire daemon hostname.
 3. Add a final `Bypass cache` rule for `/v1/*` on the dashboard hostname. Do
    not put a later `Cache Everything` rule after it.
@@ -79,7 +80,7 @@ Apply these rules after adding the published applications:
    ```
 
 6. If Cloudflare Access is added, treat it as an outer perimeter only. Test
-   browser sessions, bearer-token SDK calls, WebDAV Basic authentication,
+   browser sessions, bearer-token SDK calls, `lg mount` access to the API,
    resumable uploads, and HTTP range requests before depending on it.
 
 LocalGarage still performs all account authentication and owner checks. Tunnel

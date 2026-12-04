@@ -34,6 +34,10 @@ struct Harness {
 }
 
 fn harness() -> Harness {
+    harness_with_config(DaemonConfig::default())
+}
+
+fn harness_with_config(daemon_config: DaemonConfig) -> Harness {
     let tmp = tempfile::tempdir().unwrap();
     init(tmp.path()).unwrap();
     let config = EngineConfig {
@@ -72,7 +76,7 @@ fn harness() -> Harness {
     )
     .unwrap();
     let tokens = TokenStore::load(&engine).unwrap();
-    let state = AppState::new(engine, tokens, DaemonConfig::default());
+    let state = AppState::new(engine, tokens, daemon_config);
     Harness {
         _tmp: tmp,
         app: router(state),
@@ -217,6 +221,42 @@ async fn login(h: &Harness, username: &str, password: &str) -> (String, String) 
 }
 
 // ---- objects ----
+
+#[tokio::test]
+async fn login_and_logout_use_the_configured_cookie_transport() {
+    for (allow_insecure_cookies, tls, expect_secure) in [
+        (false, false, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let h = harness_with_config(DaemonConfig {
+            allow_insecure_cookies,
+            tls: tls.then(|| lg_daemon::tls::TlsConfig::new("unused-cert", "unused-key")),
+            ..DaemonConfig::default()
+        });
+        for (path, body) in [
+            (
+                "/v1/auth/login",
+                json!({"username":"alice", "password":ALICE_PASSWORD}).to_string(),
+            ),
+            ("/v1/auth/logout", String::new()),
+        ] {
+            let mut request = request(As::Nobody, "POST", path, body);
+            request
+                .headers_mut()
+                .insert("x-forwarded-proto", "http".parse().unwrap());
+            let response = h.app.clone().oneshot(request).await.unwrap();
+            assert!(response.status().is_success());
+            let attrs: Vec<_> = response.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .split("; ")
+                .collect();
+            assert_eq!(attrs.contains(&"Secure"), expect_secure, "{path}");
+            assert!(attrs.contains(&"HttpOnly"));
+        }
+    }
+}
 
 #[tokio::test]
 async fn a_member_cannot_read_list_delete_or_overwrite_another_members_objects() {

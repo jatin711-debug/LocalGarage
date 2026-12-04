@@ -147,6 +147,21 @@ static PASSWORD_CHECKS: tokio::sync::Semaphore =
 /// How long a sign-in waits for a free check slot before being told to retry.
 const PASSWORD_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+fn session_cookie(
+    config: &crate::DaemonConfig,
+    value: &str,
+    max_age: u64,
+) -> ApiResult<header::HeaderValue> {
+    let secure = if config.tls.is_some() || !config.allow_insecure_cookies {
+        "; Secure"
+    } else {
+        ""
+    };
+    format!("lg_session={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}")
+        .parse()
+        .map_err(|_| ApiError::engine_unusable())
+}
+
 /// Establish a node-local browser session. The session secret is returned only
 /// as an HttpOnly cookie; the CSRF token is returned in the JSON body so the
 /// frontend can echo it on mutating requests.
@@ -156,28 +171,35 @@ pub async fn login(
 ) -> ApiResult<Response> {
     let username = crate::auth::normalize_username(&req.username)
         .map_err(|_| ApiError::unauthorized("invalid username or password"))?;
-    if let Some(retry_after) = state.rate_limiter().allow_login(&username) {
-        Metrics::incr(&state.metrics().auth_rate_limited, 1);
-        return Err(ApiError::rate_limited(
-            retry_after,
-            "too many login failures; try again later",
-        ));
-    }
+    let check_budget = || match state.rate_limiter().allow_login(&username) {
+        Some(retry_after) => {
+            Metrics::incr(&state.metrics().auth_rate_limited, 1);
+            Err(ApiError::rate_limited(
+                retry_after,
+                "too many login failures; try again later",
+            ))
+        }
+        None => Ok(()),
+    };
+    check_budget()?;
     // Argon2 runs on the blocking pool, outside the token store lock, and at
     // most PASSWORD_CHECK_SLOTS at a time: each check is deliberately slow and
     // memory-hard, and must neither stall the async executor nor let a burst
     // of logins exhaust memory.
-    let check = state.tokens().read().password_check(&username);
     let permit = tokio::time::timeout(PASSWORD_QUEUE_TIMEOUT, PASSWORD_CHECKS.acquire())
         .await
         .map_err(|_| ApiError::rate_limited(1, "too many sign-ins in progress; try again shortly"))?
         .map_err(|_| ApiError::engine_unusable())?;
+    check_budget()?;
+    let check = state.tokens().read().password_check(&username);
     let password = req.password;
     let verifying = check.clone();
-    let verified = tokio::task::spawn_blocking(move || verifying.verify(&password))
-        .await
-        .map_err(|_| ApiError::engine_unusable())?;
-    drop(permit);
+    // A disconnected request cannot cancel a running Argon2 job. Keep the
+    // permit with that job and through publication of the result.
+    let (verified, permit) =
+        tokio::task::spawn_blocking(move || (verifying.verify(&password), permit))
+            .await
+            .map_err(|_| ApiError::engine_unusable())?;
     let Some(principal) = verified else {
         state.rate_limiter().record_login_failure(&username);
         Metrics::incr(&state.metrics().auth_failures, 1);
@@ -194,20 +216,13 @@ pub async fn login(
         tokens.create_session(&principal).map_err(ApiError::from)?
     };
     state.rate_limiter().record_login_success(&username);
+    drop(permit);
     Metrics::incr(&state.metrics().auth_successes, 1);
     let account_id = principal.account_id.clone();
     let storage = account_storage(&state, account_id.as_deref()).await?;
     let is_admin = principal.is_admin();
 
-    let secure = if state.config().tls.is_some() {
-        "; Secure"
-    } else {
-        ""
-    };
-    let cookie = format!(
-        "lg_session={session}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}",
-        12 * 60 * 60
-    );
+    let cookie = session_cookie(state.config(), &session, 12 * 60 * 60)?;
     let mut response = (
         StatusCode::OK,
         Json(LoginResponse {
@@ -226,21 +241,16 @@ pub async fn login(
         }),
     )
         .into_response();
-    let cookie_value = header::HeaderValue::from_str(&cookie)
-        .map_err(|e| ApiError::bad_request(format!("could not set session cookie: {e}")))?;
-    response
-        .headers_mut()
-        .insert(header::SET_COOKIE, cookie_value);
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
     Ok(response)
 }
 
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     state.revoke_session(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
     let mut response = StatusCode::NO_CONTENT.into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        header::HeaderValue::from_static("lg_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"),
-    );
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, session_cookie(state.config(), "", 0)?);
     Ok(response)
 }
 

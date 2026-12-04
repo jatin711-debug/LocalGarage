@@ -91,6 +91,8 @@ pub struct DaemonConfig {
     pub compaction_interval: Option<Duration>,
     /// Optional TLS configuration. When provided, serves over HTTPS.
     pub tls: Option<TlsConfig>,
+    /// Allow browser sessions over plain HTTP on a LAN. TLS always uses Secure cookies.
+    pub allow_insecure_cookies: bool,
     /// Optional replication follower configuration. When set, replicates from Primary.
     pub follow: Option<FollowConfig>,
     /// Optional synchronous follower peer configuration. When set, writes await follower ack.
@@ -117,6 +119,7 @@ impl Default for DaemonConfig {
             session_sweep_interval: Some(Duration::from_secs(600)),
             compaction_interval: Some(Duration::from_secs(6 * 3600)),
             tls: None,
+            allow_insecure_cookies: false,
             follow: None,
             sync_follower: None,
             accept_sync_replication: false,
@@ -607,6 +610,19 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let local = listener.local_addr()?;
     tracing::info!(endpoint = %format!("http://{local}"), node = %state.node_id(), "serving");
+    if state.config.tls.is_none()
+        && !state.config.allow_insecure_cookies
+        && !local.ip().is_loopback()
+    {
+        // Browsers drop a Secure cookie set over plain HTTP from a non-local
+        // address, so dashboard sign-in would appear to succeed and then fail.
+        tracing::warn!(
+            bind = %local,
+            "browser sign-in needs HTTPS on this address: session cookies are Secure. \
+             Serve with TLS, put an HTTPS proxy in front, or pass \
+             --allow-insecure-cookies on a trusted LAN"
+        );
+    }
 
     let (shutdown_tx, mut shutdown_rx1) = tokio::sync::broadcast::channel::<()>(1);
     let mut shutdown_rx2 = shutdown_tx.subscribe();

@@ -243,6 +243,7 @@ Start the LocalGarage storage daemon (HTTP/HTTPS REST engine and background work
 * `--bind <SOCKET_ADDR>`: Address to bind the HTTP server to (Default: `127.0.0.1:7700`).
 * `--allow-anonymous`: Allow unauthenticated requests without bearer tokens (for testing/setup).
 * `--tls`: Enable TLS / HTTPS serving with auto-generated self-signed certificate.
+* `--allow-insecure-cookies` allows browser sign-in over plain HTTP on a trusted LAN. Session cookies default to `Secure`, including behind an HTTPS tunnel. Both bootstrap scripts accept `LG_ALLOW_INSECURE_COOKIES=1` for LAN deployments.
 * `--auto-remote`: Inspect UPnP/STUN connectivity and print a LAN connection URI. Automatic WAN port mapping is not yet enabled; use an explicit router rule or the documented Cloudflare Tunnel profile.
 * **Continuous Follower Mode**:
   * `--follow <URL>`: Primary endpoint URL to replicate from.

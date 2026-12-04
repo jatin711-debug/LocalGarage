@@ -324,6 +324,13 @@ immediate in memory and durable for user tokens. Self-disable/delete and
 last-enabled-admin disable/delete are rejected before mutation. Login and
 admin/password mutation rate limits are process-local, return `429` with
 `Retry-After`, and are intentionally not journaled.
+Login failures accumulate by normalized username. Ten failures within 15
+minutes put that name in cooldown for five minutes. A process-wide budget of
+128 failed checks per minute also bounds attempts across names. An active
+cooldown retains its place when the table is full. The budget is shared on
+purpose: a client that keeps failing at that rate holds every password
+sign-in in cooldown, while existing sessions and bearer tokens keep working.
+Edge rate limits are the answer to that, not a larger budget.
 
 `/v1/health` remains unauthenticated but exposes only sanitized node health;
 passwords, bearer secrets, keys, request bodies, and arbitrary host paths are
@@ -417,6 +424,10 @@ API responses, while route-specific derived caches such as photo thumbnails
 may opt into a private bounded lifetime. Cloudflare cache bypass rules remain
 required for `/v1/*`; the tunnel is a transport boundary, not an authorization
 boundary.
+
+Browser session cookies carry `Secure` by default, including when the public
+HTTPS origin forwards to a plain HTTP daemon. Operators serving a browser over
+plain HTTP on a trusted LAN can opt in with `--allow-insecure-cookies`.
 
 ### Deployment contract
 
