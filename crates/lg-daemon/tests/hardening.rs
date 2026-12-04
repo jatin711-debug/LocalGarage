@@ -208,14 +208,18 @@ async fn replacement_and_retries_fit_a_full_quota_but_restores_cannot_exceed_it(
     assert_eq!(usage(&h), 100);
 }
 
-/// Two uploads admitted at the same time, each within the quota but not
-/// both, cannot both commit. Admission happens before the body streams and
-/// without the engine held during it, so both are admitted; the commit,
-/// under the engine, rechecks against what has committed by then and refuses
-/// whichever comes second.
+/// Each replacement fits after crediting its old version. Both uploads are
+/// admitted to stream. Their combined growth exceeds the quota, so the second
+/// commit must see the first one's usage and refuse the replacement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_uploads_share_one_atomic_quota_admission() {
     let h = harness(Some(100), 1_000_000, false);
+    for name in ["first", "second"] {
+        assert_eq!(
+            put(&h, &h.alice, name, 30, None).await.0,
+            StatusCode::CREATED
+        );
+    }
     let mut bodies = Vec::new();
     let mut uploads = Vec::new();
     for name in ["first", "second"] {
@@ -261,7 +265,7 @@ async fn concurrent_uploads_share_one_atomic_quota_admission() {
         [StatusCode::CREATED, StatusCode::PAYLOAD_TOO_LARGE],
         "exactly one of two uploads that together exceed the quota commits"
     );
-    assert_eq!(usage(&h), 60);
+    assert_eq!(usage(&h), 90);
 }
 
 #[tokio::test]
@@ -714,7 +718,8 @@ async fn cancelling_a_handler_cannot_commit_a_partial_upload() {
 async fn cancelling_a_drop_upload_releases_its_reservation() {
     let h = harness(None, 1_000_000, false);
     let path = format!("/drop/{}/upload", h.drop_id);
-    let (_tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(1);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(1);
+    tx.try_send(Ok(Bytes::from_static(b"partial"))).unwrap();
     let upload = request(
         "",
         "POST",
@@ -725,28 +730,16 @@ async fn cancelling_a_drop_upload_releases_its_reservation() {
     );
     let app = h.app.clone();
     let task = tokio::spawn(async move { send(&app, upload).await });
-    let engine = h.state.engine();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while engine.try_lock().is_some() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    // The channel was full. Capacity returns only once the handler has
+    // reserved its 80 bytes and started consuming the still-open body.
+    drop(
+        tokio::time::timeout(Duration::from_secs(5), tx.reserve())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while engine.try_lock().is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(engine
-        .lock()
-        .head("drops/test/cancelled")
-        .unwrap()
-        .is_none());
     assert_eq!(
         send(
             &h.app,
@@ -763,6 +756,13 @@ async fn cancelling_a_drop_upload_releases_its_reservation() {
         .0,
         StatusCode::CREATED
     );
+    assert!(h
+        .state
+        .engine()
+        .lock()
+        .head("drops/test/cancelled")
+        .unwrap()
+        .is_none());
 }
 
 /// Upload bytes stream without the engine lock. A client that stalls mid-body

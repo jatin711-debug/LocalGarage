@@ -729,9 +729,11 @@ async fn a_non_bearer_authorization_header_does_not_skip_the_csrf_check() {
             "/v1/objects/kept.txt",
             Body::empty(),
         );
+        use base64::Engine as _;
+        let example = base64::engine::general_purpose::STANDARD.encode("fixture:unused");
         delete
             .headers_mut()
-            .insert("authorization", "Basic cHJveHk6cHJveHk=".parse().unwrap());
+            .insert("authorization", format!("Basic {example}").parse().unwrap());
         delete
     };
     assert_eq!(
