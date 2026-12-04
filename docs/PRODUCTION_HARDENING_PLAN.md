@@ -38,9 +38,10 @@ did it; an open item that is partly done says what is left.
       Cloudflare proxying, P2P tickets, and secret redaction.
       ([`THREAT_MODEL.md`](THREAT_MODEL.md), 14b3dea, which fixed F1, F2, F6
       and F8)
-- [ ] Fix the open threat-model findings. Medium: F3 (no `Secure` cookie
-      behind Cloudflare), F4 (login lockout evictable), F5 (WebDAV bridge has
-      no authentication). The low and info findings are listed there.
+- [x] Fix the medium threat-model findings: F3 (no `Secure` cookie behind
+      Cloudflare) and F4 (login lockout evictable) in 524603d, F5 (WebDAV
+      bridge has no authentication) in bb46bb8.
+- [ ] Address the remaining low and informational findings in the threat model.
 
 ### Recovery and backup
 
@@ -81,10 +82,12 @@ did it; an open item that is partly done says what is left.
       object size, and reserve quota atomically across concurrent uploads.
       (de9d334; the budget is rechecked at commit under the engine, and inside
       a group commit each commit sees the usage of the ones before it)
-- [x] Exercise competing replacements at the daemon quota boundary. The
-      group-commit crash workload replaces differently sized objects across
-      two owners. The verifier compares per-owner logical usage to readable
-      bytes and checks that a journal-only rebuild returns the same totals.
+- [x] Add quota/replacement/concurrency crash tests proving journal replay
+      reconstructs the same usage. (1cf399b: the group-commit crash workload
+      replaces differently sized objects across two owners; the verifier
+      compares per-owner usage with the bytes it reads back, before and
+      after a journal-only rebuild. 7a6f501 races two replacements at the
+      daemon's quota boundary)
 - [ ] Add scheduled external backup retention, restore drills, and explicit
       same-disk warnings. The restore drill exists as a test (f3d07fc), not as
       an operator command.

@@ -8,8 +8,9 @@ discrepancy is listed in the findings table.
 
 **Status.** F1, F2, F6 and F8 were fixed together with this review, each with
 a regression test in `crates/lg-daemon/tests/authz.rs`; the sections below
-describe the code as reviewed, before those fixes. Every other finding is
-open and tracked in [`PRODUCTION_HARDENING_PLAN.md`](PRODUCTION_HARDENING_PLAN.md).
+describe the code as reviewed, before those fixes. A later pass fixed F3
+and F4 (524603d) and F5 (bb46bb8), as recorded in the findings table. Remaining work is tracked
+in [`PRODUCTION_HARDENING_PLAN.md`](PRODUCTION_HARDENING_PLAN.md).
 
 Severity scale: **high** is directly exploitable for unauthorized data access
 or loss; **medium** is exploitable under realistic conditions or defeats a
@@ -453,9 +454,9 @@ in recoverable form.
 |---|---|---|---|---|---|
 | F1 | Sessions | medium | **Fixed:** the change now signs out every other session of the account. First-login password change revokes user tokens but not the account's other sessions; a session opened with the leaked temporary password gains full access once the user changes it. Followers do revoke (inconsistent). | `crates/lg-daemon/src/routes.rs:710-714` | Call `revoke_account_sessions` and issue a fresh session for the caller, under the engine like `set_user_state`. |
 | F2 | CSRF | medium | **Fixed:** `fresh` takes the CSRF check and mutation rate limit from a browser session, and only one full scan runs at a time (callers that waited share its result). `GET /v1/system/diagnostics?fresh=true` runs a full scrub, accepts the cookie, has no CSRF or rate limit; cross-site top-level navigation triggers it and scrubs stack. | `routes.rs:2992-3006`, `crates/lg-daemon/src/diagnostics.rs:79-113` | Serve only the cached snapshot on GET; move fresh collection to a CSRF-checked, rate-limited POST, or require bearer for `fresh`. Single-flight the scrub. |
-| F3 | Sessions / proxy | medium | `Secure` is set only when the daemon terminates TLS, so behind Cloudflare the session cookie is never `Secure`; HSTS is deferred in the README. | `routes.rs:202-210` | Default to `Secure` (browsers accept it on `http://localhost`), with an explicit opt-out for plain-HTTP LAN; consider `__Host-lg_session`. |
-| F4 | Sessions | medium | Login limiter keyed by username, capped at 4096 keys with arbitrary eviction; flooding distinct usernames evicts a target's cooldown, so lockout no longer bounds guessing. Not tested. | `crates/lg-daemon/src/rate_limit.rs:36-44`, `:130-138`; `routes.rs:159` | Do not create entries for unknown accounts; never evict entries in cooldown; add a global failure budget. |
-| F5 | Bearer / WebDAV | medium | WebDAV bridge has no authentication and no `Host` check; any local user or a DNS-rebinding page can use the mount's token. Not tested. | `crates/lg-sdk/src/webdav.rs:62-110`, `crates/lg-cli/src/main.rs:1543-1545` | Require a random per-mount secret (Basic credentials in the mount URL) and reject non-loopback `Host` values. |
+| F3 | Sessions / proxy | medium | **Fixed.** Session creation and logout set `Secure` by default, including through a TLS-terminating proxy. | `routes.rs`, `session_cookie` | Plain HTTP browser access on a LAN requires an explicit opt-out. |
+| F4 | Sessions | medium | **Fixed.** A login check allocates a username entry only after a failure. Active cooldowns survive capacity pressure. | `crates/lg-daemon/src/rate_limit.rs` | A shared budget of 128 failures per minute also limits attempts across names. The cost: a client that keeps failing 128 times a minute holds every password sign-in in cooldown for as long as it keeps going. Existing sessions and bearer tokens are unaffected; an edge rate limit (Cloudflare) is the mitigation. |
+| F5 | Bearer / WebDAV | medium | **Fixed.** Each loopback bridge requires a generated mount password and validates the request authority before dispatch. | `crates/lg-sdk/src/webdav/auth.rs`, `crates/lg-cli/src/windows_mount.rs` | Manual clients use Basic or Digest. Windows receives credentials through the network provider API. |
 | F6 | CSRF | low | **Fixed:** only a `Bearer` header exempts a request. CSRF is skipped when any `Authorization` header is present, but a non-`Bearer ` header falls through to cookie authentication. | `routes.rs:1792-1798`, `crates/lg-daemon/src/lib.rs:333-346` | Skip CSRF only when the principal was authenticated by a bearer token; reject non-Bearer `Authorization`. |
 | F7 | Sessions | low | Any client can hold any username, including the last admin, in a 5-minute cooldown indefinitely. | `rate_limit.rs:72-75` | Combine with edge per-IP limits; consider counting only failures against existing accounts. |
 | F8 | CSRF / XSS | low | **Fixed** for file names (escaped); no CSP yet. Drop page writes `file.name` into `innerHTML` on the daemon origin; no CSP on daemon HTML. | `crates/lg-daemon/src/drop_ui.rs:614-618` | Use `textContent`; add a CSP to `/`, `/app`, and `/drop/*`. |
