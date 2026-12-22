@@ -28,6 +28,10 @@ The development server proxies `/v1/*` to `LG_DAEMON_URL` (default
 For a production bundle, run `bun run build`; the generated `app.js` and
 `app.css` are embedded into `lgd` at compile time.
 
+Commit the rebuilt files with the source change. CI rebuilds them and fails if
+they differ, and the minified output changes between Bun versions, so build with
+the version pinned as `packageManager` in `package.json`.
+
 The application uses authenticated account cookies, echoes the login CSRF token
 on browser mutations, and uploads through the same bounded 4 MiB resumable
 session protocol as other clients.
