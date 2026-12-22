@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use image::imageops::FilterType;
+use image::ImageDecoder as _;
 use lg_core::hash::Blake3;
 use lg_core::index::ObjectVersion;
 use parking_lot::Mutex as SyncMutex;
@@ -26,7 +27,7 @@ pub const DEFAULT_EMBEDDER_MODEL: &str = "embeddinggemma-2:440m-bf16-text-vision
 /// Default Matryoshka truncated dimension (3x smaller than 768d, ~95%+ quality).
 pub const DEFAULT_EMBEDDER_DIM: u32 = 256;
 /// Maximum verified image payload read into memory for embedding resize.
-const MAX_IMAGE_EMBED_BYTES: u64 = 20 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_EMBED_BYTES: u64 = 20 * 1024 * 1024;
 /// Maximum verified text prefix read for text/code embedding.
 const MAX_TEXT_EMBED_BYTES: u64 = 16 * 1024;
 /// Maximum UTF-8 characters sent to the embedder per text object.
@@ -34,8 +35,8 @@ const MAX_TEXT_EMBED_CHARS: usize = 4_000;
 /// Maximum image dimension (longest edge) sent to the multimodal embedder.
 /// 640px preserves document OCR legibility while keeping payloads small.
 const EMBED_IMAGE_MAX_EDGE: u32 = 640;
-/// Minimum cosine similarity for assigning a zero-shot smart filter tag.
-const SMART_TAG_THRESHOLD: f32 = 0.24;
+/// Score added when a filename match backs up the semantic score.
+const LEXICAL_BOOST: f32 = 0.12;
 /// Maximum zero-shot tags stored per object.
 const MAX_TAGS_PER_OBJECT: usize = 2;
 
@@ -78,6 +79,53 @@ pub const SMART_TAG_ANCHORS: &[(&str, &str)] = &[
         "source code, programming script, terminal console, configuration file, software",
     ),
 ];
+
+/// Score cutoffs for one embedding model and dimension.
+///
+/// Cosine scores are not comparable between models, so cutoffs must not be
+/// either. EmbeddingGemma-2 scores unrelated query/object pairs around 0.58 at
+/// 256 dimensions, where many other models score them near zero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScoreProfile {
+    /// Default `min_score` for semantic hits when the request sets none.
+    min_score: f32,
+    tag_rule: TagRule,
+}
+
+/// How a zero-shot smart tag earns its place on an object.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TagRule {
+    /// The anchor score itself must reach this value.
+    Absolute(f32),
+    /// The anchor score must beat the object's mean over all anchors by this
+    /// much, which cancels a model's high baseline similarity.
+    AboveMean(f32),
+}
+
+impl ScoreProfile {
+    /// Uncalibrated models keep permissive cutoffs, because a value tuned for
+    /// a different model could hide every result.
+    fn for_model(model: &str, dim: u32) -> Self {
+        if !model.to_ascii_lowercase().contains("embeddinggemma-2") {
+            return Self {
+                min_score: 0.22,
+                tag_rule: TagRule::Absolute(0.24),
+            };
+        }
+        // Measured on 54 mixed photo/text/code objects with 66 matching and 44
+        // non-matching queries: the highest cutoff, in 0.01 steps, at which no
+        // matching query came back empty. Fewer dimensions raise the baseline.
+        let min_score = match dim {
+            128 => 0.77,
+            256 => 0.67,
+            _ => 0.65,
+        };
+        Self {
+            min_score,
+            tag_rule: TagRule::AboveMean(0.07),
+        }
+    }
+}
 
 /// Configuration for the optional external HTTP embedder sidecar.
 #[derive(Debug, Clone)]
@@ -162,6 +210,16 @@ pub struct SearchStatus {
     pub last_error: Option<String>,
 }
 
+/// What the indexer could derive from one object's content.
+enum ObjectEmbedding {
+    Vector(Vec<f32>),
+    /// Nothing the embedder can read: unsupported type, undecodable or
+    /// oversized image, or empty file.
+    NoContent,
+    /// The name was deleted or overwritten after it was listed.
+    Changed,
+}
+
 type TagAnchors = Vec<(&'static str, Vec<f32>)>;
 
 /// Runtime coordinator for optional semantic search and background indexing.
@@ -220,6 +278,18 @@ impl SearchService {
 
     pub fn dim(&self) -> Option<u32> {
         self.config.as_ref().map(EmbedderConfig::normalized_dim)
+    }
+
+    fn score_profile(&self) -> ScoreProfile {
+        ScoreProfile::for_model(
+            self.model().unwrap_or_default(),
+            self.dim().unwrap_or(DEFAULT_EMBEDDER_DIM),
+        )
+    }
+
+    /// Default minimum semantic score for the configured model and dimension.
+    pub fn default_min_score(&self) -> f32 {
+        self.score_profile().min_score
     }
 
     /// Wake the background indexer after an object commit or admin reindex request.
@@ -419,14 +489,11 @@ impl SearchService {
         let Ok(anchors) = self.anchor_vectors().await else {
             return Vec::new();
         };
-        let mut scored: Vec<(&'static str, f32)> = anchors
+        let scored = anchors
             .iter()
             .map(|(tag, anchor)| (*tag, dot_product(object_vec, anchor)))
-            .filter(|(_, score)| *score >= SMART_TAG_THRESHOLD)
             .collect();
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-        scored.truncate(MAX_TAGS_PER_OBJECT);
-        scored
+        select_tags(scored, self.score_profile().tag_rule)
     }
 
     /// Index up to `batch_limit` unindexed live objects. Returns the count indexed.
@@ -474,8 +541,18 @@ impl SearchService {
         let mut indexed = 0usize;
         for object in candidates {
             match self.embed_object(state, &object).await {
-                Ok(vec) => {
-                    let tags = self.classify_tags(&vec).await;
+                Ok(ObjectEmbedding::Changed) => {}
+                Ok(outcome) => {
+                    // An empty vector records "processed, nothing to embed".
+                    // Readers skip it because its length does not match `dim`,
+                    // and it keeps the object from being retried forever.
+                    let (vec, tags) = match outcome {
+                        ObjectEmbedding::Vector(vec) => {
+                            let tags = self.classify_tags(&vec).await;
+                            (vec, tags)
+                        }
+                        _ => (Vec::new(), Vec::new()),
+                    };
                     let hash = object.content_hash;
                     let model = cfg.model.clone();
                     let owned_tags: Vec<(&'static str, f32)> = tags;
@@ -505,36 +582,43 @@ impl SearchService {
         Ok(indexed)
     }
 
+    /// Embed an object's content. A filename alone is never embedded: such
+    /// short, vague text scores close to almost any query. Hybrid search still
+    /// finds those objects by filename.
     async fn embed_object(
         &self,
         state: &AppState,
         object: &ObjectVersion,
-    ) -> Result<Vec<f32>, String> {
+    ) -> Result<ObjectEmbedding, String> {
         let display_name = strip_user_prefix(&object.name);
         if is_embeddable_image(display_name) && object.size <= MAX_IMAGE_EMBED_BYTES {
-            if let Some(bytes) = read_verified_prefix(state, object, MAX_IMAGE_EMBED_BYTES).await? {
-                if let Some(resized) = resize_image_for_embedding(bytes).await {
-                    return self.embed_image_bytes(&resized, "image/jpeg").await;
-                }
+            let Some(bytes) = read_verified_prefix(state, object, MAX_IMAGE_EMBED_BYTES).await?
+            else {
+                return Ok(ObjectEmbedding::Changed);
+            };
+            if let Some(resized) = upright_jpeg(bytes, EMBED_IMAGE_MAX_EDGE).await {
+                let vec = self.embed_image_bytes(&resized, "image/jpeg").await?;
+                return Ok(ObjectEmbedding::Vector(vec));
             }
         }
 
         if is_embeddable_text(display_name) {
-            if let Some(bytes) = read_verified_prefix(state, object, MAX_TEXT_EMBED_BYTES).await? {
-                let snippet: String = String::from_utf8_lossy(&bytes)
-                    .chars()
-                    .take(MAX_TEXT_EMBED_CHARS)
-                    .collect();
-                let trimmed = snippet.trim();
-                if !trimmed.is_empty() {
-                    return self.embed_document_text(display_name, trimmed).await;
-                }
+            let Some(bytes) = read_verified_prefix(state, object, MAX_TEXT_EMBED_BYTES).await?
+            else {
+                return Ok(ObjectEmbedding::Changed);
+            };
+            let snippet: String = String::from_utf8_lossy(&bytes)
+                .chars()
+                .take(MAX_TEXT_EMBED_CHARS)
+                .collect();
+            let trimmed = snippet.trim();
+            if !trimmed.is_empty() {
+                let vec = self.embed_document_text(display_name, trimmed).await?;
+                return Ok(ObjectEmbedding::Vector(vec));
             }
         }
 
-        // Metadata/filename fallback for binaries, large videos, or empty files.
-        let summary = display_name.replace(['/', '_', '-', '.'], " ");
-        self.embed_document_text(display_name, &summary).await
+        Ok(ObjectEmbedding::NoContent)
     }
 }
 
@@ -627,7 +711,7 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Read up to `max_bytes` of verified plaintext bytes for an object version.
-async fn read_verified_prefix(
+pub(crate) async fn read_verified_prefix(
     state: &AppState,
     object: &ObjectVersion,
     max_bytes: u64,
@@ -660,18 +744,39 @@ async fn read_verified_prefix(
     .map_err(|e| format!("verified read join failed: {e}"))?
 }
 
-async fn resize_image_for_embedding(bytes: Vec<u8>) -> Option<Vec<u8>> {
+/// Decode a photo, and say how to turn it upright. Resize before applying the
+/// orientation: it is cheaper on the small image.
+pub(crate) fn decode_photo(
+    bytes: &[u8],
+) -> image::ImageResult<(image::DynamicImage, image::metadata::Orientation)> {
+    let mut decoder = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()?
+        .into_decoder()?;
+    // Same allocation guard as `ImageReader::decode`, which cannot report the
+    // orientation.
+    let mut limits = image::Limits::default();
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    Ok((image::DynamicImage::from_decoder(decoder)?, orientation))
+}
+
+/// Decode an image, turn it upright, and re-encode it as a JPEG whose longest
+/// edge is at most `max_edge`. Returns `None` if it cannot be decoded.
+///
+/// Phones store portrait photos sideways plus an EXIF orientation tag. Models
+/// see only pixels, so a photo sent without applying the tag is sideways.
+pub(crate) async fn upright_jpeg(bytes: Vec<u8>, max_edge: u32) -> Option<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
-        let img = image::load_from_memory(&bytes).ok()?;
-        let resized = if img.width() > EMBED_IMAGE_MAX_EDGE || img.height() > EMBED_IMAGE_MAX_EDGE {
-            img.resize(
-                EMBED_IMAGE_MAX_EDGE,
-                EMBED_IMAGE_MAX_EDGE,
-                FilterType::Triangle,
-            )
+        let (img, orientation) = decode_photo(&bytes).ok()?;
+        let mut resized = if img.width() > max_edge || img.height() > max_edge {
+            img.resize(max_edge, max_edge, FilterType::Triangle)
         } else {
             img
         };
+        resized.apply_orientation(orientation);
         let rgb = resized.to_rgb8();
         let mut out = Cursor::new(Vec::with_capacity(32 * 1024));
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
@@ -748,6 +853,21 @@ fn is_embeddable_text(name: &str) -> bool {
     )
 }
 
+/// Keep the best-scoring tags that satisfy `rule`.
+fn select_tags(mut scored: Vec<(&'static str, f32)>, rule: TagRule) -> Vec<(&'static str, f32)> {
+    let cutoff = match rule {
+        TagRule::Absolute(min) => min,
+        TagRule::AboveMean(margin) => {
+            let sum: f32 = scored.iter().map(|(_, score)| score).sum();
+            sum / scored.len().max(1) as f32 + margin
+        }
+    };
+    scored.retain(|(_, score)| *score >= cutoff);
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    scored.truncate(MAX_TAGS_PER_OBJECT);
+    scored
+}
+
 /// Query parameters for [`rank_candidates`].
 pub struct RankQuery<'a> {
     pub query_vec: Option<&'a [f32]>,
@@ -795,19 +915,13 @@ pub fn rank_candidates(
                 semantic_score.filter(|&s| s >= query.min_score).map(Some)
             }
             (SearchMode::Hybrid, Some(_)) => {
-                let sem_hit = semantic_score.filter(|&s| s >= query.min_score);
-                if let Some(s) = sem_hit {
-                    // Mild boost when both semantic meaning and filename match.
-                    let fused = if lexical_match {
-                        (s + 0.12).min(1.0)
-                    } else {
-                        s
-                    };
-                    Some(Some(fused))
-                } else if lexical_match {
-                    Some(Some(semantic_score.unwrap_or(query.min_score)))
+                if lexical_match {
+                    // A filename match is always kept, and boosted even below
+                    // the cutoff so raising the cutoff cannot demote it. Without
+                    // a vector there is no score to report, only a rank.
+                    Some(semantic_score.map(|s| (s + LEXICAL_BOOST).min(1.0)))
                 } else {
-                    None
+                    semantic_score.filter(|&s| s >= query.min_score).map(Some)
                 }
             }
         };
@@ -824,9 +938,12 @@ pub fn rank_candidates(
     if matches!(query.mode, SearchMode::Semantic | SearchMode::Hybrid)
         && query.lexical_query_lower.is_some()
     {
+        // Only filename matches lack a score here; rank them like a boosted
+        // hit at the cutoff, above typical semantic-only hits.
+        let unscored = query.min_score + LEXICAL_BOOST;
         ranked.sort_by(|a, b| {
-            let sa = a.score.unwrap_or(f32::NEG_INFINITY);
-            let sb = b.score.unwrap_or(f32::NEG_INFINITY);
+            let sa = a.score.unwrap_or(unscored);
+            let sb = b.score.unwrap_or(unscored);
             sb.total_cmp(&sa)
                 .then_with(|| a.version.name.cmp(&b.version.name))
         });
@@ -896,6 +1013,139 @@ mod tests {
         assert!((out[0] - 0.6).abs() < 1e-6);
         assert!((out[1] - 0.8).abs() < 1e-6);
         assert!((dot_product(&out, &out) - 1.0).abs() < 1e-6);
+    }
+
+    /// Red-left, blue-right JPEG whose EXIF orientation says "rotate 90 CW".
+    fn sideways_jpeg() -> Vec<u8> {
+        let img = image::RgbImage::from_fn(64, 32, |x, _| {
+            image::Rgb(if x < 32 { [255, 0, 0] } else { [0, 0, 255] })
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .encode_image(&img)
+            .unwrap();
+        let exif: &[u8] = &[
+            0xff, 0xe1, 0x00, 0x22, b'E', b'x', b'i', b'f', 0, 0, // APP1, length 34
+            b'M', b'M', 0, 42, 0, 0, 0, 8, // big-endian TIFF header
+            0, 1, // one entry: Orientation (0x0112), SHORT, count 1, value 6
+            0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0,
+        ];
+        jpeg.splice(2..2, exif.iter().copied());
+        jpeg
+    }
+
+    #[tokio::test]
+    async fn photos_are_sent_upright_and_bounded() {
+        let out = upright_jpeg(sideways_jpeg(), 32).await.unwrap();
+        let img = image::load_from_memory(&out).unwrap().to_rgb8();
+        assert_eq!(img.dimensions(), (16, 32), "portrait after rotation");
+        // Rotating clockwise puts the left half on top.
+        assert!(img.get_pixel(8, 4)[0] > 200, "red on top");
+        assert!(img.get_pixel(8, 28)[2] > 200, "blue at the bottom");
+        assert!(upright_jpeg(b"not an image".to_vec(), 32).await.is_none());
+        let (_, orientation) = decode_photo(&sideways_jpeg()).unwrap();
+        assert_eq!(orientation, image::metadata::Orientation::Rotate90);
+    }
+
+    const GEMMA2: &str = "google/embeddinggemma-2";
+
+    fn object(name: &str, id: u8) -> ObjectVersion {
+        ObjectVersion {
+            object_id: lg_core::journal::record::ObjectId([id; 16]),
+            version: 1,
+            name: name.to_string(),
+            size: 1,
+            content_hash: Blake3::from_bytes([id; 32]),
+            created_at_unix_ms: 0,
+            lsn: 1,
+            deleted_at_unix_ms: None,
+            crypto_scheme: 0,
+        }
+    }
+
+    /// Unit vector whose dot product with `[1, 0]` is exactly `score`.
+    fn scoring(score: f32) -> Vec<f32> {
+        vec![score, (1.0 - score * score).sqrt()]
+    }
+
+    fn ranked_names(mode: SearchMode, needle: &str, scores: &[(&str, Option<f32>)]) -> Vec<String> {
+        let mut embeddings = HashMap::new();
+        let mut objects = Vec::new();
+        for (i, (name, score)) in scores.iter().enumerate() {
+            let detail = object(name, i as u8);
+            if let Some(score) = score {
+                embeddings.insert(detail.content_hash, scoring(*score));
+            }
+            objects.push(detail);
+        }
+        rank_candidates(
+            objects,
+            &embeddings,
+            &HashMap::new(),
+            &RankQuery {
+                query_vec: Some(&[1.0, 0.0]),
+                lexical_query_lower: Some(needle),
+                mode,
+                tag_filter: None,
+                min_score: ScoreProfile::for_model(GEMMA2, 256).min_score,
+            },
+        )
+        .into_iter()
+        .map(|r| r.version.name)
+        .collect()
+    }
+
+    #[test]
+    fn unrelated_objects_at_the_gemma2_baseline_are_not_results() {
+        // Scores measured with the real model: ~0.58 is unrelated, ~0.75 a match.
+        let scores = [
+            ("a.jpg", Some(0.58)),
+            ("b.jpg", Some(0.75)),
+            ("c.txt", Some(0.63)),
+        ];
+        for mode in [SearchMode::Semantic, SearchMode::Hybrid] {
+            assert_eq!(ranked_names(mode, "cat", &scores), ["b.jpg"]);
+            assert!(ranked_names(mode, "zebra", &scores[..1]).is_empty());
+        }
+    }
+
+    #[test]
+    fn hybrid_keeps_and_boosts_filename_matches_below_the_cutoff() {
+        let scores = [
+            ("other.jpg", Some(0.70)),
+            ("trip.jpg", Some(0.60)),
+            ("trip-new.jpg", None),
+            ("noise.jpg", Some(0.60)),
+        ];
+        assert_eq!(
+            ranked_names(SearchMode::Hybrid, "trip", &scores),
+            ["trip-new.jpg", "trip.jpg", "other.jpg"]
+        );
+    }
+
+    #[test]
+    fn cutoffs_are_calibrated_only_for_embeddinggemma_2() {
+        for model in [GEMMA2, DEFAULT_EMBEDDER_MODEL, "EmbeddingGemma-2"] {
+            assert_eq!(ScoreProfile::for_model(model, 128).min_score, 0.77);
+            assert_eq!(ScoreProfile::for_model(model, 256).min_score, 0.67);
+            assert_eq!(ScoreProfile::for_model(model, 768).min_score, 0.65);
+        }
+        for model in ["nomic-embed-text", "embeddinggemma-300m", ""] {
+            let profile = ScoreProfile::for_model(model, 256);
+            assert_eq!(profile.min_score, 0.22);
+            assert_eq!(profile.tag_rule, TagRule::Absolute(0.24));
+        }
+    }
+
+    #[test]
+    fn tags_need_to_stand_out_from_the_object_mean() {
+        let rule = ScoreProfile::for_model(GEMMA2, 256).tag_rule;
+        // Everything near the baseline: no category stands out, so no tags.
+        let flat = vec![("pets", 0.60), ("food", 0.58), ("code", 0.57)];
+        assert!(select_tags(flat, rule).is_empty());
+        let cat = vec![("food", 0.56), ("pets", 0.74), ("code", 0.55)];
+        assert_eq!(select_tags(cat, rule), [("pets", 0.74)]);
+        assert!(select_tags(Vec::new(), rule).is_empty());
     }
 
     #[test]

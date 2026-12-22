@@ -1744,6 +1744,13 @@ where
     Ok(token)
 }
 
+/// A random identifier, 128 bits as hex.
+pub(crate) fn random_id() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom_fill(&mut bytes)?;
+    Ok(hex_encode(&bytes))
+}
+
 fn random_secret() -> Result<String> {
     // Reuse the engine crate rather than adding a second source of randomness.
     let mut bytes = [0u8; 32];

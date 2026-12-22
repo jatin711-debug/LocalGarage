@@ -1,6 +1,6 @@
 {
   "name": "@localgarage/client",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "type": "module",
   "packageManager": "bun@1.4.0",
   "description": "Official TypeScript/JavaScript Client SDK for LocalGarage durable storage",

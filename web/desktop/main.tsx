@@ -16,6 +16,8 @@ import type {
 import { groupObjectsByTimeline, timelineTimestamp } from "../src/shared/timeline";
 import { nextSearchMode, objectApiUrl, runPool, SEARCH_MODE_LABELS, SMART_TAG_META, thumbnailApiUrl, uploadSingleFile } from "../src/shared/helpers";
 import { appendTrashPage, bulkTrashDescription, bulkTrashTitle, nextTrashCursor, trashCountLabel, trashPageUrl } from "../src/shared/trash";
+import type { PeopleResponse } from "../src/shared/people";
+import { PeopleScreen, PersonBar, PhotoWithFaces } from "./people";
 import "./styles.css";
 
 const dateFormatter = new Intl.DateTimeFormat(undefined, {
@@ -140,6 +142,8 @@ function MobileNav({
   adminOpen,
   isAdmin,
   onAdmin,
+  peopleActive,
+  onPeople,
 }: {
   sections: Array<[LibraryKind, string, string]>;
   active: LibraryKind;
@@ -149,11 +153,13 @@ function MobileNav({
   adminOpen: boolean;
   isAdmin: boolean;
   onAdmin: () => void;
+  peopleActive: boolean;
+  onPeople?: () => void;
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const primary = sections.slice(0, 4);
   const secondary = sections.slice(4);
-  const moreActive = moreOpen || trashOpen || adminOpen || secondary.some(([key]) => key === active);
+  const moreActive = moreOpen || peopleActive || trashOpen || adminOpen || secondary.some(([key]) => key === active);
   const closeMore = () => setMoreOpen(false);
 
   return (
@@ -162,8 +168,8 @@ function MobileNav({
         {primary.map(([key, label, icon]) => (
           <button
             type="button"
-            className={`mobile-nav-item ${active === key ? "active" : ""}`}
-            aria-current={active === key ? "page" : undefined}
+            className={`mobile-nav-item ${active === key && !peopleActive ? "active" : ""}`}
+            aria-current={active === key && !peopleActive ? "page" : undefined}
             onClick={() => { closeMore(); onNavigate(key); }}
             key={key}
           >
@@ -182,6 +188,7 @@ function MobileNav({
           <div className="mobile-nav-menu" role="dialog" aria-label="More navigation">
             <div className="mobile-nav-menu-heading"><strong>More</strong><button type="button" onClick={closeMore} aria-label="Close navigation menu">×</button></div>
             <div className="mobile-nav-menu-grid">
+              {onPeople && <button type="button" className={`mobile-nav-menu-item ${peopleActive ? "active" : ""}`} onClick={() => { closeMore(); onPeople(); }}><Icon name="☺" />People</button>}
               {secondary.map(([key, label, icon]) => (
                 <button type="button" className={`mobile-nav-menu-item ${active === key ? "active" : ""}`} onClick={() => { closeMore(); onNavigate(key); }} key={key}>
                   <Icon name={icon} />{label}
@@ -652,6 +659,8 @@ function Preview({
   onNext,
   onClose,
   onDeleted,
+  people,
+  onPeopleChanged,
 }: {
   row: LibraryObject;
   index: number;
@@ -660,6 +669,8 @@ function Preview({
   onNext: () => void;
   onClose: () => void;
   onDeleted: (result: CleanupResult) => void;
+  people: PeopleResponse | null;
+  onPeopleChanged: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -667,7 +678,7 @@ function Preview({
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      if (confirmOpen || total <= 1) return;
+      if (confirmOpen || total <= 1 || event.target instanceof HTMLInputElement) return;
       if (event.key === "ArrowLeft") onPrev();
       else if (event.key === "ArrowRight") onNext();
     }
@@ -703,7 +714,16 @@ function Preview({
             <button type="button" className="lightbox-nav lightbox-next" onClick={onNext} aria-label="Next file">›</button>
           </>
         )}
-        {row.kind === "photo" ? (
+        {row.kind === "photo" && people?.active ? (
+          <PhotoWithFaces
+            key={row.name}
+            photo={row.name}
+            src={objectUrl(row.name)}
+            people={people.people}
+            request={request}
+            onChanged={onPeopleChanged}
+          />
+        ) : row.kind === "photo" ? (
           <img src={objectUrl(row.name)} decoding="async" alt={row.name} />
         ) : row.kind === "video" ? (
           <video src={objectUrl(row.name)} controls autoPlay playsInline preload="metadata" />
@@ -1070,6 +1090,9 @@ function Library({
   const [searchMode, setSearchMode] = useState<SearchMode>("hybrid");
   const [activeTag, setActiveTag] = useState("");
   const [searchStatus, setSearchStatus] = useState<SearchStatus | null>(null);
+  const [people, setPeople] = useState<PeopleResponse | null>(null);
+  const [peopleOpen, setPeopleOpen] = useState(false);
+  const [personId, setPersonId] = useState<string | null>(null);
   const [prefix, setPrefix] = useState("");
   const [minSize, setMinSize] = useState("");
   const [maxSize, setMaxSize] = useState("");
@@ -1105,7 +1128,9 @@ function Library({
   const trashAbort = useRef<AbortController | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const dragDepth = useRef(0);
-  const sectionLabel = section === "all" ? "Library" : `${section[0].toUpperCase()}${section.slice(1)}s`;
+  const person = people?.people.find((item) => item.id === personId);
+  const peopleActive = peopleOpen || personId !== null;
+  const sectionLabel = peopleOpen ? "People" : person ? person.name : section === "all" ? "Library" : `${section[0].toUpperCase()}${section.slice(1)}s`;
   const sections: Array<[LibraryKind, string, string]> = [
     ["all", "Overview", "⌂"],
     ["photo", "Photos", "◉"],
@@ -1121,8 +1146,32 @@ function Library({
     } catch (_) {}
   }
 
+  async function refreshPeople() {
+    try {
+      const result = await request<PeopleResponse>("/v1/people");
+      setPeople(result);
+      setPersonId((current) => (result.people.some((item) => item.id === current) ? current : null));
+    } catch (_) {}
+  }
+
+  function openPeople() {
+    setPeopleOpen(true);
+    setSelectMode(false);
+    setSelectedNames([]);
+    void refreshPeople();
+  }
+
+  function showPerson(id: string | null) {
+    setPeopleOpen(false);
+    setSection("all");
+    setSearch("");
+    setActiveTag("");
+    setPersonId(id);
+  }
+
   useEffect(() => {
     void refreshSearchStatus();
+    void refreshPeople();
   }, []);
 
   async function loadPage(targetPage: number, after: string | null) {
@@ -1140,6 +1189,7 @@ function Library({
         if (searchStatus?.active) params.set("mode", searchMode);
       }
       if (activeTag) params.set("tag", activeTag);
+      if (personId) params.set("person", personId);
       if (prefix.trim()) params.set("prefix", prefix.trim());
       if (minSize.trim()) params.set("min_size", minSize.trim());
       if (maxSize.trim()) params.set("max_size", maxSize.trim());
@@ -1169,7 +1219,8 @@ function Library({
   }
 
   function navigate(nextSection: LibraryKind) {
-    if (nextSection === section) return;
+    setPeopleOpen(false);
+    if (nextSection === section && !personId) return;
     loadId.current += 1;
     loadAbort.current?.abort();
     setLoading(true);
@@ -1180,6 +1231,7 @@ function Library({
     setPage(1);
     setPageCursors([null]);
     setNextAfter(null);
+    setPersonId(null);
     setSection(nextSection);
   }
 
@@ -1260,6 +1312,7 @@ function Library({
     setPage(1);
     setPageCursors([null]);
     await loadPage(1, null);
+    void refreshPeople();
     await onUserRefresh();
   }
 
@@ -1297,7 +1350,7 @@ function Library({
     const hasTypingFilter = search.trim() || prefix.trim() || minSize.trim() || maxSize.trim();
     const timer = window.setTimeout(() => void loadPage(1, null), hasTypingFilter ? 220 : 0);
     return () => window.clearTimeout(timer);
-  }, [section, search, searchMode, activeTag, prefix, minSize, maxSize]);
+  }, [section, search, searchMode, activeTag, personId, prefix, minSize, maxSize]);
 
   useEffect(() => () => {
     loadAbort.current?.abort();
@@ -1435,7 +1488,7 @@ function Library({
         <nav>
           {sections.map(([key, label, icon]) => (
             <button
-              className={`side-link ${section === key ? "active" : ""}`}
+              className={`side-link ${section === key && !peopleActive ? "active" : ""}`}
               key={key}
               onClick={() => navigate(key)}
             >
@@ -1444,6 +1497,13 @@ function Library({
               {key === "photo" && <small>{loadedPhotoCount || ""}</small>}
             </button>
           ))}
+          {people?.active && (
+            <button className={`side-link ${peopleActive ? "active" : ""}`} onClick={openPeople}>
+              <Icon name="☺" />
+              <span>People</span>
+              <small>{people.people.length || ""}</small>
+            </button>
+          )}
         </nav>
         <button className={`side-link trash-link ${trashOpen ? "active" : ""}`} onClick={() => setTrashOpen(true)}>
           <Icon name="♢" />
@@ -1484,7 +1544,11 @@ function Library({
             <p className="eyebrow">PRIVATE LIBRARY</p>
             <h1>{sectionLabel}</h1>
             <p className="header-subtitle">
-              {section === "all"
+              {peopleOpen
+                ? "Faces you have named, found across your photos."
+                : person
+                ? "Photos this person was found in."
+                : section === "all"
                 ? "Everything in your personal storage space."
                 : `Your ${section} collection, indexed and ready.`}
             </p>
@@ -1497,6 +1561,16 @@ function Library({
             </label>
           </div>
         </header>
+        {peopleOpen ? <PeopleScreen people={people?.people ?? []} onOpen={(item) => showPerson(item.id)} /> : <>
+        {person && (
+          <PersonBar
+            key={person.id}
+            person={person}
+            request={request}
+            onChanged={() => void refreshPeople()}
+            onClose={() => showPerson(null)}
+          />
+        )}
         <section className="toolbar">
           <div className={`search-field ${semanticReady ? "has-ai" : ""}`}>
             <Icon name="⌕" />
@@ -1654,14 +1728,14 @@ function Library({
         ) : !visibleRows.length ? (
           <div className="empty-library">
             <div className="empty-orb">⌁</div>
-            <h2>{search || activeTag ? "No matching files." : "Your library is quiet."}</h2>
+            <h2>{search || activeTag || personId ? "No matching files." : "Your library is quiet."}</h2>
             <p>
-              {search || activeTag
+              {search || activeTag || personId
                 ? "Try another query, switch search mode, or clear active filters."
                 : "Drop files anywhere or use Upload to start building your private collection."}
             </p>
-            {search || activeTag ? (
-              <Button size="sm" variant="outline" onClick={() => { setSearch(""); setActiveTag(""); setPrefix(""); }}>
+            {search || activeTag || personId ? (
+              <Button size="sm" variant="outline" onClick={() => { showPerson(null); setPrefix(""); }}>
                 Clear filters
               </Button>
             ) : (
@@ -1706,6 +1780,7 @@ function Library({
             onNext={goNext}
           />
         )}
+        </>}
       </main>
       {dragging && (
         <div className="drop-overlay" aria-hidden="true">
@@ -1716,7 +1791,7 @@ function Library({
           </div>
         </div>
       )}
-      <MobileNav sections={sections} active={section} onNavigate={navigate} trashOpen={trashOpen} onTrash={() => setTrashOpen(true)} adminOpen={adminOpen} isAdmin={user.role === "admin"} onAdmin={() => setAdminOpen(true)} />
+      <MobileNav sections={sections} active={section} onNavigate={navigate} trashOpen={trashOpen} onTrash={() => setTrashOpen(true)} adminOpen={adminOpen} isAdmin={user.role === "admin"} onAdmin={() => setAdminOpen(true)} peopleActive={peopleActive} onPeople={people?.active ? openPeople : undefined} />
       {uploadItems.length > 0 && uploadPanelOpen && (
         <UploadPanel items={uploadItems} onClose={() => setUploadPanelOpen(false)} />
       )}
@@ -1730,8 +1805,14 @@ function Library({
           onPrev={() => setSelected(visibleRows[(selectedIndex - 1 + visibleRows.length) % visibleRows.length] || null)}
           onNext={() => setSelected(visibleRows[(selectedIndex + 1) % visibleRows.length] || null)}
           onClose={() => setSelected(null)}
+          people={people}
+          onPeopleChanged={() => {
+            void refreshPeople();
+            if (personId) void loadPage(page, pageCursors[page - 1] ?? null);
+          }}
           onDeleted={(result) => {
             setSelected(null);
+            void refreshPeople();
             setCleanupResult(result);
             setPage(1);
             setPageCursors([null]);

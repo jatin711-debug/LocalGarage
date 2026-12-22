@@ -1,8 +1,8 @@
-# LocalGarage (`lg`) — v0.8.1
+# LocalGarage (`lg`) — v0.9.0
 
 [![Rust](https://img.shields.io/badge/rust-stable-brightgreen.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.8.1-blue.svg)](https://github.com/jatin711-debug/LocalGarage/releases)
+[![Release](https://img.shields.io/badge/version-v0.9.0-blue.svg)](https://github.com/jatin711-debug/LocalGarage/releases)
 
 > **A durable, content-addressed storage engine and private cloud in a single binary.**  
 > Turn any ordinary machine — Linux box, Windows PC, macOS, NAS, Raspberry Pi, or Android phone (Termux) — into a bitrot-proof, verifiable, searchable storage node for your LAN and personal devices.
@@ -29,6 +29,7 @@ Every file is split into content-addressed **BLAKE3** chunks, committed through 
 |---|---|
 | **Private Family & Personal Cloud** | Multi-user local accounts (Argon2id), per-user logical quotas, on-demand WebP photo thumbnails, full-resolution lightbox viewer, native HTTP Range video streaming, and a 30-day Trash bin. |
 | **Local AI Semantic Search & Smart Filters** | Connect an optional HTTP embedder such as [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) (via Ollama or any OpenAI-compatible `/v1/embeddings` endpoint) to search photos and documents by meaning (*"dog"*, *"receipts"*, *"passport"*, *"sunset"*) — even when files have opaque names like `IMG_4821.jpg` — plus one-click Smart Filter Chips. |
+| **Find People in Your Photos** | Name a face once and see every photo that person is in. Faces are found by an optional server you run yourself, and names stay private to each account. |
 | **Bitrot-Proof Homelab / Pi / Termux NAS** | Runs comfortably on Raspberry Pis and Android/Termux. Every read is BLAKE3-verified *before* a single byte reaches the client; background scrubbers detect disk corruption and packfiles prevent inode exhaustion on millions of small files. |
 | **Zero-RPO Two-Node & WAN Backups** | Mirror a primary to a local follower asynchronously or with **zero-RPO synchronous replication**, or sync across the internet with TLS-pinned `lg-ticket://` WAN P2P tickets. |
 | **Encrypted Vaults & Scoped Drop Links** | Optional zero-knowledge ChaCha20-Poly1305 at-rest encryption, shareable capped Drop upload links for receiving files safely, and loopback WebDAV mounting (`lg mount`) for desktop file explorers. |
@@ -45,6 +46,7 @@ Every file is split into content-addressed **BLAKE3** chunks, committed through 
 | Crash safety & rebuild | Filesystem-only | Metadata DB critical | **Journal fsync commit point; `index.db` 100% disposable** |
 | Global deduplication | Usually none | Rare | **Automatic 4 MiB chunk-level dedup** |
 | Built-in Web UI & TUI | None | Admin console only | **Embedded Preact `/app` + React Desktop + `lg-tui`** |
+| People in photos | None | None | **Optional face server; names journaled, matches rebuildable** |
 | Semantic Search (AI) | None | External pipeline | **Optional HTTP embedder sidecar (`embeddinggemma-2`)** |
 
 ---
@@ -164,11 +166,27 @@ LocalGarage keeps its single binary tiny and dependency-free by delegating embed
 ### How It Works
 - **Zero weight when disabled:** If `--embedder-url` is omitted, no ML code runs, no vectors are stored, and search behaves as fast lexical search.
 - **100% derived & Delete-Test safe:** Vectors (`object_embeddings`) and zero-shot tags (`object_tags`) live exclusively in `index.db` — never in `journal/`. Deleting `index.db` simply rebuilds embeddings lazily in the background.
+- **What is searchable by meaning:** JPEG, PNG and WebP photos (up to 20 MiB) and text/code files. Other types, including PDF, Office documents, HEIC, audio and video, are found by filename only.
 - **Content-addressed dedup + strict owner isolation:** Embeddings are keyed by `(content_hash, model, dim)`, while every query filters strictly against the authenticated user's live objects before scoring.
 - **Encrypted vault safety:** On vaults with at-rest encryption enabled, semantic indexing is **blocked by default** so plaintext-derived vectors are never persisted in `index.db` unless you explicitly opt in with `--embedder-allow-encrypted`.
 - **Matryoshka dimensions & Smart Filter Chips:** Supports truncating and L2-normalizing embeddings to `128`, `256` (default — ~1 KiB per object), `512`, or `768` dimensions, and automatically assigns zero-shot smart tags (`documents`, `receipts`, `pets`, `people`, `screenshots`, `nature`, `food`, `vehicles`, `code`).
 
 ### Enable Semantic Search
+
+**With the bundled model server (search and faces, no accounts or keys needed):**
+```bash
+sh ai/setup.sh --serve        # Linux and macOS
+```
+```powershell
+powershell -ExecutionPolicy Bypass -File ai\setup.ps1 -Serve
+```
+The script installs a private Python environment, downloads the models, checks every file against a pinned checksum, tests the models on your GPU (or CPU) and starts the server. In another terminal, point LocalGarage at it:
+```bash
+lg serve ./my-storage \
+  --embedder-url http://127.0.0.1:8081/v1/embeddings --embedder-model google/embeddinggemma-2 --embedder-dim 256 \
+  --faces-url http://127.0.0.1:8081/v1/faces
+```
+See [ai/README.md](ai/README.md) for sizes, options and running it on a separate GPU machine.
 
 **With Ollama (local):**
 ```bash
@@ -199,25 +217,46 @@ Once enabled:
   ```
 - If the embedder goes offline, queries gracefully fall back to lexical search without errors.
 
+### People (preview)
+
+Pass `--faces-url` to have an external face server find the faces in JPEG, PNG and WebP photos. Name one face and LocalGarage recognizes that person in your other photos. In either dashboard, open a photo and choose a face under it to name it; **People** in the menu then lists everyone, and choosing someone shows only their photos, which you can search as usual.
+
+```text
+GET    /v1/faces/objects/{name}      # face boxes, and who each one is
+POST   /v1/people                    # {"name", "photo", "box"}: name a face
+GET    /v1/people                    # your people with their photo counts
+GET    /v1/objects?person={id}       # the photos someone is in
+PATCH  /v1/people/{id}               # {"name"}: rename
+DELETE /v1/people/{id}
+POST   /v1/people/{id}/confirm       # {"photo", "box"}: this is them
+POST   /v1/people/{id}/reject        # {"photo", "box"}: this is not them
+```
+
+- **Off by default**, and blocked on encrypted vaults unless you pass `--faces-allow-encrypted`.
+- **Private to each account:** nobody else sees your people, not even for a photo you both have.
+- **Names are safe, the rest rebuilds:** names and corrections are journaled like your files. Face boxes, vectors and matches live in `index.db` only. Each distinct photo is scanned once, and face data is pruned hourly once its photo is no longer live.
+- **Server contract:** `POST {"model", "image": "data:image/jpeg;base64,..."}` returns `{"faces": [{"box": [x, y, w, h], "score", "embedding": [...]}]}`, with boxes as fractions of the image. See [DESIGN.md](DESIGN.md) ("People: Faces in Photos").
+
 ---
 
 ## Multi-User Web Dashboards & Cloudflare Tunnel
 
 LocalGarage ships two dashboards sharing the exact same REST API and security boundaries:
 
-1. **Embedded Preact Dashboard (`/app`)** — Compiled into the Rust binary (~67 KiB JS / ~32 KiB CSS). Runs anywhere (Termux, Raspberry Pi, mobile browsers, air-gapped LANs) with zero JavaScript runtime required.
+1. **Embedded Preact Dashboard (`/app`)** — Compiled into the Rust binary (~75 KiB JS / ~35 KiB CSS). Runs anywhere (Termux, Raspberry Pi, mobile browsers, air-gapped LANs) with zero JavaScript runtime required.
 2. **React Desktop Dashboard (`web/desktop`)** — Enhanced desktop experience built with Vite and served by Bun (`bun run desktop:serve`) or Deno (`web/desktop-server.deno.ts`).
 
 Key UX highlights in both clients:
 - Instant `/` search focus, `⌘K` / `Ctrl+K` command palette (desktop), and clear filters.
 - Full-resolution photo lightbox with `←` / `→` / `Esc` keyboard navigation and item counter.
+- **People** view: name a face in a photo, filter the library to one person, and correct wrong guesses.
 - Fast uploads: 1-RTT direct `PUT` for files ≤4 MiB, 3-way concurrent chunk staging for larger files, flicker-free drag-and-drop overlay, and 4-way concurrent bulk Trash actions.
 - Admin panel for one-time-password user provisioning, logical quotas, real daemon diagnostics, and AI reindexing.
 
 ### Frontend Development & Production Serving
 ```bash
 cd web
-bun install
+bun install            # use Bun 1.4.0: CI checks that the embedded build matches byte for byte
 bun run typecheck
 bun run build          # rebuilds embedded crates/lg-daemon/src/web-dist/
 bun run desktop:build  # builds web/desktop-dist/
@@ -250,6 +289,7 @@ sdk/
 ├── python/         Zero-dependency Python 3 client (pooled Keep-Alive HTTP, streaming, retries)
 └── typescript/     Typed browser/Bun/Node client (AbortSignal, streaming, resumable uploads)
 
+ai/                 Optional local model server for search and faces, with setup scripts
 web/                Embedded Preact client (`src/`) + React Desktop client (`desktop/`)
 ```
 
@@ -279,6 +319,7 @@ Shortcuts: `1`–`5` or `Tab` to switch views, `j/k` to move, `/` to filter, `R`
   - `--bind <ADDR>` (default `127.0.0.1:7700`), `--tls`, `--allow-insecure-cookies`, `--allow-anonymous`, `--backup-root <DIR>`, `--auto-remote`
   - **Encryption**: `--passphrase <STR>` / `LG_PASSPHRASE`, `--key-file <FILE>` / `LG_ENCRYPTION_KEY`
   - **Semantic Search**: `--embedder-url <URL>` / `LG_EMBEDDER_URL`, `--embedder-model <MODEL>` / `LG_EMBEDDER_MODEL`, `--embedder-dim <128|256|512|768>` / `LG_EMBEDDER_DIM`, `--embedder-api-key <KEY>` / `LG_EMBEDDER_API_KEY`, `--embedder-allow-encrypted`
+  - **People**: `--faces-url <URL>` / `LG_FACES_URL`, `--faces-model <MODEL>` / `LG_FACES_MODEL`, `--faces-match-threshold <0-1>` / `LG_FACES_MATCH_THRESHOLD`, `--faces-api-key <KEY>` / `LG_FACES_API_KEY`, `--faces-allow-encrypted`
   - **Async Follower**: `--follow <URL> --follow-token <TOKEN> [--follow-ca-cert <PEM> | --follow-insecure]`
   - **Sync Zero-RPO Replication**: `--sync-replication-to <URL> --sync-token <TOKEN>` (primary) and `--accept-sync-replication` (follower)
 - `lg status <PATH>` / `lg doctor <PATH> [--json]` — Inspect node health, LSN, index cursor, and payload integrity.
@@ -334,7 +375,7 @@ with Client("http://127.0.0.1:7700", token="YOUR_TOKEN") as client:
 import { LocalGarageClient } from "./sdk/typescript/src/index";
 
 const client = new LocalGarageClient({ baseUrl: "http://127.0.0.1:7700", token: "YOUR_TOKEN" });
-await client.put("notes/todo.txt", new TextEncoder().encode("Ship v0.8.0"));
+await client.put("notes/todo.txt", new TextEncoder().encode("Ship v0.9.0"));
 const bytes = await client.get("notes/todo.txt");
 ```
 
@@ -344,8 +385,10 @@ const bytes = await client.get("notes/todo.txt");
 
 Authenticate via `Authorization: Bearer <TOKEN>` or browser session cookie (`POST /v1/auth/login` + `X-CSRF-Token` on writes):
 
-- **Objects**: `PUT /v1/objects/{*name}` (supports `x-lg-idempotency-key`), `GET /v1/objects/{*name}` (supports `Range`), `HEAD /v1/objects/{*name}`, `DELETE /v1/objects/{*name}`, `GET /v1/objects?kind=&q=&mode=&tag=&min_score=&prefix=&after=&limit=`.
+- **Objects**: `PUT /v1/objects/{*name}` (supports `x-lg-idempotency-key`), `GET /v1/objects/{*name}` (supports `Range`), `HEAD /v1/objects/{*name}`, `DELETE /v1/objects/{*name}`, `GET /v1/objects?kind=&q=&mode=&tag=&person=&min_score=&prefix=&after=&limit=`.
 - **Semantic Search**: `GET /v1/search/status`, `POST /v1/search/reindex`.
+- **Face Detection**: `GET /v1/faces/objects/{*name}` (boxes only, never vectors), `GET /v1/faces/status` and `POST /v1/faces/rescan` (both admin only).
+- **People**: `GET|POST /v1/people`, `PATCH|DELETE /v1/people/{id}`, `POST /v1/people/{id}/confirm`, `POST /v1/people/{id}/reject`.
 - **Resumable Uploads**: `POST /v1/uploads/sessions`, `PUT /v1/uploads/sessions/{id}/chunks/{seq}`, `GET /v1/uploads/sessions/{id}`, `POST /v1/uploads/sessions/{id}/commit`, `DELETE /v1/uploads/sessions/{id}`.
 - **Trash**: `GET /v1/trash`, `POST /v1/trash/restore`, `POST /v1/trash/restore-all`, `POST /v1/trash/purge`, `DELETE /v1/trash`.
 - **System & Admin**: `GET /v1/health`, `GET /v1/metrics`, `GET /v1/system/diagnostics`, `POST /v1/system/{pack,scrub,gc,compact,backups}`, `GET /v1/admin/{users,audit}`.
@@ -368,10 +411,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # Crash-injection failpoint suite (kills real child processes mid-write and checks Delete Test rebuilds)
-cargo test -p lg-testkit --release
+cargo test -p lg-testkit --profile crash
 
 # Extended deterministic restart soak (nightly/release)
-cargo test -p lg-testkit --release --test crash -- --ignored --nocapture
+cargo test -p lg-testkit --profile crash --test crash -- --ignored --nocapture
 
 # Frontend & SDK suites
 (cd web && bun run typecheck && bun run build && bun run desktop:build && bun run bundle:check)

@@ -7,7 +7,7 @@ code, not reproduced. Where the documentation says something different, the
 discrepancy is listed in the findings table.
 
 **Status.** F1, F2, F6 and F8 were fixed together with this review, each with
-a regression test in `crates/lg-daemon/tests/authz.rs`; the sections below
+a regression test in `crates/lg-daemon/tests/it/authz.rs`; the sections below
 describe the code as reviewed, before those fixes. A later pass fixed F3
 and F4 (524603d) and F5 (bb46bb8), as recorded in the findings table. Remaining work is tracked
 in [`PRODUCTION_HARDENING_PLAN.md`](PRODUCTION_HARDENING_PLAN.md).

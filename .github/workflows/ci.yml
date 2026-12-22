@@ -45,7 +45,7 @@ jobs:
           LG_RESTORE_DRILL_TARGET: ${{ runner.os == 'Linux' && '/dev/shm/lg-restore-drill' || '' }}
 
       - name: Run Crash-Injection Testkit
-        run: cargo test -p lg-testkit --release
+        run: cargo test -p lg-testkit --profile crash
 
   clients:
     name: Frontends and SDKs

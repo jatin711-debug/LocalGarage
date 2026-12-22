@@ -100,6 +100,22 @@ struct ServeArgs {
     /// Explicitly allow persisting plaintext-derived embeddings in index.db on encrypted vaults.
     #[arg(long)]
     embedder_allow_encrypted: bool,
+    /// Optional external HTTP face server URL (or LG_FACES_URL), e.g. http://127.0.0.1:8081/v1/faces.
+    #[arg(long)]
+    faces_url: Option<String>,
+    /// Model name sent to the face server and stored with its results (or LG_FACES_MODEL).
+    #[arg(long)]
+    faces_model: Option<String>,
+    /// Lowest similarity (0 to 1) at which a face counts as a named person (or LG_FACES_MATCH_THRESHOLD).
+    /// Depends on the model; the default suits SFace.
+    #[arg(long)]
+    faces_match_threshold: Option<f32>,
+    /// Optional bearer API key for the face server (or LG_FACES_API_KEY).
+    #[arg(long)]
+    faces_api_key: Option<String>,
+    /// Explicitly allow persisting biometric face data in index.db on encrypted vaults.
+    #[arg(long)]
+    faces_allow_encrypted: bool,
 }
 
 #[derive(Subcommand)]
@@ -667,6 +683,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 embedder_dim,
                 embedder_api_key,
                 embedder_allow_encrypted,
+                faces_url,
+                faces_model,
+                faces_match_threshold,
+                faces_api_key,
+                faces_allow_encrypted,
             } = *serve_args;
             if skip_lock {
                 std::env::set_var("LG_SKIP_LOCK", "1");
@@ -856,6 +877,37 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     timeout: std::time::Duration::from_secs(30),
                 })
             });
+            let env_or = |flag: Option<String>, var: &str| {
+                flag.or_else(|| std::env::var(var).ok())
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            };
+            let faces = env_or(faces_url, "LG_FACES_URL").map(|url| {
+                let mut config = lg_daemon::faces::FaceConfig::new(url);
+                if let Some(model) = env_or(faces_model, "LG_FACES_MODEL") {
+                    config.model = model;
+                }
+                config.api_key = env_or(faces_api_key, "LG_FACES_API_KEY");
+                config.allow_encrypted = faces_allow_encrypted;
+                config
+            });
+            let faces = match (faces, env_or(None, "LG_FACES_MATCH_THRESHOLD")) {
+                (Some(mut config), from_env) => {
+                    let threshold = match (faces_match_threshold, from_env) {
+                        (Some(value), _) => value,
+                        (None, Some(text)) => text
+                            .parse()
+                            .map_err(|_| "LG_FACES_MATCH_THRESHOLD must be a number")?,
+                        (None, None) => config.match_threshold,
+                    };
+                    if !(threshold > 0.0 && threshold <= 1.0) {
+                        return Err("the face match threshold must be above 0 and at most 1".into());
+                    }
+                    config.match_threshold = threshold;
+                    Some(config)
+                }
+                (None, _) => None,
+            };
             let config = DaemonConfig {
                 bind,
                 allow_anonymous,
@@ -867,6 +919,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 encryption_key: master_key,
                 backup_root,
                 embedder,
+                faces,
                 ..DaemonConfig::default()
             };
             let state = AppState::new(engine, tokens, config);
@@ -889,6 +942,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else if state.search().encrypted_blocked() {
                 println!(
                     "🔎 Semantic Search: PAUSED on encrypted vault (pass --embedder-allow-encrypted to opt in)"
+                );
+            }
+            if let Some(model) = state.faces().model() {
+                println!("🙂 Face Scanning: ACTIVE (model={model})");
+            } else if state.faces().encrypted_blocked() {
+                println!(
+                    "🙂 Face Scanning: PAUSED on encrypted vault (pass --faces-allow-encrypted to opt in)"
                 );
             }
             serve(state).await?;

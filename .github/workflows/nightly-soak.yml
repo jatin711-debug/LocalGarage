@@ -31,7 +31,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run extended deterministic soak
-        run: cargo test -p lg-testkit --release --test crash -- --ignored --nocapture
+        run: cargo test -p lg-testkit --profile crash --test crash -- --ignored --nocapture
 
       - name: Validate formatting
         run: cargo fmt --all -- --check

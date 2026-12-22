@@ -5,6 +5,8 @@ import type { AdminUser, LibraryObject, SearchMode, SearchStatus, SessionUser, T
 import { groupObjectsByTimeline, timelineTimestamp } from "./shared/timeline";
 import { nextSearchMode, objectApiUrl, runPool, SEARCH_MODE_LABELS, SMART_TAG_META, thumbnailApiUrl, uploadSingleFile } from "./shared/helpers";
 import { appendTrashPage, bulkTrashDescription, bulkTrashTitle, nextTrashCursor, trashCountLabel, trashPageUrl } from "./shared/trash";
+import type { PeopleResponse } from "./shared/people";
+import { PeopleScreen, PersonBar, PhotoWithFaces } from "./components/people";
 import "./styles.css";
 
 type Kind = import("./shared/types").LibraryKind;
@@ -124,16 +126,18 @@ function MobileNav(props: {
   adminOpen: boolean;
   isAdmin: boolean;
   onAdmin: () => void;
+  peopleActive: boolean;
+  onPeople?: () => void;
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const primary = props.sections.slice(0, 4);
   const secondary = props.sections.slice(4);
-  const moreActive = moreOpen || props.trashOpen || props.adminOpen || secondary.some(([key]) => key === props.active);
+  const moreActive = moreOpen || props.peopleActive || props.trashOpen || props.adminOpen || secondary.some(([key]) => key === props.active);
   const closeMore = () => setMoreOpen(false);
 
   return <>
     <nav class="mobile-nav" aria-label="Mobile library navigation">
-      {primary.map(([key, label, icon]) => <button type="button" class={`mobile-nav-item ${props.active === key ? "active" : ""}`} aria-current={props.active === key ? "page" : undefined} onClick={() => { closeMore(); props.onNavigate(key); }} key={key}>
+      {primary.map(([key, label, icon]) => <button type="button" class={`mobile-nav-item ${props.active === key && !props.peopleActive ? "active" : ""}`} aria-current={props.active === key && !props.peopleActive ? "page" : undefined} onClick={() => { closeMore(); props.onNavigate(key); }} key={key}>
         <span aria-hidden="true">{icon}</span><small>{label === "Library" ? "Home" : label}</small>
       </button>)}
       <button type="button" class={`mobile-nav-item ${moreActive ? "active" : ""}`} aria-expanded={moreOpen} onClick={() => setMoreOpen((current) => !current)}>
@@ -145,6 +149,7 @@ function MobileNav(props: {
       <div class="mobile-nav-menu" role="dialog" aria-label="More navigation">
         <div class="mobile-nav-menu-heading"><strong>More</strong><button type="button" onClick={closeMore} aria-label="Close navigation menu">×</button></div>
         <div class="mobile-nav-menu-grid">
+          {props.onPeople && <button type="button" class={`mobile-nav-menu-item ${props.peopleActive ? "active" : ""}`} onClick={() => { closeMore(); props.onPeople?.(); }}><span aria-hidden="true">☺</span>People</button>}
           {secondary.map(([key, label, icon]) => <button type="button" class={`mobile-nav-menu-item ${props.active === key ? "active" : ""}`} onClick={() => { closeMore(); props.onNavigate(key); }} key={key}>
             <span aria-hidden="true">{icon}</span>{label}
           </button>)}
@@ -432,6 +437,8 @@ function Preview(props: {
   onNext: () => void;
   close: () => void;
   deleted: (result: CleanupResult) => void;
+  people: PeopleResponse | null;
+  peopleChanged: () => void;
 }) {
   const url = objectApiUrl(props.row.name);
   const [busy, setBusy] = useState(false);
@@ -440,7 +447,7 @@ function Preview(props: {
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      if (confirmOpen) return;
+      if (confirmOpen || event.target instanceof HTMLInputElement) return;
       if (event.key === "Escape") props.close();
       else if (event.key === "ArrowLeft" && props.total > 1) props.onPrev();
       else if (event.key === "ArrowRight" && props.total > 1) props.onNext();
@@ -469,7 +476,8 @@ function Preview(props: {
           <button type="button" class="lightbox-nav lightbox-prev" onClick={props.onPrev} aria-label="Previous file">‹</button>
           <button type="button" class="lightbox-nav lightbox-next" onClick={props.onNext} aria-label="Next file">›</button>
         </>}
-        {props.row.kind === "photo" && <img class="preview-image" src={url} decoding="async" alt={props.row.name} />}
+        {props.row.kind === "photo" && props.people?.active && <PhotoWithFaces key={props.row.name} photo={props.row.name} src={url} people={props.people.people} request={request} onChanged={props.peopleChanged} />}
+        {props.row.kind === "photo" && !props.people?.active && <img class="preview-image" src={url} decoding="async" alt={props.row.name} />}
         {props.row.kind === "video" && <video class="preview-video" src={url} controls autoPlay playsInline preload="metadata" />}
         {props.row.kind !== "photo" && props.row.kind !== "video" && <div class="file-preview"><div class="empty-icon">{kindIcon(props.row.kind)}</div><h2>{props.row.name}</h2><p>{bytes(props.row.size)} · {props.row.kind}</p></div>}
         {error && <div class="error-banner">{error}</div>}
@@ -735,6 +743,9 @@ function Library(props: { user: User; logout: () => void }) {
   const [searchMode, setSearchMode] = useState<SearchMode>("hybrid");
   const [activeTag, setActiveTag] = useState("");
   const [searchStatus, setSearchStatus] = useState<SearchStatus | null>(null);
+  const [people, setPeople] = useState<PeopleResponse | null>(null);
+  const [peopleOpen, setPeopleOpen] = useState(false);
+  const [personId, setPersonId] = useState<string | null>(null);
   const [rows, setRows] = useState<Row[]>([]);
   const [nextAfter, setNextAfter] = useState<string | null>(null);
   const [page, setPage] = useState(1);
@@ -785,7 +796,30 @@ function Library(props: { user: User; logout: () => void }) {
     } catch (_) {}
   }
 
-  useEffect(() => { void refreshSearchStatus(); }, []);
+  async function refreshPeople() {
+    try {
+      const result: PeopleResponse = await request("/v1/people");
+      setPeople(result);
+      setPersonId((current) => result.people.some((item) => item.id === current) ? current : null);
+    } catch (_) {}
+  }
+
+  function openPeople() {
+    setPeopleOpen(true);
+    setSelectMode(false);
+    setSelectedNames([]);
+    void refreshPeople();
+  }
+
+  function showPerson(id: string | null) {
+    setPeopleOpen(false);
+    setKind("all");
+    setSearch("");
+    setActiveTag("");
+    setPersonId(id);
+  }
+
+  useEffect(() => { void refreshSearchStatus(); void refreshPeople(); }, []);
 
   async function loadPage(targetPage: number, after: string | null) {
     const id = ++loadId.current;
@@ -802,6 +836,7 @@ function Library(props: { user: User; logout: () => void }) {
         if (searchStatus?.active) params.set("mode", searchMode);
       }
       if (activeTag) params.set("tag", activeTag);
+      if (personId) params.set("person", personId);
       if (after) params.set("after", after);
       const result = await request("/v1/objects?" + params.toString(), { signal: controller.signal });
       if (id !== loadId.current) return;
@@ -827,7 +862,8 @@ function Library(props: { user: User; logout: () => void }) {
   }
 
   function navigate(nextKind: Kind) {
-    if (nextKind === kind) return;
+    setPeopleOpen(false);
+    if (nextKind === kind && !personId) return;
     loadId.current += 1;
     loadAbort.current?.abort();
     setLoading(true);
@@ -839,6 +875,7 @@ function Library(props: { user: User; logout: () => void }) {
     setPage(1);
     setPageCursors([null]);
     setNextAfter(null);
+    setPersonId(null);
     setKind(nextKind);
   }
 
@@ -973,6 +1010,7 @@ function Library(props: { user: User; logout: () => void }) {
     setPage(1);
     setPageCursors([null]);
     await loadPage(1, null);
+    void refreshPeople();
     await refreshStorage();
   }
 
@@ -1028,7 +1066,7 @@ function Library(props: { user: User; logout: () => void }) {
     const delay = search.trim() ? 220 : 0;
     const timer = window.setTimeout(() => void loadPage(1, null), delay);
     return () => window.clearTimeout(timer);
-  }, [kind, search, searchMode, activeTag]);
+  }, [kind, search, searchMode, activeTag, personId]);
 
   useEffect(() => () => {
     loadAbort.current?.abort();
@@ -1092,7 +1130,9 @@ function Library(props: { user: User; logout: () => void }) {
     if (files.length) void uploadFiles(files);
   }
 
-  const title = sections.find((section) => section[0] === kind)?.[1] || "Library";
+  const person = people?.people.find((item) => item.id === personId);
+  const peopleActive = peopleOpen || personId !== null;
+  const title = peopleOpen ? "People" : person ? person.name : sections.find((section) => section[0] === kind)?.[1] || "Library";
   const selectedNameSet = useMemo(() => new Set(selectedNames), [selectedNames]);
   const selectedSize = useMemo(() => rows.reduce((total, row) => total + (selectedNameSet.has(row.name) ? row.size : 0), 0), [rows, selectedNameSet]);
   const selectedIndex = selected ? rows.findIndex((r) => r.name === selected.name && r.version === selected.version) : -1;
@@ -1112,7 +1152,7 @@ function Library(props: { user: User; logout: () => void }) {
   >
     <aside class="sidebar">
       <div class="brand"><span class="brand-mark small">LG</span><span>LocalGarage</span></div>
-      <nav>{sections.map((section) => <button class={kind === section[0] ? "nav-item active" : "nav-item"} onClick={() => navigate(section[0])} key={section[0]}><span>{section[2]}</span>{section[1]}</button>)}</nav>
+      <nav>{sections.map((section) => <button class={kind === section[0] && !peopleActive ? "nav-item active" : "nav-item"} onClick={() => navigate(section[0])} key={section[0]}><span>{section[2]}</span>{section[1]}</button>)}{people?.active && <button class={peopleActive ? "nav-item active" : "nav-item"} onClick={openPeople}><span>☺</span>People</button>}</nav>
       <button class={`nav-item trash-link ${trashOpen ? "active" : ""}`} onClick={() => setTrashOpen(true)}><span>♢</span>Trash</button>
       {props.user.role === "admin" && <button class="nav-item admin-link" onClick={() => setAdmin(true)}><span>⚙</span>Admin</button>}
       <StorageSummary class="sidebar-storage" usage={storage.usage} quota={storage.quota} nodeCapacity={storage.nodeCapacity} nodeUsed={storage.nodeUsed} nodeAvailable={storage.nodeAvailable} nodeLogicalUsage={storage.nodeLogicalUsage} showNodeOverall={props.user.role === "admin"} compact />
@@ -1120,6 +1160,8 @@ function Library(props: { user: User; logout: () => void }) {
     </aside>
     <main class="content">
       <header class="topbar"><div><p class="eyebrow">PRIVATE LIBRARY</p><h1>{title}</h1></div><div class="topbar-actions"><StorageSummary class="header-storage" usage={storage.usage} quota={storage.quota} nodeCapacity={storage.nodeCapacity} nodeUsed={storage.nodeUsed} nodeAvailable={storage.nodeAvailable} nodeLogicalUsage={storage.nodeLogicalUsage} showNodeOverall={props.user.role === "admin"} compact /><label class="upload-button">＋ Upload<input type="file" multiple onChange={upload} /></label></div></header>
+      {peopleOpen ? <PeopleScreen people={people?.people ?? []} onOpen={(item) => showPerson(item.id)} /> : <>
+      {person && <PersonBar key={person.id} person={person} request={request} onChanged={() => void refreshPeople()} onClose={() => showPerson(null)} />}
       <section class="toolbar">
         <div class={`search-box ${semanticReady ? "has-ai" : ""}`}>
           <span aria-hidden="true">⌕</span>
@@ -1143,16 +1185,17 @@ function Library(props: { user: User; logout: () => void }) {
       {selectMode && <div class="selection-toolbar"><span><strong>{selectedNames.length}</strong> selected{selectedNames.length > 0 && ` · ${bytes(selectedSize)}`}</span><div><Button size="sm" variant="ghost" onClick={() => setSelectedNames([])} disabled={!selectedNames.length}>Clear</Button><Button size="sm" variant="destructive" onClick={() => setDeleteDialogOpen(true)} disabled={!selectedNames.length}>Delete selected</Button></div></div>}
       {loading && rows.length > 0 && <div class="refresh-strip" role="status"><span class="mini-spinner" />Refreshing {title.toLowerCase()}…</div>}
       {error && <div class="error-banner">{error}</div>}
-      {loading && rows.length === 0 ? <div class="loading-grid">{Array.from({ length: 8 }, (_, index) => <div class="skeleton" key={index} />)}</div> : rows.length === 0 ? <div class="empty-state"><div class="empty-icon">⌁</div><h2>{search || activeTag ? "No matching files" : "Nothing here yet"}</h2><p>{search || activeTag ? "Try another query, switch search mode, or clear active filters." : "Drop files anywhere or upload to start building your private library."}</p>{(search || activeTag) && <Button size="sm" variant="outline" onClick={() => { setSearch(""); setActiveTag(""); }}>Clear filters</Button>}</div> : view === "grid" ?
+      {loading && rows.length === 0 ? <div class="loading-grid">{Array.from({ length: 8 }, (_, index) => <div class="skeleton" key={index} />)}</div> : rows.length === 0 ? <div class="empty-state"><div class="empty-icon">⌁</div><h2>{search || activeTag || personId ? "No matching files" : "Nothing here yet"}</h2><p>{search || activeTag || personId ? "Try another query, switch search mode, or clear active filters." : "Drop files anywhere or upload to start building your private library."}</p>{(search || activeTag || personId) && <Button size="sm" variant="outline" onClick={() => showPerson(null)}>Clear filters</Button>}</div> : view === "grid" ?
         (isSemanticRanked
           ? <div class={`library-grid ${loading ? "is-refreshing" : ""}`} aria-busy={loading}>{rows.map((row) => <LibraryItem key={`${row.name}-${row.version}`} row={row} view="grid" selecting={selectMode} selected={selectedNameSet.has(row.name)} onSelect={toggleSelection} open={() => setSelected(row)} />)}</div>
           : <TimelineGrid rows={rows} refreshing={loading} open={setSelected} selecting={selectMode} selectedNames={selectedNameSet} onSelect={toggleSelection} />) :
         <div class={`library-list ${loading ? "is-refreshing" : ""}`} aria-busy={loading}>{rows.map((row) => <LibraryItem key={`${row.name}-${row.version}`} row={row} view={view} selecting={selectMode} selected={selectedNameSet.has(row.name)} onSelect={toggleSelection} open={() => setSelected(row)} />)}</div>}
       {rows.length > 0 && <Pagination page={page} pageSize={120} hasPrevious={page > 1} hasNext={Boolean(nextAfter)} loading={loading} onPrevious={goPrevious} onNext={goNext} />}
+      </>}
     </main>
     {dragging && <div class="drop-overlay" aria-hidden="true"><div class="drop-overlay-card"><span>⬆</span><strong>Drop files to upload</strong><small>Stored directly in your private LocalGarage library</small></div></div>}
-    <MobileNav sections={sections} active={kind} onNavigate={navigate} trashOpen={trashOpen} onTrash={() => setTrashOpen(true)} adminOpen={admin} isAdmin={props.user.role === "admin"} onAdmin={() => setAdmin(true)} />
-    {selected && <Preview row={selected} index={Math.max(0, selectedIndex)} total={rows.length} onPrev={() => setSelected(rows[(selectedIndex - 1 + rows.length) % rows.length] || null)} onNext={() => setSelected(rows[(selectedIndex + 1) % rows.length] || null)} close={() => setSelected(null)} deleted={(result) => { setSelected(null); setCleanupResult(result); setPage(1); setPageCursors([null]); void loadPage(1, null); void refreshStorage(); if (trashOpen) void loadTrash(); }} />}
+    <MobileNav sections={sections} active={kind} onNavigate={navigate} trashOpen={trashOpen} onTrash={() => setTrashOpen(true)} adminOpen={admin} isAdmin={props.user.role === "admin"} onAdmin={() => setAdmin(true)} peopleActive={peopleActive} onPeople={people?.active ? openPeople : undefined} />
+    {selected && <Preview row={selected} index={Math.max(0, selectedIndex)} total={rows.length} onPrev={() => setSelected(rows[(selectedIndex - 1 + rows.length) % rows.length] || null)} onNext={() => setSelected(rows[(selectedIndex + 1) % rows.length] || null)} close={() => setSelected(null)} people={people} peopleChanged={() => { void refreshPeople(); if (personId) void loadPage(page, pageCursors[page - 1] ?? null); }} deleted={(result) => { setSelected(null); void refreshPeople(); setCleanupResult(result); setPage(1); setPageCursors([null]); void loadPage(1, null); void refreshStorage(); if (trashOpen) void loadTrash(); }} />}
     {trashOpen && <TrashScreen rows={trashRows} loading={trashLoading} hasMore={trashNextAfter !== null} loadingMore={trashLoadingMore} loadMore={() => void loadMoreTrash()} error={trashError} close={() => setTrashOpen(false)} restore={restoreTrash} purge={(row) => void purgeTrash(row)} restoreAll={() => void restoreAllTrash()} purgeAll={() => void purgeTrash()} />}
     {admin && <Admin close={() => setAdmin(false)} currentUser={props.user} onSearchRefresh={() => void refreshSearchStatus()} />}
     <AlertDialog open={deleteDialogOpen} title={`Move ${selectedNames.length} file${selectedNames.length === 1 ? "" : "s"} to Trash?`} description={<span>These files will be recoverable for 30 days. <strong>{bytes(selectedSize)}</strong> of logical quota will be released.</span>} confirmLabel="Move to Trash" onConfirm={() => void deleteSelected()} onCancel={() => setDeleteDialogOpen(false)} />

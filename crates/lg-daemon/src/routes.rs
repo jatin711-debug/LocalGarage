@@ -79,6 +79,8 @@ pub struct ListQuery {
     pub q: Option<String>,
     pub mode: Option<String>,
     pub tag: Option<String>,
+    /// Only photos this person, by id, is in.
+    pub person: Option<String>,
     pub min_score: Option<f32>,
     pub from_unix_ms: Option<u64>,
     pub to_unix_ms: Option<u64>,
@@ -953,7 +955,14 @@ pub async fn list_objects(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
-    let min_score = query.min_score.unwrap_or(0.22).clamp(-1.0, 1.0);
+    let person_filter = match query.person.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) => Some(crate::people::PersonFilter::new(&state, &principal, id).await?),
+        None => None,
+    };
+    let min_score = query
+        .min_score
+        .unwrap_or_else(|| state.search().default_min_score())
+        .clamp(-1.0, 1.0);
     let from_unix_ms = query.from_unix_ms;
     let to_unix_ms = query.to_unix_ms;
     let min_size = query.min_size;
@@ -1010,7 +1019,12 @@ pub async fn list_objects(
             let mut cursor: Option<String> = None;
             const MAX_SEMANTIC_SCAN: usize = 20_000;
             loop {
-                let batch = reader.list_details(&internal_prefix, cursor.as_deref(), 2000)?;
+                let batch = match &person_filter {
+                    Some(person) => {
+                        person.list(&reader, &internal_prefix, cursor.as_deref(), 2000)?
+                    }
+                    None => reader.list_details(&internal_prefix, cursor.as_deref(), 2000)?,
+                };
                 if batch.is_empty() {
                     break;
                 }
@@ -1133,8 +1147,11 @@ pub async fn list_objects(
             limit
         };
         loop {
-            let batch =
-                reader.list_details(&internal_prefix, internal_after.as_deref(), fetch_limit)?;
+            let after = internal_after.as_deref();
+            let batch = match &person_filter {
+                Some(person) => person.list(&reader, &internal_prefix, after, fetch_limit)?,
+                None => reader.list_details(&internal_prefix, after, fetch_limit)?,
+            };
             if batch.is_empty() {
                 break;
             }
@@ -1302,6 +1319,114 @@ pub async fn search_reindex(
     .into_response())
 }
 
+pub(crate) fn require_faces_active(state: &AppState) -> ApiResult<String> {
+    state.faces().model().map(str::to_string).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "faces_disabled",
+            if state.faces().encrypted_blocked() {
+                "face scanning is blocked on encrypted vaults unless --faces-allow-encrypted is set"
+            } else {
+                "face scanning requires starting the daemon with --faces-url"
+            },
+        )
+    })
+}
+
+/// GET /v1/faces/status — admin-only, because the counts cover every account.
+pub async fn faces_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    require_admin(authenticate(&state, &headers)?)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+    let status = blocking(move || Ok(state.faces().status(&state.reader()))).await?;
+    Ok(Json(status).into_response())
+}
+
+/// POST /v1/faces/rescan — admin-only. Wakes the scanner, optionally after
+/// forgetting all face data (`clear`) or scanning a batch inline (`sync_batch`).
+pub async fn faces_rescan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<ReindexRequest>>,
+) -> ApiResult<Response> {
+    require_admin_mutating(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+    let model = require_faces_active(&state)?;
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let mut cleared = 0;
+    if req.clear {
+        let state = state.clone();
+        cleared = blocking(move || {
+            let _guard = state.faces().matching().lock();
+            let engine = state.engine();
+            let cleared = engine_lock(&engine)?.clear_faces(&model)?;
+            Ok(cleared)
+        })
+        .await?;
+    }
+    let mut scanned_now = 0;
+    if let Some(batch) = req.sync_batch {
+        scanned_now = state
+            .faces()
+            .scan_pending_batch(&state, batch.clamp(1, 256))
+            .await
+            .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "face_server_error", e))?;
+    }
+    state.faces().notify_work();
+    let status = blocking(move || Ok(state.faces().status(&state.reader()))).await?;
+    Ok(Json(json!({
+        "cleared": cleared,
+        "scanned_now": scanned_now,
+        "status": status,
+    }))
+    .into_response())
+}
+
+/// GET /v1/faces/objects/{name} — face boxes in one of the caller's photos.
+///
+/// Boxes are fractions of the upright image. `person` is who the caller's
+/// account says it is, or null. Recognition vectors are biometric and are
+/// never returned.
+pub async fn object_faces(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let principal = authenticate_scoped(&state, &headers, "objects:read")?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+    let model = require_faces_active(&state)?;
+    let internal_name = scoped_name(&principal, &name)?;
+    let Some(head) = head_of(&state, &internal_name).await? else {
+        return Err(ApiError::not_found(format!("no live object named {name}")));
+    };
+    let reader = state.reader();
+    let account = principal.account_id.clone();
+    let (faces, mut people) = blocking(move || {
+        let photo = head.content_hash;
+        let faces = reader.faces_for_hash(photo, &model)?;
+        let people = match account {
+            Some(account) => crate::people::people_in_photo(&reader, &account, &model, photo)?,
+            None => Default::default(),
+        };
+        Ok((faces, people))
+    })
+    .await?;
+    let boxes: Vec<_> = (0u32..)
+        .zip(faces.iter().flatten())
+        .map(|(seq, face)| {
+            json!({ "box": face.rect, "score": face.score, "person": people.remove(&seq) })
+        })
+        .collect();
+    Ok(Json(json!({
+        "name": name,
+        "scanned": faces.is_some(),
+        "faces": boxes,
+    }))
+    .into_response())
+}
+
 #[derive(Debug, Deserialize)]
 pub struct TrashActionRequest {
     pub name: String,
@@ -1453,7 +1578,7 @@ pub async fn purge_all_trash(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-fn check_writable(state: &AppState) -> ApiResult<()> {
+pub(crate) fn check_writable(state: &AppState) -> ApiResult<()> {
     if state.is_replica() {
         return Err(ApiError::read_only_replica(
             state
@@ -1575,7 +1700,7 @@ pub async fn put_object(
 
     Metrics::incr(&state.metrics().puts, 1);
     Metrics::incr(&state.metrics().bytes_in, bytes_in);
-    state.search().notify_work();
+    state.notify_indexers();
 
     let mut response = ObjectResponse::from(committed);
     response.name = name;
@@ -1815,7 +1940,7 @@ pub async fn thumbnail(
             ));
         }
         let hash_hex = plan.head.content_hash.to_hex();
-        let etag = format!("\"thumb-v1-{hash_hex}\"");
+        let etag = format!("\"thumb-v2-{hash_hex}\"");
         if let Some(raw) = if_none_match.as_deref() {
             let matched = raw.split(',').any(|candidate| {
                 let candidate = candidate.trim();
@@ -1826,12 +1951,12 @@ pub async fn thumbnail(
                 return Ok(ThumbnailOutcome::NotModified(etag));
             }
         }
-        let cache_path = cache_root.join(format!("{hash_hex}.webp"));
+        let cache_path = cache_root.join(format!("{hash_hex}.v2.webp"));
         let key = crate::cache::ThumbnailKey {
             content_hash: hash_hex.clone(),
             width: 320,
             height: 320,
-            format_version: 1,
+            format_version: 2,
         };
         let result = cache.get_or_generate_thumbnail(key, || {
             if persist_cache {
@@ -1847,13 +1972,14 @@ pub async fn thumbnail(
                 .blob_reader()
                 .stream(&plan, &mut source)
                 .map_err(thumbnail_failure)?;
-            let decoded = image::load_from_memory(&source).map_err(|error| {
+            let (decoded, orientation) = crate::search::decode_photo(&source).map_err(|error| {
                 crate::cache::ThumbnailFailure::new(
                     crate::cache::ThumbnailFailureKind::Corrupt,
                     format!("image decode failed: {error}"),
                 )
             })?;
-            let thumbnail = decoded.thumbnail(320, 320);
+            let mut thumbnail = decoded.thumbnail(320, 320);
+            thumbnail.apply_orientation(orientation);
             let mut output = std::io::Cursor::new(Vec::new());
             thumbnail
                 .write_to(&mut output, image::ImageFormat::WebP)
@@ -1866,6 +1992,8 @@ pub async fn thumbnail(
             let bytes = output.into_inner();
 
             if persist_cache && std::fs::create_dir_all(&cache_root).is_ok() {
+                // Version 1 ignored the photo's orientation.
+                let _ = std::fs::remove_file(cache_root.join(format!("{hash_hex}.webp")));
                 // Derived cache: write atomically via rename so readers never
                 // see a partial file, without issuing costly fsyncs per photo.
                 let temp = cache_root.join(format!(".{hash_hex}.tmp"));
@@ -2171,7 +2299,7 @@ pub async fn commit_session(
 
     Metrics::incr(&state.metrics().puts, 1);
     Metrics::incr(&state.metrics().bytes_in, committed.size);
-    state.search().notify_work();
+    state.notify_indexers();
 
     let mut response = ObjectResponse::from(committed);
     response.name = visible_name(&principal, &response.name);
@@ -2307,11 +2435,15 @@ fn authenticate_password_reset(state: &AppState, headers: &HeaderMap) -> ApiResu
     Ok(principal)
 }
 
-fn authenticate_scoped(state: &AppState, headers: &HeaderMap, scope: &str) -> ApiResult<Principal> {
+pub(crate) fn authenticate_scoped(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: &str,
+) -> ApiResult<Principal> {
     require_scope(authenticate(state, headers)?, scope)
 }
 
-fn authenticate_mutating(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal> {
+pub(crate) fn authenticate_mutating(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal> {
     let principal = authenticate_scoped(state, headers, "objects:write")?;
     // The explicit anonymous mode is used only for local development and the
     // in-process test harness. It has no browser session to carry a CSRF token.
@@ -2344,7 +2476,7 @@ fn authenticate_mutating(state: &AppState, headers: &HeaderMap) -> ApiResult<Pri
     Ok(principal)
 }
 
-fn scoped_name(principal: &Principal, name: &str) -> ApiResult<String> {
+pub(crate) fn scoped_name(principal: &Principal, name: &str) -> ApiResult<String> {
     validate_name(name)?;
     Ok(match principal.owner_prefix() {
         Some(prefix) => format!("{prefix}/{name}"),
@@ -2552,7 +2684,10 @@ fn validate_name(name: &str) -> ApiResult<()> {
     Ok(())
 }
 
-async fn head_of(state: &AppState, name: &str) -> ApiResult<Option<lg_core::index::ObjectVersion>> {
+pub(crate) async fn head_of(
+    state: &AppState,
+    name: &str,
+) -> ApiResult<Option<lg_core::index::ObjectVersion>> {
     let reader = state.reader();
     let name = name.to_string();
     blocking(move || Ok(reader.head(&name)?)).await
@@ -2672,7 +2807,7 @@ fn hex16(bytes: &[u8; 16]) -> String {
 }
 
 /// Run an engine call off the async runtime.
-async fn blocking<T, F>(f: F) -> ApiResult<T>
+pub(crate) async fn blocking<T, F>(f: F) -> ApiResult<T>
 where
     F: FnOnce() -> ApiResult<T> + Send + 'static,
     T: Send + 'static,
@@ -2821,7 +2956,7 @@ fn idle_upload_error() -> io::Error {
 
 /// Lock the engine for a request that reads or writes through its index.
 /// An index left behind by a failed apply is caught up from the journal first.
-fn engine_lock(
+pub(crate) fn engine_lock(
     engine: &Arc<Mutex<DaemonEngine>>,
 ) -> ApiResult<parking_lot::MutexGuard<'_, DaemonEngine>> {
     let mut guard = engine.lock();
@@ -4171,7 +4306,7 @@ pub async fn drop_upload(
     push_sync_replication(&state, committed.lsn.saturating_add(1)).await?;
 
     state.metrics().requests.fetch_add(1, RELAXED);
-    state.search().notify_work();
+    state.notify_indexers();
 
     Ok((
         StatusCode::CREATED,

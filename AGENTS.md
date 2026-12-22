@@ -13,7 +13,7 @@ LocalGarage is a single-binary Rust daemon that turns an ordinary machine into a
 durable network storage endpoint. Content-addressed chunks, an append-only
 journal as the source of truth, and a derived SQLite index.
 
-**Status: v0.8.0 core-to-network optimizations, optional HTTP embedder semantic search (`embeddinggemma-2`), and UI/UX upgrades are implemented and verified.** The layout below is the active codebase architecture.
+**Status: v0.9.0 is current: people in photos (faces found by an optional external server), a bundled model server under `ai/`, and the v0.8 semantic search are implemented and verified.** The layout below is the active codebase architecture.
 
 The embedded dashboard is built ahead of time with local Preact components. It
 is the dependency-light UI for Termux, mobile browsers, and the single-binary
@@ -130,7 +130,7 @@ cargo build --workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
-cargo test -p lg-testkit --release          crash-injection suite
+cargo test -p lg-testkit --profile crash    crash-injection suite
 ```
 
 ---

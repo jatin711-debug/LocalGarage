@@ -2379,3 +2379,76 @@ fn a_garbage_preview_reports_the_collection_and_changes_nothing() {
     assert_eq!(engine.preview_garbage(u64::MAX).unwrap().chunks_claimed, 0);
     assert_eq!(read(&engine, "kept"), Some(big(72)));
 }
+
+// ---- derived face data ----
+
+fn face(x: f32) -> lg_core::index::Face {
+    lg_core::index::Face {
+        rect: [x, 0.25, 0.125, 0.5],
+        score: 0.875,
+        vec: vec![0.6, -0.8],
+    }
+}
+
+#[test]
+fn faces_are_derived_per_photo_and_never_journaled() {
+    let (tmp, mut engine) = fresh();
+    let photo = engine.put("a/One.JPG", &big(1)[..]).unwrap().content_hash;
+    engine.put("a/copy.jpeg", &big(1)[..]).unwrap();
+    let empty = engine.put("two.png", &big(2)[..]).unwrap().content_hash;
+    engine.put("notes.txt", &big(3)[..]).unwrap();
+    engine.put("jpg", &big(4)[..]).unwrap();
+
+    let reader = engine.reader();
+    let pending = |model: &str| reader.unscanned_live_photos(model, 10).unwrap().len();
+    assert_eq!(pending("m"), 2, "two distinct photos, copies counted once");
+    assert_eq!(reader.faces_for_hash(photo, "m").unwrap(), None);
+
+    let lsn = engine.next_lsn();
+    engine
+        .put_faces(photo, "m", &[face(0.0), face(0.5)])
+        .unwrap();
+    engine.put_faces(photo, "m", &[face(0.75)]).unwrap();
+    engine.put_faces(empty, "m", &[]).unwrap();
+    assert_eq!(engine.next_lsn(), lsn, "faces must not reach the journal");
+
+    // A second write replaces the first, and "nobody found" is remembered.
+    let stored = reader.faces_for_hash(photo, "m").unwrap();
+    assert_eq!(stored, Some(vec![face(0.75)]));
+    assert_eq!(reader.faces_for_hash(empty, "m").unwrap(), Some(vec![]));
+    let stats = reader.face_stats("m").unwrap();
+    assert_eq!((stats.scanned, stats.photos, stats.faces), (2, 2, 1));
+    assert_eq!(pending("m"), 0);
+    assert_eq!(pending("other-model"), 2, "models are independent");
+
+    // The delete test: faces are lost with the index and simply rescanned.
+    // Windows cannot delete the index while a reader still has it open.
+    drop((reader, engine));
+    wipe_index(tmp.path());
+    assert!(!tmp.path().join("index.db").exists());
+    let engine = open(tmp.path());
+    let reader = engine.reader();
+    assert_eq!(reader.faces_for_hash(photo, "m").unwrap(), None);
+    assert_eq!(reader.unscanned_live_photos("m", 10).unwrap().len(), 2);
+}
+
+#[test]
+fn faces_do_not_outlive_the_last_live_copy_of_a_photo() {
+    let (_tmp, mut engine) = fresh();
+    let hash = engine.put("one.jpg", &big(1)[..]).unwrap().content_hash;
+    engine.put("copy.jpg", &big(1)[..]).unwrap();
+    assert_eq!(engine.prune_faces().unwrap(), 0);
+    engine.put_faces(hash, "m", &[face(0.0)]).unwrap();
+    engine.put_faces(hash, "old-model", &[face(0.0)]).unwrap();
+
+    engine.delete("one.jpg").unwrap();
+    assert_eq!(engine.prune_faces().unwrap(), 0, "a live copy remains");
+    engine.delete("copy.jpg").unwrap();
+    assert_eq!(engine.prune_faces().unwrap(), 2, "every model is pruned");
+    assert_eq!(engine.reader().faces_for_hash(hash, "m").unwrap(), None);
+
+    engine.put("again.jpg", &big(1)[..]).unwrap();
+    engine.put_faces(hash, "m", &[face(0.0)]).unwrap();
+    assert_eq!(engine.clear_faces("m").unwrap(), 1);
+    assert_eq!(engine.reader().face_stats("m").unwrap().faces, 0);
+}

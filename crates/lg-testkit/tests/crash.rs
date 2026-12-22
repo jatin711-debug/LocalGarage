@@ -11,9 +11,63 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use lg_core::engine::init;
 use lg_testkit::{verify, verify_and_reuse, Verdict};
+
+/// Crash cases running at once, over all tests of this binary. Each one is its
+/// own process on its own directory, and spends most of its time in fsync.
+static RUNNING: Mutex<usize> = Mutex::new(0);
+static FINISHED: Condvar = Condvar::new();
+
+/// Run independent crash cases side by side. Any failure fails the test, once
+/// the cases already running are done.
+fn run_cases<T: Sync, R: Send>(cases: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            *RUNNING.lock().unwrap() -= 1;
+            FINISHED.notify_one();
+        }
+    }
+    let limit = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 16));
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let worker = || {
+            let mut results = Vec::new();
+            while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let mut running = RUNNING.lock().unwrap();
+                while *running >= limit {
+                    running = FINISHED.wait(running).unwrap();
+                }
+                *running += 1;
+                drop(running);
+                let _slot = Slot;
+                results.push(run(case));
+            }
+            results
+        };
+        let workers: Vec<_> = (0..limit.min(cases.len()))
+            .map(|_| scope.spawn(worker))
+            .collect();
+        let finished: Vec<_> = workers.into_iter().map(|w| w.join()).collect();
+        finished
+            .into_iter()
+            .flat_map(|w| w.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    })
+}
+
+/// A spec for every failpoint at every hit count.
+fn specs(points: &[&str], hits: &[u32]) -> Vec<String> {
+    let of_point = |point: &&str| {
+        let point = point.to_string();
+        hits.iter().map(move |nth| format!("{point}=abort:{nth}"))
+    };
+    points.iter().flat_map(of_point).collect()
+}
 
 /// Enough operations to cross every boundary the workload cares about, several
 /// times, without making the suite slow.
@@ -173,34 +227,32 @@ fn group_commit_failpoints_never_acknowledge_before_the_shared_fsync() {
     assert_eq!(verdict.attempts, verdict.completed);
     assert!(verdict.objects_in_store > 0);
 
-    for point in GROUP_FAILPOINTS {
-        for nth in [1u32, 4, 9] {
-            let spec = format!("{point}=abort:{nth}");
-            let case = run_group_workload(&spec);
-            assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
-            let verdict = check(&case, &spec);
-            assert!(
-                verdict.indeterminate.len() >= 5,
-                "{spec}: the whole group should be in flight, got {:?}",
-                verdict.indeterminate
-            );
-        }
-    }
+    run_cases(&specs(GROUP_FAILPOINTS, &[1, 4, 9]), |spec| {
+        let case = run_group_workload(spec);
+        assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
+        let verdict = check(&case, spec);
+        assert!(
+            verdict.indeterminate.len() >= 5,
+            "{spec}: the whole group should be in flight, got {:?}",
+            verdict.indeterminate
+        );
+    });
     // Boundaries a group shares with single commits, landing mid-group:
     // between two appends, before and after one commit's apply into the
     // group's transaction, and between staging a blob and linking it.
-    for spec in [
+    let shared = [
         "journal.after_append=abort:3",
         "journal.after_append=abort:13",
         "index.before_apply=abort:8",
         "index.after_apply=abort:8",
         "blob.after_link=abort:6",
         "journal.after_sync=abort:4",
-    ] {
+    ];
+    run_cases(&shared, |spec| {
         let case = run_group_workload(spec);
         assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
         check(&case, spec);
-    }
+    });
 }
 
 fn run_compaction_workload(failpoints: &str) -> Case {
@@ -237,29 +289,103 @@ fn compaction_failpoints_survive_being_killed_and_rebuilt() {
     assert_eq!(verdict.attempts, verdict.completed);
     assert!(verdict.objects_in_store > 0);
 
-    for point in COMPACTION_FAILPOINTS {
-        for nth in [1u32, 2, 3] {
-            let spec = format!("{point}=abort:{nth}");
-            let case = run_compaction_workload(&spec);
-            assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
-            check(&case, &spec);
-        }
-    }
+    run_cases(&specs(COMPACTION_FAILPOINTS, &[1, 2, 3]), |spec| {
+        let case = run_compaction_workload(spec);
+        assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
+        check(&case, spec);
+    });
     // Journal boundaries that compaction shares with ordinary writes. The
     // first pass journals its checkpoint as record 15 (the 15th sync), then
     // appends its copies as records 16-27 and syncs them as the 16th sync, so
     // these land mid-copy, at the copy's commit point, and in the writes that
     // follow it.
-    for spec in [
+    let shared = [
         "journal.after_append=abort:21",
         "journal.after_append=abort:27",
         "journal.after_sync=abort:16",
         "journal.after_sync=abort:18",
-    ] {
+    ];
+    run_cases(&shared, |spec| {
         let case = run_compaction_workload(spec);
         assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
         check(&case, spec);
-    }
+    });
+}
+
+/// People's names and corrections are config records. A kill at any journal,
+/// index or compaction boundary must keep every acknowledged edit, on recovery
+/// and after a rebuild, and may only add the one edit that was in flight.
+#[test]
+fn acknowledged_config_edits_survive_being_killed_and_rebuilt() {
+    use lg_core::durability::PlatformDurability;
+    use lg_core::engine::{Engine, EngineConfig};
+    use lg_testkit::workload::{CONFIG_EDITS, CONFIG_KEYS};
+
+    let run = |spec: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        let ack = tmp.path().join("acks.log");
+        init(&root).unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+            .arg("--configs")
+            .arg(&root)
+            .arg(&ack)
+            .env("LG_FAILPOINTS", spec)
+            .status()
+            .expect("the config victim should spawn");
+        assert_eq!(status.success(), spec.is_empty(), "{spec}: unexpected exit");
+
+        let acked = std::fs::read_to_string(&ack).unwrap_or_default();
+        let acked: u32 = acked.lines().last().map_or(0, |line| line.parse().unwrap());
+        let mut recovered = None;
+        for rebuild in [false, true] {
+            let config = EngineConfig::default();
+            let (engine, _) = if rebuild {
+                Engine::rebuild_index(&root, PlatformDurability, config).unwrap()
+            } else {
+                Engine::open(&root, PlatformDurability, config).unwrap()
+            };
+            let seen = CONFIG_KEYS.map(|key| {
+                let value = engine.config(key).unwrap();
+                value.map_or(0, |v| v.parse::<u32>().unwrap())
+            });
+            for value in seen {
+                assert!(
+                    value == acked || value == acked + 1,
+                    "{spec}: acknowledged {acked}, found {seen:?} (rebuild: {rebuild})"
+                );
+            }
+            // The first record of an edit is never behind the second.
+            assert!(seen[0] >= seen[1], "{spec}: out of order {seen:?}");
+            assert_eq!(
+                *recovered.get_or_insert(seen),
+                seen,
+                "{spec}: rebuild differs"
+            );
+        }
+        acked
+    };
+
+    assert_eq!(run(""), CONFIG_EDITS);
+    let killed = [
+        "journal.before_append=abort:1",
+        "journal.after_append=abort:1",
+        "journal.after_append=abort:8",
+        "journal.after_append=abort:9",
+        "journal.after_sync=abort:1",
+        "journal.after_sync=abort:6",
+        "index.before_apply=abort:5",
+        "index.after_apply=abort:5",
+        "compact.after_journal_sync=abort:1",
+        "compact.after_index_apply=abort:2",
+        "compact.before_segment_remove=abort:1",
+        "compact.before_segment_remove=abort:2",
+    ];
+    let acked = run_cases(&killed, |spec| run(spec));
+    assert!(
+        acked.contains(&0) && acked.iter().any(|n| *n >= 8),
+        "{acked:?}"
+    );
 }
 
 fn run_hardening_workload(failpoints: &str) -> Case {
@@ -297,11 +423,10 @@ fn hardened_upload_and_gc_boundaries_survive_process_crashes() {
     let verdict = check(&clean, "hardening clean run");
     assert_eq!(verdict.attempts, verdict.completed);
 
-    for point in GC_FAILPOINTS {
-        let spec = format!("{point}=abort:1");
-        let case = run_hardening_workload(&spec);
+    run_cases(&specs(GC_FAILPOINTS, &[1]), |spec| {
+        let case = run_hardening_workload(spec);
         assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
-        check(&case, &spec);
+        check(&case, spec);
         // GC must preserve deleted manifests, independently of live-object
         // oracle verification, even when the grace window is zero.
         let mut engine = lg_testkit::workload::open(&case.root).unwrap();
@@ -310,21 +435,19 @@ fn hardened_upload_and_gc_boundaries_survive_process_crashes() {
         engine.get("trash", &mut restored).unwrap().unwrap();
         assert_eq!(restored, lg_testkit::workload::content(16));
         engine.collect_garbage(u64::MAX).unwrap();
-    }
-    for point in [
+    });
+    let shared = [
         "blob.after_link",
         "journal.after_sync",
         "engine.after_commit_point",
         "index.before_apply",
         "index.after_apply",
-    ] {
-        for nth in [1, 3, 5] {
-            let spec = format!("{point}=abort:{nth}");
-            let case = run_hardening_workload(&spec);
-            assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
-            check(&case, &spec);
-        }
-    }
+    ];
+    run_cases(&specs(&shared, &[1, 3, 5]), |spec| {
+        let case = run_hardening_workload(spec);
+        assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
+        check(&case, spec);
+    });
 }
 
 /// Detached `SessionCommitter` commits verify and hash staged chunks outside
@@ -334,12 +457,13 @@ fn hardened_upload_and_gc_boundaries_survive_process_crashes() {
 /// durable object across recovery and full index/staging rebuilds.
 #[test]
 fn detached_upload_session_commit_survives_crashes_at_every_boundary() {
-    for (point, nth, expected_name, seed) in [
+    let cases = [
         ("engine.after_commit_point", 4u32, "resumable", 9u32),
         ("engine.before_session_cleanup", 4u32, "resumable", 9u32),
         ("engine.after_commit_point", 6u32, "active", 27u32),
         ("engine.before_session_cleanup", 6u32, "active", 27u32),
-    ] {
+    ];
+    run_cases(&cases, |&(point, nth, expected_name, seed)| {
         let spec = format!("{point}=abort:{nth}");
         let case = run_hardening_workload(&spec);
         assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
@@ -352,7 +476,7 @@ fn detached_upload_session_commit_survives_crashes_at_every_boundary() {
             "{spec}: durable upload session commit {expected_name:?} must survive crash and rebuild"
         );
         assert_eq!(bytes, lg_testkit::workload::content(seed));
-    }
+    });
 }
 
 #[test]
@@ -360,23 +484,23 @@ fn packed_orphan_collection_survives_crashes_and_index_rebuilds() {
     let clean = run_hardening_mode("", true);
     assert!(clean.child_exited_cleanly);
     check(&clean, "packed hardening clean run");
-    for point in [
+    let points = [
         "gc.after_orphan_discovery",
         "pack.compact.after_write",
         "pack.compact.after_index_insert",
         "pack.compact.before_old_remove",
-    ] {
-        let spec = format!("{point}=abort:1");
-        let case = run_hardening_mode(&spec, true);
+    ];
+    run_cases(&specs(&points, &[1]), |spec| {
+        let case = run_hardening_mode(spec, true);
         assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
-        check(&case, &spec);
+        check(&case, spec);
         let mut engine = lg_testkit::workload::open(&case.root).unwrap();
         engine.collect_garbage(u64::MAX).unwrap();
         assert!(engine.restore_with_lsn("trash").unwrap().is_some());
         let mut bytes = Vec::new();
         engine.get("trash", &mut bytes).unwrap().unwrap();
         assert_eq!(bytes, lg_testkit::workload::content(16));
-    }
+    });
 }
 
 struct ReplicaCase {
@@ -418,35 +542,27 @@ fn run_replica_workload(failpoints: &str) -> ReplicaCase {
 /// into the run.
 #[test]
 fn every_failpoint_survives_being_killed() {
-    let mut killed = 0;
-    let mut checked = 0;
-
-    for point in lg_core::failpoint::ALL {
-        if REPLICA_FAILPOINTS.contains(point)
+    let mut points = lg_core::failpoint::ALL.to_vec();
+    points.retain(|point| {
+        !(REPLICA_FAILPOINTS.contains(point)
             || BACKUP_FAILPOINTS.contains(point)
             || GC_FAILPOINTS.contains(point)
             || COMPACTION_FAILPOINTS.contains(point)
-            || GROUP_FAILPOINTS.contains(point)
-        {
-            continue;
-        }
-        for nth in [1u32, 4, 17] {
-            let spec = format!("{point}=abort:{nth}");
-            let case = run_workload(&spec);
-            let verdict = check(&case, &spec);
+            || GROUP_FAILPOINTS.contains(point))
+    });
+    let deaths = run_cases(&specs(&points, &[1, 4, 17]), |spec| {
+        let case = run_workload(spec);
+        let verdict = check(&case, spec);
 
-            checked += 1;
-            if !case.child_exited_cleanly {
-                killed += 1;
-            }
-
-            // A kill that landed mid-operation must leave exactly one
-            // indeterminate name, never a torn store.
-            if verdict.crashed_mid_operation() {
-                assert!(!case.child_exited_cleanly, "{spec}: in flight but exited 0");
-            }
+        // A kill that landed mid-operation must leave exactly one
+        // indeterminate name, never a torn store.
+        if verdict.crashed_mid_operation() {
+            assert!(!case.child_exited_cleanly, "{spec}: in flight but exited 0");
         }
-    }
+        !case.child_exited_cleanly
+    });
+    let checked = deaths.len();
+    let killed = deaths.iter().filter(|died| **died).count();
 
     assert!(checked > 0);
     assert!(
@@ -460,42 +576,34 @@ fn every_failpoint_survives_being_killed() {
 /// then resumed and verified to achieve exact consistency with primary.
 #[test]
 fn every_replica_failpoint_survives_being_killed_and_resyncs_cleanly() {
-    let mut killed = 0;
-    let mut checked = 0;
+    let deaths = run_cases(&specs(REPLICA_FAILPOINTS, &[1, 2, 5]), |spec| {
+        let case = run_replica_workload(spec);
 
-    for point in REPLICA_FAILPOINTS {
-        for nth in [1u32, 2, 5] {
-            let spec = format!("{point}=abort:{nth}");
-            let case = run_replica_workload(&spec);
+        // Reopen replica and finish replication without failpoints
+        let finish = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+            .arg("--replica")
+            .arg(&case.primary_root)
+            .arg(&case.replica_root)
+            .env("LG_FAILPOINTS", "")
+            .status()
+            .expect("the victim binary should resume");
+        assert!(
+            finish.success(),
+            "{spec}: replica failed to resume replication"
+        );
 
-            checked += 1;
-            if !case.child_exited_cleanly {
-                killed += 1;
-            }
-
-            // Reopen replica and finish replication without failpoints
-            let finish = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
-                .arg("--replica")
-                .arg(&case.primary_root)
-                .arg(&case.replica_root)
-                .env("LG_FAILPOINTS", "")
-                .status()
-                .expect("the victim binary should resume");
-            assert!(
-                finish.success(),
-                "{spec}: replica failed to resume replication"
-            );
-
-            // Verify replica index passes integrity check and matches primary LSN
-            let p_engine = lg_testkit::workload::open(&case.primary_root).unwrap();
-            let r_engine = lg_testkit::workload::open(&case.replica_root).unwrap();
-            assert_eq!(
-                r_engine.next_lsn(),
-                p_engine.next_lsn(),
-                "{spec}: replica LSN does not match primary after catch-up"
-            );
-        }
-    }
+        // Verify replica index passes integrity check and matches primary LSN
+        let p_engine = lg_testkit::workload::open(&case.primary_root).unwrap();
+        let r_engine = lg_testkit::workload::open(&case.replica_root).unwrap();
+        assert_eq!(
+            r_engine.next_lsn(),
+            p_engine.next_lsn(),
+            "{spec}: replica LSN does not match primary after catch-up"
+        );
+        !case.child_exited_cleanly
+    });
+    let checked = deaths.len();
+    let killed = deaths.iter().filter(|died| **died).count();
 
     assert!(checked > 0);
     assert!(
@@ -529,7 +637,7 @@ fn backup_child_completes_without_a_failpoint() {
 
 #[test]
 fn backup_failpoints_leave_only_verified_bundles() {
-    for point in BACKUP_FAILPOINTS {
+    run_cases(BACKUP_FAILPOINTS, |point| {
         // Every backup boundary is reached once per child invocation.
         {
             let nth = 1u32;
@@ -584,7 +692,7 @@ fn backup_failpoints_leave_only_verified_bundles() {
                 Some(77_777)
             );
         }
-    }
+    });
 }
 
 /// A node identity is either absent, so `init` runs again, or complete: never
@@ -628,38 +736,36 @@ fn a_kill_during_init_leaves_no_half_formed_identity() {
 /// told, and the process dies in that window. Recovery must find it.
 #[test]
 fn a_kill_between_the_commit_point_and_the_index_loses_nothing() {
-    for nth in [1u32, 2, 3, 5, 8, 13, 21] {
-        let spec = format!("engine.after_commit_point=abort:{nth}");
-        let case = run_workload(&spec);
+    let hits = [1, 2, 3, 5, 8, 13, 21];
+    run_cases(&specs(&["engine.after_commit_point"], &hits), |spec| {
+        let case = run_workload(spec);
 
         assert!(
             !case.child_exited_cleanly,
-            "{spec}: expected the commit point to be reached at least {nth} times"
+            "{spec}: expected the commit point to be reached that often"
         );
 
-        let verdict = check(&case, &spec);
+        let verdict = check(&case, spec);
         assert!(
             verdict.completed > 0 || verdict.attempts > 0,
             "{spec}: the workload did nothing"
         );
-    }
+    });
 }
 
 /// Killing during the journal sync is the sharpest case: the record may or may
 /// not have reached the platter, and either answer has to be safe.
 #[test]
 fn a_kill_around_the_journal_sync_never_produces_a_torn_object() {
-    for point in [
+    let points = [
         "journal.before_append",
         "journal.after_append",
         "journal.after_sync",
-    ] {
-        for nth in [1u32, 6, 19] {
-            let spec = format!("{point}=abort:{nth}");
-            let case = run_workload(&spec);
-            check(&case, &spec);
-        }
-    }
+    ];
+    run_cases(&specs(&points, &[1, 6, 19]), |spec| {
+        let case = run_workload(spec);
+        check(&case, spec);
+    });
 }
 
 /// Recovery is not one-shot: a store crashed, recovered, and crashed again must

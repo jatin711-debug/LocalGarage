@@ -434,3 +434,28 @@ pub fn run_backup(root: &Path, backup_root: &Path) -> Result<()> {
     lg_core::backup::create(&mut engine, backup_root, "snapshot")?;
     Ok(())
 }
+
+/// Edits written by [`run_configs`].
+pub const CONFIG_EDITS: u32 = 24;
+/// The two records each edit changes together.
+pub const CONFIG_KEYS: [&str; 2] = ["people/a/1", "people/a/2"];
+
+/// Two related config records rewritten together again and again, the way
+/// naming people does, with compaction in between. After each edit returns,
+/// its number is appended to `ack_path` and synced.
+pub fn run_configs(root: &Path, ack_path: &Path) -> Result<()> {
+    use std::io::Write;
+    let io = |e| lg_core::Error::io(ack_path, e);
+    let mut engine = open(root)?;
+    let mut acks = std::fs::File::create(ack_path).map_err(io)?;
+    for edit in 1..=CONFIG_EDITS {
+        engine.set_configs(&CONFIG_KEYS.map(|key| (key.to_string(), edit.to_string())))?;
+        writeln!(acks, "{edit}").map_err(io)?;
+        acks.sync_data().map_err(io)?;
+        if edit % 8 == 0 {
+            engine.roll_journal()?;
+            engine.compact(0)?;
+        }
+    }
+    Ok(())
+}

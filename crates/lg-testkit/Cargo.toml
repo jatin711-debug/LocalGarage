@@ -14,6 +14,12 @@ lg-core = { path = "../lg-core", features = ["failpoints"] }
 [dev-dependencies]
 tempfile.workspace = true
 
+# Neither has unit tests, and an empty test program still costs seconds.
+[lib]
+test = false
+doctest = false
+
 [[bin]]
 name = "lg-crash-victim"
 path = "src/bin/crash_victim.rs"
+test = false

@@ -272,10 +272,10 @@ test:
 	cargo test --workspace --no-fail-fast
 
 crash-test:
-	cargo test -p lg-testkit --release
+	cargo test -p lg-testkit --profile crash
 
 soak-test:
-	cargo test -p lg-testkit --release --test crash extended_deterministic_restart_soak -- --ignored
+	cargo test -p lg-testkit --profile crash --test crash extended_deterministic_restart_soak -- --ignored
 
 fmt:
 	cargo fmt --all

@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -30,11 +30,35 @@ parking_lot = "0.12"
 indicatif = "0.17"
 moka = { version = "0.12.16", default-features = false, features = ["sync"] }
 
+# Tests run in the dev profile. Line numbers in backtraces are enough there,
+# and full debug info makes linking slow. For a debugger: CARGO_PROFILE_DEV_DEBUG=full
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Password hashing, chunk hashing and SQLite dominate the tests when unoptimized.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.blake3]
+opt-level = 3
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# The crash suite on optimized code, without the slow link of a release.
+[profile.crash]
+inherits = "release"
+lto = false
+codegen-units = 16
 
 [profile.release-debug]
 inherits = "release"
