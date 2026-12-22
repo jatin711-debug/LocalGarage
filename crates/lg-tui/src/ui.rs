@@ -245,13 +245,30 @@ fn render_explorer(f: &mut Frame, app: &App, area: Rect) {
     }
 
     let visible = app.visible_object_indices();
+    let viewport_rows = left_chunks[1].height.saturating_sub(2) as usize;
+    let scroll_offset = if viewport_rows == 0 || visible.len() <= viewport_rows {
+        0
+    } else if app.selected_index >= viewport_rows {
+        app.selected_index
+            .saturating_sub(viewport_rows.saturating_sub(1))
+            .min(visible.len().saturating_sub(viewport_rows))
+    } else {
+        0
+    };
+    let end = if viewport_rows == 0 {
+        visible.len()
+    } else {
+        (scroll_offset + viewport_rows).min(visible.len())
+    };
+
     let items: Vec<ListItem> = if visible.is_empty() {
         vec![ListItem::new("  (No stored objects found)")]
     } else {
-        visible
+        visible[scroll_offset..end]
             .iter()
             .enumerate()
-            .map(|(idx, object_index)| {
+            .map(|(offset, object_index)| {
+                let idx = scroll_offset + offset;
                 let obj = &app.objects[*object_index];
                 let is_selected = idx == app.selected_index;
                 let size_str = obj
@@ -288,7 +305,12 @@ fn render_explorer(f: &mut Frame, app: &App, area: Rect) {
                     ),
                     Span::styled(ver_str, Style::default().fg(COLOR_MUTED)),
                 ]);
-                ListItem::new(line)
+                let item = ListItem::new(line);
+                if is_selected {
+                    item.style(Style::default().bg(COLOR_SELECT))
+                } else {
+                    item
+                }
             })
             .collect()
     };

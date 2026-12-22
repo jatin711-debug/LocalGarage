@@ -76,72 +76,74 @@ pub async fn run_p2p_sync<D: Durability + Clone, C: Chunker>(
 ) -> Result<P2pSyncStats, Box<dyn std::error::Error + Send + Sync>> {
     let mut stats = P2pSyncStats::default();
 
-    // Select first reachable endpoint
-    let mut working_endpoint: Option<String> = None;
-    let mut client: Option<HttpClient> = None;
-
-    for ep in &ticket.endpoints {
-        if !ep.starts_with("https://") {
-            continue;
-        }
-        let Some(fingerprint) = &ticket.tls_fingerprint else {
-            continue;
-        };
-        let follow_cfg = FollowConfig {
-            primary_url: ep.clone(),
-            token: ticket.token.clone(),
-            insecure: false,
-            ca_cert: None,
-        };
-
-        let c = match crate::replication::create_pinned_replication_client(&follow_cfg, fingerprint)
-        {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::debug!(endpoint = %ep, error = %e, "P2P pinned client construction failed");
+    // Race all pinned HTTPS endpoints concurrently so unreachable LAN/WAN
+    // candidates do not burn serial 3s timeouts before trying the next one.
+    let mut probes = tokio::task::JoinSet::new();
+    if let Some(fingerprint) = &ticket.tls_fingerprint {
+        for ep in &ticket.endpoints {
+            if !ep.starts_with("https://") {
                 continue;
             }
-        };
-        {
-            let health_url = format!("{}/v1/health", ep.trim_end_matches('/'));
-            match c
-                .get(&health_url)
-                .timeout(Duration::from_secs(3))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => {
-                    working_endpoint = Some(ep.clone());
-                    client = Some(c);
-                    break;
-                }
-                Ok(resp) => {
-                    tracing::debug!(endpoint = %ep, status = %resp.status(), "P2P peer health returned an error");
-                }
+            let follow_cfg = FollowConfig {
+                primary_url: ep.clone(),
+                token: ticket.token.clone(),
+                insecure: false,
+                ca_cert: None,
+            };
+            let c = match crate::replication::create_pinned_replication_client(
+                &follow_cfg,
+                fingerprint,
+            ) {
+                Ok(c) => c,
                 Err(e) => {
-                    tracing::debug!(endpoint = %ep, error = %e, "P2P peer health failed");
+                    tracing::debug!(endpoint = %ep, error = %e, "P2P pinned client construction failed");
+                    continue;
                 }
-            }
+            };
+            let ep = ep.clone();
+            probes.spawn(async move {
+                let health_url = format!("{}/v1/health", ep.trim_end_matches('/'));
+                match c
+                    .get(&health_url)
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => Some((ep, c)),
+                    Ok(resp) => {
+                        tracing::debug!(endpoint = %ep, status = %resp.status(), "P2P peer health returned an error");
+                        None
+                    }
+                    Err(e) => {
+                        tracing::debug!(endpoint = %ep, error = %e, "P2P peer health failed");
+                        None
+                    }
+                }
+            });
         }
     }
 
-    let (endpoint, client) = match (working_endpoint, client) {
-        (Some(ep), Some(c)) => (ep, c),
-        _ => {
-            return Err("could not establish connection to any peer endpoint in ticket".into());
+    let mut chosen: Option<(String, HttpClient)> = None;
+    while let Some(res) = probes.join_next().await {
+        if let Ok(Some(pair)) = res {
+            probes.abort_all();
+            chosen = Some(pair);
+            break;
         }
-    };
+    }
 
+    let (endpoint, client) =
+        chosen.ok_or("could not establish connection to any peer endpoint in ticket")?;
+
+    let base = endpoint.trim_end_matches('/').to_string();
     tracing::info!(endpoint = %endpoint, node = %ticket.node_id, "Connected to P2P peer");
+
+    const P2P_CHUNK_CONCURRENCY: usize = 4;
 
     // Replicate journal records starting from local next_lsn
     loop {
         let next_lsn = engine.next_lsn();
-        let records_url = format!(
-            "{}/v1/replication/records?from_lsn={}&limit=100",
-            endpoint.trim_end_matches('/'),
-            next_lsn
-        );
+        let records_url = format!("{base}/v1/replication/records?from_lsn={next_lsn}&limit=100");
 
         let mut req = client.get(&records_url);
         if let Some(tok) = &ticket.token {
@@ -165,6 +167,10 @@ pub async fn run_p2p_sync<D: Durability + Clone, C: Chunker>(
         }
 
         use base64::engine::general_purpose::STANDARD as BASE64;
+        let mut decoded = Vec::with_capacity(rep_resp.records.len());
+        let mut missing_chunks = Vec::new();
+        let mut seen_chunks = std::collections::HashSet::new();
+
         for (index, record_dto) in rep_resp.records.iter().enumerate() {
             if record_dto.lsn != next_lsn + index as u64 {
                 return Err("peer returned a replication LSN gap".into());
@@ -174,44 +180,53 @@ pub async fn run_p2p_sync<D: Durability + Clone, C: Chunker>(
                 lg_core::journal::Record::decode(record_dto.kind, &payload, record_dto.lsn)?
                     .ok_or_else(|| format!("unknown record kind {}", record_dto.kind))?;
 
-            // Pull any missing blobs before applying the record
             if let lg_core::journal::Record::ObjectCommit(commit) = &record {
                 if let lg_core::journal::Body::Chunked(chunks) = &commit.body {
                     for chunk in chunks {
-                        if !engine.verify_blob(&chunk.hash)? {
-                            // Missing blob: pull from peer
-                            let blob_url = format!(
-                                "{}/v1/blobs/{}",
-                                endpoint.trim_end_matches('/'),
-                                chunk.hash.to_hex()
-                            );
-                            let mut b_req = client.get(&blob_url);
-                            if let Some(tok) = &ticket.token {
-                                b_req = b_req.header("Authorization", format!("Bearer {tok}"));
-                            }
-                            let b_resp = b_req.send().await?;
-                            if !b_resp.status().is_success() {
-                                return Err(format!(
-                                    "peer rejected blob pull: {}",
-                                    b_resp.status()
-                                )
-                                .into());
-                            }
-                            let blob_bytes = b_resp.bytes().await?;
-                            engine.repair_blob(&chunk.hash, &blob_bytes)?;
-                            if !engine.verify_blob(&chunk.hash)? {
-                                return Err("repaired peer blob failed verification".into());
-                            }
-                            stats.blobs_repaired += 1;
-                            stats.bytes_replicated += blob_bytes.len() as u64;
+                        if seen_chunks.insert(chunk.hash) && !engine.verify_blob(&chunk.hash)? {
+                            missing_chunks.push(chunk.hash);
                         }
                     }
                 }
             }
-
-            engine.apply_replicated_record(record_dto.lsn, &record)?;
-            stats.records_applied += 1;
+            decoded.push((record_dto.lsn, record));
         }
+
+        // Pull missing chunks concurrently (bounded) before committing metadata.
+        let mut iter = missing_chunks.into_iter();
+        let mut in_flight = tokio::task::JoinSet::new();
+        loop {
+            while in_flight.len() < P2P_CHUNK_CONCURRENCY {
+                let Some(hash) = iter.next() else { break };
+                let client = client.clone();
+                let base = base.clone();
+                let token = ticket.token.clone();
+                in_flight.spawn(async move {
+                    let blob_url = format!("{base}/v1/blobs/{}", hash.to_hex());
+                    let mut b_req = client.get(&blob_url);
+                    if let Some(tok) = &token {
+                        b_req = b_req.header("Authorization", format!("Bearer {tok}"));
+                    }
+                    let b_resp = b_req.send().await.map_err(|e| e.to_string())?;
+                    if !b_resp.status().is_success() {
+                        return Err(format!("peer rejected blob pull: {}", b_resp.status()));
+                    }
+                    let blob_bytes = b_resp.bytes().await.map_err(|e| e.to_string())?;
+                    Ok::<_, String>((hash, blob_bytes))
+                });
+            }
+            let Some(res) = in_flight.join_next().await else {
+                break;
+            };
+            let (hash, blob_bytes) = res.map_err(|e| format!("chunk pull task failed: {e}"))??;
+            // repair_blob cryptographically verifies bytes against hash before storing.
+            engine.repair_blob(&hash, &blob_bytes)?;
+            stats.blobs_repaired += 1;
+            stats.bytes_replicated += blob_bytes.len() as u64;
+        }
+
+        let applied = engine.apply_replicated_batch(&decoded)?;
+        stats.records_applied += applied as u64;
 
         if !rep_resp.has_more {
             break;

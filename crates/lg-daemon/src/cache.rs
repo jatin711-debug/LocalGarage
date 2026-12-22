@@ -82,6 +82,8 @@ impl ThumbnailEntry {
 pub struct CacheManager {
     thumbnails: Cache<ThumbnailKey, Arc<ThumbnailEntry>>,
     diagnostics: Cache<(), Arc<DiagnosticSnapshot>>,
+    /// Most recent completed scrub report, reused by fast diagnostics polls.
+    last_scrub: parking_lot::Mutex<Option<lg_core::engine::ScrubReport>>,
     /// Held for the length of a full diagnostic scan, so scans never stack.
     diagnostics_scan: parking_lot::Mutex<()>,
     /// Bumped each time a scan stores its snapshot.
@@ -104,6 +106,7 @@ impl CacheManager {
         Self {
             thumbnails,
             diagnostics,
+            last_scrub: parking_lot::Mutex::new(None),
             diagnostics_scan: parking_lot::Mutex::new(()),
             diagnostics_generation: std::sync::atomic::AtomicU64::new(0),
             metrics,
@@ -132,13 +135,10 @@ impl CacheManager {
             Ok(bytes) => Arc::new(ThumbnailEntry::success(bytes)),
             Err(error) => Arc::new(ThumbnailEntry::failure(error)),
         });
-        self.refresh_thumbnail_metrics();
 
         let result = entry.result.clone();
         if result.is_err() {
             self.thumbnails.invalidate(&key);
-            self.thumbnails.run_pending_tasks();
-            self.refresh_thumbnail_metrics();
         }
         result
     }
@@ -147,14 +147,32 @@ impl CacheManager {
     pub fn insert_thumbnail(&self, key: ThumbnailKey, bytes: Arc<[u8]>) {
         self.thumbnails
             .insert(key, Arc::new(ThumbnailEntry::success(bytes)));
-        self.thumbnails.run_pending_tasks();
-        self.refresh_thumbnail_metrics();
     }
 
     pub fn invalidate_thumbnail(&self, key: &ThumbnailKey) {
         self.thumbnails.invalidate(key);
+    }
+
+    /// Synchronize Moka thumbnail entry/byte gauges on metrics scrape rather
+    /// than forcing synchronous maintenance on every thumbnail request.
+    pub fn sync_thumbnail_metrics(&self) {
         self.thumbnails.run_pending_tasks();
-        self.refresh_thumbnail_metrics();
+        self.metrics.thumbnail_cache_entries.store(
+            self.thumbnails.entry_count(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.metrics.thumbnail_cache_bytes.store(
+            self.thumbnails.weighted_size(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    pub fn last_scrub(&self) -> Option<lg_core::engine::ScrubReport> {
+        self.last_scrub.lock().clone()
+    }
+
+    pub fn store_last_scrub(&self, report: lg_core::engine::ScrubReport) {
+        *self.last_scrub.lock() = Some(report);
     }
 
     pub fn diagnostics(&self) -> Option<Arc<DiagnosticSnapshot>> {
@@ -172,7 +190,6 @@ impl CacheManager {
 
     pub fn store_diagnostics(&self, snapshot: Arc<DiagnosticSnapshot>) {
         self.diagnostics.insert((), snapshot);
-        self.diagnostics.run_pending_tasks();
         self.diagnostics_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
@@ -191,19 +208,6 @@ impl CacheManager {
 
     pub fn invalidate_diagnostics(&self) {
         self.diagnostics.invalidate(&());
-        self.diagnostics.run_pending_tasks();
-    }
-
-    fn refresh_thumbnail_metrics(&self) {
-        self.thumbnails.run_pending_tasks();
-        self.metrics.thumbnail_cache_entries.store(
-            self.thumbnails.entry_count(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        self.metrics.thumbnail_cache_bytes.store(
-            self.thumbnails.weighted_size(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
     }
 }
 

@@ -20,17 +20,16 @@ tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "s
 tokio-stream = "0.1.19"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 ring = "0.17"
-rustls = { version = "0.23", features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-pki-types = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 hyper = "1"
-hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
-tower = "0.5.3"
-tower-http = { version = "0.7.0", features = ["limit", "trace"] }
+hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio"] }
+tower-http = { version = "0.7.0", features = ["limit"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 base64 = "0.22"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "http2"] }
 parking_lot = { workspace = true }
 moka = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }

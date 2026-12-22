@@ -1,4 +1,4 @@
-"""Dependency-free Python client for the LocalGarage v0.7.2 API.
+"""Dependency-free Python client for the LocalGarage v0.8.0 API.
 
 The client intentionally uses only the Python standard library so it can run on
 desktop Python, Termux, and small maintenance scripts. Object downloads are
@@ -8,7 +8,11 @@ read is surfaced as an error instead of being returned as a successful object.
 
 from __future__ import annotations
 
+import concurrent.futures
+import http.client
 import json
+import queue
+import socket
 import ssl
 import time
 import urllib.error
@@ -16,7 +20,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Union
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Union
 import uuid
 
 
@@ -39,7 +43,7 @@ class LocalGarageError(RuntimeError):
 
     ``committed`` is true for ``index_behind``: the write reached the journal
     and is durable, but the node has not made it visible yet. Re-send it with
-    the same idempotency key to receive its result; do not treat it as lost.
+    the same idempotency key to receive its result; never treat it as lost.
     ``durable_through_lsn`` then names the journal position it is durable at.
     """
 
@@ -210,12 +214,60 @@ def _object_meta(value: Mapping[str, Any]) -> ObjectMeta:
     )
 
 
+class _PooledHTTPResponse:
+    """File-like HTTP response wrapper that returns reusable Keep-Alive
+    connections to ``LocalGarageClient``'s pool on close."""
+
+    def __init__(
+        self,
+        client: "LocalGarageClient",
+        conn: http.client.HTTPConnection,
+        response: http.client.HTTPResponse,
+    ) -> None:
+        self._client = client
+        self._conn: Optional[http.client.HTTPConnection] = conn
+        self._response = response
+        self.status = response.status
+        self.reason = response.reason
+        self.headers = response.headers
+
+    def read(self, amt: Optional[int] = None) -> bytes:
+        return self._response.read(amt)
+
+    def readinto(self, b: bytearray) -> int:
+        return self._response.readinto(b)
+
+    def close(self) -> None:
+        conn = self._conn
+        if conn is None:
+            return
+        self._conn = None
+        can_reuse = (
+            self._response.isclosed()
+            and not self._response.will_close
+            and conn.sock is not None
+        )
+        self._response.close()
+        if can_reuse:
+            self._client._release_connection(conn)
+        else:
+            conn.close()
+
+    def __enter__(self) -> "_PooledHTTPResponse":
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        self.close()
+        return False
+
+
 class LocalGarageClient:
     """Synchronous client for a LocalGarage storage node.
 
-    ``verify_tls`` defaults to ``True``. For private certificate authorities,
-    pass ``ca_file``. Disabling verification is intended only for local
-    development and should never be used for a public tunnel.
+    Uses a thread-safe stdlib HTTP/1.1 Keep-Alive connection pool with zero
+    third-party dependencies. ``verify_tls`` defaults to ``True``. For private
+    certificate authorities, pass ``ca_file``. Disabling verification is intended
+    only for local development and should never be used for a public tunnel.
     """
 
     def __init__(
@@ -226,6 +278,7 @@ class LocalGarageClient:
         *,
         ca_file: Optional[Union[str, Path]] = None,
         timeout: float = 30.0,
+        pool_size: int = 8,
     ) -> None:
         endpoint, uri_token, _ = self._parse_endpoint(endpoint)
         self.endpoint = endpoint.rstrip("/")
@@ -235,12 +288,70 @@ class LocalGarageClient:
         self._session_cookie: Optional[str] = None
         self._csrf_token: Optional[str] = None
 
+        parsed = urllib.parse.urlsplit(self.endpoint)
+        self._scheme = parsed.scheme.lower()
+        self._host = parsed.hostname or ""
+        self._port = parsed.port or (443 if self._scheme == "https" else 80)
+        self._base_path = parsed.path.rstrip("/")
+        self._pool: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue(
+            maxsize=max(1, pool_size)
+        )
+
         if not verify_tls:
             self.ssl_context = ssl._create_unverified_context()
         else:
             self.ssl_context = ssl.create_default_context(
                 cafile=str(ca_file) if ca_file else None
             )
+
+    def close(self) -> None:
+        """Close all idle Keep-Alive connections in the pool."""
+        while True:
+            try:
+                conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "LocalGarageClient":
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        self.close()
+        return False
+
+    def _new_connection(self) -> http.client.HTTPConnection:
+        if self._scheme == "https":
+            return http.client.HTTPSConnection(
+                self._host,
+                self._port,
+                timeout=self.timeout,
+                context=self.ssl_context,
+            )
+        return http.client.HTTPConnection(
+            self._host,
+            self._port,
+            timeout=self.timeout,
+        )
+
+    def _acquire_connection(self) -> tuple[http.client.HTTPConnection, bool]:
+        while True:
+            try:
+                conn = self._pool.get_nowait()
+            except queue.Empty:
+                return self._new_connection(), False
+            if conn.sock is not None:
+                return conn, True
+            conn.close()
+
+    def _release_connection(self, conn: http.client.HTTPConnection) -> None:
+        try:
+            self._pool.put_nowait(conn)
+        except queue.Full:
+            conn.close()
 
     def set_token(self, token: Optional[str]) -> None:
         """Replace the bearer token on a long-lived client."""
@@ -298,7 +409,7 @@ class LocalGarageClient:
         self,
         method: str,
         path: str,
-        data: Optional[bytes] = None,
+        data: Optional[Any] = None,
         headers: Optional[Mapping[str, str]] = None,
         *,
         mutating: bool = False,
@@ -311,35 +422,73 @@ class LocalGarageClient:
         )
 
     def _open(self, request: urllib.request.Request) -> Any:
-        try:
-            return urllib.request.urlopen(
-                request, context=self.ssl_context, timeout=self.timeout
-            )
-        except urllib.error.HTTPError as error:
-            raw = error.read()
-            message = str(error.reason or f"HTTP {error.code}")
-            kind = "http_error"
-            durable_through_lsn = None
+        parsed = urllib.parse.urlsplit(request.full_url)
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+        method = request.get_method()
+        headers = dict(request.header_items())
+        body = request.data
+        replayable_body = body is None or isinstance(body, (bytes, bytearray, memoryview))
+
+        for attempt in range(2):
+            conn, reused = self._acquire_connection()
             try:
-                payload = json.loads(raw.decode("utf-8"))
-                message = str(payload.get("error", message))
-                kind = str(payload.get("kind", kind))
-                lsn = payload.get("durable_through_lsn")
-                durable_through_lsn = lsn if isinstance(lsn, int) else None
-            except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
-                if raw:
-                    message = raw.decode("utf-8", errors="replace")
-            retry_after = error.headers.get("Retry-After")
-            retry = int(retry_after) if retry_after and retry_after.isdigit() else None
-            raise LocalGarageError(
-                message,
-                status=error.code,
-                kind=kind,
-                retry_after=retry,
-                durable_through_lsn=durable_through_lsn,
-            ) from error
-        except (urllib.error.URLError, TimeoutError, OSError) as error:
-            raise LocalGarageError(str(error), kind="transport_error") from error
+                if conn.sock is None:
+                    conn.connect()
+                    try:
+                        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
+                conn.request(method, target, body=body, headers=headers)
+                response = conn.getresponse()
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                ConnectionResetError,
+                BrokenPipeError,
+            ) as error:
+                conn.close()
+                if reused and replayable_body and attempt == 0:
+                    continue
+                raise LocalGarageError(str(error), kind="transport_error") from error
+            except (http.client.HTTPException, TimeoutError, OSError) as error:
+                conn.close()
+                raise LocalGarageError(str(error), kind="transport_error") from error
+
+            if response.status >= 400:
+                raw = response.read()
+                can_reuse = response.isclosed() and not response.will_close and conn.sock is not None
+                response.close()
+                if can_reuse:
+                    self._release_connection(conn)
+                else:
+                    conn.close()
+                message = str(response.reason or f"HTTP {response.status}")
+                kind = "http_error"
+                durable_through_lsn = None
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                    message = str(payload.get("error", message))
+                    kind = str(payload.get("kind", kind))
+                    lsn = payload.get("durable_through_lsn")
+                    durable_through_lsn = lsn if isinstance(lsn, int) else None
+                except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+                    if raw:
+                        message = raw.decode("utf-8", errors="replace")
+                retry_after = response.headers.get("Retry-After")
+                retry = int(retry_after) if retry_after and retry_after.isdigit() else None
+                raise LocalGarageError(
+                    message,
+                    status=response.status,
+                    kind=kind,
+                    retry_after=retry,
+                    durable_through_lsn=durable_through_lsn,
+                )
+
+            return _PooledHTTPResponse(self, conn, response)
+
+        raise LocalGarageError("connection closed before receiving a response", kind="transport_error")
 
     def _json(
         self,
@@ -435,7 +584,7 @@ class LocalGarageClient:
         and its original result is returned (``deduplicated`` set).
         """
         key = idempotency_key or uuid.uuid4().hex
-        body = bytes(data)
+        body = data if isinstance(data, (bytes, bytearray, memoryview)) else bytes(data)
         attempt = 0
         while True:
             request = self._request(
@@ -444,6 +593,7 @@ class LocalGarageClient:
                 data=body,
                 headers={
                     "Content-Type": "application/octet-stream",
+                    "Content-Length": str(len(body)),
                     "x-lg-idempotency-key": key,
                 },
                 mutating=True,
@@ -460,13 +610,64 @@ class LocalGarageClient:
     def put_file(
         self, name: str, path: Union[str, Path], idempotency_key: Optional[str] = None
     ) -> ObjectMeta:
-        """Upload a local file using the stdlib transport.
+        """Stream a local file with constant memory and a declared Content-Length."""
+        file_path = Path(path)
+        size = file_path.stat().st_size
+        key = idempotency_key or uuid.uuid4().hex
+        attempt = 0
+        with file_path.open("rb") as stream:
+            while True:
+                stream.seek(0)
+                request = self._request(
+                    "PUT",
+                    f"/v1/objects/{self._object_path(name)}",
+                    data=stream,
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": str(size),
+                        "x-lg-idempotency-key": key,
+                    },
+                    mutating=True,
+                )
+                try:
+                    with self._open(request) as response:
+                        return _object_meta(json.loads(response.read().decode("utf-8")))
+                except LocalGarageError as error:
+                    if error.kind not in RETRYABLE_WRITE_KINDS or attempt >= self.write_retries:
+                        raise
+                    time.sleep(_retry_delay(error, attempt))
+                    attempt += 1
 
-        The stdlib transport does not expose a portable streaming request body,
-        so callers needing constant-memory uploads should use the resumable API
-        with ``stage_chunk`` and a bounded chunk size.
+    def iter_bytes(
+        self,
+        name: str,
+        *,
+        chunk_size: int = 256 * 1024,
+        start: Optional[int] = None,
+        end: Optional[int] = None,
+    ) -> Iterator[bytes]:
+        """Yield verified byte chunks from an object without buffering the full payload.
+
+        Verifies total received bytes against ``Content-Length`` before finishing
+        and raises ``LocalGarageError(..., kind="truncated_download")`` on short reads.
         """
-        return self.put(name, Path(path).read_bytes(), idempotency_key)
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be >= 1")
+        with self.get_response(name, start=start, end=end) as response:
+            expected_raw = response.headers.get("Content-Length")
+            expected = int(expected_raw) if expected_raw is not None else None
+            received = 0
+            while True:
+                chunk = response.read(chunk_size)
+                if not chunk:
+                    break
+                received += len(chunk)
+                yield chunk
+            if expected is not None and received != expected:
+                raise LocalGarageError(
+                    f"truncated download: expected {expected} bytes, got {received}",
+                    kind="truncated_download",
+                )
 
     def get(self, name: str) -> bytes:
         """Download and length-check a complete object."""
@@ -633,18 +834,32 @@ class LocalGarageClient:
         )
         return SessionStatus(**value)
 
-    def stage_chunk(self, session_id: str, seq: int, data: bytes) -> Dict[str, Any]:
+    def stage_chunk(
+        self, session_id: str, seq: int, data: Union[bytes, bytearray, memoryview]
+    ) -> Dict[str, Any]:
         if len(data) > SESSION_CHUNK_MAX:
             raise ValueError(f"session chunks must be <= {SESSION_CHUNK_MAX} bytes")
-        request = self._request(
-            "PUT",
-            f"/v1/uploads/sessions/{self._component(session_id)}/chunks/{seq}",
-            data=bytes(data),
-            headers={"Content-Type": "application/octet-stream"},
-            mutating=True,
-        )
-        with self._open(request) as response:
-            return json.loads(response.read().decode("utf-8"))
+        body = data if isinstance(data, (bytes, bytearray, memoryview)) else bytes(data)
+        attempt = 0
+        while True:
+            request = self._request(
+                "PUT",
+                f"/v1/uploads/sessions/{self._component(session_id)}/chunks/{seq}",
+                data=body,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": str(len(body)),
+                },
+                mutating=True,
+            )
+            try:
+                with self._open(request) as response:
+                    return json.loads(response.read().decode("utf-8"))
+            except LocalGarageError as error:
+                if error.kind not in RETRYABLE_WRITE_KINDS or attempt >= self.write_retries:
+                    raise
+                time.sleep(_retry_delay(error, attempt))
+                attempt += 1
 
     def upload_resumable(
         self,
@@ -652,6 +867,7 @@ class LocalGarageClient:
         data: Union[bytes, bytearray, memoryview],
         *,
         chunk_size: int = SESSION_CHUNK_MAX,
+        concurrency: int = 4,
     ) -> ObjectMeta:
         """Upload a bounded-chunk resumable object and commit it atomically.
 
@@ -660,13 +876,31 @@ class LocalGarageClient:
         """
         if not 1 <= chunk_size <= SESSION_CHUNK_MAX:
             raise ValueError(f"chunk_size must be between 1 and {SESSION_CHUNK_MAX}")
+        workers = max(1, min(8, int(concurrency)))
         payload = memoryview(data).cast("B")
         if len(payload) == 0:
             return self.put(name, b"")
         session_id = self.create_upload_session(name)
+        offsets = list(range(0, len(payload), chunk_size))
         try:
-            for seq, offset in enumerate(range(0, len(payload), chunk_size)):
-                self.stage_chunk(session_id, seq, payload[offset : offset + chunk_size])
+            if workers <= 1 or len(offsets) <= 1:
+                for seq, offset in enumerate(offsets):
+                    self.stage_chunk(session_id, seq, payload[offset : offset + chunk_size])
+            else:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(workers, len(offsets))
+                ) as pool:
+                    futures = [
+                        pool.submit(
+                            self.stage_chunk,
+                            session_id,
+                            seq,
+                            payload[offset : offset + chunk_size],
+                        )
+                        for seq, offset in enumerate(offsets)
+                    ]
+                    for fut in futures:
+                        fut.result()
             return self.commit_upload_session(session_id)
         except Exception:
             try:
@@ -681,6 +915,7 @@ class LocalGarageClient:
         path: Union[str, Path],
         *,
         chunk_size: int = SESSION_CHUNK_MAX,
+        concurrency: int = 4,
     ) -> ObjectMeta:
         """Upload a local file with bounded memory through upload sessions.
 
@@ -689,6 +924,7 @@ class LocalGarageClient:
         """
         if not 1 <= chunk_size <= SESSION_CHUNK_MAX:
             raise ValueError(f"chunk_size must be between 1 and {SESSION_CHUNK_MAX}")
+        workers = max(1, min(8, int(concurrency)))
         file_path = Path(path)
         with file_path.open("rb") as stream:
             first = stream.read(chunk_size)
@@ -696,12 +932,36 @@ class LocalGarageClient:
                 return self.put(name, b"")
             session_id = self.create_upload_session(name)
             try:
-                seq = 0
-                chunk = first
-                while chunk:
-                    self.stage_chunk(session_id, seq, chunk)
-                    seq += 1
-                    chunk = stream.read(chunk_size)
+                if workers <= 1:
+                    seq = 0
+                    chunk = first
+                    while chunk:
+                        self.stage_chunk(session_id, seq, chunk)
+                        seq += 1
+                        chunk = stream.read(chunk_size)
+                else:
+                    # Keep at most `workers` chunks in flight so memory stays bounded.
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                        in_flight: List[concurrent.futures.Future[Any]] = [
+                            pool.submit(self.stage_chunk, session_id, 0, first)
+                        ]
+                        seq = 1
+                        while True:
+                            chunk = stream.read(chunk_size)
+                            if not chunk:
+                                break
+                            while len(in_flight) >= workers:
+                                done, pending = concurrent.futures.wait(
+                                    in_flight,
+                                    return_when=concurrent.futures.FIRST_COMPLETED,
+                                )
+                                for fut in done:
+                                    fut.result()
+                                in_flight = list(pending)
+                            in_flight.append(pool.submit(self.stage_chunk, session_id, seq, chunk))
+                            seq += 1
+                        for fut in in_flight:
+                            fut.result()
                 return self.commit_upload_session(session_id)
             except Exception:
                 try:

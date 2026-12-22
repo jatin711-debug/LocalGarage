@@ -17,6 +17,15 @@ export type TimelineBucket = {
   rows: LibraryObject[];
 };
 
+/** Encode an object key segment-by-segment so nested paths keep '/' intact. */
+export function encodeObjectPath(name: string): string {
+  return name
+    .replace(/^\/+/, "")
+    .split("/")
+    .map((part) => encodeURIComponent(part))
+    .join("/");
+}
+
 /** Prefer the media capture date while retaining upload time as a safe fallback. */
 export function timelineTimestamp(row: LibraryObject): number {
   return row.capture_time_unix_ms ?? row.created_at_unix_ms;
@@ -26,7 +35,8 @@ export function timelineTimestamp(row: LibraryObject): number {
 export function groupObjectsByTimeline(rows: LibraryObject[]): TimelineBucket[] {
   const sorted = [...rows].sort((left, right) => {
     const timestampDifference = timelineTimestamp(right) - timelineTimestamp(left);
-    return timestampDifference || left.name.localeCompare(right.name);
+    if (timestampDifference !== 0) return timestampDifference;
+    return left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
   });
   const buckets = new Map<string, TimelineBucket>();
 

@@ -72,11 +72,21 @@ impl VfsNode {
     }
 }
 
+/// How long a negative lookup (404) stays cached before re-probing the daemon.
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(3);
+const NEGATIVE_CACHE_MAX: usize = 1024;
+
 #[derive(Default)]
 struct TreeState {
     nodes: HashMap<String, VfsNode>,
     /// When the last complete listing was installed; `None` until the first.
     listed_at: Option<Instant>,
+    /// Daemon `next_lsn` observed at the start of the last complete listing,
+    /// used to skip full re-listings when no writes have landed.
+    last_next_lsn: Option<u64>,
+    /// Short-lived negative lookup cache to avoid HEAD storms for desktop.ini,
+    /// .DS_Store, and similar OS metadata probes.
+    negative: HashMap<String, Instant>,
 }
 
 /// High-level Virtual Filesystem client.
@@ -114,7 +124,9 @@ impl VirtualFileSystem {
 
     /// Refresh only if the cached listing is older than `max_age` (or there
     /// is none). Concurrent callers that find the cache stale wait for one
-    /// listing instead of each issuing their own.
+    /// listing instead of each issuing their own. When a listing already
+    /// exists, probes `/v1/health` first and skips re-listing if `next_lsn` is
+    /// unchanged.
     pub async fn refresh_if_stale(&self, max_age: Duration) -> Result<()> {
         if self.listing_is_fresh(max_age).await {
             return Ok(());
@@ -122,6 +134,19 @@ impl VirtualFileSystem {
         let _gate = self.refresh_gate.lock().await;
         if self.listing_is_fresh(max_age).await {
             return Ok(());
+        }
+        let cached_lsn = {
+            let tree = self.tree.read().await;
+            tree.listed_at.and(tree.last_next_lsn)
+        };
+        if let Some(prev_lsn) = cached_lsn {
+            if let Ok(health) = self.client.health().await {
+                if health.next_lsn == prev_lsn {
+                    let mut tree = self.tree.write().await;
+                    tree.listed_at = Some(Instant::now());
+                    return Ok(());
+                }
+            }
         }
         self.refresh_locked().await
     }
@@ -136,6 +161,10 @@ impl VirtualFileSystem {
 
     /// Full listing. The caller must hold `refresh_gate`.
     async fn refresh_locked(&self) -> Result<()> {
+        // Observe `next_lsn` *before* walking pages so any write landing during
+        // the walk advances the daemon past `snapshot_lsn` and triggers a real
+        // refresh on the next check.
+        let snapshot_lsn = self.client.health().await.ok().map(|h| h.next_lsn);
         let mut nodes = HashMap::new();
         ensure_dir(&mut nodes, "");
         let mut after: Option<String> = None;
@@ -148,13 +177,13 @@ impl VirtualFileSystem {
                 // Daemons that predate list metadata return names only.
                 for name in &page.names {
                     if let Some(meta) = self.client.head(name).await? {
-                        insert_file(&mut nodes, name, meta);
+                        insert_file_unsorted(&mut nodes, name, meta);
                     }
                 }
             } else {
                 for object in page.objects {
                     let name = object.name.clone();
-                    insert_file(&mut nodes, &name, listed_meta(object));
+                    insert_file_unsorted(&mut nodes, &name, listed_meta(object));
                 }
             }
             match page.next_after {
@@ -170,22 +199,40 @@ impl VirtualFileSystem {
             }
         }
 
+        // Sort & deduplicate every directory's entry list once in O(M log M).
+        for node in nodes.values_mut() {
+            if let VfsNode::Directory { entries, .. } = node {
+                entries.sort_unstable();
+                entries.dedup();
+            }
+        }
+
         let mut tree = self.tree.write().await;
         tree.nodes = nodes;
         tree.listed_at = Some(Instant::now());
+        tree.last_next_lsn = snapshot_lsn;
+        tree.negative.clear();
         Ok(())
     }
 
     /// Lookup metadata for a file or directory path.
     pub async fn lookup(&self, path: &str) -> Result<Option<VfsNode>> {
         let clean = path.trim_matches('/');
-        let tree_guard = self.tree.read().await;
-        if let Some(node) = tree_guard.nodes.get(clean) {
-            return Ok(Some(node.clone()));
-        }
-        drop(tree_guard);
-        if clean.is_empty() {
-            return Ok(None);
+        {
+            let tree_guard = self.tree.read().await;
+            if let Some(node) = tree_guard.nodes.get(clean) {
+                return Ok(Some(node.clone()));
+            }
+            if clean.is_empty() {
+                return Ok(None);
+            }
+            if tree_guard
+                .negative
+                .get(clean)
+                .is_some_and(|at| at.elapsed() < NEGATIVE_CACHE_TTL)
+            {
+                return Ok(None);
+            }
         }
 
         // Fallback: check remote head if not cached
@@ -197,10 +244,23 @@ impl VirtualFileSystem {
                 meta,
             };
             let mut write_guard = self.tree.write().await;
+            write_guard.negative.remove(clean);
             write_guard.nodes.insert(clean.to_string(), node.clone());
             return Ok(Some(node));
         }
 
+        let mut write_guard = self.tree.write().await;
+        if write_guard.negative.len() >= NEGATIVE_CACHE_MAX {
+            write_guard
+                .negative
+                .retain(|_, at| at.elapsed() < NEGATIVE_CACHE_TTL);
+            if write_guard.negative.len() >= NEGATIVE_CACHE_MAX {
+                write_guard.negative.clear();
+            }
+        }
+        write_guard
+            .negative
+            .insert(clean.to_string(), Instant::now());
         Ok(None)
     }
 
@@ -314,8 +374,17 @@ impl VirtualFileSystem {
             let _ = self.refresh_locked().await;
         }
         let mut tree = self.tree.write().await;
+        tree.negative.remove(clean);
+        // Any ancestor directory created by this write should also be cleared
+        // from the negative cache.
+        let mut prefix = clean;
+        while let Some((parent, _)) = prefix.rsplit_once('/') {
+            tree.negative.remove(parent);
+            prefix = parent;
+        }
         ensure_dir(&mut tree.nodes, "");
         insert_file(&mut tree.nodes, clean, meta);
+        tree.last_next_lsn = None;
     }
 
     async fn record_remove(&self, clean: &str) {
@@ -325,6 +394,7 @@ impl VirtualFileSystem {
         }
         let mut tree = self.tree.write().await;
         remove_file(&mut tree.nodes, clean);
+        tree.last_next_lsn = None;
     }
 }
 
@@ -377,6 +447,43 @@ fn add_entry(nodes: &mut HashMap<String, VfsNode>, dir: &str, child: &str) {
             entries.insert(position, child.to_string());
         }
     }
+}
+
+fn add_entry_unsorted(nodes: &mut HashMap<String, VfsNode>, dir: &str, child: &str) {
+    if let Some(VfsNode::Directory { entries, .. }) = nodes.get_mut(dir) {
+        entries.push(child.to_string());
+    }
+}
+
+fn insert_file_unsorted(nodes: &mut HashMap<String, VfsNode>, name: &str, meta: ObjectMeta) {
+    let clean = name.trim_matches('/');
+    if clean.is_empty() {
+        return;
+    }
+    let parts: Vec<&str> = clean.split('/').collect();
+    let Some((file_name, dirs)) = parts.split_last() else {
+        return;
+    };
+
+    let mut parent = String::new();
+    for dir in dirs {
+        let dir_path = join_path(&parent, dir);
+        ensure_dir(nodes, &dir_path);
+        add_entry_unsorted(nodes, &parent, dir);
+        parent = dir_path;
+    }
+    add_entry_unsorted(nodes, &parent, file_name);
+    if matches!(nodes.get(clean), Some(VfsNode::Directory { .. })) {
+        return;
+    }
+    nodes.insert(
+        clean.to_string(),
+        VfsNode::File {
+            name: (*file_name).to_string(),
+            path: clean.to_string(),
+            meta,
+        },
+    );
 }
 
 fn insert_file(nodes: &mut HashMap<String, VfsNode>, name: &str, meta: ObjectMeta) {

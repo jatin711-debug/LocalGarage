@@ -7,6 +7,8 @@ const daemonUrl = (
 export default defineConfig({
   root: "desktop",
   build: {
+    target: "es2022",
+    modulePreload: { polyfill: false },
     outDir: "../desktop-dist",
     emptyOutDir: true,
     sourcemap: false,

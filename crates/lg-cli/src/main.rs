@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use lg_core::durability::PlatformDurability;
 use lg_core::engine::{Engine, EngineConfig};
 use lg_daemon::auth::{mint, mint_replication, TokenStore};
@@ -23,6 +23,83 @@ use lg_sdk::Client;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    /// Path to the data directory.
+    path: PathBuf,
+    /// Address to bind HTTP server to.
+    #[arg(long, default_value = "127.0.0.1:7700")]
+    bind: SocketAddr,
+    /// Allow anonymous requests without bearer tokens (tests / initial setup).
+    #[arg(long)]
+    allow_anonymous: bool,
+    /// Enable TLS / HTTPS serving with local self-signed certificate.
+    #[arg(long)]
+    tls: bool,
+    /// Allow browser session cookies over plain HTTP on a trusted LAN.
+    #[arg(long, conflicts_with = "tls")]
+    allow_insecure_cookies: bool,
+    /// Inspect UPnP/STUN connectivity and print a safe LAN connection URI.
+    #[arg(long)]
+    auto_remote: bool,
+    /// Primary endpoint URL to replicate from (Follower mode).
+    #[arg(long)]
+    follow: Option<String>,
+    /// Bearer authentication token for replication from primary.
+    #[arg(long)]
+    follow_token: Option<String>,
+    /// Trust primary TLS certificate without CA validation.
+    #[arg(long)]
+    follow_insecure: bool,
+    /// Path to primary CA certificate PEM.
+    #[arg(long)]
+    follow_ca_cert: Option<PathBuf>,
+    /// Follower endpoint URL for zero-RPO synchronous 2-node replication.
+    #[arg(long)]
+    sync_replication_to: Option<String>,
+    /// Bearer authentication token for synchronous follower.
+    #[arg(long)]
+    sync_token: Option<String>,
+    /// Trust synchronous follower TLS certificate without CA validation.
+    #[arg(long)]
+    sync_insecure: bool,
+    /// Path to synchronous follower CA certificate PEM.
+    #[arg(long)]
+    sync_ca_cert: Option<PathBuf>,
+    /// Receive history pushed by a synchronous-replication primary. The
+    /// node becomes a read-only replica; the primary authenticates with a
+    /// credential from `lg token mint --replication-push`.
+    #[arg(long, conflicts_with_all = ["follow", "sync_replication_to"])]
+    accept_sync_replication: bool,
+    /// Passphrase for zero-knowledge at-rest ChaCha20-Poly1305 encryption.
+    #[arg(long)]
+    passphrase: Option<String>,
+    /// Path to 32-byte binary or 64-char hex key file for at-rest encryption.
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    /// Skip directory mutual exclusion locking (for exotic filesystems or sandbox debugging).
+    #[arg(long)]
+    skip_lock: bool,
+    /// Root directory for verified backup bundles (default: <PATH>/backups).
+    #[arg(long)]
+    backup_root: Option<PathBuf>,
+    /// Optional external HTTP embedder URL (or LG_EMBEDDER_URL), e.g. http://127.0.0.1:11434 or http://127.0.0.1:8080/v1/embeddings.
+    #[arg(long)]
+    embedder_url: Option<String>,
+    /// Model name sent to the external HTTP embedder (or LG_EMBEDDER_MODEL).
+    #[arg(long)]
+    embedder_model: Option<String>,
+    /// Matryoshka embedding dimension (128, 256, 512, or 768; or LG_EMBEDDER_DIM).
+    #[arg(long)]
+    embedder_dim: Option<u32>,
+    /// Optional bearer API key for the external HTTP embedder (or LG_EMBEDDER_API_KEY).
+    #[arg(long)]
+    embedder_api_key: Option<String>,
+    /// Explicitly allow persisting plaintext-derived embeddings in index.db on encrypted vaults.
+    #[arg(long)]
+    embedder_allow_encrypted: bool,
 }
 
 #[derive(Subcommand)]
@@ -44,66 +121,7 @@ enum Commands {
         allow_unsafe_filesystem: bool,
     },
     /// Start the LocalGarage storage daemon.
-    Serve {
-        /// Path to the data directory.
-        path: PathBuf,
-        /// Address to bind HTTP server to.
-        #[arg(long, default_value = "127.0.0.1:7700")]
-        bind: SocketAddr,
-        /// Allow anonymous requests without bearer tokens (tests / initial setup).
-        #[arg(long)]
-        allow_anonymous: bool,
-        /// Enable TLS / HTTPS serving with local self-signed certificate.
-        #[arg(long)]
-        tls: bool,
-        /// Allow browser session cookies over plain HTTP on a trusted LAN.
-        #[arg(long, conflicts_with = "tls")]
-        allow_insecure_cookies: bool,
-        /// Inspect UPnP/STUN connectivity and print a safe LAN connection URI.
-        #[arg(long)]
-        auto_remote: bool,
-        /// Primary endpoint URL to replicate from (Follower mode).
-        #[arg(long)]
-        follow: Option<String>,
-        /// Bearer authentication token for replication from primary.
-        #[arg(long)]
-        follow_token: Option<String>,
-        /// Trust primary TLS certificate without CA validation.
-        #[arg(long)]
-        follow_insecure: bool,
-        /// Path to primary CA certificate PEM.
-        #[arg(long)]
-        follow_ca_cert: Option<PathBuf>,
-        /// Follower endpoint URL for zero-RPO synchronous 2-node replication.
-        #[arg(long)]
-        sync_replication_to: Option<String>,
-        /// Bearer authentication token for synchronous follower.
-        #[arg(long)]
-        sync_token: Option<String>,
-        /// Trust synchronous follower TLS certificate without CA validation.
-        #[arg(long)]
-        sync_insecure: bool,
-        /// Path to synchronous follower CA certificate PEM.
-        #[arg(long)]
-        sync_ca_cert: Option<PathBuf>,
-        /// Receive history pushed by a synchronous-replication primary. The
-        /// node becomes a read-only replica; the primary authenticates with a
-        /// credential from `lg token mint --replication-push`.
-        #[arg(long, conflicts_with_all = ["follow", "sync_replication_to"])]
-        accept_sync_replication: bool,
-        /// Passphrase for zero-knowledge at-rest ChaCha20-Poly1305 encryption.
-        #[arg(long)]
-        passphrase: Option<String>,
-        /// Path to 32-byte binary or 64-char hex key file for at-rest encryption.
-        #[arg(long)]
-        key_file: Option<PathBuf>,
-        /// Skip directory mutual exclusion locking (for exotic filesystems or sandbox debugging).
-        #[arg(long)]
-        skip_lock: bool,
-        /// Root directory for verified backup bundles (default: <PATH>/backups).
-        #[arg(long)]
-        backup_root: Option<PathBuf>,
-    },
+    Serve(Box<ServeArgs>),
     /// Discover LocalGarage storage nodes on the local area network.
     Discover {
         /// Timeout in seconds to listen for node discovery beacons (default: 2s).
@@ -537,8 +555,9 @@ enum DropCommands {
     },
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -546,8 +565,18 @@ async fn main() -> ExitCode {
         )
         .init();
 
-    let cli = Cli::parse();
-    if let Err(e) = run(cli).await {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("error: failed to start async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(e) = runtime.block_on(run(cli)) {
         eprintln!("error: {e}");
         ExitCode::FAILURE
     } else {
@@ -612,27 +641,33 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("Node Identity: {node_id}");
             Ok(())
         }
-        Commands::Serve {
-            path,
-            bind,
-            allow_anonymous,
-            tls,
-            allow_insecure_cookies,
-            auto_remote,
-            follow,
-            follow_token,
-            follow_insecure,
-            follow_ca_cert,
-            sync_replication_to,
-            sync_token,
-            sync_insecure,
-            sync_ca_cert,
-            accept_sync_replication,
-            passphrase,
-            key_file,
-            skip_lock,
-            backup_root,
-        } => {
+        Commands::Serve(serve_args) => {
+            let ServeArgs {
+                path,
+                bind,
+                allow_anonymous,
+                tls,
+                allow_insecure_cookies,
+                auto_remote,
+                follow,
+                follow_token,
+                follow_insecure,
+                follow_ca_cert,
+                sync_replication_to,
+                sync_token,
+                sync_insecure,
+                sync_ca_cert,
+                accept_sync_replication,
+                passphrase,
+                key_file,
+                skip_lock,
+                backup_root,
+                embedder_url,
+                embedder_model,
+                embedder_dim,
+                embedder_api_key,
+                embedder_allow_encrypted,
+            } = *serve_args;
             if skip_lock {
                 std::env::set_var("LG_SKIP_LOCK", "1");
             }
@@ -792,6 +827,35 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             let is_enc = master_key.is_some();
             let backup_root = backup_root.unwrap_or_else(|| path.join("backups"));
+            let embedder_url = embedder_url.or_else(|| std::env::var("LG_EMBEDDER_URL").ok());
+            let embedder_model = embedder_model
+                .or_else(|| std::env::var("LG_EMBEDDER_MODEL").ok())
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| lg_daemon::search::DEFAULT_EMBEDDER_MODEL.to_string());
+            let embedder_dim = embedder_dim
+                .or_else(|| {
+                    std::env::var("LG_EMBEDDER_DIM")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                })
+                .unwrap_or(lg_daemon::search::DEFAULT_EMBEDDER_DIM);
+            let embedder_api_key = embedder_api_key
+                .or_else(|| std::env::var("LG_EMBEDDER_API_KEY").ok())
+                .filter(|v| !v.trim().is_empty());
+            let embedder = embedder_url.and_then(|url| {
+                let trimmed = url.trim().to_string();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                Some(lg_daemon::search::EmbedderConfig {
+                    url: trimmed,
+                    model: embedder_model,
+                    dim: embedder_dim,
+                    api_key: embedder_api_key,
+                    allow_encrypted: embedder_allow_encrypted,
+                    timeout: std::time::Duration::from_secs(30),
+                })
+            });
             let config = DaemonConfig {
                 bind,
                 allow_anonymous,
@@ -802,6 +866,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 accept_sync_replication,
                 encryption_key: master_key,
                 backup_root,
+                embedder,
                 ..DaemonConfig::default()
             };
             let state = AppState::new(engine, tokens, config);
@@ -813,6 +878,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if is_enc {
                 println!(
                     "🔐 Zero-Knowledge At-Rest Encryption: ACTIVE (ChaCha20-Poly1305 / Argon2id)"
+                );
+            }
+            if state.search().is_active() {
+                println!(
+                    "🔎 Semantic Search: ACTIVE (model={}, dim={})",
+                    state.search().model().unwrap_or_default(),
+                    state.search().dim().unwrap_or_default()
+                );
+            } else if state.search().encrypted_blocked() {
+                println!(
+                    "🔎 Semantic Search: PAUSED on encrypted vault (pass --embedder-allow-encrypted to opt in)"
                 );
             }
             serve(state).await?;
@@ -1376,7 +1452,7 @@ Start-Service -Name "LocalGarage""#,
                 ..DaemonConfig::default()
             };
             let state = AppState::new(engine, tokens, config);
-            let snapshot = lg_daemon::diagnostics::collect(&state)?;
+            let snapshot = lg_daemon::diagnostics::collect_fresh(&state)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&snapshot)?);
             } else {
@@ -1781,10 +1857,14 @@ Start-Service -Name "LocalGarage""#,
             insecure,
             ca_cert,
         } => {
+            use std::io::Write as _;
             let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
-            println!("Objects:");
-            let total = print_listing(&client, &prefix, None, &mut std::io::stdout()).await?;
-            println!("({total} total)");
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::with_capacity(64 * 1024, stdout.lock());
+            writeln!(out, "Objects:")?;
+            let total = print_listing(&client, &prefix, None, &mut out).await?;
+            writeln!(out, "({total} total)")?;
+            out.flush()?;
             Ok(())
         }
         Commands::Health {
@@ -1910,42 +1990,83 @@ struct UploadSource {
     digest: Option<tokio::sync::oneshot::Sender<String>>,
 }
 
-/// Stream a file as an upload body. The progress bar advances when the
-/// transport pulls each chunk. A file that shrinks below the declared length
-/// ends the stream with an error, so the daemon never commits a short object.
+/// Stream a file as an upload body. A dedicated blocking reader thread reads
+/// 1 MiB chunks and computes BLAKE3 off the async runtime while pipelining
+/// into the HTTP transport. A file that shrinks below the declared length ends
+/// the stream with an error, so the daemon never commits a short object.
 fn file_upload_stream(
     source: UploadSource,
 ) -> impl futures_util::Stream<Item = std::io::Result<lg_sdk::Bytes>> + Send + 'static {
-    futures_util::stream::try_unfold(source, |mut source| async move {
-        let remaining = source.len.saturating_sub(source.sent);
-        if remaining == 0 {
-            return Ok(None);
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<lg_sdk::Bytes>>(2);
+    tokio::spawn(async move {
+        let UploadSource {
+            file,
+            mut hasher,
+            mut sent,
+            len,
+            progress,
+            mut digest,
+        } = source;
+        if sent >= len {
+            return;
         }
-        let mut buf = vec![
-            0u8;
-            UPLOAD_READ_CHUNK
-                .min(usize::try_from(remaining).unwrap_or(UPLOAD_READ_CHUNK))
-        ];
-        let read = tokio::io::AsyncReadExt::read(&mut source.file, &mut buf).await?;
-        if read == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                format!(
-                    "file shrank during upload: read {} of {} bytes",
-                    source.sent, source.len
-                ),
-            ));
-        }
-        buf.truncate(read);
-        source.hasher.update(&buf);
-        source.sent += read as u64;
-        source.progress.inc(read as u64);
-        if source.sent == source.len {
-            if let Some(digest) = source.digest.take() {
-                let _ = digest.send(source.hasher.finish().to_hex());
+        let std_file = file.into_inner().into_std().await;
+        let _ = tokio::task::spawn_blocking(move || {
+            use std::io::Read as _;
+            let mut reader = std_file.take(len.saturating_sub(sent));
+            while sent < len {
+                let remaining = len.saturating_sub(sent);
+                let target =
+                    UPLOAD_READ_CHUNK.min(usize::try_from(remaining).unwrap_or(UPLOAD_READ_CHUNK));
+                let mut buf = Vec::with_capacity(target);
+                let mut filled = 0usize;
+                while filled < target {
+                    let prev_len = buf.len();
+                    let next_len = target;
+                    buf.resize(next_len, 0);
+                    match reader.read(&mut buf[prev_len..]) {
+                        Ok(0) => {
+                            buf.truncate(prev_len);
+                            break;
+                        }
+                        Ok(n) => {
+                            filled += n;
+                            buf.truncate(prev_len + n);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                            buf.truncate(prev_len);
+                        }
+                        Err(e) => {
+                            let _ = tx.blocking_send(Err(e));
+                            return;
+                        }
+                    }
+                }
+                if filled == 0 {
+                    let _ = tx.blocking_send(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("file shrank during upload: read {sent} of {len} bytes"),
+                    )));
+                    return;
+                }
+                hasher.update(&buf);
+                sent += filled as u64;
+                progress.inc(filled as u64);
+                if sent == len {
+                    if let Some(digest_tx) = digest.take() {
+                        let _ = digest_tx.send(hasher.finish().to_hex());
+                    }
+                }
+                if tx.blocking_send(Ok(lg_sdk::Bytes::from(buf))).is_err() {
+                    return;
+                }
             }
-        }
-        Ok(Some((lg_sdk::Bytes::from(buf), source)))
+        })
+        .await;
+    });
+
+    futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
     })
 }
 
@@ -2005,28 +2126,44 @@ async fn write_verified(
     file: tokio::fs::File,
     mut on_bytes: impl FnMut(u64),
 ) -> Result<u64, Box<dyn std::error::Error>> {
-    use tokio::io::AsyncWriteExt;
+    let std_file = file.into_std().await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<lg_sdk::Bytes>(4);
+    let writer_task = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+        use std::io::Write as _;
+        // One blocking write per MiB rather than one per network chunk, and
+        // BLAKE3 hashing runs off the async worker thread.
+        let mut writer = std::io::BufWriter::with_capacity(1024 * 1024, std_file);
+        let mut hasher = lg_core::Blake3Hasher::new();
+        while let Some(chunk) = rx.blocking_recv() {
+            hasher.update(&chunk);
+            writer.write_all(&chunk)?;
+        }
+        writer.flush()?;
+        let file = writer.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        // Close the handle before the caller renames: Windows refuses to rename
+        // an open file.
+        drop(file);
+        Ok(hasher.finish().to_hex())
+    });
 
-    // One blocking write per MiB rather than one per network chunk.
-    let mut writer = tokio::io::BufWriter::with_capacity(1024 * 1024, file);
-    let mut hasher = lg_core::Blake3Hasher::new();
     while let Some(chunk) = download.chunk().await? {
-        hasher.update(&chunk);
-        writer.write_all(&chunk).await?;
-        on_bytes(chunk.len() as u64);
+        let len = chunk.len() as u64;
+        if tx.send(chunk).await.is_err() {
+            break;
+        }
+        on_bytes(len);
     }
-    writer.flush().await?;
-    let file = writer.into_inner();
-    file.sync_all().await?;
-    // Close the handle before the caller renames: Windows refuses to rename
-    // an open file.
-    drop(file);
+    drop(tx);
+
+    let actual = writer_task
+        .await
+        .map_err(|e| std::io::Error::other(format!("download writer task failed: {e}")))??;
 
     let expected = download
         .content_hash()
         .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
     if let Some(expected) = expected {
-        let actual = hasher.finish().to_hex();
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(format!(
                 "downloaded bytes hash to {actual}, but the object's content hash is {expected}"

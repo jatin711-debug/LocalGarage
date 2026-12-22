@@ -49,7 +49,7 @@ impl Metrics {
     }
 
     pub fn render(&self, node_id: &str, uptime_secs: u64) -> String {
-        let mut out = String::with_capacity(1024);
+        let mut out = String::with_capacity(4096);
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
 
         let _ = writeln!(

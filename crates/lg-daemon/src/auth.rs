@@ -221,28 +221,33 @@ where
     Ok(())
 }
 
-/// A replication credential: its label, the hash of its secret, and whether
-/// it pushes history (`true`) or reads it (`false`).
-struct ReplicationCredential {
-    label: String,
-    hash: Blake3,
-    push: bool,
-}
+/// Maximum number of active node-local browser sessions held in memory.
+const MAX_ACTIVE_SESSIONS: usize = 4096;
 
 pub struct TokenStore {
-    /// (label, hash of the secret)
-    tokens: Vec<(String, Blake3)>,
-    replication_tokens: Vec<ReplicationCredential>,
+    /// Legacy node tokens keyed by BLAKE3 digest of the secret -> label.
+    tokens_by_hash: HashMap<Blake3, String>,
+    /// Replication pull tokens keyed by BLAKE3 digest -> label.
+    replication_pull_by_hash: HashMap<Blake3, String>,
+    /// Replication push tokens keyed by BLAKE3 digest -> label.
+    replication_push_by_hash: HashMap<Blake3, String>,
     accounts: Vec<Account>,
+    accounts_by_id: HashMap<String, usize>,
+    accounts_by_username: HashMap<String, usize>,
     user_tokens: Vec<UserToken>,
+    /// Enabled/disabled user tokens keyed by BLAKE3 digest -> index in `user_tokens`.
+    user_tokens_by_hash: HashMap<Blake3, usize>,
     /// Browser sessions keyed by the BLAKE3 digest of their secret, so the
     /// per-request lookup is a read-only map probe rather than a scan under
     /// the write lock.
     sessions: HashMap<Blake3, Session>,
     /// Active drop tokens
     drop_tokens: Vec<DropToken>,
-    /// Bytes admitted by live requests, separate from committed journal usage.
-    drop_reservations: HashMap<String, u64>,
+    drop_tokens_by_id: HashMap<String, usize>,
+    /// Bytes admitted by live requests, separate from committed journal usage
+    /// and guarded by its own mutex so streaming chunked drops never take the
+    /// outer token write lock.
+    drop_reservations: parking_lot::Mutex<HashMap<String, u64>>,
 }
 
 impl TokenStore {
@@ -251,24 +256,29 @@ impl TokenStore {
         D: lg_core::durability::Durability + Clone,
         C: lg_core::chunk::Chunker,
     {
-        let mut tokens = Vec::new();
+        let mut tokens_by_hash = HashMap::new();
         for (key, value) in engine.config_prefix(TOKEN_PREFIX)? {
             let label = key.trim_start_matches(TOKEN_PREFIX).to_string();
             if let Some(hash) = Blake3::from_hex(&value) {
-                tokens.push((label, hash));
+                tokens_by_hash.insert(hash, label);
             }
         }
 
-        let mut replication_tokens = Vec::new();
-        for (prefix, push) in [
-            (REPLICATION_TOKEN_PREFIX, false),
-            (REPLICATION_PUSH_TOKEN_PREFIX, true),
-        ] {
-            for (key, value) in engine.config_prefix(prefix)? {
-                let label = key.trim_start_matches(prefix).to_string();
-                if let Some(hash) = Blake3::from_hex(&value) {
-                    replication_tokens.push(ReplicationCredential { label, hash, push });
-                }
+        let mut replication_pull_by_hash = HashMap::new();
+        for (key, value) in engine.config_prefix(REPLICATION_TOKEN_PREFIX)? {
+            let label = key.trim_start_matches(REPLICATION_TOKEN_PREFIX).to_string();
+            if let Some(hash) = Blake3::from_hex(&value) {
+                replication_pull_by_hash.insert(hash, label);
+            }
+        }
+
+        let mut replication_push_by_hash = HashMap::new();
+        for (key, value) in engine.config_prefix(REPLICATION_PUSH_TOKEN_PREFIX)? {
+            let label = key
+                .trim_start_matches(REPLICATION_PUSH_TOKEN_PREFIX)
+                .to_string();
+            if let Some(hash) = Blake3::from_hex(&value) {
+                replication_push_by_hash.insert(hash, label);
             }
         }
 
@@ -296,29 +306,58 @@ impl TokenStore {
             token.bytes_uploaded = engine.quota_usage(&token.id)?;
         }
 
-        Ok(TokenStore {
-            tokens,
-            replication_tokens,
+        let mut store = TokenStore {
+            tokens_by_hash,
+            replication_pull_by_hash,
+            replication_push_by_hash,
             accounts,
+            accounts_by_id: HashMap::new(),
+            accounts_by_username: HashMap::new(),
             user_tokens,
+            user_tokens_by_hash: HashMap::new(),
             sessions: HashMap::new(),
             drop_tokens,
-            drop_reservations: HashMap::new(),
-        })
+            drop_tokens_by_id: HashMap::new(),
+            drop_reservations: parking_lot::Mutex::new(HashMap::new()),
+        };
+        store.rebuild_indexes();
+        Ok(store)
+    }
+
+    fn rebuild_indexes(&mut self) {
+        self.accounts_by_id.clear();
+        self.accounts_by_username.clear();
+        for (idx, account) in self.accounts.iter().enumerate() {
+            self.accounts_by_id.insert(account.id.clone(), idx);
+            self.accounts_by_username
+                .insert(account.username.clone(), idx);
+        }
+
+        self.user_tokens_by_hash.clear();
+        for (idx, token) in self.user_tokens.iter().enumerate() {
+            if let Some(hash) = Blake3::from_hex(&token.hash) {
+                self.user_tokens_by_hash.insert(hash, idx);
+            }
+        }
+
+        self.drop_tokens_by_id.clear();
+        for (idx, token) in self.drop_tokens.iter().enumerate() {
+            self.drop_tokens_by_id.insert(token.id.clone(), idx);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tokens.is_empty() && self.accounts.is_empty()
+        self.tokens_by_hash.is_empty() && self.accounts.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.tokens.len() + self.user_tokens.iter().filter(|t| t.enabled).count()
+        self.tokens_by_hash.len() + self.user_tokens.iter().filter(|t| t.enabled).count()
     }
 
     pub fn labels(&self) -> Vec<&str> {
-        self.tokens
-            .iter()
-            .map(|(label, _)| label.as_str())
+        self.tokens_by_hash
+            .values()
+            .map(String::as_str)
             .chain(
                 self.user_tokens
                     .iter()
@@ -331,41 +370,30 @@ impl TokenStore {
     /// Returns the label of the matching token, if any.
     pub fn verify(&self, presented: &str) -> Option<&str> {
         let presented = Blake3::of(presented.as_bytes());
-        let mut found: Option<&str> = None;
-        for (label, known) in &self.tokens {
-            if constant_time_eq(presented.as_bytes(), known.as_bytes()) {
-                found = Some(label.as_str());
-            }
-        }
-        found
+        self.tokens_by_hash.get(&presented).map(String::as_str)
     }
 
     /// Authenticate a bearer credential and return its account scope.
     pub fn principal_for_token(&self, presented: &str) -> Option<Principal> {
         let presented_hash = Blake3::of(presented.as_bytes());
-        for token in &self.user_tokens {
-            if !token.enabled
-                || !constant_time_eq(
-                    presented_hash.as_bytes(),
-                    hex_bytes(&token.hash)?.as_slice(),
-                )
-            {
-                continue;
+        if let Some(&token_idx) = self.user_tokens_by_hash.get(&presented_hash) {
+            let token = self.user_tokens.get(token_idx)?;
+            if token.enabled {
+                let &account_idx = self.accounts_by_id.get(&token.account_id)?;
+                let account = self.accounts.get(account_idx)?;
+                if account.enabled {
+                    return Some(Principal {
+                        account_id: Some(account.id.clone()),
+                        username: account.username.clone(),
+                        role: account.role.clone(),
+                        scopes: token.scopes.clone(),
+                        must_change_password: account.must_change_password,
+                    });
+                }
             }
-            let account = self
-                .accounts
-                .iter()
-                .find(|a| a.id == token.account_id && a.enabled)?;
-            return Some(Principal {
-                account_id: Some(account.id.clone()),
-                username: account.username.clone(),
-                role: account.role.clone(),
-                scopes: token.scopes.clone(),
-                must_change_password: account.must_change_password,
-            });
         }
 
-        if self.verify(presented).is_some() {
+        if self.tokens_by_hash.contains_key(&presented_hash) {
             return Some(Principal {
                 account_id: None,
                 username: "legacy-admin".to_string(),
@@ -392,7 +420,13 @@ impl TokenStore {
 
     pub fn account_by_username(&self, username: &str) -> Option<&Account> {
         let normalized = normalize_username(username).ok()?;
-        self.accounts.iter().find(|a| a.username == normalized)
+        let &idx = self.accounts_by_username.get(&normalized)?;
+        self.accounts.get(idx)
+    }
+
+    pub fn account_by_id(&self, id: &str) -> Option<&Account> {
+        let &idx = self.accounts_by_id.get(id)?;
+        self.accounts.get(idx)
     }
 
     pub fn accounts(&self) -> &[Account] {
@@ -404,13 +438,39 @@ impl TokenStore {
     }
 
     pub fn add_account(&mut self, account: Account) {
-        self.accounts.retain(|existing| existing.id != account.id);
-        self.accounts.push(account);
+        if let Some(&idx) = self.accounts_by_id.get(&account.id) {
+            let old_username = self.accounts[idx].username.clone();
+            if old_username != account.username {
+                self.accounts_by_username.remove(&old_username);
+                self.accounts_by_username
+                    .insert(account.username.clone(), idx);
+            }
+            self.accounts[idx] = account;
+        } else {
+            let idx = self.accounts.len();
+            self.accounts_by_id.insert(account.id.clone(), idx);
+            self.accounts_by_username
+                .insert(account.username.clone(), idx);
+            self.accounts.push(account);
+        }
     }
 
     pub fn add_user_token(&mut self, token: UserToken) {
-        self.user_tokens.retain(|existing| existing.id != token.id);
-        self.user_tokens.push(token);
+        if let Some(pos) = self.user_tokens.iter().position(|t| t.id == token.id) {
+            if let Some(old_hash) = Blake3::from_hex(&self.user_tokens[pos].hash) {
+                self.user_tokens_by_hash.remove(&old_hash);
+            }
+            if let Some(new_hash) = Blake3::from_hex(&token.hash) {
+                self.user_tokens_by_hash.insert(new_hash, pos);
+            }
+            self.user_tokens[pos] = token;
+        } else {
+            let idx = self.user_tokens.len();
+            if let Some(hash) = Blake3::from_hex(&token.hash) {
+                self.user_tokens_by_hash.insert(hash, idx);
+            }
+            self.user_tokens.push(token);
+        }
     }
 
     pub fn revoke_account_tokens(&mut self, account_id: &str) {
@@ -429,17 +489,22 @@ impl TokenStore {
             .accounts
             .iter()
             .filter(|old| {
-                !fresh.accounts.iter().any(|new| {
-                    new.id == old.id && new.enabled && new.password_hash == old.password_hash
-                })
+                !fresh
+                    .account_by_id(&old.id)
+                    .is_some_and(|new| new.enabled && new.password_hash == old.password_hash)
             })
             .map(|account| account.id.clone())
             .collect();
-        self.tokens = fresh.tokens;
-        self.replication_tokens = fresh.replication_tokens;
+        self.tokens_by_hash = fresh.tokens_by_hash;
+        self.replication_pull_by_hash = fresh.replication_pull_by_hash;
+        self.replication_push_by_hash = fresh.replication_push_by_hash;
         self.accounts = fresh.accounts;
+        self.accounts_by_id = fresh.accounts_by_id;
+        self.accounts_by_username = fresh.accounts_by_username;
         self.user_tokens = fresh.user_tokens;
+        self.user_tokens_by_hash = fresh.user_tokens_by_hash;
         self.drop_tokens = fresh.drop_tokens;
+        self.drop_tokens_by_id = fresh.drop_tokens_by_id;
         for account_id in stale_accounts {
             self.revoke_account_sessions(&account_id);
         }
@@ -451,12 +516,13 @@ impl TokenStore {
 
     /// Capture what a password check needs, so the expensive Argon2 work can
     /// run after the store's lock is released. Unknown and disabled accounts
-    /// are checked against a dummy hash, so response time does not reveal
-    /// which usernames exist.
+    /// are checked against a dummy hash inside [`PasswordCheck::verify`], so
+    /// response time does not reveal which usernames exist and first-use dummy
+    /// initialization never runs while holding the store lock.
     pub fn password_check(&self, username: &str) -> PasswordCheck {
         match self.account_by_username(username) {
             Some(account) if account.enabled => PasswordCheck {
-                encoded: account.password_hash.clone(),
+                encoded: Some(account.password_hash.clone()),
                 principal: Some(Principal {
                     account_id: Some(account.id.clone()),
                     username: account.username.clone(),
@@ -466,7 +532,7 @@ impl TokenStore {
                 }),
             },
             _ => PasswordCheck {
-                encoded: dummy_password_hash().to_string(),
+                encoded: None,
                 principal: None,
             },
         }
@@ -476,14 +542,14 @@ impl TokenStore {
     /// same password hash. A disable or reset that landed while Argon2 ran
     /// must not be followed by a fresh session.
     pub fn password_check_is_current(&self, check: &PasswordCheck) -> bool {
-        let Some(principal) = &check.principal else {
+        let (Some(principal), Some(encoded)) = (&check.principal, &check.encoded) else {
             return false;
         };
-        self.accounts.iter().any(|account| {
-            Some(&account.id) == principal.account_id.as_ref()
-                && account.enabled
-                && account.password_hash == check.encoded
-        })
+        let Some(account_id) = principal.account_id.as_deref() else {
+            return false;
+        };
+        self.account_by_id(account_id)
+            .is_some_and(|account| account.enabled && account.password_hash == *encoded)
     }
 
     pub fn create_session(&mut self, principal: &Principal) -> Result<(String, String, u64)> {
@@ -499,6 +565,17 @@ impl TokenStore {
         // amortized batches, rather than on every request.
         if self.sessions.len() >= SESSION_PRUNE_THRESHOLD {
             self.sessions.retain(|_, s| s.expires_at_unix_ms > now);
+        }
+        while self.sessions.len() >= MAX_ACTIVE_SESSIONS {
+            let Some(oldest_key) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, s)| s.expires_at_unix_ms)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            self.sessions.remove(&oldest_key);
         }
         let id_hash = Blake3::of(session_secret.as_bytes());
         self.sessions.insert(
@@ -520,11 +597,10 @@ impl TokenStore {
         if session.expires_at_unix_ms <= now_ms() {
             return None;
         }
-        let session = session.clone();
-        let account = self
-            .accounts
-            .iter()
-            .find(|a| a.id == session.account_id && a.enabled)?;
+        let account = self.account_by_id(&session.account_id)?;
+        if !account.enabled {
+            return None;
+        }
         Some((
             Principal {
                 account_id: Some(account.id.clone()),
@@ -533,7 +609,7 @@ impl TokenStore {
                 scopes: vec!["objects:read".to_string(), "objects:write".to_string()],
                 must_change_password: account.must_change_password,
             },
-            session.csrf,
+            session.csrf.clone(),
         ))
     }
 
@@ -561,38 +637,34 @@ impl TokenStore {
 
     /// Verify a credential that may read replication history and chunks.
     pub fn verify_replication(&self, presented: &str) -> Option<&str> {
-        self.verify_replication_kind(presented, false)
+        let presented = Blake3::of(presented.as_bytes());
+        self.replication_pull_by_hash
+            .get(&presented)
+            .map(String::as_str)
     }
 
     /// Verify a credential that may push history to a receiving node.
     pub fn verify_replication_push(&self, presented: &str) -> Option<&str> {
-        self.verify_replication_kind(presented, true)
-    }
-
-    fn verify_replication_kind(&self, presented: &str, push: bool) -> Option<&str> {
         let presented = Blake3::of(presented.as_bytes());
-        let mut found = None;
-        for credential in &self.replication_tokens {
-            if constant_time_eq(presented.as_bytes(), credential.hash.as_bytes())
-                && credential.push == push
-            {
-                found = Some(credential.label.as_str());
-            }
-        }
-        found
+        self.replication_push_by_hash
+            .get(&presented)
+            .map(String::as_str)
     }
 
     /// Advance committed usage to a journal total. Out-of-order request
     /// completions must never lower the cumulative durable charge.
     pub fn reconcile_quota(&mut self, id: &str, durable_bytes: u64) {
-        if let Some(token) = self.drop_tokens.iter_mut().find(|t| t.id == id) {
-            token.bytes_uploaded = token.bytes_uploaded.max(durable_bytes);
+        if let Some(&idx) = self.drop_tokens_by_id.get(id) {
+            if let Some(token) = self.drop_tokens.get_mut(idx) {
+                token.bytes_uploaded = token.bytes_uploaded.max(durable_bytes);
+            }
         }
     }
 
     /// Retrieve a drop token by id.
     pub fn get_drop_token(&self, id: &str) -> Option<&DropToken> {
-        self.drop_tokens.iter().find(|t| t.id == id)
+        let &idx = self.drop_tokens_by_id.get(id)?;
+        self.drop_tokens.get(idx)
     }
 
     /// List all drop tokens.
@@ -602,28 +674,33 @@ impl TokenStore {
 
     /// Record a freshly created drop token in the in-memory store.
     pub fn add_drop_token(&mut self, token: DropToken) {
-        self.drop_tokens.retain(|t| t.id != token.id);
-        self.drop_tokens.push(token);
+        if let Some(&idx) = self.drop_tokens_by_id.get(&token.id) {
+            self.drop_tokens[idx] = token;
+        } else {
+            let idx = self.drop_tokens.len();
+            self.drop_tokens_by_id.insert(token.id.clone(), idx);
+            self.drop_tokens.push(token);
+        }
     }
 
     /// Try to atomically reserve quota for an incoming drop upload.
+    /// Uses an internal reservation mutex so streaming chunked drops only need
+    /// a shared read lock on the token store.
     pub fn try_reserve_quota(
-        &mut self,
+        &self,
         id: &str,
         incoming_bytes: u64,
     ) -> std::result::Result<(), &'static str> {
-        let Some(token) = self.drop_tokens.iter_mut().find(|t| t.id == id) else {
+        let Some(token) = self.get_drop_token(id) else {
             return Err("drop token not found");
         };
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        if token.is_expired(now_ms) {
+        let now = now_ms();
+        if token.is_expired(now) {
             return Err("drop token has expired");
         }
+        let mut reservations = self.drop_reservations.lock();
         if let Some(max) = token.max_bytes {
-            let reserved = self.drop_reservations.get(id).copied().unwrap_or(0);
+            let reserved = reservations.get(id).copied().unwrap_or(0);
             if token
                 .bytes_uploaded
                 .saturating_add(reserved)
@@ -633,25 +710,31 @@ impl TokenStore {
                 return Err("drop token storage quota exceeded");
             }
         }
-        let reserved = self.drop_reservations.entry(id.to_string()).or_default();
+        let reserved = reservations.entry(id.to_string()).or_default();
         *reserved = reserved.saturating_add(incoming_bytes);
         Ok(())
     }
 
     /// Release previously reserved quota if an upload fails or aborts.
-    pub fn release_quota(&mut self, id: &str, bytes: u64) {
-        if let Some(reserved) = self.drop_reservations.get_mut(id) {
+    pub fn release_quota(&self, id: &str, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut reservations = self.drop_reservations.lock();
+        if let Some(reserved) = reservations.get_mut(id) {
             *reserved = reserved.saturating_sub(bytes);
             if *reserved == 0 {
-                self.drop_reservations.remove(id);
+                reservations.remove(id);
             }
         }
     }
 
     /// Increment uploaded bytes for a drop token.
     pub fn record_drop_upload(&mut self, id: &str, bytes: u64) {
-        if let Some(token) = self.drop_tokens.iter_mut().find(|t| t.id == id) {
-            token.bytes_uploaded = token.bytes_uploaded.saturating_add(bytes);
+        if let Some(&idx) = self.drop_tokens_by_id.get(id) {
+            if let Some(token) = self.drop_tokens.get_mut(idx) {
+                token.bytes_uploaded = token.bytes_uploaded.saturating_add(bytes);
+            }
         }
     }
 }
@@ -854,6 +937,22 @@ where
     )
 }
 
+/// Generate a cryptographically random onboarding secret for a new account.
+pub fn generate_temporary_password() -> Result<String> {
+    random_secret()
+}
+
+/// Validate password length and compute its Argon2id verifier off the engine
+/// lock. Pass the resulting encoded hash into the `*_with_hash` account helpers.
+pub fn hash_password_for_storage(password: &str) -> Result<String> {
+    if password.len() < 12 {
+        return Err(lg_core::Error::InvalidInput(
+            "password must be at least 12 bytes".to_string(),
+        ));
+    }
+    hash_password(password)
+}
+
 /// Create an account with a one-time password and an attributed audit event.
 pub fn create_account_with_temporary_password_with_actor<D, C>(
     engine: &mut Engine<D, C>,
@@ -871,16 +970,43 @@ where
         Some(password) => password.to_string(),
         None => random_secret()?,
     };
-    let account = create_account_record(
+    let password_hash = hash_password_for_storage(&temporary_password)?;
+    let account = create_account_record_with_hash(
         engine,
         username,
-        &temporary_password,
+        password_hash,
         role,
         quota_bytes,
         true,
         actor_account_id,
     )?;
     Ok((account, temporary_password))
+}
+
+/// Create an account using an Argon2id hash already computed outside the
+/// engine lock.
+pub fn create_account_with_hash_with_actor<D, C>(
+    engine: &mut Engine<D, C>,
+    username: &str,
+    password_hash: String,
+    role: &str,
+    quota_bytes: Option<u64>,
+    must_change_password: bool,
+    actor_account_id: Option<&str>,
+) -> Result<Account>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
+    create_account_record_with_hash(
+        engine,
+        username,
+        password_hash,
+        role,
+        quota_bytes,
+        must_change_password,
+        actor_account_id,
+    )
 }
 
 fn create_account_record<D, C>(
@@ -896,12 +1022,32 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
+    let password_hash = hash_password_for_storage(password)?;
+    create_account_record_with_hash(
+        engine,
+        username,
+        password_hash,
+        role,
+        quota_bytes,
+        must_change_password,
+        actor_account_id,
+    )
+}
+
+fn create_account_record_with_hash<D, C>(
+    engine: &mut Engine<D, C>,
+    username: &str,
+    password_hash: String,
+    role: &str,
+    quota_bytes: Option<u64>,
+    must_change_password: bool,
+    actor_account_id: Option<&str>,
+) -> Result<Account>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
     let username = normalize_username(username)?;
-    if password.len() < 12 {
-        return Err(lg_core::Error::InvalidInput(
-            "password must be at least 12 bytes".to_string(),
-        ));
-    }
     if role != "admin" && role != "member" {
         return Err(lg_core::Error::InvalidInput(
             "account role must be admin or member".to_string(),
@@ -922,7 +1068,7 @@ where
     let account = Account {
         id: id.clone(),
         username,
-        password_hash: hash_password(password)?,
+        password_hash,
         role: role.to_string(),
         enabled: true,
         quota_bytes,
@@ -1273,11 +1419,22 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
-    if password.len() < 12 {
-        return Err(lg_core::Error::InvalidInput(
-            "password must be at least 12 bytes".to_string(),
-        ));
-    }
+    let password_hash = hash_password_for_storage(password)?;
+    reset_account_password_hash_with_actor(engine, username, password_hash, actor_account_id)
+}
+
+/// Replace an account password using an Argon2id hash already computed outside
+/// the engine lock.
+pub fn reset_account_password_hash_with_actor<D, C>(
+    engine: &mut Engine<D, C>,
+    username: &str,
+    password_hash: String,
+    actor_account_id: Option<&str>,
+) -> Result<Account>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
     let normalized = normalize_username(username)?;
     let store = TokenStore::load(engine)?;
     let account = store
@@ -1285,7 +1442,7 @@ where
         .cloned()
         .ok_or_else(|| lg_core::Error::NotFound(format!("account not found: {normalized}")))?;
     let updated = Account {
-        password_hash: hash_password(password)?,
+        password_hash,
         must_change_password: false,
         ..account
     };
@@ -1338,20 +1495,29 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
-    if password.len() < 12 {
-        return Err(lg_core::Error::InvalidInput(
-            "password must be at least 12 bytes".to_string(),
-        ));
-    }
+    let password_hash = hash_password_for_storage(password)?;
+    complete_password_reset_hash_with_actor(engine, account_id, password_hash, actor_account_id)
+}
+
+/// Complete the mandatory first-login password change using an Argon2id hash
+/// already computed outside the engine lock.
+pub fn complete_password_reset_hash_with_actor<D, C>(
+    engine: &mut Engine<D, C>,
+    account_id: &str,
+    password_hash: String,
+    actor_account_id: Option<&str>,
+) -> Result<Account>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
     let store = TokenStore::load(engine)?;
     let account = store
-        .accounts()
-        .iter()
-        .find(|account| account.id == account_id)
+        .account_by_id(account_id)
         .cloned()
         .ok_or_else(|| lg_core::Error::NotFound("account not found".to_string()))?;
     let updated = Account {
-        password_hash: hash_password(password)?,
+        password_hash,
         must_change_password: false,
         ..account
     };
@@ -1416,7 +1582,7 @@ const SESSION_PRUNE_THRESHOLD: usize = 256;
 /// The inputs of one password check, detached from the token store.
 #[derive(Clone)]
 pub struct PasswordCheck {
-    encoded: String,
+    encoded: Option<String>,
     principal: Option<Principal>,
 }
 
@@ -1424,7 +1590,11 @@ impl PasswordCheck {
     /// Run Argon2. Expensive by design: call it off the async executor and
     /// without holding the token store lock.
     pub fn verify(&self, password: &str) -> Option<Principal> {
-        let matches = verify_password_hash(&self.encoded, password);
+        let encoded = match self.encoded.as_deref() {
+            Some(encoded) => encoded,
+            None => dummy_password_hash(),
+        };
+        let matches = verify_password_hash(encoded, password);
         match &self.principal {
             Some(principal) if matches => Some(principal.clone()),
             _ => None,
@@ -1618,32 +1788,36 @@ mod tests {
         assert!(constant_time_eq(b"", b""));
     }
 
-    #[test]
-    fn an_empty_store_verifies_nothing() {
-        let store = TokenStore {
-            tokens: Vec::new(),
-            replication_tokens: Vec::new(),
+    fn empty_store() -> TokenStore {
+        TokenStore {
+            tokens_by_hash: HashMap::new(),
+            replication_pull_by_hash: HashMap::new(),
+            replication_push_by_hash: HashMap::new(),
             accounts: Vec::new(),
+            accounts_by_id: HashMap::new(),
+            accounts_by_username: HashMap::new(),
             user_tokens: Vec::new(),
+            user_tokens_by_hash: HashMap::new(),
             sessions: HashMap::new(),
             drop_tokens: Vec::new(),
-            drop_reservations: HashMap::new(),
-        };
+            drop_tokens_by_id: HashMap::new(),
+            drop_reservations: parking_lot::Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn an_empty_store_verifies_nothing() {
+        let store = empty_store();
         assert!(store.is_empty());
         assert_eq!(store.verify("anything"), None);
     }
 
     #[test]
     fn a_known_token_verifies_and_others_do_not() {
-        let store = TokenStore {
-            tokens: vec![("primary".to_string(), Blake3::of(b"s3cret"))],
-            replication_tokens: Vec::new(),
-            accounts: Vec::new(),
-            user_tokens: Vec::new(),
-            sessions: HashMap::new(),
-            drop_tokens: Vec::new(),
-            drop_reservations: HashMap::new(),
-        };
+        let mut store = empty_store();
+        store
+            .tokens_by_hash
+            .insert(Blake3::of(b"s3cret"), "primary".to_string());
         assert_eq!(store.verify("s3cret"), Some("primary"));
         assert_eq!(store.verify("s3cre"), None);
         assert_eq!(store.verify(""), None);
@@ -1651,23 +1825,16 @@ mod tests {
 
     #[test]
     fn drop_reservations_do_not_lower_committed_usage_or_lose_other_requests() {
-        let mut store = TokenStore {
-            tokens: Vec::new(),
-            replication_tokens: Vec::new(),
-            accounts: Vec::new(),
-            user_tokens: Vec::new(),
-            sessions: HashMap::new(),
-            drop_reservations: HashMap::new(),
-            drop_tokens: vec![DropToken {
-                id: "drop".to_string(),
-                label: "test".to_string(),
-                prefix: String::new(),
-                created_at_unix_ms: 0,
-                expires_at_unix_ms: u64::MAX,
-                max_bytes: Some(100),
-                bytes_uploaded: 40,
-            }],
-        };
+        let mut store = empty_store();
+        store.add_drop_token(DropToken {
+            id: "drop".to_string(),
+            label: "test".to_string(),
+            prefix: String::new(),
+            created_at_unix_ms: 0,
+            expires_at_unix_ms: u64::MAX,
+            max_bytes: Some(100),
+            bytes_uploaded: 40,
+        });
         store.try_reserve_quota("drop", 20).unwrap();
         store.try_reserve_quota("drop", 30).unwrap();
         assert!(store.try_reserve_quota("drop", 11).is_err());
@@ -1682,15 +1849,11 @@ mod tests {
     }
 
     fn store_with(accounts: Vec<Account>) -> TokenStore {
-        TokenStore {
-            tokens: Vec::new(),
-            replication_tokens: Vec::new(),
-            accounts,
-            user_tokens: Vec::new(),
-            sessions: HashMap::new(),
-            drop_tokens: Vec::new(),
-            drop_reservations: HashMap::new(),
+        let mut store = empty_store();
+        for account in accounts {
+            store.add_account(account);
         }
+        store
     }
 
     fn account(id: &str, password: &str, enabled: bool) -> Account {

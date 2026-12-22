@@ -33,40 +33,55 @@ impl Blake3 {
         &self.0
     }
 
-    pub fn to_hex(self) -> String {
-        let mut out = String::with_capacity(Self::HEX_LEN);
-        for byte in self.0 {
-            use fmt::Write;
-            let _ = write!(out, "{byte:02x}");
+    /// Format as 64 lowercase ASCII hex bytes on the stack without allocating.
+    pub fn to_hex_bytes(self) -> [u8; Self::HEX_LEN] {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = [0u8; Self::HEX_LEN];
+        for (i, &byte) in self.0.iter().enumerate() {
+            out[i * 2] = HEX[(byte >> 4) as usize];
+            out[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
         }
         out
+    }
+
+    pub fn to_hex(self) -> String {
+        let bytes = self.to_hex_bytes();
+        // SAFETY: `to_hex_bytes` writes only ASCII '0'-'9' and 'a'-'f'.
+        String::from_utf8(bytes.to_vec()).unwrap_or_default()
     }
 
     /// Parse a lowercase hex blob name. Rejects uppercase deliberately: the data
     /// directory may be case-insensitive, so one canonical spelling is the only
     /// way two names cannot collide into one file.
     pub fn from_hex(s: &str) -> Option<Self> {
-        if s.len() != Self::HEX_LEN {
+        let raw = s.as_bytes();
+        if raw.len() != Self::HEX_LEN {
             return None;
         }
         let mut out = [0u8; 32];
         for (i, byte) in out.iter_mut().enumerate() {
-            let pair = s.get(i * 2..i * 2 + 2)?;
-            if pair.bytes().any(|b| b.is_ascii_uppercase()) {
-                return None;
-            }
-            *byte = u8::from_str_radix(pair, 16).ok()?;
+            let hi = decode_lower_nibble(raw[i * 2])?;
+            let lo = decode_lower_nibble(raw[i * 2 + 1])?;
+            *byte = (hi << 4) | lo;
         }
         Some(Blake3(out))
     }
 }
 
+#[inline]
+fn decode_lower_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
 impl fmt::Display for Blake3 {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        let bytes = self.to_hex_bytes();
+        let s = std::str::from_utf8(&bytes).unwrap_or("");
+        f.write_str(s)
     }
 }
 
@@ -74,8 +89,9 @@ impl fmt::Debug for Blake3 {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         // Short form: enough to correlate across logs, not enough to mistake
         // for the full address.
-        let hex = self.to_hex();
-        write!(f, "Blake3({}..)", &hex[..12])
+        let bytes = self.to_hex_bytes();
+        let s = std::str::from_utf8(&bytes[..12]).unwrap_or("");
+        write!(f, "Blake3({s}..)")
     }
 }
 

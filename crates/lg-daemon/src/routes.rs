@@ -10,8 +10,8 @@
 //! object. HTTP gives no way to retract a 200 once it is sent, and serving
 //! unverified bytes to avoid that is the one thing this design refuses to do.
 
-use std::io::{self, Write};
-use std::sync::Arc;
+use std::io;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
@@ -19,8 +19,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use bytes::BytesMut;
 use http_body_util::BodyExt;
-use lg_core::durability::Durability;
 use lg_core::engine::Committed;
 use lg_core::journal::{Body as JournalBody, Record};
 use parking_lot::Mutex;
@@ -30,7 +30,10 @@ use tokio::sync::mpsc;
 
 use crate::api_error::{ApiError, ApiResult};
 use crate::auth::Principal;
-use crate::body::{ChannelReader, UploadMessage, CHANNEL_DEPTH};
+use crate::body::{
+    ChannelReader, UploadMessage, DOWNLOAD_CHANNEL_DEPTH, UPLOAD_CHANNEL_DEPTH,
+    UPLOAD_COALESCE_BYTES,
+};
 use crate::metrics::Metrics;
 use crate::{AppState, DaemonEngine};
 
@@ -74,6 +77,9 @@ pub struct ListQuery {
     pub kind: Option<String>,
     pub mime: Option<String>,
     pub q: Option<String>,
+    pub mode: Option<String>,
+    pub tag: Option<String>,
+    pub min_score: Option<f32>,
     pub from_unix_ms: Option<u64>,
     pub to_unix_ms: Option<u64>,
     pub min_size: Option<u64>,
@@ -85,37 +91,80 @@ const WEB_INDEX_HTML: &str = include_str!("web-dist/index.html");
 const WEB_APP_JS: &[u8] = include_bytes!("web-dist/app.js");
 const WEB_APP_CSS: &[u8] = include_bytes!("web-dist/app.css");
 
-pub async fn web_index() -> Response {
+fn static_etag(slot: &'static OnceLock<String>, bytes: &[u8]) -> &'static str {
+    slot.get_or_init(|| format!("\"{}\"", lg_core::Blake3::of(bytes).to_hex()))
+        .as_str()
+}
+
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let Some(raw) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    raw.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        let candidate = candidate.strip_prefix("W/").unwrap_or(candidate);
+        candidate == "*" || candidate == etag
+    })
+}
+
+fn serve_static_asset(
+    headers: &HeaderMap,
+    content_type: &'static str,
+    etag: &'static str,
+    body: &'static [u8],
+) -> Response {
+    if if_none_match_matches(headers, etag) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, "private, no-cache, must-revalidate"),
+            ],
+        )
+            .into_response();
+    }
     (
         [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CONTENT_TYPE, content_type),
+            (header::ETAG, etag),
             (header::CACHE_CONTROL, "private, no-cache, must-revalidate"),
         ],
-        WEB_INDEX_HTML,
+        body,
     )
         .into_response()
 }
 
-pub async fn web_app() -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "private, no-cache, must-revalidate"),
-        ],
+pub async fn web_index(headers: HeaderMap) -> Response {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    serve_static_asset(
+        &headers,
+        "text/html; charset=utf-8",
+        static_etag(&ETAG, WEB_INDEX_HTML.as_bytes()),
+        WEB_INDEX_HTML.as_bytes(),
+    )
+}
+
+pub async fn web_app(headers: HeaderMap) -> Response {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    serve_static_asset(
+        &headers,
+        "text/javascript; charset=utf-8",
+        static_etag(&ETAG, WEB_APP_JS),
         WEB_APP_JS,
     )
-        .into_response()
 }
 
-pub async fn web_css() -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
-            (header::CACHE_CONTROL, "private, no-cache, must-revalidate"),
-        ],
+pub async fn web_css(headers: HeaderMap) -> Response {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    serve_static_asset(
+        &headers,
+        "text/css; charset=utf-8",
+        static_etag(&ETAG, WEB_APP_CSS),
         WEB_APP_CSS,
     )
-        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,6 +195,29 @@ static PASSWORD_CHECKS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(PASSWORD_CHECK_SLOTS);
 /// How long a sign-in waits for a free check slot before being told to retry.
 const PASSWORD_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn hash_password_off_lock(password: String) -> ApiResult<String> {
+    if password.len() < 12 {
+        return Err(
+            lg_core::Error::InvalidInput("password must be at least 12 bytes".to_string()).into(),
+        );
+    }
+    let permit = tokio::time::timeout(PASSWORD_QUEUE_TIMEOUT, PASSWORD_CHECKS.acquire())
+        .await
+        .map_err(|_| {
+            ApiError::rate_limited(
+                1,
+                "too many password operations in progress; try again shortly",
+            )
+        })?
+        .map_err(|_| ApiError::engine_unusable())?;
+    let (hashed, _permit) = tokio::task::spawn_blocking(move || {
+        (crate::auth::hash_password_for_storage(&password), permit)
+    })
+    .await
+    .map_err(|_| ApiError::engine_unusable())?;
+    Ok(hashed?)
+}
 
 fn session_cookie(
     config: &crate::DaemonConfig,
@@ -446,27 +518,35 @@ pub async fn create_user(
 ) -> ApiResult<Response> {
     let principal = require_admin_mutating(&state, &headers)?;
     check_writable(&state)?;
+    let username = crate::auth::normalize_username(&req.username).map_err(ApiError::from)?;
+    if req.role != "admin" && req.role != "member" {
+        return Err(lg_core::Error::InvalidInput(
+            "account role must be admin or member".to_string(),
+        )
+        .into());
+    }
+    let temporary_password = match req.password {
+        Some(password) => password,
+        None => crate::auth::generate_temporary_password().map_err(ApiError::from)?,
+    };
+    let password_hash = hash_password_off_lock(temporary_password.clone()).await?;
     let engine = state.engine();
-    let username = req.username;
-    let password = req.password;
     let role = req.role;
     let quota_bytes = req.quota_bytes;
     let actor_account_id = principal.account_id.clone();
     let account = blocking(move || {
         let mut guard = engine_lock(&engine)?;
-        Ok(
-            crate::auth::create_account_with_temporary_password_with_actor(
-                &mut guard,
-                &username,
-                &role,
-                quota_bytes,
-                password.as_deref(),
-                actor_account_id.as_deref(),
-            )?,
-        )
+        Ok(crate::auth::create_account_with_hash_with_actor(
+            &mut guard,
+            &username,
+            password_hash,
+            &role,
+            quota_bytes,
+            true,
+            actor_account_id.as_deref(),
+        )?)
     })
     .await?;
-    let (account, temporary_password) = account;
     state.tokens().write().add_account(account.clone());
     Ok((
         StatusCode::CREATED,
@@ -584,14 +664,14 @@ pub async fn reset_user_password(
 ) -> ApiResult<Response> {
     let principal = require_admin_mutating(&state, &headers)?;
     check_writable(&state)?;
+    let password_hash = hash_password_off_lock(req.password).await?;
     let engine = state.engine();
-    let password = req.password;
     let account = blocking(move || {
         let mut guard = engine_lock(&engine)?;
-        Ok(crate::auth::reset_account_password_with_actor(
+        Ok(crate::auth::reset_account_password_hash_with_actor(
             &mut guard,
             &username,
-            &password,
+            password_hash,
             principal.account_id.as_deref(),
         )?)
     })
@@ -705,14 +785,14 @@ pub async fn reset_password(
             "password mutation rate limit exceeded",
         ));
     }
+    let password_hash = hash_password_off_lock(req.password).await?;
     let engine = state.engine();
-    let password = req.password;
     let account = blocking(move || {
         let mut guard = engine_lock(&engine)?;
-        Ok(crate::auth::complete_password_reset_with_actor(
+        Ok(crate::auth::complete_password_reset_hash_with_actor(
             &mut guard,
             &account_id,
-            &password,
+            password_hash,
             principal.account_id.as_deref(),
         )?)
     })
@@ -750,15 +830,14 @@ pub async fn reset_password(
     .into_response())
 }
 
-pub async fn dashboard() -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "private, no-cache, must-revalidate"),
-        ],
-        DASHBOARD_HTML,
+pub async fn dashboard(headers: HeaderMap) -> Response {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    serve_static_asset(
+        &headers,
+        "text/html; charset=utf-8",
+        static_etag(&ETAG, DASHBOARD_HTML.as_bytes()),
+        DASHBOARD_HTML.as_bytes(),
     )
-        .into_response()
 }
 
 pub async fn health(State(state): State<AppState>) -> ApiResult<Response> {
@@ -785,7 +864,7 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Response> {
         "status": "ok",
         "role": role,
         "primary_url": state.config().follow.as_ref().map(|f| &f.primary_url),
-        "node_id": state.node_id().to_string(),
+        "node_id": state.node_id_str(),
         "uptime_seconds": state.uptime_secs(),
         "next_lsn": next_lsn,
         "uploads_in_flight": sessions,
@@ -796,10 +875,52 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Response> {
 
 pub async fn metrics(State(state): State<AppState>) -> Response {
     state.metrics().requests.fetch_add(1, RELAXED);
+    state.cache().sync_thumbnail_metrics();
     let body = state
         .metrics()
-        .render(&state.node_id().to_string(), state.uptime_secs());
+        .render(state.node_id_str(), state.uptime_secs());
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
+}
+
+#[derive(Debug, Serialize)]
+struct ListedObject {
+    name: String,
+    size: u64,
+    version: u64,
+    content_hash: String,
+    mime_type: &'static str,
+    created_at_unix_ms: u64,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    score: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
+struct ListObjectsResponse {
+    names: Vec<String>,
+    objects: Vec<ListedObject>,
+    next_after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search_mode: Option<&'static str>,
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    if needle.len() > hay.len() {
+        return false;
+    }
+    if needle_lower.is_ascii() {
+        hay.windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
 }
 
 pub async fn list_objects(
@@ -819,14 +940,183 @@ pub async fn list_objects(
         .transpose()?;
     let kind_filter = query.kind.clone();
     let mime_filter = query.mime.as_ref().map(|value| value.to_ascii_lowercase());
-    let search_filter = query.q.as_ref().map(|value| value.to_ascii_lowercase());
+    let raw_q = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let search_filter = raw_q.as_ref().map(|value| value.to_lowercase());
+    let tag_filter = query
+        .tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let min_score = query.min_score.unwrap_or(0.22).clamp(-1.0, 1.0);
     let from_unix_ms = query.from_unix_ms;
     let to_unix_ms = query.to_unix_ms;
     let min_size = query.min_size;
     let max_size = query.max_size;
+
+    let embedder_active = state.search().is_active();
+    let requested_mode = crate::search::SearchMode::parse(query.mode.as_deref(), embedder_active);
+    let wants_semantic = (raw_q.is_some()
+        && matches!(
+            requested_mode,
+            crate::search::SearchMode::Hybrid | crate::search::SearchMode::Semantic
+        ))
+        || tag_filter.is_some();
+
+    if wants_semantic && embedder_active {
+        let mut effective_mode = requested_mode;
+        let query_vec = if let Some(q_text) = raw_q.as_deref() {
+            if matches!(
+                effective_mode,
+                crate::search::SearchMode::Hybrid | crate::search::SearchMode::Semantic
+            ) {
+                match state.search().embed_query(q_text).await {
+                    Ok(vec) => Some(vec),
+                    Err(err) => {
+                        if effective_mode == crate::search::SearchMode::Semantic {
+                            return Err(ApiError::new(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "embedder_unavailable",
+                                err,
+                            ));
+                        }
+                        tracing::debug!(error = %err, "embedder unreachable; falling back to lexical search");
+                        effective_mode = crate::search::SearchMode::Lexical;
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let model = state.search().model().unwrap_or_default().to_string();
+        let dim = state
+            .search()
+            .dim()
+            .unwrap_or(crate::search::DEFAULT_EMBEDDER_DIM);
+        let reader = state.reader();
+        let search_filter_clone = search_filter.clone();
+        let tag_filter_clone = tag_filter.clone();
+        let ranked = blocking(move || {
+            let mut candidates = Vec::new();
+            let mut cursor: Option<String> = None;
+            const MAX_SEMANTIC_SCAN: usize = 20_000;
+            loop {
+                let batch = reader.list_details(&internal_prefix, cursor.as_deref(), 2000)?;
+                if batch.is_empty() {
+                    break;
+                }
+                let batch_len = batch.len();
+                cursor = batch.last().map(|value| value.name.clone());
+                for detail in batch {
+                    let kind_matches = kind_filter
+                        .as_deref()
+                        .map(|expected| media_kind(&detail.name) == expected)
+                        .unwrap_or(true);
+                    let mime_matches = mime_filter
+                        .as_deref()
+                        .map(|expected| content_type_for_name(&detail.name) == expected)
+                        .unwrap_or(true);
+                    let date_matches = from_unix_ms
+                        .map(|value| detail.created_at_unix_ms >= value)
+                        .unwrap_or(true)
+                        && to_unix_ms
+                            .map(|value| detail.created_at_unix_ms <= value)
+                            .unwrap_or(true);
+                    let size_matches = min_size.map(|value| detail.size >= value).unwrap_or(true)
+                        && max_size.map(|value| detail.size <= value).unwrap_or(true);
+                    if kind_matches && mime_matches && date_matches && size_matches {
+                        candidates.push(detail);
+                        if candidates.len() >= MAX_SEMANTIC_SCAN {
+                            break;
+                        }
+                    }
+                }
+                if batch_len < 2000 || candidates.len() >= MAX_SEMANTIC_SCAN {
+                    break;
+                }
+            }
+
+            let mut hashes: Vec<lg_core::Blake3> =
+                candidates.iter().map(|d| d.content_hash).collect();
+            hashes.sort_unstable();
+            hashes.dedup();
+            let embeddings = if query_vec.is_some() {
+                reader.embeddings_for_hashes(&hashes, &model, dim)?
+            } else {
+                std::collections::HashMap::new()
+            };
+            let tags_map = reader.tags_for_hashes(&hashes, &model)?;
+            let mut ranked = crate::search::rank_candidates(
+                candidates,
+                &embeddings,
+                &tags_map,
+                &crate::search::RankQuery {
+                    query_vec: query_vec.as_deref(),
+                    lexical_query_lower: search_filter_clone.as_deref(),
+                    mode: effective_mode,
+                    tag_filter: tag_filter_clone.as_deref(),
+                    min_score,
+                },
+            );
+            ranked.truncate(limit);
+            Ok(ranked)
+        })
+        .await?;
+
+        let mut names = Vec::with_capacity(ranked.len());
+        let mut objects = Vec::with_capacity(ranked.len());
+        for item in ranked {
+            let name = visible_name(&principal, &item.version.name);
+            names.push(name.clone());
+            objects.push(ListedObject {
+                name,
+                size: item.version.size,
+                version: item.version.version,
+                content_hash: item.version.content_hash.to_hex(),
+                mime_type: content_type_for_name(&item.version.name),
+                created_at_unix_ms: item.version.created_at_unix_ms,
+                kind: media_kind(&item.version.name),
+                score: item.score,
+                tags: item.tags,
+            });
+        }
+        let search_mode_str = match effective_mode {
+            crate::search::SearchMode::Hybrid => "hybrid",
+            crate::search::SearchMode::Semantic => "semantic",
+            crate::search::SearchMode::Lexical => "lexical",
+        };
+        return Ok(Json(ListObjectsResponse {
+            names,
+            objects,
+            next_after: None,
+            search_mode: Some(search_mode_str),
+        })
+        .into_response());
+    }
+
+    if requested_mode == crate::search::SearchMode::Semantic && !embedder_active {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "embedder_disabled",
+            "semantic search requires starting the daemon with --embedder-url",
+        ));
+    }
+
     let reader = state.reader();
-    let (details, next_internal) = blocking(move || {
-        let mut details = Vec::with_capacity(limit);
+    let tag_model = embedder_active
+        .then(|| state.search().model().map(str::to_string))
+        .flatten();
+    let (details, next_internal, tags_map) = blocking(move || {
+        let mut details = Vec::with_capacity(limit.min(1024));
         let mut next_internal = None;
         // Over-fetch only when filters may reject rows; an unfiltered page is
         // exactly one indexed seek of `limit` rows.
@@ -858,7 +1148,7 @@ pub async fn list_objects(
                     .unwrap_or(true);
                 let search_matches = search_filter
                     .as_deref()
-                    .map(|expected| detail.name.to_ascii_lowercase().contains(expected))
+                    .map(|expected| contains_ignore_ascii_case(&detail.name, expected))
                     .unwrap_or(true);
                 let mime_matches = mime_filter
                     .as_deref()
@@ -888,32 +1178,128 @@ pub async fn list_objects(
                 break;
             }
         }
-        Ok((details, next_internal))
+        let tags_map = if let Some(model) = tag_model {
+            let mut hashes: Vec<lg_core::Blake3> = details.iter().map(|d| d.content_hash).collect();
+            hashes.sort_unstable();
+            hashes.dedup();
+            reader.tags_for_hashes(&hashes, &model)?
+        } else {
+            std::collections::HashMap::new()
+        };
+        Ok((details, next_internal, tags_map))
     })
     .await?;
 
-    let names: Vec<String> = details
-        .iter()
-        .map(|d| visible_name(&principal, &d.name))
-        .collect();
-    let objects: Vec<serde_json::Value> = details
-        .iter()
-        .map(|d| {
-            json!({
-                "name": visible_name(&principal, &d.name),
-                "size": d.size,
-                "version": d.version,
-                "content_hash": d.content_hash.to_hex(),
-                "mime_type": content_type_for_name(&d.name),
-                "created_at_unix_ms": d.created_at_unix_ms,
-                "kind": media_kind(&d.name),
-            })
+    let mut names = Vec::with_capacity(details.len());
+    let mut objects = Vec::with_capacity(details.len());
+    for d in &details {
+        let name = visible_name(&principal, &d.name);
+        names.push(name.clone());
+        let tags = tags_map
+            .get(&d.content_hash)
+            .filter(|v| !v.is_empty())
+            .cloned();
+        objects.push(ListedObject {
+            name,
+            size: d.size,
+            version: d.version,
+            content_hash: d.content_hash.to_hex(),
+            mime_type: content_type_for_name(&d.name),
+            created_at_unix_ms: d.created_at_unix_ms,
+            kind: media_kind(&d.name),
+            score: None,
+            tags,
+        });
+    }
+
+    let next_after = next_internal.map(|value| visible_name(&principal, &value));
+
+    Ok(Json(ListObjectsResponse {
+        names,
+        objects,
+        next_after,
+        search_mode: None,
+    })
+    .into_response())
+}
+
+/// GET /v1/search/status — derived semantic search configuration and indexing progress.
+pub async fn search_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    authenticate_scoped(&state, &headers, "objects:read")?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+    let search = state.search().clone();
+    let reader = state.reader();
+    let status = tokio::task::spawn_blocking(move || search.status(&reader))
+        .await
+        .map_err(|_| ApiError::engine_unusable())?;
+    Ok(Json(status).into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ReindexRequest {
+    #[serde(default)]
+    pub clear: bool,
+    pub sync_batch: Option<usize>,
+}
+
+/// POST /v1/search/reindex — admin-only trigger to re-index derived semantic vectors.
+pub async fn search_reindex(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<ReindexRequest>>,
+) -> ApiResult<Response> {
+    require_admin_mutating(&state, &headers)?;
+    state.metrics().requests.fetch_add(1, RELAXED);
+    if !state.search().is_active() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "embedder_disabled",
+            if state.search().encrypted_blocked() {
+                "semantic indexing is blocked on encrypted vaults unless --embedder-allow-encrypted is set"
+            } else {
+                "semantic search requires starting the daemon with --embedder-url"
+            },
+        ));
+    }
+
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let mut cleared = 0u64;
+    if req.clear {
+        let model = state.search().model().map(str::to_string);
+        let engine = state.engine();
+        cleared = blocking(move || {
+            let mut guard = engine_lock(&engine)?;
+            Ok(guard.clear_embeddings(model.as_deref())?)
         })
-        .collect();
+        .await?;
+    }
 
-    let next = next_internal.map(|value| visible_name(&principal, &value));
+    let mut indexed_now = 0usize;
+    if let Some(batch) = req.sync_batch {
+        let count = batch.clamp(1, 256);
+        indexed_now = state
+            .search()
+            .index_pending_batch(&state, count)
+            .await
+            .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "embedder_error", e))?;
+    }
+    state.search().notify_work();
 
-    Ok(Json(json!({ "names": names, "objects": objects, "next_after": next })).into_response())
+    let search = state.search().clone();
+    let reader = state.reader();
+    let status = tokio::task::spawn_blocking(move || search.status(&reader))
+        .await
+        .map_err(|_| ApiError::engine_unusable())?;
+
+    Ok(Json(json!({
+        "cleared": cleared,
+        "indexed_now": indexed_now,
+        "status": status,
+    }))
+    .into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1116,6 +1502,13 @@ pub async fn put_object(
     state.metrics().requests.fetch_add(1, RELAXED);
     validate_name(&name)?;
 
+    let _upload_permit = state
+        .upload_permits()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::engine_unusable())?;
+
     let token = headers
         .get(IDEMPOTENCY_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -1126,7 +1519,7 @@ pub async fn put_object(
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    let (tx, rx) = mpsc::channel::<UploadMessage>(CHANNEL_DEPTH);
+    let (tx, rx) = mpsc::channel::<UploadMessage>(UPLOAD_CHANNEL_DEPTH);
     let engine = state.engine();
     let committer = state.committer();
     let task_name = internal_name;
@@ -1182,6 +1575,7 @@ pub async fn put_object(
 
     Metrics::incr(&state.metrics().puts, 1);
     Metrics::incr(&state.metrics().bytes_in, bytes_in);
+    state.search().notify_work();
 
     let mut response = ObjectResponse::from(committed);
     response.name = name;
@@ -1216,18 +1610,56 @@ pub async fn get_object(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(CHANNEL_DEPTH);
+    if range_header.is_none() {
+        let etag = format!("\"{}\"", head.content_hash.to_hex());
+        if if_none_match_matches(&headers, &etag) {
+            let mut response = StatusCode::NOT_MODIFIED.into_response();
+            apply_object_headers(response.headers_mut(), &head);
+            return Ok(response);
+        }
+    }
 
     if let Some(range_raw) = range_header {
         match parse_range(&range_raw, head.size) {
             Some(Ok((start, end))) => {
                 let range_len = end - start + 1;
+                if matches!(plan.body, lg_core::engine::ReadBody::Inline(_)) {
+                    let bytes = blocking(move || {
+                        let mut out = Vec::new();
+                        blob_reader.stream_range_owned_chunks(&plan, start, end, |chunk| {
+                            out = chunk;
+                            Ok(())
+                        })?;
+                        Ok(out)
+                    })
+                    .await?;
+                    Metrics::incr(&state.metrics().gets, 1);
+                    Metrics::incr(&state.metrics().bytes_out, range_len);
+                    let mut response = Body::from(bytes).into_response();
+                    *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+                    apply_object_headers(response.headers_mut(), &head);
+                    set_header(
+                        response.headers_mut(),
+                        "content-length",
+                        range_len.to_string(),
+                    );
+                    set_header(
+                        response.headers_mut(),
+                        "content-range",
+                        format!("bytes {start}-{end}/{}", head.size),
+                    );
+                    return Ok(response);
+                }
+
+                let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(DOWNLOAD_CHANNEL_DEPTH);
                 tokio::task::spawn_blocking(move || {
-                    let mut writer = ChannelWriter { tx };
-                    if let Err(e) = blob_reader.stream_range(&plan, start, end, &mut writer) {
-                        let _ = writer
-                            .tx
-                            .blocking_send(Err(io::Error::other(e.to_string())));
+                    if let Err(e) =
+                        blob_reader.stream_range_owned_chunks(&plan, start, end, |chunk| {
+                            tx.blocking_send(Ok(Bytes::from(chunk)))
+                                .map_err(|_| io::Error::other("client disconnected"))
+                        })
+                    {
+                        let _ = tx.blocking_send(Err(io::Error::other(e.to_string())));
                     }
                 });
 
@@ -1263,15 +1695,32 @@ pub async fn get_object(
         }
     }
 
+    // Fast path for small inline objects: verify and return bytes directly
+    // without allocating a streaming mpsc channel or a second blocking task.
+    if matches!(plan.body, lg_core::engine::ReadBody::Inline(_)) {
+        let bytes = blocking(move || {
+            let verified = blob_reader.resolve_inline(&plan)?.unwrap_or_default();
+            Ok(verified)
+        })
+        .await?;
+        Metrics::incr(&state.metrics().gets, 1);
+        Metrics::incr(&state.metrics().bytes_out, head.size);
+        let mut response = Body::from(bytes).into_response();
+        *response.status_mut() = StatusCode::OK;
+        apply_object_headers(response.headers_mut(), &head);
+        return Ok(response);
+    }
+
+    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(DOWNLOAD_CHANNEL_DEPTH);
     tokio::task::spawn_blocking(move || {
-        let mut writer = ChannelWriter { tx };
-        if let Err(e) = blob_reader.stream(&plan, &mut writer) {
+        if let Err(e) = blob_reader.stream_owned_chunks(&plan, |chunk| {
+            tx.blocking_send(Ok(Bytes::from(chunk)))
+                .map_err(|_| io::Error::other("client disconnected"))
+        }) {
             // Verification failed partway. The response is already committed to
             // a 200, so the body simply stops short of Content-Length and the
             // client rejects it.
-            let _ = writer
-                .tx
-                .blocking_send(Err(io::Error::other(e.to_string())));
+            let _ = tx.blocking_send(Err(io::Error::other(e.to_string())));
         }
     });
 
@@ -1298,9 +1747,24 @@ pub async fn head_object(
         return Err(ApiError::not_found(format!("no live object named {name}")));
     };
 
+    let etag = format!("\"{}\"", head.content_hash.to_hex());
+    if if_none_match_matches(&headers, &etag) {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        apply_object_headers(response.headers_mut(), &head);
+        return Ok(response);
+    }
+
     let mut response = StatusCode::OK.into_response();
     apply_object_headers(response.headers_mut(), &head);
     Ok(response)
+}
+
+fn is_valid_webp_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let declared = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    declared.saturating_add(8) <= bytes.len()
 }
 
 /// Generate a bounded photo thumbnail on demand. Thumbnail files are derived
@@ -1314,12 +1778,29 @@ pub async fn thumbnail(
 ) -> ApiResult<Response> {
     let principal = authenticate_scoped(&state, &headers, "objects:read")?;
     let internal_name = scoped_name(&principal, &name)?;
+    let _thumb_permit = state
+        .thumbnail_permits()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::engine_unusable())?;
     let reader = state.reader();
     let durability = state.durability();
     let cache = state.cache().clone();
     let cache_root = state.data_root().join("cache").join("thumbnails");
     let persist_cache = state.config().encryption_key.is_none();
-    let bytes = blocking(move || {
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    enum ThumbnailOutcome {
+        NotModified(String),
+        Bytes(String, Arc<[u8]>),
+    }
+    let outcome = blocking(move || {
+        use lg_core::durability::Durability as _;
+        use std::io::Write as _;
+
         let plan = reader
             .read_plan(&internal_name)?
             .ok_or_else(|| ApiError::not_found("object not found"))?;
@@ -1333,9 +1814,21 @@ pub async fn thumbnail(
                 "thumbnail source exceeds the bounded 16 MiB decoder limit",
             ));
         }
-        let cache_path = cache_root.join(format!("{}.webp", plan.head.content_hash.to_hex()));
+        let hash_hex = plan.head.content_hash.to_hex();
+        let etag = format!("\"thumb-v1-{hash_hex}\"");
+        if let Some(raw) = if_none_match.as_deref() {
+            let matched = raw.split(',').any(|candidate| {
+                let candidate = candidate.trim();
+                let candidate = candidate.strip_prefix("W/").unwrap_or(candidate);
+                candidate == "*" || candidate == etag
+            });
+            if matched {
+                return Ok(ThumbnailOutcome::NotModified(etag));
+            }
+        }
+        let cache_path = cache_root.join(format!("{hash_hex}.webp"));
         let key = crate::cache::ThumbnailKey {
-            content_hash: plan.head.content_hash.to_hex(),
+            content_hash: hash_hex.clone(),
             width: 320,
             height: 320,
             format_version: 1,
@@ -1343,7 +1836,7 @@ pub async fn thumbnail(
         let result = cache.get_or_generate_thumbnail(key, || {
             if persist_cache {
                 if let Ok(cached) = std::fs::read(&cache_path) {
-                    if !cached.is_empty() && image::load_from_memory(&cached).is_ok() {
+                    if is_valid_webp_header(&cached) {
                         return Ok(std::sync::Arc::<[u8]>::from(cached));
                     }
                 }
@@ -1372,41 +1865,52 @@ pub async fn thumbnail(
                 })?;
             let bytes = output.into_inner();
 
-            if persist_cache {
-                std::fs::create_dir_all(&cache_root)
-                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&cache_root, error)))?;
-                let temp = cache_root.join(format!(".{}.tmp", plan.head.content_hash.to_hex()));
-                let mut file = std::fs::File::create(&temp)
-                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&temp, error)))?;
-                file.write_all(&bytes)
-                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&temp, error)))?;
-                durability
-                    .sync_file(&file)
-                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&temp, error)))?;
-                drop(file);
-                durability
-                    .atomic_replace(&temp, &cache_path)
-                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&cache_path, error)))?;
-                durability
-                    .sync_dir(&cache_root)
-                    .map_err(|error| thumbnail_failure(lg_core::Error::io(&cache_root, error)))?;
+            if persist_cache && std::fs::create_dir_all(&cache_root).is_ok() {
+                // Derived cache: write atomically via rename so readers never
+                // see a partial file, without issuing costly fsyncs per photo.
+                let temp = cache_root.join(format!(".{hash_hex}.tmp"));
+                if let Ok(mut file) = std::fs::File::create(&temp) {
+                    if file.write_all(&bytes).is_ok() {
+                        drop(file);
+                        let _ = durability.atomic_replace(&temp, &cache_path);
+                    } else {
+                        drop(file);
+                        let _ = std::fs::remove_file(&temp);
+                    }
+                }
             }
             Ok(std::sync::Arc::<[u8]>::from(bytes))
         });
-        result.map_err(thumbnail_api_error)
+        result
+            .map(|bytes| ThumbnailOutcome::Bytes(etag, bytes))
+            .map_err(thumbnail_api_error)
     })
     .await?;
 
-    let mut response = (StatusCode::OK, Bytes::copy_from_slice(&bytes)).into_response();
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("image/webp"),
-    );
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("private, max-age=3600"),
-    );
-    Ok(response)
+    match outcome {
+        ThumbnailOutcome::NotModified(etag) => {
+            let mut response = StatusCode::NOT_MODIFIED.into_response();
+            set_header(response.headers_mut(), "etag", etag);
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("private, max-age=3600"),
+            );
+            Ok(response)
+        }
+        ThumbnailOutcome::Bytes(etag, bytes) => {
+            let mut response = (StatusCode::OK, Bytes::from_owner(bytes)).into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("image/webp"),
+            );
+            set_header(response.headers_mut(), "etag", etag);
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("private, max-age=3600"),
+            );
+            Ok(response)
+        }
+    }
 }
 
 fn thumbnail_failure(error: lg_core::Error) -> crate::cache::ThumbnailFailure {
@@ -1454,9 +1958,9 @@ pub async fn delete_object(
 
     let internal_name = scoped_name(&principal, &name)?;
     let committer = state.committer();
-    let maybe_lsn =
-        blocking(move || committer.run(move |engine| Ok(engine.delete_with_lsn(&internal_name)?)))
-            .await?;
+    let maybe_lsn = committer
+        .run_async(move |engine| Ok(engine.delete_with_lsn(&internal_name)?))
+        .await?;
 
     if let Some(lsn) = maybe_lsn {
         push_sync_replication(&state, lsn).await?;
@@ -1536,9 +2040,14 @@ pub async fn stage_chunk(
     check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
-    ensure_session_owner(&state, &session_id, &principal).await?;
+    let _upload_permit = state
+        .upload_permits()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::engine_unusable())?;
 
-    let (tx, rx) = mpsc::channel::<UploadMessage>(CHANNEL_DEPTH);
+    let (tx, rx) = mpsc::channel::<UploadMessage>(UPLOAD_CHANNEL_DEPTH);
     let engine = state.engine();
     let id = session_id.clone();
     let max_object_bytes = state.config().max_object_bytes;
@@ -1552,6 +2061,7 @@ pub async fn stage_chunk(
             let session = guard
                 .session(&id)?
                 .ok_or_else(|| ApiError::not_found("upload session not found"))?;
+            ensure_session_name_owned(&session.name, &principal)?;
             object_write_budget(guard, &principal, &session.name, max_object_bytes)
         };
         // Admission under the engine; the chunk body is read without it.
@@ -1560,7 +2070,10 @@ pub async fn stage_chunk(
             let budget = session_budget(&guard)?;
             guard.begin_stage_chunk(&id, seq, budget)?
         };
-        let staged = stager.write(ChannelReader::new(rx))?;
+        let staged = stager.write_with_hint(
+            ChannelReader::new(rx),
+            declared_len.and_then(|n| usize::try_from(n).ok()),
+        )?;
         let mut guard = engine_lock(&engine)?;
         let budget = session_budget(&guard)?;
         Ok(guard.record_staged_chunk(staged, budget)?)
@@ -1587,29 +2100,27 @@ pub async fn get_session(
     let principal = authenticate_scoped(&state, &headers, "objects:write")?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
-    ensure_session_owner(&state, &session_id, &principal).await?;
-
-    let engine = state.engine();
+    let reader = state.reader();
     let id = session_id.clone();
-    let (session, chunks) = blocking(move || {
-        let guard = engine_lock(&engine)?;
-        let sess = guard.session(&id)?;
-        let chunks = guard.session_chunks(&id)?;
-        Ok((sess, chunks))
+    let task_principal = principal.clone();
+    let (session, chunk_count) = blocking(move || {
+        let index = reader.index_reader()?;
+        let Some(sess) = index.session(&id)? else {
+            return Err(ApiError::not_found("upload session not found"));
+        };
+        ensure_session_name_owned(&sess.name, &task_principal)?;
+        let chunks = index.session_chunks(&id)?;
+        Ok((sess, chunks.len()))
     })
     .await?;
 
-    let Some(sess) = session else {
-        return Err(ApiError::not_found("upload session not found"));
-    };
-
     Ok(Json(SessionStatusResponse {
-        session_id: sess.session_id,
-        name: visible_name(&principal, &sess.name),
-        bytes: sess.bytes,
-        chunk_count: chunks.len(),
-        created_at_unix_ms: sess.created_at_unix_ms,
-        updated_at_unix_ms: sess.updated_at_unix_ms,
+        session_id: session.session_id,
+        name: visible_name(&principal, &session.name),
+        bytes: session.bytes,
+        chunk_count,
+        created_at_unix_ms: session.created_at_unix_ms,
+        updated_at_unix_ms: session.updated_at_unix_ms,
     })
     .into_response())
 }
@@ -1623,21 +2134,35 @@ pub async fn commit_session(
     check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
-    ensure_session_owner(&state, &session_id, &principal).await?;
-
+    let engine = state.engine();
     let committer = state.committer();
     let id = session_id.clone();
     let max_object_bytes = state.config().max_object_bytes;
     let task_principal = principal.clone();
     let committed = blocking(move || {
+        // Admit and build detached verifier briefly under the engine; chunk
+        // reading, BLAKE3 verification, and AEAD decryption run outside it.
+        let session_committer = {
+            let mut guard = engine_lock(&engine)?;
+            let session = guard
+                .session(&id)?
+                .ok_or_else(|| ApiError::not_found("upload session not found"))?;
+            ensure_session_name_owned(&session.name, &task_principal)?;
+            let budget =
+                object_write_budget(&guard, &task_principal, &session.name, max_object_bytes)?;
+            check_upload_budget(guard.upload_session_size(&id)?, budget)?;
+            guard.begin_commit_upload_session(&id)?
+        };
+        let prepared = session_committer.prepare()?;
         committer.run(move |engine| {
             let session = engine
                 .session(&id)?
                 .ok_or_else(|| ApiError::not_found("upload session not found"))?;
+            ensure_session_name_owned(&session.name, &task_principal)?;
             let budget =
                 object_write_budget(engine, &task_principal, &session.name, max_object_bytes)?;
             check_upload_budget(engine.upload_session_size(&id)?, budget)?;
-            Ok(engine.commit_upload_session(&id, Vec::new())?)
+            Ok(engine.finish_commit_upload_session(prepared, Vec::new())?)
         })
     })
     .await?;
@@ -1646,6 +2171,7 @@ pub async fn commit_session(
 
     Metrics::incr(&state.metrics().puts, 1);
     Metrics::incr(&state.metrics().bytes_in, committed.size);
+    state.search().notify_work();
 
     let mut response = ObjectResponse::from(committed);
     response.name = visible_name(&principal, &response.name);
@@ -1661,12 +2187,14 @@ pub async fn abort_session(
     check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
-    ensure_session_owner(&state, &session_id, &principal).await?;
-
     let engine = state.engine();
     let id = session_id.clone();
     let aborted = blocking(move || {
         let mut guard = engine_lock(&engine)?;
+        let Some(session) = guard.session(&id)? else {
+            return Err(ApiError::not_found("upload session not found"));
+        };
+        ensure_session_name_owned(&session.name, &principal)?;
         Ok(guard.abort_upload_session(&id)?)
     })
     .await?;
@@ -1697,22 +2225,24 @@ struct AccountStorage {
 /// owner-scoped index so the dashboard and upload admission use the same
 /// durable accounting.
 async fn account_storage(state: &AppState, account_id: Option<&str>) -> ApiResult<AccountStorage> {
-    let quota_bytes = state
-        .tokens()
-        .read()
-        .accounts()
-        .iter()
-        .find(|account| Some(account.id.as_str()) == account_id)
-        .and_then(|account| account.quota_bytes);
+    let quota_bytes = account_id.and_then(|id| {
+        state
+            .tokens()
+            .read()
+            .account_by_id(id)
+            .and_then(|account| account.quota_bytes)
+    });
     let prefix = account_id.map(|id| format!("users/{id}/"));
     let reader = state.reader();
     blocking(move || {
-        let index_stats = reader.stats()?;
-        let volume = reader.volume_stats()?;
+        let index = reader.index_reader()?;
+        let index_stats = index.stats()?;
         let usage_bytes = match prefix {
-            Some(prefix) => reader.logical_usage(&prefix)?,
+            Some(prefix) => index.logical_usage(&prefix)?,
             None => 0,
         };
+        drop(index);
+        let volume = reader.volume_stats()?;
         Ok(AccountStorage {
             quota_bytes,
             usage_bytes,
@@ -1723,24 +2253,6 @@ async fn account_storage(state: &AppState, account_id: Option<&str>) -> ApiResul
         })
     })
     .await
-}
-
-/// A blocking writer feeding the response stream.
-struct ChannelWriter {
-    tx: mpsc::Sender<io::Result<Bytes>>,
-}
-
-impl io::Write for ChannelWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.tx
-            .blocking_send(Ok(Bytes::copy_from_slice(buf)))
-            .map_err(|_| io::Error::other("client disconnected"))?;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 fn authenticate(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal> {
@@ -1859,42 +2371,49 @@ fn visible_name(principal: &Principal, name: &str) -> String {
         .to_string()
 }
 
+fn ext_eq_any(ext: &str, candidates: &[&str]) -> bool {
+    candidates.iter().any(|c| ext.eq_ignore_ascii_case(c))
+}
+
 fn media_kind(name: &str) -> &'static str {
-    let extension = name
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase());
-    match extension.as_deref() {
-        Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "avif" | "heic") => "photo",
-        Some("mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v") => "video",
-        Some("mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac") => "audio",
-        Some("zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar") => "archive",
-        Some("rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cpp") => "code",
-        Some("pdf" | "doc" | "docx" | "txt" | "md" | "rtf" | "xls" | "xlsx") => "document",
-        _ => "other",
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return "other";
+    };
+    if ext_eq_any(ext, &["jpg", "jpeg", "png", "gif", "webp", "avif", "heic"]) {
+        "photo"
+    } else if ext_eq_any(ext, &["mp4", "mov", "mkv", "webm", "avi", "m4v"]) {
+        "video"
+    } else if ext_eq_any(ext, &["mp3", "wav", "flac", "ogg", "m4a", "aac"]) {
+        "audio"
+    } else if ext_eq_any(ext, &["zip", "tar", "gz", "bz2", "xz", "7z", "rar"]) {
+        "archive"
+    } else if ext_eq_any(
+        ext,
+        &[
+            "rs", "ts", "tsx", "js", "jsx", "py", "go", "java", "c", "cpp",
+        ],
+    ) {
+        "code"
+    } else if ext_eq_any(
+        ext,
+        &["pdf", "doc", "docx", "txt", "md", "rtf", "xls", "xlsx"],
+    ) {
+        "document"
+    } else {
+        "other"
     }
 }
 
-async fn ensure_session_owner(
-    state: &AppState,
-    session_id: &str,
-    principal: &Principal,
-) -> ApiResult<()> {
-    let engine = state.engine();
-    let id = session_id.to_string();
-    let expected = principal.owner_prefix().map(|prefix| format!("{prefix}/"));
-    blocking(move || {
-        let guard = engine_lock(&engine)?;
-        let Some(session) = guard.session(&id)? else {
+fn ensure_session_name_owned(session_name: &str, principal: &Principal) -> ApiResult<()> {
+    if let Some(prefix) = principal.owner_prefix() {
+        let matches = session_name
+            .strip_prefix(prefix.as_str())
+            .is_some_and(|rest| rest.starts_with('/'));
+        if !matches {
             return Err(ApiError::not_found("upload session not found"));
-        };
-        if let Some(prefix) = expected {
-            if !session.name.starts_with(&prefix) {
-                return Err(ApiError::not_found("upload session not found"));
-            }
         }
-        Ok(())
-    })
-    .await
+    }
+    Ok(())
 }
 
 /// The durable account record, read under the engine.
@@ -2074,24 +2593,37 @@ fn apply_object_headers(headers: &mut HeaderMap, head: &lg_core::index::ObjectVe
 }
 
 fn content_type_for_name(name: &str) -> &'static str {
-    let extension = name
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase());
-    match extension.as_deref() {
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("png") => "image/png",
-        Some("webp") => "image/webp",
-        Some("avif") => "image/avif",
-        Some("mp4" | "m4v") => "video/mp4",
-        Some("mov") => "video/quicktime",
-        Some("webm") => "video/webm",
-        Some("mp3") => "audio/mpeg",
-        Some("wav") => "audio/wav",
-        Some("flac") => "audio/flac",
-        Some("pdf") => "application/pdf",
-        Some("json") => "application/json",
-        Some("txt" | "md" | "csv") => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return "application/octet-stream";
+    };
+    if ext_eq_any(ext, &["jpg", "jpeg"]) {
+        "image/jpeg"
+    } else if ext.eq_ignore_ascii_case("png") {
+        "image/png"
+    } else if ext.eq_ignore_ascii_case("webp") {
+        "image/webp"
+    } else if ext.eq_ignore_ascii_case("avif") {
+        "image/avif"
+    } else if ext_eq_any(ext, &["mp4", "m4v"]) {
+        "video/mp4"
+    } else if ext.eq_ignore_ascii_case("mov") {
+        "video/quicktime"
+    } else if ext.eq_ignore_ascii_case("webm") {
+        "video/webm"
+    } else if ext.eq_ignore_ascii_case("mp3") {
+        "audio/mpeg"
+    } else if ext.eq_ignore_ascii_case("wav") {
+        "audio/wav"
+    } else if ext.eq_ignore_ascii_case("flac") {
+        "audio/flac"
+    } else if ext.eq_ignore_ascii_case("pdf") {
+        "application/pdf"
+    } else if ext.eq_ignore_ascii_case("json") {
+        "application/json"
+    } else if ext_eq_any(ext, &["txt", "md", "csv"]) {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
     }
 }
 
@@ -2152,27 +2684,39 @@ where
 
 /// Forward complete bodies explicitly. Dropping this future closes the channel
 /// without Complete, so the blocking consumer aborts rather than committing EOF.
+///
+/// Small TCP/HTTP2 data frames are coalesced up to [`UPLOAD_COALESCE_BYTES`]
+/// before waking the blocking writer, and a single pinned idle timer is reset
+/// per frame rather than allocating a new timer entry on every frame.
 async fn forward_upload(
     mut body: Body,
     tx: mpsc::Sender<UploadMessage>,
     expected: Option<u64>,
 ) -> u64 {
     let mut bytes = 0u64;
+    let mut pending = BytesMut::new();
+    let idle = tokio::time::sleep(UPLOAD_IDLE_TIMEOUT);
+    tokio::pin!(idle);
+
     loop {
+        idle.as_mut()
+            .reset(tokio::time::Instant::now() + UPLOAD_IDLE_TIMEOUT);
         let frame = tokio::select! {
+            biased;
             _ = tx.closed() => return bytes,
-            frame = tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, body.frame()) => match frame {
-                Ok(frame) => frame,
-                Err(_) => {
-                    let _ = tx.send(UploadMessage::Error(idle_upload_error())).await;
-                    return bytes;
-                }
-            },
+            frame = body.frame() => frame,
+            _ = &mut idle => {
+                let _ = tx.send(UploadMessage::Error(idle_upload_error())).await;
+                return bytes;
+            }
         };
         let Some(frame) = frame else { break };
         match frame {
             Ok(frame) => {
                 if let Ok(data) = frame.into_data() {
+                    if data.is_empty() {
+                        continue;
+                    }
                     bytes = bytes.saturating_add(data.len() as u64);
                     if expected.is_some_and(|size| bytes > size) {
                         let _ = tx
@@ -2183,8 +2727,31 @@ async fn forward_upload(
                             .await;
                         return bytes;
                     }
-                    if tx.send(UploadMessage::Data(data)).await.is_err() {
-                        return bytes;
+                    if pending.is_empty() && data.len() >= UPLOAD_COALESCE_BYTES {
+                        if tx.send(UploadMessage::Data(data)).await.is_err() {
+                            return bytes;
+                        }
+                    } else {
+                        if pending.is_empty() {
+                            let reserve =
+                                expected
+                                    .and_then(|total| {
+                                        usize::try_from(total.saturating_sub(
+                                            bytes.saturating_sub(data.len() as u64),
+                                        ))
+                                        .ok()
+                                    })
+                                    .unwrap_or(UPLOAD_COALESCE_BYTES)
+                                    .min(UPLOAD_COALESCE_BYTES);
+                            pending.reserve(reserve.max(data.len()));
+                        }
+                        pending.extend_from_slice(&data);
+                        if pending.len() >= UPLOAD_COALESCE_BYTES {
+                            let chunk = pending.split().freeze();
+                            if tx.send(UploadMessage::Data(chunk)).await.is_err() {
+                                return bytes;
+                            }
+                        }
                     }
                 }
             }
@@ -2195,6 +2762,14 @@ async fn forward_upload(
                 return bytes;
             }
         }
+    }
+    if !pending.is_empty()
+        && tx
+            .send(UploadMessage::Data(pending.freeze()))
+            .await
+            .is_err()
+    {
+        return bytes;
     }
     let message = if expected.is_some_and(|size| size != bytes) {
         UploadMessage::Error(io::Error::new(
@@ -2383,7 +2958,7 @@ pub async fn receive_sync_commit(
     let engine = state.engine();
     let tokens = state.tokens().clone();
     let tracker = state.replication().clone();
-    blocking(move || {
+    let next_lsn = blocking(move || {
         let mut guard = engine_lock(&engine)?;
         // Re-checked under the engine: a promotion that won the engine first
         // must not be followed by one more replicated record.
@@ -2398,11 +2973,17 @@ pub async fn receive_sync_commit(
             .ok_or_else(|| ApiError::bad_request("unknown record kind in sync commit"))?;
         guard.apply_replicated_record(payload.lsn, &record)?;
         crate::auth::refresh_after_replicated(&tokens, &record, &guard)?;
-        Ok(())
+        Ok(guard.next_lsn())
     })
     .await?;
 
-    Ok(StatusCode::NO_CONTENT.into_response())
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    set_header(
+        response.headers_mut(),
+        "x-lg-next-lsn",
+        next_lsn.to_string(),
+    );
+    Ok(response)
 }
 
 /// Largest body the replicated blob route accepts: one full chunk plus the
@@ -2419,6 +3000,7 @@ pub const SYNC_COMMIT_BODY_LIMIT: usize = 4 * lg_core::journal::MAX_RECORD_LEN +
 /// Records read from the local journal per batch while catching a synchronous
 /// follower up, so one write never loads a whole backlog into memory.
 const SYNC_PUSH_PAGE: usize = 64;
+const SYNC_CHUNK_CONCURRENCY: usize = 4;
 
 fn sync_error(kind: &'static str, message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, kind, message)
@@ -2426,17 +3008,13 @@ fn sync_error(kind: &'static str, message: impl Into<String>) -> ApiError {
 
 /// Make the synchronous follower hold this node's journal through `target_lsn`.
 ///
-/// Called after a local commit: the write is already durable here, so an error
-/// means "not replicated", never "not written". Success means the follower
-/// holds a record identical to ours at `target_lsn` and everything before it:
+/// Serialized through `sync_replication_gate` so concurrent commits sharing a
+/// group fsync never race into `409 LsnGap` on the follower and later commits
+/// already covered by an earlier push return immediately.
 ///
-/// 1. Where the follower's history overlaps ours, one overlapping record is
-///    compared before its position is trusted: the record at `target_lsn` if
-///    the follower is already past it, otherwise the follower's last record.
-///    A follower with different history at the same positions is refused.
-/// 2. Missing records are pushed in order, each after the chunks it refers
-///    to, with one chunk in memory at a time.
-/// 3. The follower's position is read again and must be past `target_lsn`.
+/// On first contact or after any error, performs a full overlap check against
+/// the follower before advancing; in steady state, pushes directly from the
+/// last confirmed `next_lsn` and verifies `X-LG-Next-LSN` (1 RTT per write).
 pub async fn push_sync_replication(state: &AppState, target_lsn: u64) -> ApiResult<()> {
     let Some(follow_cfg) = &state.config().sync_follower else {
         return Ok(());
@@ -2447,32 +3025,85 @@ pub async fn push_sync_replication(state: &AppState, target_lsn: u64) -> ApiResu
     let base = follow_cfg.primary_url.trim_end_matches('/');
     let token = follow_cfg.token.as_deref();
 
-    let follower_next_lsn = sync_follower_next_lsn(&client, base, token).await?;
-
-    let overlap = if follower_next_lsn > target_lsn {
-        Some(target_lsn)
-    } else {
-        follower_next_lsn.checked_sub(1)
-    };
-    if let Some(lsn) = overlap {
-        let engine = state.engine();
-        let record = blocking(move || {
-            let guard = engine_lock(&engine)?;
-            guard.record_at(lsn)?.ok_or_else(|| {
-                sync_error(
-                    "sync_replication_history_gap",
-                    format!("record at lsn {lsn} is no longer retained here to compare"),
-                )
-            })
-        })
-        .await?;
-        push_sync_record(&client, base, token, lsn, &record).await?;
-    }
-    if follower_next_lsn > target_lsn {
+    let mut confirmed_gate = state.sync_replication_gate().lock().await;
+    if confirmed_gate.is_some_and(|next| next > target_lsn) {
         return Ok(());
     }
 
-    let mut next = follower_next_lsn;
+    // Attempt once using the cached follower position when available; if the
+    // follower was reset or restarted (LsnGap), clear the cache and re-sync
+    // cleanly from its live `/v1/health` position with overlap verification.
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        let used_cached = confirmed_gate.is_some();
+        let start_next = match *confirmed_gate {
+            Some(cached) => cached,
+            None => {
+                let follower_next_lsn = sync_follower_next_lsn(&client, base, token).await?;
+                let overlap = if follower_next_lsn > target_lsn {
+                    Some(target_lsn)
+                } else {
+                    follower_next_lsn.checked_sub(1)
+                };
+                if let Some(lsn) = overlap {
+                    let engine = state.engine();
+                    let record = blocking(move || {
+                        let guard = engine_lock(&engine)?;
+                        guard.record_at(lsn)?.ok_or_else(|| {
+                            sync_error(
+                                "sync_replication_history_gap",
+                                format!(
+                                    "record at lsn {lsn} is no longer retained here to compare"
+                                ),
+                            )
+                        })
+                    })
+                    .await?;
+                    push_sync_record(&client, base, token, lsn, &record).await?;
+                }
+                if follower_next_lsn > target_lsn {
+                    *confirmed_gate = Some(follower_next_lsn);
+                    state
+                        .replication()
+                        .record_ack(&format!("sync:{base}"), follower_next_lsn);
+                    return Ok(());
+                }
+                follower_next_lsn
+            }
+        };
+
+        let result = push_sync_range(state, &client, base, token, start_next, target_lsn).await;
+        match result {
+            Ok(verified_next) => {
+                *confirmed_gate = Some(verified_next);
+                state
+                    .replication()
+                    .record_ack(&format!("sync:{base}"), verified_next);
+                return Ok(());
+            }
+            Err(err) => {
+                *confirmed_gate = None;
+                if used_cached && attempts == 1 && err.kind == "sync_replication_error" {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+async fn push_sync_range(
+    state: &AppState,
+    client: &reqwest::Client,
+    base: &str,
+    token: Option<&str>,
+    start_next: u64,
+    target_lsn: u64,
+) -> ApiResult<u64> {
+    let mut next = start_next;
+    let mut observed_next: Option<u64> = None;
+
     while next <= target_lsn {
         let page = usize::try_from(target_lsn - next)
             .map_or(SYNC_PUSH_PAGE, |remaining| remaining.saturating_add(1))
@@ -2499,22 +3130,18 @@ pub async fn push_sync_replication(state: &AppState, target_lsn: u64) -> ApiResu
             }
             if let Record::ObjectCommit(commit) = &record {
                 if let JournalBody::Chunked(chunks) = &commit.body {
-                    for chunk in chunks {
-                        push_sync_chunk(state, &client, base, token, chunk.hash).await?;
-                    }
+                    push_sync_chunks_concurrent(state, client, base, token, chunks).await?;
                 }
             }
-            push_sync_record(&client, base, token, lsn, &record).await?;
+            observed_next = push_sync_record(client, base, token, lsn, &record).await?;
             next += 1;
         }
     }
 
-    // A success response to each record is not enough on its own: confirm
-    // the follower's materialized position actually passed the target.
-    let verified_next = sync_follower_next_lsn(&client, base, token).await?;
-    state
-        .replication()
-        .record_ack(&format!("sync:{base}"), verified_next);
+    let verified_next = match observed_next {
+        Some(n) if n > target_lsn => n,
+        _ => sync_follower_next_lsn(client, base, token).await?,
+    };
     if verified_next <= target_lsn {
         return Err(sync_error(
             "sync_replication_target_not_reached",
@@ -2523,6 +3150,55 @@ pub async fn push_sync_replication(state: &AppState, target_lsn: u64) -> ApiResu
                 target_lsn + 1
             ),
         ));
+    }
+    Ok(verified_next)
+}
+
+async fn push_sync_chunks_concurrent(
+    state: &AppState,
+    client: &reqwest::Client,
+    base: &str,
+    token: Option<&str>,
+    chunks: &[lg_core::journal::ChunkRef],
+) -> ApiResult<()> {
+    if chunks.len() <= 1 {
+        if let Some(chunk) = chunks.first() {
+            push_sync_chunk(state, client, base, token, chunk.hash).await?;
+        }
+        return Ok(());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(chunks.len());
+    let mut iter = chunks
+        .iter()
+        .filter_map(|chunk| seen.insert(chunk.hash).then_some(chunk.hash));
+    let mut in_flight = tokio::task::JoinSet::new();
+    let base = base.to_string();
+    let token = token.map(str::to_owned);
+    loop {
+        while in_flight.len() < SYNC_CHUNK_CONCURRENCY {
+            let Some(hash) = iter.next() else { break };
+            let state = state.clone();
+            let client = client.clone();
+            let base = base.clone();
+            let token = token.clone();
+            in_flight.spawn(async move {
+                push_sync_chunk(&state, &client, &base, token.as_deref(), hash).await
+            });
+        }
+        let Some(res) = in_flight.join_next().await else {
+            break;
+        };
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                in_flight.abort_all();
+                return Err(e);
+            }
+            Err(e) => {
+                in_flight.abort_all();
+                return Err(sync_error("sync_replication_error", e.to_string()));
+            }
+        }
     }
     Ok(())
 }
@@ -2620,7 +3296,7 @@ async fn push_sync_record(
     token: Option<&str>,
     lsn: u64,
     record: &Record,
-) -> ApiResult<()> {
+) -> ApiResult<Option<u64>> {
     let payload = record
         .encode()
         .map_err(|e| sync_error("sync_replication_error", e.to_string()))?;
@@ -2637,7 +3313,12 @@ async fn push_sync_record(
         .map_err(|e| sync_error("sync_replication_timeout", e.to_string()))?;
     let status = response.status();
     if status.is_success() {
-        return Ok(());
+        let next_lsn = response
+            .headers()
+            .get("x-lg-next-lsn")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        return Ok(next_lsn);
     }
     let kind = response
         .json::<serde_json::Value>()
@@ -2718,7 +3399,8 @@ pub async fn put_blob(
     body: Bytes,
 ) -> ApiResult<Response> {
     // Delivering a chunk is a push: a pull credential may read chunks, never
-    // write them. The chunk is verified against its address before storing.
+    // write them. The chunk is verified against its address before taking the
+    // engine lock so corrupt payloads never contend on the writer mutex.
     state.authorize_replication_push(
         headers
             .get(header::AUTHORIZATION)
@@ -2731,6 +3413,14 @@ pub async fn put_blob(
     let engine = state.engine();
 
     blocking(move || {
+        let actual = lg_core::Blake3::of(&body);
+        if actual != hash {
+            return Err(lg_core::Error::ChecksumMismatch {
+                expected: hash.to_hex(),
+                actual: actual.to_hex(),
+            }
+            .into());
+        }
         let mut guard = engine_lock(&engine)?;
         guard.repair_blob(&hash, &body)?;
         Ok(())
@@ -2820,10 +3510,17 @@ pub async fn promote(State(state): State<AppState>, headers: HeaderMap) -> ApiRe
         let mut guard = engine_lock(&engine)?;
         let next_lsn = guard.next_lsn();
         let node_id = guard.node_id().to_string();
-        guard.set_config("replication.role", "primary")?;
-        guard.set_config("replication.promoted_at_lsn", &next_lsn.to_string())?;
-        guard.set_config("replication.follow_url", "")?;
-        guard.set_config(crate::replication::PROMOTED_NODE_KEY, &node_id)?;
+        guard.begin_group()?;
+        let result = (|| -> lg_core::Result<()> {
+            guard.set_config("replication.role", "primary")?;
+            guard.set_config("replication.promoted_at_lsn", &next_lsn.to_string())?;
+            guard.set_config("replication.follow_url", "")?;
+            guard.set_config(crate::replication::PROMOTED_NODE_KEY, &node_id)?;
+            Ok(())
+        })();
+        let finish = guard.finish_group();
+        result?;
+        finish?;
         tracker.mark_promoted();
         Ok((node_id, next_lsn))
     })
@@ -2913,6 +3610,7 @@ pub async fn scrub(State(state): State<AppState>, headers: HeaderMap) -> ApiResu
         Ok(scrubber.run()?)
     })
     .await?;
+    state.cache().store_last_scrub(report.clone());
     Metrics::incr(
         &state.metrics().scrub_corrupt,
         (report.corrupt.len()
@@ -3176,7 +3874,7 @@ struct DropReservation {
 impl DropReservation {
     fn reserve(&mut self, bytes: u64) -> ApiResult<()> {
         self.tokens
-            .write()
+            .read()
             .try_reserve_quota(&self.id, bytes)
             .map_err(ApiError::payload_too_large)?;
         self.bytes = self.bytes.saturating_add(bytes);
@@ -3193,7 +3891,9 @@ impl DropReservation {
 
 impl Drop for DropReservation {
     fn drop(&mut self) {
-        self.tokens.write().release_quota(&self.id, self.bytes);
+        if self.bytes > 0 {
+            self.tokens.read().release_quota(&self.id, self.bytes);
+        }
     }
 }
 
@@ -3206,6 +3906,13 @@ pub async fn drop_upload(
     body: Body,
 ) -> ApiResult<Response> {
     check_writable(&state)?;
+
+    let _upload_permit = state
+        .upload_permits()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::engine_unusable())?;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3280,7 +3987,7 @@ pub async fn drop_upload(
         reservation.reserve(len)?;
     }
 
-    let (tx, rx) = mpsc::channel::<UploadMessage>(CHANNEL_DEPTH);
+    let (tx, rx) = mpsc::channel::<UploadMessage>(UPLOAD_CHANNEL_DEPTH);
     let engine = state.engine();
     let task_name = full_name.clone();
 
@@ -3335,26 +4042,33 @@ pub async fn drop_upload(
     let mut streamed_bytes = 0u64;
     let mut quota_exceeded = false;
     let mut body_failed = false;
+    let mut pending = BytesMut::new();
+    let idle = tokio::time::sleep(UPLOAD_IDLE_TIMEOUT);
+    tokio::pin!(idle);
 
     loop {
+        idle.as_mut()
+            .reset(tokio::time::Instant::now() + UPLOAD_IDLE_TIMEOUT);
         let frame = tokio::select! {
+            biased;
             _ = tx.closed() => {
                 body_failed = true;
                 break;
             }
-            frame = tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, body.frame()) => match frame {
-                Ok(frame) => frame,
-                Err(_) => {
-                    body_failed = true;
-                    let _ = tx.send(UploadMessage::Error(idle_upload_error())).await;
-                    break;
-                }
-            },
+            frame = body.frame() => frame,
+            _ = &mut idle => {
+                body_failed = true;
+                let _ = tx.send(UploadMessage::Error(idle_upload_error())).await;
+                break;
+            }
         };
         let Some(frame) = frame else { break };
         match frame {
             Ok(frame) => {
                 if let Ok(data) = frame.into_data() {
+                    if data.is_empty() {
+                        continue;
+                    }
                     let chunk_len = data.len() as u64;
                     streamed_bytes = streamed_bytes.saturating_add(chunk_len);
 
@@ -3379,9 +4093,23 @@ pub async fn drop_upload(
                             .await;
                         break;
                     }
-                    if tx.send(UploadMessage::Data(data)).await.is_err() {
-                        body_failed = true;
-                        break;
+                    if pending.is_empty() && data.len() >= UPLOAD_COALESCE_BYTES {
+                        if tx.send(UploadMessage::Data(data)).await.is_err() {
+                            body_failed = true;
+                            break;
+                        }
+                    } else {
+                        if pending.is_empty() {
+                            pending.reserve(UPLOAD_COALESCE_BYTES.max(data.len()));
+                        }
+                        pending.extend_from_slice(&data);
+                        if pending.len() >= UPLOAD_COALESCE_BYTES {
+                            let chunk = pending.split().freeze();
+                            if tx.send(UploadMessage::Data(chunk)).await.is_err() {
+                                body_failed = true;
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -3393,6 +4121,16 @@ pub async fn drop_upload(
                 break;
             }
         }
+    }
+    if !quota_exceeded
+        && !body_failed
+        && !pending.is_empty()
+        && tx
+            .send(UploadMessage::Data(pending.freeze()))
+            .await
+            .is_err()
+    {
+        body_failed = true;
     }
     if !quota_exceeded && !body_failed {
         let message = if upfront_len.is_some_and(|length| length != streamed_bytes) {
@@ -3433,6 +4171,7 @@ pub async fn drop_upload(
     push_sync_replication(&state, committed.lsn.saturating_add(1)).await?;
 
     state.metrics().requests.fetch_add(1, RELAXED);
+    state.search().notify_work();
 
     Ok((
         StatusCode::CREATED,

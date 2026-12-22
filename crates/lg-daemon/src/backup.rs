@@ -32,11 +32,63 @@ struct BackupCompletion {
     error: Option<String>,
 }
 
+const MAX_COMPLETED_BACKUP_JOBS: usize = 64;
+
+struct ActiveBackupGuard {
+    active: Arc<AtomicBool>,
+    jobs: Arc<Mutex<BackupJobs>>,
+    job_id: String,
+    finished: bool,
+}
+
+impl Drop for ActiveBackupGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut jobs = self.jobs.lock();
+            if let Some(job) = jobs.by_id.get_mut(&self.job_id) {
+                job.status = "failed".to_string();
+                job.error = Some("backup worker terminated unexpectedly".to_string());
+            }
+            jobs.prune_completed();
+            self.active.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Default)]
+struct BackupJobs {
+    by_id: std::collections::HashMap<String, BackupJob>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl BackupJobs {
+    fn insert(&mut self, job_id: String, job: BackupJob) {
+        self.by_id.insert(job_id.clone(), job);
+        self.order.push_back(job_id);
+        self.prune_completed();
+    }
+
+    fn prune_completed(&mut self) {
+        while self.by_id.len() > MAX_COMPLETED_BACKUP_JOBS {
+            let Some(pos) = self.order.iter().position(|id| {
+                self.by_id
+                    .get(id)
+                    .is_some_and(|job| job.status != "running")
+            }) else {
+                break;
+            };
+            if let Some(evicted) = self.order.remove(pos) {
+                self.by_id.remove(&evicted);
+            }
+        }
+    }
+}
+
 pub struct BackupManager {
     root: PathBuf,
     active: Arc<AtomicBool>,
     next_id: Arc<AtomicU64>,
-    jobs: Arc<Mutex<std::collections::HashMap<String, BackupJob>>>,
+    jobs: Arc<Mutex<BackupJobs>>,
     metrics: Arc<Metrics>,
 }
 
@@ -46,7 +98,7 @@ impl BackupManager {
             root: root.into(),
             active: Arc::new(AtomicBool::new(false)),
             next_id: Arc::new(AtomicU64::new(1)),
-            jobs: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            jobs: Arc::new(Mutex::new(BackupJobs::default())),
             metrics,
         }
     }
@@ -98,67 +150,91 @@ impl BackupManager {
         let job_for_task = job_id.clone();
         let root = self.root.clone();
         let actor_for_task = actor_account_id.clone();
-        std::thread::spawn(move || {
-            let result = commit_backup_event(
-                &engine,
-                actor_for_task.as_deref(),
-                "backup.started",
-                "verified backup started",
-            )
-            .and_then(|_| {
-                let snapshot = {
-                    let mut guard = engine.lock();
-                    lg_core::backup::capture(&mut *guard)
+        let spawn_result = std::thread::Builder::new()
+            .name(format!("lg-backup-{job_id}"))
+            .spawn(move || {
+                let mut guard = ActiveBackupGuard {
+                    active: manager.active.clone(),
+                    jobs: manager.jobs.clone(),
+                    job_id: job_for_task.clone(),
+                    finished: false,
                 };
-                snapshot
-                    .and_then(|snapshot| lg_core::backup::create_snapshot(snapshot, &root, &name))
+                let result = commit_backup_event(
+                    &engine,
+                    actor_for_task.as_deref(),
+                    "backup.started",
+                    "verified backup started",
+                )
+                .and_then(|_| {
+                    let snapshot = {
+                        let mut guard = engine.lock();
+                        lg_core::backup::capture(&mut *guard)
+                    };
+                    snapshot.and_then(|snapshot| {
+                        lg_core::backup::create_snapshot(snapshot, &root, &name)
+                    })
+                });
+                match result {
+                    Ok((path, manifest)) => {
+                        let audit = commit_backup_event(
+                            &engine,
+                            actor_for_task.as_deref(),
+                            "backup.succeeded",
+                            "verified backup completed",
+                        );
+                        manager.finish(
+                            &job_for_task,
+                            BackupCompletion {
+                                status: if audit.is_ok() { "completed" } else { "failed" },
+                                cutoff_lsn: Some(manifest.cutoff_lsn),
+                                files: manifest.files.len() as u64,
+                                bytes: manifest.total_bytes,
+                                bundle: Some(path.display().to_string()),
+                                error: audit.err().map(|error| error.to_string()),
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        let _ = commit_backup_event(
+                            &engine,
+                            actor_for_task.as_deref(),
+                            "backup.failed",
+                            "verified backup failed",
+                        );
+                        manager.finish(
+                            &job_for_task,
+                            BackupCompletion {
+                                status: "failed",
+                                cutoff_lsn: None,
+                                files: 0,
+                                bytes: 0,
+                                bundle: None,
+                                error: Some(error.to_string()),
+                            },
+                        );
+                    }
+                }
+                guard.finished = true;
             });
-            match result {
-                Ok((path, manifest)) => {
-                    let audit = commit_backup_event(
-                        &engine,
-                        actor_for_task.as_deref(),
-                        "backup.succeeded",
-                        "verified backup completed",
-                    );
-                    manager.finish(
-                        &job_for_task,
-                        BackupCompletion {
-                            status: if audit.is_ok() { "completed" } else { "failed" },
-                            cutoff_lsn: Some(manifest.cutoff_lsn),
-                            files: manifest.files.len() as u64,
-                            bytes: manifest.total_bytes,
-                            bundle: Some(path.display().to_string()),
-                            error: audit.err().map(|error| error.to_string()),
-                        },
-                    );
-                }
-                Err(error) => {
-                    let _ = commit_backup_event(
-                        &engine,
-                        actor_for_task.as_deref(),
-                        "backup.failed",
-                        "verified backup failed",
-                    );
-                    manager.finish(
-                        &job_for_task,
-                        BackupCompletion {
-                            status: "failed",
-                            cutoff_lsn: None,
-                            files: 0,
-                            bytes: 0,
-                            bundle: None,
-                            error: Some(error.to_string()),
-                        },
-                    );
-                }
-            }
-        });
+        if let Err(error) = spawn_result {
+            self.finish(
+                &job_id,
+                BackupCompletion {
+                    status: "failed",
+                    cutoff_lsn: None,
+                    files: 0,
+                    bytes: 0,
+                    bundle: None,
+                    error: Some(format!("failed to spawn backup thread: {error}")),
+                },
+            );
+            return Err(format!("failed to spawn backup thread: {error}"));
+        }
         Ok(job_id)
     }
 
     pub fn status(&self, job_id: &str) -> Option<BackupJob> {
-        self.jobs.lock().get(job_id).cloned()
+        self.jobs.lock().by_id.get(job_id).cloned()
     }
 
     fn clone_handle(&self) -> Self {
@@ -174,7 +250,8 @@ impl BackupManager {
     }
 
     fn finish(&self, job_id: &str, completion: BackupCompletion) {
-        if let Some(job) = self.jobs.lock().get_mut(job_id) {
+        let mut jobs = self.jobs.lock();
+        if let Some(job) = jobs.by_id.get_mut(job_id) {
             job.status = completion.status.to_string();
             job.cutoff_lsn = completion.cutoff_lsn;
             job.files = completion.files;
@@ -182,6 +259,8 @@ impl BackupManager {
             job.bundle = completion.bundle;
             job.error = completion.error;
         }
+        jobs.prune_completed();
+        drop(jobs);
         self.active.store(false, Ordering::Release);
         Metrics::incr(&self.metrics.backup_outcomes, 1);
     }

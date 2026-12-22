@@ -327,6 +327,34 @@ fn hardened_upload_and_gc_boundaries_survive_process_crashes() {
     }
 }
 
+/// Detached `SessionCommitter` commits verify and hash staged chunks outside
+/// the engine lock before appending to the journal. Killing the process right
+/// after the commit point or right before session cleanup on both resumable
+/// upload commits (`resumable` at hit 4, `active` at hit 6) must preserve the
+/// durable object across recovery and full index/staging rebuilds.
+#[test]
+fn detached_upload_session_commit_survives_crashes_at_every_boundary() {
+    for (point, nth, expected_name, seed) in [
+        ("engine.after_commit_point", 4u32, "resumable", 9u32),
+        ("engine.before_session_cleanup", 4u32, "resumable", 9u32),
+        ("engine.after_commit_point", 6u32, "active", 27u32),
+        ("engine.before_session_cleanup", 6u32, "active", 27u32),
+    ] {
+        let spec = format!("{point}=abort:{nth}");
+        let case = run_hardening_workload(&spec);
+        assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
+        check(&case, &spec);
+
+        let engine = lg_testkit::workload::open(&case.root).unwrap();
+        let mut bytes = Vec::new();
+        assert!(
+            engine.get(expected_name, &mut bytes).unwrap().is_some(),
+            "{spec}: durable upload session commit {expected_name:?} must survive crash and rebuild"
+        );
+        assert_eq!(bytes, lg_testkit::workload::content(seed));
+    }
+}
+
 #[test]
 fn packed_orphan_collection_survives_crashes_and_index_rebuilds() {
     let clean = run_hardening_mode("", true);

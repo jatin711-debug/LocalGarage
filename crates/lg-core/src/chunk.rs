@@ -218,6 +218,9 @@ impl<C: Chunker> ChunkEngine<C> {
         }
 
         let mut buffered = probe;
+        // Reserve one full chunk up front so the streaming buffer doesn't
+        // repeatedly reallocate and copy while filling the first 4 MiB chunk.
+        buffered.reserve(CHUNK_SIZE.saturating_sub(buffered.len()));
         let mut offset = 0usize;
         let mut hasher = Blake3Hasher::new();
         let mut chunks: Vec<ChunkRef> = Vec::new();
@@ -239,12 +242,12 @@ impl<C: Chunker> ChunkEngine<C> {
                 let chunk_len;
                 {
                     let chunk = &buffered[offset..offset + len];
-                    hasher.update(chunk);
 
                     // Address the stored payload from the in-memory bytes
                     // first, so a verified resident skips the write and fsync.
                     let packed = |hash: &Blake3| residency.packed(hash);
                     if let Some(c) = crypto {
+                        hasher.update(chunk);
                         let (cipher_payload, cipher_hash) = c.encrypt_chunk(chunk)?;
                         chunk_len = cipher_payload.len() as u32;
                         hash = cipher_hash;
@@ -257,8 +260,15 @@ impl<C: Chunker> ChunkEngine<C> {
                             &packed,
                         )?;
                     } else {
+                        // Stripe object and chunk hashers in 64 KiB slices so
+                        // both passes stay resident in L1/L2 cache.
+                        let mut chunk_hasher = Blake3Hasher::new();
+                        for stripe in chunk.chunks(64 * 1024) {
+                            hasher.update(stripe);
+                            chunk_hasher.update(stripe);
+                        }
                         chunk_len = len as u32;
-                        hash = Blake3::of(chunk);
+                        hash = chunk_hasher.finish();
                         residency.admit(&hash, len)?;
                         is_new = store.store_chunk(session_id, seq, chunk, hash, &packed)?;
                     }
@@ -355,7 +365,7 @@ where
                     });
                 }
                 if let Some(c) = crypto {
-                    let decrypted = c.decrypt_chunk(&bytes)?;
+                    let decrypted = c.decrypt_chunk_in_place(bytes)?;
                     out.write_all(&decrypted).map_err(Error::Stream)?;
                     total += decrypted.len() as u64;
                 } else {
@@ -401,10 +411,12 @@ where
     }
     match body {
         Body::Inline(bytes) => {
-            let plain_bytes = if let Some(c) = crypto {
-                c.decrypt_inline(bytes)?
+            let owned;
+            let plain_bytes: &[u8] = if let Some(c) = crypto {
+                owned = c.decrypt_inline(bytes)?;
+                &owned
             } else {
-                bytes.clone()
+                bytes
             };
 
             if start >= plain_bytes.len() as u64 {
@@ -419,7 +431,25 @@ where
         Body::Chunked(chunks) => {
             let mut offset = 0u64;
             let mut total_written = 0u64;
+            let overhead = if crypto.is_some() {
+                crate::crypto::CRYPTO_OVERHEAD as u64
+            } else {
+                0
+            };
+
             for chunk in chunks {
+                let expected_plain_len = u64::from(chunk.len).saturating_sub(overhead);
+                let chunk_start = offset;
+                let chunk_end = offset + expected_plain_len.saturating_sub(1);
+                offset += expected_plain_len;
+
+                if expected_plain_len == 0 || chunk_end < start {
+                    continue;
+                }
+                if chunk_start > end {
+                    break;
+                }
+
                 let bytes = store.get(&chunk.hash)?;
                 if bytes.len() as u64 != u64::from(chunk.len) {
                     return Err(Error::ChunkLenMismatch {
@@ -430,19 +460,10 @@ where
                 }
 
                 let plain_bytes = if let Some(c) = crypto {
-                    c.decrypt_chunk(&bytes)?
+                    c.decrypt_chunk_in_place(bytes)?
                 } else {
                     bytes
                 };
-
-                let chunk_len = plain_bytes.len() as u64;
-                let chunk_start = offset;
-                let chunk_end = offset + chunk_len.saturating_sub(1);
-                offset += chunk_len;
-
-                if chunk_end < start || chunk_start > end {
-                    continue;
-                }
 
                 let s = if start > chunk_start {
                     (start - chunk_start) as usize

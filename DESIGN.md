@@ -1090,6 +1090,20 @@ heterogeneous links this project targets.
 - **Direct HTTP Streaming Recommendation**: For high-bitrate 4K video playback with instant seeking, media players (VLC, mpv, browser) should access direct HTTP/HTTPS URLs (`http://127.0.0.1:7700/v1/objects/<name>`), which support byte-range `206 Partial Content` streaming without OS cache latency.
 - **WinFsp / FUSE Path**: For fully native virtual file access where applications require low-level kernel-level seek passes without WebDAV redirector caching, a user-mode file system driver (WinFsp on Windows, FUSE on Linux/macOS) is the architectural roadmap path.
 
+### 8. Optional HTTP Embedder & Multimodal Semantic Search
+- **Zero-Weight Sidecar Model**: The single-binary daemon never links ML runtimes, native C++/CUDA libraries, or external vector databases. Semantic search is strictly opt-in via `--embedder-url` (pointing to a local or LAN Ollama `/api/embed`, `llama-server`, or OpenAI-compatible `/v1/embeddings` server running a multimodal embedder such as `google/embeddinggemma-2`).
+- **Derived State Only (Delete Test Preserved)**: Embeddings (`object_embeddings`) and zero-shot category tags (`object_tags`) are stored solely in `index.db`, keyed by `(content_hash, model, dim)` and `(content_hash, model, tag)`. They are **never** written to the journal and **never** replicated. Stopping the node, deleting `index.db` and `staging/`, and restarting loses zero authoritative data; the background indexer rebuilds embeddings asynchronously when enabled. `lg-core` remains completely free of HTTP or ML dependencies.
+- **Deduplicated Storage, Owner-Scoped Queries**: Keying vectors by `content_hash` deduplicates embedding work across identical content, while every query filters live objects strictly through the caller's owner-scoped `names` view so cross-account visibility is never leaked.
+- **Encrypted Vault Boundary**: Matching thumbnail caching, persistent semantic indexing is disabled by default on encrypted vaults so plaintext-derived vectors and tags are never written to unencrypted `index.db`. Operators who explicitly accept plaintext-derived search metadata on disk must pass `--embedder-allow-encrypted`.
+- **EmbeddingGemma-2 Protocol & Matryoshka Compression**:
+  - Supports Matryoshka truncation to `dim` (default `256`, allowed `128 | 256 | 512 | 768`) followed by mandatory L2 re-normalization and finite-value validation.
+  - Follows EmbeddingGemma-2 prompt formatting: text queries use `task: search result | query: {query}`, text/code/document snippets use `title: {title} | text: {snippet}`, and resized image payloads (≤640 px) are sent with no text prefix.
+  - Computes zero-shot smart filter tags (`documents`, `receipts`, `pets`, `people`, `screenshots`, `nature`, `food`, `vehicles`, `code`) against cached anchor-prompt embeddings at index time so tag chip filtering requires zero embedder calls at query time.
+- **API & Graceful Degradation**:
+  - `GET /v1/objects` accepts `mode=hybrid|semantic|lexical`, `tag=<smart_tag>`, and `min_score=<float>`. When the embedder is disabled or unreachable, `hybrid` seamlessly falls back to lexical matching without failing library browsing.
+  - `GET /v1/search/status` reports embedder availability, active model/dim, indexed/pending counts, and available smart tags.
+  - `POST /v1/search/reindex` (admin-only) triggers an asynchronous re-scan of live objects (with optional `clear: true`).
+
 ---
 
 ## Prior art worth studying

@@ -6,6 +6,7 @@ pub mod encoding;
 pub mod error;
 pub mod types;
 pub mod vfs;
+#[cfg(feature = "webdav")]
 pub mod webdav;
 
 pub use bytes::Bytes;
@@ -16,6 +17,7 @@ pub use types::{
     TrashObject, TrashResponse,
 };
 pub use vfs::{VfsNode, VirtualFileSystem};
+#[cfg(feature = "webdav")]
 pub use webdav::{serve_webdav, WebDavMount, WebDavState};
 
 /// Maximum plaintext payload accepted for one resumable session chunk. The
@@ -34,12 +36,25 @@ use reqwest::header::{
 use reqwest::{Client as HttpClient, StatusCode};
 use serde_json::json;
 use std::sync::Arc;
+use std::time::Duration;
+
+fn default_http_builder() -> reqwest::ClientBuilder {
+    HttpClient::builder()
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(90))
+}
+
+fn precompute_auth_header(token: Option<&str>) -> Option<HeaderValue> {
+    token.and_then(|t| HeaderValue::from_str(&format!("Bearer {t}")).ok())
+}
 
 /// Client for communicating with a LocalGarage daemon endpoint.
 #[derive(Clone, Debug)]
 pub struct Client {
     endpoint: String,
-    token: Option<String>,
+    auth_header: Option<HeaderValue>,
     http: HttpClient,
 }
 
@@ -49,18 +64,19 @@ impl Client {
         let endpoint = endpoint.into().trim_end_matches('/').to_string();
         Ok(Client {
             endpoint,
-            token: None,
-            http: HttpClient::builder().build()?,
+            auth_header: None,
+            http: default_http_builder().build()?,
         })
     }
 
     /// Create a client with a bearer token.
     pub fn with_token(endpoint: impl Into<String>, token: impl Into<String>) -> Result<Self> {
         let endpoint = endpoint.into().trim_end_matches('/').to_string();
+        let token = token.into();
         Ok(Client {
             endpoint,
-            token: Some(token.into()),
-            http: HttpClient::builder().build()?,
+            auth_header: precompute_auth_header(Some(&token)),
+            http: default_http_builder().build()?,
         })
     }
 
@@ -77,7 +93,7 @@ impl Client {
         let endpoint = endpoint.into().trim_end_matches('/').to_string();
         Ok(Client {
             endpoint,
-            token,
+            auth_header: precompute_auth_header(token.as_deref()),
             http,
         })
     }
@@ -90,10 +106,10 @@ impl Client {
     ) -> Result<Self> {
         let endpoint = endpoint.into().trim_end_matches('/').to_string();
         let cert = reqwest::Certificate::from_pem(cert_pem)?;
-        let http = HttpClient::builder().add_root_certificate(cert).build()?;
+        let http = default_http_builder().add_root_certificate(cert).build()?;
         Ok(Client {
             endpoint,
-            token,
+            auth_header: precompute_auth_header(token.as_deref()),
             http,
         })
     }
@@ -105,12 +121,12 @@ impl Client {
     /// a SHA-256 certificate fingerprint.
     pub fn danger_insecure_tls(endpoint: impl Into<String>, token: Option<String>) -> Result<Self> {
         let endpoint = endpoint.into().trim_end_matches('/').to_string();
-        let http = HttpClient::builder()
+        let http = default_http_builder()
             .danger_accept_invalid_certs(true)
             .build()?;
         Ok(Client {
             endpoint,
-            token,
+            auth_header: precompute_auth_header(token.as_deref()),
             http,
         })
     }
@@ -139,16 +155,17 @@ impl Client {
             expected,
             algorithms: provider.signature_verification_algorithms,
         };
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .map_err(|error| Error::Configuration(error.to_string()))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth();
-        let http = HttpClient::builder().use_preconfigured_tls(tls).build()?;
+        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let http = default_http_builder().use_preconfigured_tls(tls).build()?;
         Ok(Client {
             endpoint,
-            token,
+            auth_header: precompute_auth_header(token.as_deref()),
             http,
         })
     }
@@ -199,10 +216,8 @@ impl Client {
 
     fn auth_headers(&self) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        if let Some(token) = &self.token {
-            if let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}")) {
-                headers.insert(AUTHORIZATION, val);
-            }
+        if let Some(val) = &self.auth_header {
+            headers.insert(AUTHORIZATION, val.clone());
         }
         headers
     }
@@ -789,7 +804,9 @@ impl Client {
         Ok(session_id)
     }
 
-    /// Upload one chunk of a multipart upload session.
+    /// Upload one chunk of a multipart upload session, retrying transient
+    /// retryable write failures (`index_stale`, `upload_raced`). Chunk staging
+    /// is idempotent for a given `(session_id, seq)`.
     pub async fn stage_chunk(
         &self,
         session_id: &str,
@@ -804,50 +821,70 @@ impl Client {
                 message: format!("session chunks are limited to {SESSION_CHUNK_MAX} bytes"),
             });
         }
-        let res = self
-            .http
-            .put(self.url(&format!(
-                "/v1/uploads/sessions/{}/chunks/{seq}",
-                encode_path_segment(session_id)
-            )))
-            .headers(self.auth_headers())
-            .header(CONTENT_TYPE, "application/octet-stream")
-            .body(data)
-            .send()
-            .await?;
+        let url = self.url(&format!(
+            "/v1/uploads/sessions/{}/chunks/{seq}",
+            encode_path_segment(session_id)
+        ));
+        let mut attempt = 0;
+        loop {
+            let res = self
+                .http
+                .put(&url)
+                .headers(self.auth_headers())
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .header(CONTENT_LENGTH, data.len())
+                .body(data.clone())
+                .send()
+                .await?;
 
-        if !res.status().is_success() {
-            return Err(api_error(res, "error").await);
+            if res.status().is_success() {
+                return Ok(res.json().await?);
+            }
+            let err = api_error(res, "error").await;
+            if err.is_retryable_write() && attempt < WRITE_RETRIES {
+                tokio::time::sleep(write_retry_delay(attempt)).await;
+                attempt += 1;
+                continue;
+            }
+            return Err(err);
         }
-
-        Ok(res.json().await?)
     }
 
     /// Split a large plaintext buffer into bounded session chunks and stage
-    /// them with contiguous sequence numbers. This keeps encrypted and
-    /// unencrypted resumable uploads on the same fixed-chunk contract.
+    /// them concurrently (up to 4 in flight) with contiguous sequence numbers.
+    /// Output metadata is returned in sequence order.
     pub async fn stage_chunks(
         &self,
         session_id: &str,
         first_seq: u32,
         data: impl Into<Bytes>,
     ) -> Result<Vec<StageChunkMeta>> {
+        use futures_util::stream::{self, StreamExt};
+
         let data = data.into();
         if data.is_empty() {
             return Ok(vec![self.stage_chunk(session_id, first_seq, data).await?]);
         }
-        let mut results = Vec::new();
+        let mut slices = Vec::with_capacity(data.len().div_ceil(SESSION_CHUNK_MAX));
         let mut offset = 0;
         let mut seq = first_seq;
         while offset < data.len() {
             let end = data.len().min(offset + SESSION_CHUNK_MAX);
             // `Bytes::slice` shares the buffer instead of copying each part.
-            results.push(
-                self.stage_chunk(session_id, seq, data.slice(offset..end))
-                    .await?,
-            );
+            slices.push((seq, data.slice(offset..end)));
             offset = end;
             seq += 1;
+        }
+        if slices.len() == 1 {
+            let (seq, chunk) = slices.remove(0);
+            return Ok(vec![self.stage_chunk(session_id, seq, chunk).await?]);
+        }
+        let mut results = Vec::with_capacity(slices.len());
+        let mut stream = stream::iter(slices)
+            .map(|(seq, chunk)| async move { self.stage_chunk(session_id, seq, chunk).await })
+            .buffered(4);
+        while let Some(res) = stream.next().await {
+            results.push(res?);
         }
         Ok(results)
     }

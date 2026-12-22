@@ -116,7 +116,7 @@ pub fn load_server_config(cert_path: &Path, key_path: &Path) -> std::io::Result<
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
 
-    let server_config = ServerConfig::builder_with_provider(Arc::new(
+    let mut server_config = ServerConfig::builder_with_provider(Arc::new(
         tokio_rustls::rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
@@ -124,6 +124,7 @@ pub fn load_server_config(cert_path: &Path, key_path: &Path) -> std::io::Result<
     .with_no_client_auth()
     .with_single_cert(certs, key)
     .map_err(|e| std::io::Error::other(e.to_string()))?;
+    server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
     Ok(Arc::new(server_config))
 }

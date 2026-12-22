@@ -43,6 +43,7 @@ pub fn encode_into(out: &mut Vec<u8>, kind: u8, flags: u8, payload: &[u8]) -> Re
             max: MAX_RECORD_LEN,
         });
     }
+    out.reserve(FRAME_HEADER_LEN + payload.len());
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(&checksum(kind, flags, payload).to_le_bytes());
     out.push(kind);

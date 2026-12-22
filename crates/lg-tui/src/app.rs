@@ -86,15 +86,43 @@ pub struct SystemStats {
     pub cpu_usage: f32,
 }
 
-impl SystemStats {
-    /// Collect host telemetry off the async event loop. These values describe
-    /// the machine running `lg-tui`, not necessarily the remote storage node.
-    pub fn collect() -> Self {
-        let mut system = System::new_all();
-        system.refresh_all();
+/// Persistent host telemetry collector that avoids re-enumerating every
+/// process and mount on each tick.
+pub struct SystemCollector {
+    system: System,
+    disks: Disks,
+    pid: Option<sysinfo::Pid>,
+}
+
+impl Default for SystemCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemCollector {
+    pub fn new() -> Self {
+        let mut system = System::new();
+        system.refresh_memory();
+        system.refresh_cpu_usage();
+        let pid = sysinfo::get_current_pid().ok();
+        if let Some(pid) = pid {
+            system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), false);
+        }
         let disks = Disks::new_with_refreshed_list();
+        Self { system, disks, pid }
+    }
+
+    pub fn collect(&mut self) -> SystemStats {
+        self.system.refresh_memory();
+        self.system.refresh_cpu_usage();
+        if let Some(pid) = self.pid {
+            self.system
+                .refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), false);
+        }
+        self.disks.refresh(false);
         let (disk_total, disk_free) =
-            disks
+            self.disks
                 .list()
                 .iter()
                 .fold((0u64, 0u64), |(total, free), disk| {
@@ -103,19 +131,19 @@ impl SystemStats {
                         free.saturating_add(disk.available_space()),
                     )
                 });
-        let process_memory = sysinfo::get_current_pid()
-            .ok()
-            .and_then(|pid| system.process(pid))
+        let process_memory = self
+            .pid
+            .and_then(|pid| self.system.process(pid))
             .map(|process| process.memory())
             .unwrap_or(0);
 
-        Self {
-            total_memory: system.total_memory(),
-            used_memory: system.used_memory(),
+        SystemStats {
+            total_memory: self.system.total_memory(),
+            used_memory: self.system.used_memory(),
             process_memory,
             disk_total,
             disk_free,
-            cpu_usage: system.global_cpu_usage(),
+            cpu_usage: self.system.global_cpu_usage(),
         }
     }
 }
@@ -214,6 +242,8 @@ pub struct App {
     pub objects: Vec<ObjectItem>,
     /// More objects exist than the explorer loaded.
     pub objects_truncated: bool,
+    /// `next_lsn` at which `objects` was last fetched; avoids re-listing on idle polls.
+    pub last_objects_lsn: Option<u64>,
     pub selected_index: usize,
     pub selected_tool_index: usize,
     pub selected_doc_index: usize,
@@ -258,6 +288,7 @@ impl App {
             sys_stats: SystemStats::default(),
             objects: Vec::new(),
             objects_truncated: false,
+            last_objects_lsn: None,
             selected_index: 0,
             selected_tool_index: 0,
             selected_doc_index: 0,
@@ -316,21 +347,21 @@ impl App {
 
     pub fn rebuild_visible_indices(&mut self) {
         self.search_filter_lower = self.search_filter.to_lowercase();
+        let needle = self.search_filter_lower.as_str();
+        let ascii_needle = needle.is_ascii();
         self.visible_indices = self
             .objects
             .iter()
             .enumerate()
             .filter_map(|(index, object)| {
-                if self.search_filter_lower.is_empty()
-                    || object
-                        .name
-                        .to_lowercase()
-                        .contains(&self.search_filter_lower)
-                {
-                    Some(index)
+                let matched = if needle.is_empty() {
+                    true
+                } else if ascii_needle && object.name.is_ascii() {
+                    contains_ignore_ascii_case(&object.name, needle)
                 } else {
-                    None
-                }
+                    object.name.to_lowercase().contains(needle)
+                };
+                matched.then_some(index)
             })
             .collect();
         self.selected_index = self
@@ -371,6 +402,22 @@ impl App {
     }
 }
 
+fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct FreshData {
     pub health: Option<NodeHealth>,
@@ -379,6 +426,7 @@ pub struct FreshData {
     pub objects: Option<Vec<ObjectItem>>,
     /// The listing stopped at [`MAX_EXPLORER_OBJECTS`] with more remaining.
     pub objects_truncated: bool,
+    pub objects_lsn: Option<u64>,
     pub error: Option<String>,
     pub latency: Duration,
 }
@@ -441,11 +489,14 @@ pub async fn list_explorer_objects(
     }
 }
 
+const POLL_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub async fn fetch_remote_data(
     endpoint: &str,
     token: Option<&str>,
     client: Option<&lg_sdk::Client>,
     http: &HttpClient,
+    last_objects_lsn: Option<u64>,
 ) -> FreshData {
     let started = Instant::now();
     let health_url = format!("{}/v1/health", endpoint.trim_end_matches('/'));
@@ -453,7 +504,7 @@ pub async fn fetch_remote_data(
     let diagnostics_url = format!("{}/v1/system/diagnostics", endpoint.trim_end_matches('/'));
     let auth = token.map(|value| format!("Bearer {value}"));
     let health_request = async {
-        let mut request = http.get(&health_url);
+        let mut request = http.get(&health_url).timeout(POLL_TIMEOUT);
         if let Some(value) = &auth {
             request = request.header("Authorization", value);
         }
@@ -465,14 +516,14 @@ pub async fn fetch_remote_data(
             .await
     };
     let metrics_request = async {
-        let mut request = http.get(&metrics_url);
+        let mut request = http.get(&metrics_url).timeout(POLL_TIMEOUT);
         if let Some(value) = &auth {
             request = request.header("Authorization", value);
         }
         request.send().await?.error_for_status()?.text().await
     };
     let diagnostics_request = async {
-        let mut request = http.get(&diagnostics_url);
+        let mut request = http.get(&diagnostics_url).timeout(POLL_TIMEOUT);
         if let Some(value) = &auth {
             request = request.header("Authorization", value);
         }
@@ -483,17 +534,9 @@ pub async fn fetch_remote_data(
             .json::<DiagnosticSnapshot>()
             .await
     };
-    let objects_request = async {
-        let client = client.ok_or_else(|| anyhow::anyhow!("client is not configured"))?;
-        list_explorer_objects(client, EXPLORER_PAGE_SIZE, MAX_EXPLORER_OBJECTS).await
-    };
 
-    let (health_result, metrics_result, diagnostics_result, objects_result) = tokio::join!(
-        health_request,
-        metrics_request,
-        diagnostics_request,
-        objects_request
-    );
+    let (health_result, metrics_result, diagnostics_result) =
+        tokio::join!(health_request, metrics_request, diagnostics_request);
     let mut failures = Vec::new();
     let health = match health_result {
         Ok(value) => Some(value),
@@ -512,12 +555,32 @@ pub async fn fetch_remote_data(
     // Detailed diagnostics are administrator-only; ordinary operator tokens
     // should not appear degraded merely because this panel is unavailable.
     let diagnostics = diagnostics_result.ok();
-    let (objects, objects_truncated) = match objects_result {
-        Ok((value, truncated)) => (Some(value), truncated),
-        Err(error) => {
-            failures.push(format!("objects: {error}"));
-            (None, false)
+
+    let current_lsn = health.as_ref().map(|h| h.next_lsn);
+    let should_list = match (last_objects_lsn, current_lsn) {
+        (Some(prev), Some(curr)) => prev != curr,
+        _ => true,
+    };
+
+    let (objects, objects_truncated, objects_lsn) = if should_list {
+        match client {
+            Some(client) => {
+                match list_explorer_objects(client, EXPLORER_PAGE_SIZE, MAX_EXPLORER_OBJECTS).await
+                {
+                    Ok((value, truncated)) => (Some(value), truncated, current_lsn),
+                    Err(error) => {
+                        failures.push(format!("objects: {error}"));
+                        (None, false, None)
+                    }
+                }
+            }
+            None => {
+                failures.push("objects: client is not configured".to_string());
+                (None, false, None)
+            }
         }
+    } else {
+        (None, false, last_objects_lsn)
     };
 
     FreshData {
@@ -526,6 +589,7 @@ pub async fn fetch_remote_data(
         metrics_text,
         objects,
         objects_truncated,
+        objects_lsn,
         error: (!failures.is_empty()).then(|| failures.join("; ")),
         latency: started.elapsed(),
     }
@@ -547,6 +611,7 @@ impl App {
         if let Some(objs) = data.objects {
             self.objects = objs;
             self.objects_truncated = data.objects_truncated;
+            self.last_objects_lsn = data.objects_lsn;
             self.rebuild_visible_indices();
         }
         self.is_loading = false;

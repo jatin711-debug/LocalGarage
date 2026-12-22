@@ -31,7 +31,6 @@ use crate::chunk::{ChunkEngine, ChunkResidency, Chunker, WriteOutcome};
 use crate::crypto::CryptoSuite;
 use crate::durability::Durability;
 use crate::hash::Blake3;
-use crate::index::IndexReader;
 use crate::{Error, Result};
 
 /// Re-check the free-space floor after this many staged bytes, so a large
@@ -115,21 +114,22 @@ impl SpaceFloor {
 }
 
 /// Paths and shared state a stager needs to decide residency.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct StagingContext {
     pub(crate) pins: Arc<ChunkPins>,
     pub(crate) index_path: PathBuf,
     pub(crate) packs_dir: PathBuf,
     pub(crate) space: SpaceFloor,
+    pub(crate) reader_pool: Arc<crate::engine::ReaderPool>,
 }
 
 /// Residency for one upload: pins each chunk before it is checked, rechecks
 /// free space as bytes accumulate, and verifies packed copies through a
-/// read-only index connection opened on first need.
+/// pooled read-only index connection leased on first need.
 struct UploadResidency<'a> {
     context: &'a StagingContext,
     guard: RefCell<&'a mut PinGuard>,
-    reader: RefCell<Option<IndexReader>>,
+    reader: RefCell<Option<crate::engine::PooledIndexReader>>,
     unchecked_bytes: Cell<u64>,
 }
 
@@ -161,7 +161,7 @@ impl ChunkResidency for UploadResidency<'_> {
         let mut reader = self.reader.borrow_mut();
         let reader = match reader.as_mut() {
             Some(reader) => reader,
-            None => reader.insert(IndexReader::open(&self.context.index_path)?),
+            None => reader.insert(self.context.reader_pool.lease(&self.context.index_path)?),
         };
         let Some(entry) = reader.pack_entry(hash)? else {
             return Ok(false);
@@ -278,7 +278,20 @@ impl<D: Durability> ChunkStager<D> {
 
     /// Read at most one chunk from `reader` and store it durably.
     pub fn write<R: Read>(self, reader: R) -> Result<StagedChunk> {
-        let mut plain = Vec::new();
+        self.write_with_hint(reader, None)
+    }
+
+    /// Read at most one chunk from `reader`, reserving `capacity_hint` bytes up front
+    /// when known (e.g. from `Content-Length`) to avoid repeated growth copies.
+    pub fn write_with_hint<R: Read>(
+        self,
+        reader: R,
+        capacity_hint: Option<usize>,
+    ) -> Result<StagedChunk> {
+        let initial_cap = capacity_hint
+            .map(|h| h.min(self.max_chunk))
+            .unwrap_or_else(|| self.max_chunk.min(64 * 1024));
+        let mut plain = Vec::with_capacity(initial_cap);
         reader
             .take(self.max_chunk as u64 + 1)
             .read_to_end(&mut plain)

@@ -223,6 +223,21 @@ pub fn verify(root: &Path, ack_path: &Path) -> Result<Verdict> {
             .violations
             .push(format!("blob {hash} does not match its own name"));
     }
+    for hash in &scrub.packed_corrupt {
+        verdict
+            .violations
+            .push(format!("packed blob {hash} failed integrity verification"));
+    }
+    for (object_id, version) in &scrub.inline_corrupt {
+        verdict.violations.push(format!(
+            "inline body {object_id:?} v{version} failed integrity verification"
+        ));
+    }
+    for hash in &scrub.missing {
+        verdict
+            .violations
+            .push(format!("referenced chunk {hash} is missing on disk"));
+    }
 
     Ok(verdict)
 }

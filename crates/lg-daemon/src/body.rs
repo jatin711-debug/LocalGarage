@@ -17,6 +17,15 @@ use tokio::sync::mpsc::Receiver;
 /// How many body chunks may sit between the network and the disk.
 pub const CHANNEL_DEPTH: usize = 8;
 
+/// Bounded depth for streaming verified 4 MiB download chunks (at most ~8 MiB buffered per download).
+pub const DOWNLOAD_CHANNEL_DEPTH: usize = 2;
+
+/// Bounded depth for coalesced upload chunks (256 KiB each, ~4 MiB max buffered per upload).
+pub const UPLOAD_CHANNEL_DEPTH: usize = 16;
+
+/// Target buffer size for coalescing small network frames before waking the blocking writer.
+pub const UPLOAD_COALESCE_BYTES: usize = 256 * 1024;
+
 /// An explicit completion marker distinguishes EOF from a cancelled producer.
 pub enum UploadMessage {
     Data(Bytes),

@@ -24,6 +24,25 @@ export type LibraryObject = {
   width?: number;
   height?: number;
   duration_ms?: number;
+  score?: number;
+  tags?: string[];
+};
+
+export type SearchMode = "hybrid" | "semantic" | "lexical";
+
+export type SearchStatus = {
+  enabled: boolean;
+  active: boolean;
+  encrypted_blocked: boolean;
+  model: string | null;
+  dim: number | null;
+  indexed_count: number;
+  total_count: number;
+  pending_count: number;
+  indexing: boolean;
+  available_tags: string[];
+  smart_tags: string[];
+  last_error?: string;
 };
 
 export type AdminUser = {
@@ -51,6 +70,7 @@ export type LibraryResponse = {
   names?: string[];
   next_after?: string | null;
   facets?: Record<string, number>;
+  search_mode?: SearchMode;
 };
 
 export type TrashObject = LibraryObject & {

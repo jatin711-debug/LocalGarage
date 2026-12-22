@@ -19,12 +19,12 @@ use axum::extract::{Request, State};
 use axum::http::header::{HeaderMap, HeaderValue};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use futures_util::TryStreamExt;
-use std::collections::HashMap;
+use futures_util::{stream, StreamExt, TryStreamExt};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
 mod auth;
 use auth::MountAuth;
 
@@ -41,6 +41,8 @@ const LOCK_TIMEOUT_DEFAULT: Duration = Duration::from_secs(3600);
 const LOCK_TIMEOUT_MAX: Duration = Duration::from_secs(3600);
 /// LOCK bodies are tiny XML documents.
 const LOCK_BODY_LIMIT: usize = 64 * 1024;
+/// Bounded concurrency for folder COPY/MOVE transfers.
+const WEBDAV_TRANSFER_CONCURRENCY: usize = 4;
 
 /// Shared state for WebDAV HTTP requests.
 #[derive(Clone)]
@@ -105,7 +107,6 @@ pub async fn serve_webdav(
 
 /// Catch-all dispatcher for WebDAV HTTP methods.
 async fn handle_webdav_request(State(state): State<WebDavState>, req: Request) -> Response {
-    let method = req.method().clone();
     let Some(decoded) = percent_decode_path(req.uri().path()) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -114,21 +115,20 @@ async fn handle_webdav_request(State(state): State<WebDavState>, req: Request) -
             .into_response();
     };
     let clean_path = decoded.trim_matches('/').to_string();
-    let headers = req.headers().clone();
 
-    match method.as_str() {
+    match req.method().as_str() {
         "OPTIONS" => handle_options(),
-        "PROPFIND" => handle_propfind(&state, &clean_path, &headers).await,
+        "PROPFIND" => handle_propfind(&state, &clean_path, req.headers()).await,
         "PROPPATCH" => handle_proppatch(&clean_path),
-        "GET" => handle_get(&state, &clean_path, &headers).await,
+        "GET" => handle_get(&state, &clean_path, req.headers()).await,
         "HEAD" => handle_head(&state, &clean_path).await,
         "PUT" => handle_put(&state, &clean_path, req).await,
-        "DELETE" => handle_delete(&state, &clean_path, &headers).await,
-        "MKCOL" => handle_mkcol(&state, &clean_path, &headers).await,
-        "MOVE" => handle_move(&state, &clean_path, &headers).await,
-        "COPY" => handle_copy(&state, &clean_path, &headers).await,
+        "DELETE" => handle_delete(&state, &clean_path, req.headers()).await,
+        "MKCOL" => handle_mkcol(&state, &clean_path, req.headers()).await,
+        "MOVE" => handle_move(&state, &clean_path, req.headers()).await,
+        "COPY" => handle_copy(&state, &clean_path, req.headers()).await,
         "LOCK" => handle_lock(&state, &clean_path, req).await,
-        "UNLOCK" => handle_unlock(&state, &clean_path, &headers).await,
+        "UNLOCK" => handle_unlock(&state, &clean_path, req.headers()).await,
         _ => (StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed").into_response(),
     }
 }
@@ -205,10 +205,6 @@ async fn handle_propfind(state: &WebDavState, clean_path: &str, headers: &Header
         .and_then(|v| v.to_str().ok())
         .unwrap_or("1");
 
-    let mut xml = String::from(
-        "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n<D:multistatus xmlns:D=\"DAV:\">\n",
-    );
-
     let target = if clean_path.is_empty() {
         Ok(Some(VfsNode::Directory {
             name: "/".to_string(),
@@ -222,19 +218,22 @@ async fn handle_propfind(state: &WebDavState, clean_path: &str, headers: &Header
     // Folders exist only as name prefixes and carry no timestamp of their own;
     // they are reported as of this listing.
     let listed_at = unix_now_secs();
+    let mut xml = String::with_capacity(512);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n<D:multistatus xmlns:D=\"DAV:\">\n");
     match target {
         Ok(Some(VfsNode::Directory { path, name, .. })) => {
-            xml.push_str(&render_dir_xml(&path, &name, listed_at));
+            append_dir_xml(&mut xml, &path, &name, listed_at);
             if depth != "0" {
                 match state.vfs.readdir(&path).await {
                     Ok(entries) => {
+                        xml.reserve(entries.len().saturating_mul(384));
                         for node in entries {
                             match node {
                                 VfsNode::Directory { path, name, .. } => {
-                                    xml.push_str(&render_dir_xml(&path, &name, listed_at));
+                                    append_dir_xml(&mut xml, &path, &name, listed_at);
                                 }
                                 VfsNode::File { path, name, meta } => {
-                                    xml.push_str(&render_file_xml(&path, &name, &meta));
+                                    append_file_xml(&mut xml, &path, &name, &meta);
                                 }
                             }
                         }
@@ -244,7 +243,7 @@ async fn handle_propfind(state: &WebDavState, clean_path: &str, headers: &Header
             }
         }
         Ok(Some(VfsNode::File { path, name, meta })) => {
-            xml.push_str(&render_file_xml(&path, &name, &meta));
+            append_file_xml(&mut xml, &path, &name, &meta);
         }
         Ok(None) => {
             return (StatusCode::NOT_FOUND, "Resource not found").into_response();
@@ -280,17 +279,18 @@ fn href_for(path: &str, collection: bool) -> String {
     xml_escape(&href)
 }
 
-fn render_dir_xml(path: &str, name: &str, unix_ts: u64) -> String {
+fn append_dir_xml(out: &mut String, path: &str, name: &str, unix_ts: u64) {
     let href = href_for(path, true);
     let name = xml_escape(name);
     let modified = format_http_date(unix_ts);
     let created = format_rfc3339(unix_ts);
-    format!(
+    let _ = write!(
+        out,
         "  <D:response>\n    <D:href>{href}</D:href>\n    <D:propstat>\n      <D:prop>\n        <D:displayname>{name}</D:displayname>\n        <D:resourcetype><D:collection/></D:resourcetype>\n        <D:getlastmodified>{modified}</D:getlastmodified>\n        <D:creationdate>{created}</D:creationdate>\n      </D:prop>\n      <D:status>HTTP/1.1 200 OK</D:status>\n    </D:propstat>\n  </D:response>\n"
-    )
+    );
 }
 
-fn render_file_xml(path: &str, name: &str, meta: &ObjectMeta) -> String {
+fn append_file_xml(out: &mut String, path: &str, name: &str, meta: &ObjectMeta) {
     let href = href_for(path, false);
     // Each version is immutable, so the time it was committed is both when
     // this content was created and when the name last changed.
@@ -301,13 +301,18 @@ fn render_file_xml(path: &str, name: &str, meta: &ObjectMeta) -> String {
     };
     let modified = format_http_date(committed);
     let created = format_rfc3339(committed);
-    let mime = guess_mime_type(name);
+    let mime = if !meta.mime_type.is_empty() && meta.mime_type != "application/octet-stream" {
+        meta.mime_type.as_str()
+    } else {
+        guess_mime_type(name)
+    };
     let name = xml_escape(name);
     let etag = xml_escape(&meta.content_hash);
-    format!(
+    let _ = write!(
+        out,
         "  <D:response>\n    <D:href>{href}</D:href>\n    <D:propstat>\n      <D:prop>\n        <D:displayname>{name}</D:displayname>\n        <D:resourcetype/>\n        <D:getcontentlength>{}</D:getcontentlength>\n        <D:getcontenttype>{mime}</D:getcontenttype>\n        <D:getlastmodified>{modified}</D:getlastmodified>\n        <D:creationdate>{created}</D:creationdate>\n        <D:getetag>\"{etag}\"</D:getetag>\n      </D:prop>\n      <D:status>HTTP/1.1 200 OK</D:status>\n    </D:propstat>\n  </D:response>\n",
         meta.size
-    )
+    );
 }
 
 fn handle_proppatch(clean_path: &str) -> Response {
@@ -454,11 +459,7 @@ async fn handle_put(state: &WebDavState, clean_path: &str, req: Request) -> Resp
         return (StatusCode::BAD_REQUEST, "Cannot PUT directly to root").into_response();
     }
     let headers = req.headers();
-    if !state
-        .locks
-        .permits(clean_path, &submitted_tokens(headers))
-        .await
-    {
+    if !state.locks.permits(clean_path, &submitted_tokens(headers)) {
         return locked_response(clean_path);
     }
 
@@ -482,17 +483,13 @@ async fn handle_delete(state: &WebDavState, clean_path: &str, headers: &HeaderMa
     if clean_path.is_empty() {
         return (StatusCode::FORBIDDEN, "Cannot delete root directory").into_response();
     }
-    if !state
-        .locks
-        .permits(clean_path, &submitted_tokens(headers))
-        .await
-    {
+    if !state.locks.permits(clean_path, &submitted_tokens(headers)) {
         return locked_response(clean_path);
     }
 
     match state.vfs.remove(clean_path).await {
         Ok(true) => {
-            state.locks.clear(clean_path).await;
+            state.locks.clear(clean_path);
             (StatusCode::NO_CONTENT, ()).into_response()
         }
         Ok(false) => (StatusCode::NOT_FOUND, "Object not found").into_response(),
@@ -507,11 +504,7 @@ async fn handle_mkcol(state: &WebDavState, clean_path: &str, headers: &HeaderMap
     if clean_path.is_empty() {
         return (StatusCode::METHOD_NOT_ALLOWED, "The root collection exists").into_response();
     }
-    if !state
-        .locks
-        .permits(clean_path, &submitted_tokens(headers))
-        .await
-    {
+    if !state.locks.permits(clean_path, &submitted_tokens(headers)) {
         return locked_response(clean_path);
     }
     // LocalGarage folders exist implicitly through name prefixes, so an empty
@@ -686,52 +679,111 @@ async fn transfer(
             (source, dest)
         })
         .collect();
+    let dest_set: HashSet<&str> = pairs.iter().map(|(_, dest)| dest.as_str()).collect();
     let stale: Vec<String> = existing
         .unwrap_or_default()
         .into_iter()
-        .filter(|name| !pairs.iter().any(|(_, dest)| dest == name))
+        .filter(|name| !dest_set.contains(name.as_str()))
         .collect();
 
     let tokens = submitted_tokens(headers);
-    let mut guarded: Vec<String> = Vec::with_capacity(pairs.len() * 2 + stale.len());
+    let mut guarded: Vec<&str> = Vec::with_capacity(pairs.len() * 2 + stale.len());
     for (source, dest) in &pairs {
         if remove_source {
-            guarded.push(source.clone());
+            guarded.push(source.as_str());
         }
-        guarded.push(dest.clone());
+        guarded.push(dest.as_str());
     }
-    guarded.extend(stale.iter().cloned());
+    guarded.extend(stale.iter().map(String::as_str));
     for path in &guarded {
-        if !state.locks.permits(path, &tokens).await {
+        if !state.locks.permits(path, &tokens) {
             return locked_response(path);
         }
     }
 
-    for (source, dest) in &pairs {
-        if let Err(failure) = copy_object(state, source, dest).await {
-            return failure.into_response();
+    if pairs.len() <= 1 {
+        for (source, dest) in &pairs {
+            if let Err(failure) = copy_object(state, source, dest).await {
+                return failure.into_response();
+            }
+        }
+    } else {
+        let mut copies = stream::iter(0..pairs.len())
+            .map(|idx| {
+                let (source, dest) = &pairs[idx];
+                copy_object(state, source, dest)
+            })
+            .buffer_unordered(WEBDAV_TRANSFER_CONCURRENCY);
+        while let Some(res) = copies.next().await {
+            if let Err(failure) = res {
+                return failure.into_response();
+            }
         }
     }
-    for name in &stale {
-        if let Err(error) = state.vfs.remove(name).await {
-            return upstream_failure(
-                "The destination was written but its old contents could not be removed",
-                &error,
-            );
-        }
-        state.locks.clear(name).await;
-    }
-    if remove_source {
-        // The destination is committed; the move is complete only once every
-        // source is gone. A source that has already disappeared counts.
-        for (source, _) in &pairs {
-            if let Err(error) = state.vfs.remove(source).await {
+
+    if stale.len() <= 1 {
+        for name in &stale {
+            if let Err(error) = state.vfs.remove(name).await {
                 return upstream_failure(
-                    "Destination was written but the source could not be removed",
+                    "The destination was written but its old contents could not be removed",
                     &error,
                 );
             }
-            state.locks.clear(source).await;
+            state.locks.clear(name);
+        }
+    } else {
+        let mut removals = stream::iter(0..stale.len())
+            .map(|idx| {
+                let name = &stale[idx];
+                async move {
+                    state.vfs.remove(name).await?;
+                    state.locks.clear(name);
+                    Ok::<(), Error>(())
+                }
+            })
+            .buffer_unordered(WEBDAV_TRANSFER_CONCURRENCY);
+        while let Some(res) = removals.next().await {
+            if let Err(error) = res {
+                return upstream_failure(
+                    "The destination was written but its old contents could not be removed",
+                    &error,
+                );
+            }
+        }
+    }
+
+    if remove_source {
+        // The destination is committed; the move is complete only once every
+        // source is gone. A source that has already disappeared counts.
+        if pairs.len() <= 1 {
+            for (source, _) in &pairs {
+                if let Err(error) = state.vfs.remove(source).await {
+                    return upstream_failure(
+                        "Destination was written but the source could not be removed",
+                        &error,
+                    );
+                }
+                state.locks.clear(source);
+            }
+        } else {
+            let mut removals = stream::iter(0..pairs.len())
+                .map(|idx| {
+                    let (source, _) = &pairs[idx];
+                    async move {
+                        state.vfs.remove(source).await?;
+                        state.locks.clear(source);
+                        Ok::<(), Error>(())
+                    }
+                })
+                .buffer_unordered(WEBDAV_TRANSFER_CONCURRENCY);
+            while let Some(res) = removals.next().await {
+                if let Err(error) = res {
+                    return upstream_failure(
+                        "Destination was written but the source could not be removed",
+                        &error,
+                    );
+                }
+            }
         }
     }
 
@@ -769,10 +821,16 @@ struct LockTable {
 }
 
 impl LockTable {
+    fn lock_map(&self) -> std::sync::MutexGuard<'_, HashMap<String, LockEntry>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Whether a write to `path` may proceed: the path is unlocked, its lock
     /// has expired, or the request presents the lock's token.
-    async fn permits(&self, path: &str, tokens: &[String]) -> bool {
-        let mut locks = self.inner.lock().await;
+    fn permits(&self, path: &str, tokens: &[String]) -> bool {
+        let mut locks = self.lock_map();
         match locks.get(path) {
             None => true,
             Some(entry) if entry.expires_at <= Instant::now() => {
@@ -784,15 +842,18 @@ impl LockTable {
     }
 
     /// Grant a new lock, or `None` if an unexpired lock already holds `path`.
-    async fn acquire(
+    fn acquire(
         &self,
         path: &str,
         owner: Option<String>,
         timeout: Duration,
         token: String,
     ) -> Option<LockEntry> {
-        let mut locks = self.inner.lock().await;
+        let mut locks = self.lock_map();
         let now = Instant::now();
+        if locks.len() > 256 {
+            locks.retain(|_, entry| entry.expires_at > now);
+        }
         if locks.get(path).is_some_and(|entry| entry.expires_at > now) {
             return None;
         }
@@ -807,8 +868,8 @@ impl LockTable {
     }
 
     /// Extend the lock on `path` if one of `tokens` is its token.
-    async fn refresh(&self, path: &str, tokens: &[String], timeout: Duration) -> Option<LockEntry> {
-        let mut locks = self.inner.lock().await;
+    fn refresh(&self, path: &str, tokens: &[String], timeout: Duration) -> Option<LockEntry> {
+        let mut locks = self.lock_map();
         let now = Instant::now();
         let entry = locks.get_mut(path)?;
         if entry.expires_at <= now || !tokens.contains(&entry.token) {
@@ -820,8 +881,8 @@ impl LockTable {
     }
 
     /// Remove the lock on `path` if `token` is its token.
-    async fn release(&self, path: &str, token: &str) -> bool {
-        let mut locks = self.inner.lock().await;
+    fn release(&self, path: &str, token: &str) -> bool {
+        let mut locks = self.lock_map();
         let now = Instant::now();
         match locks.get(path) {
             Some(entry) if entry.token == token && entry.expires_at > now => {
@@ -833,8 +894,8 @@ impl LockTable {
     }
 
     /// Drop any lock on a resource that no longer exists.
-    async fn clear(&self, path: &str) {
-        self.inner.lock().await.remove(path);
+    fn clear(&self, path: &str) {
+        self.lock_map().remove(path);
     }
 }
 
@@ -980,8 +1041,8 @@ fn lock_discovery_response(status: StatusCode, path: &str, entry: &LockEntry) ->
 }
 
 async fn handle_lock(state: &WebDavState, clean_path: &str, req: Request) -> Response {
-    let headers = req.headers().clone();
-    let timeout = requested_timeout(&headers);
+    let timeout = requested_timeout(req.headers());
+    let tokens = submitted_tokens(req.headers());
     let body = match axum::body::to_bytes(req.into_body(), LOCK_BODY_LIMIT).await {
         Ok(body) => body,
         Err(_) => return (StatusCode::BAD_REQUEST, "Unreadable LOCK body").into_response(),
@@ -990,7 +1051,6 @@ async fn handle_lock(state: &WebDavState, clean_path: &str, req: Request) -> Res
 
     if body.trim().is_empty() {
         // A LOCK without a body refreshes a lock the client already holds.
-        let tokens = submitted_tokens(&headers);
         if tokens.is_empty() {
             return (
                 StatusCode::BAD_REQUEST,
@@ -998,7 +1058,7 @@ async fn handle_lock(state: &WebDavState, clean_path: &str, req: Request) -> Res
             )
                 .into_response();
         }
-        return match state.locks.refresh(clean_path, &tokens, timeout).await {
+        return match state.locks.refresh(clean_path, &tokens, timeout) {
             Some(entry) => lock_discovery_response(StatusCode::OK, clean_path, &entry),
             None => (
                 StatusCode::PRECONDITION_FAILED,
@@ -1018,7 +1078,6 @@ async fn handle_lock(state: &WebDavState, clean_path: &str, req: Request) -> Res
     match state
         .locks
         .acquire(clean_path, extract_owner(&body), timeout, token)
-        .await
     {
         Some(entry) => lock_discovery_response(StatusCode::OK, clean_path, &entry),
         None => locked_response(clean_path),
@@ -1039,7 +1098,7 @@ async fn handle_unlock(state: &WebDavState, clean_path: &str, headers: &HeaderMa
     let Some(token) = token.filter(|t| !t.is_empty()) else {
         return (StatusCode::BAD_REQUEST, "Missing Lock-Token header").into_response();
     };
-    if state.locks.release(clean_path, &token).await {
+    if state.locks.release(clean_path, &token) {
         (StatusCode::NO_CONTENT, ()).into_response()
     } else {
         (
@@ -1134,54 +1193,59 @@ fn format_rfc3339(unix_secs: u64) -> String {
 }
 
 fn guess_mime_type(filename: &str) -> &'static str {
-    let lower = filename.to_lowercase();
-    if lower.ends_with(".png") {
+    let Some((_, ext)) = filename.rsplit_once('.') else {
+        return "application/octet-stream";
+    };
+    if ext.eq_ignore_ascii_case("png") {
         "image/png"
-    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
         "image/jpeg"
-    } else if lower.ends_with(".gif") {
+    } else if ext.eq_ignore_ascii_case("gif") {
         "image/gif"
-    } else if lower.ends_with(".webp") {
+    } else if ext.eq_ignore_ascii_case("webp") {
         "image/webp"
-    } else if lower.ends_with(".svg") {
+    } else if ext.eq_ignore_ascii_case("svg") {
         "image/svg+xml"
-    } else if lower.ends_with(".mp4") {
+    } else if ext.eq_ignore_ascii_case("mp4") {
         "video/mp4"
-    } else if lower.ends_with(".mov") {
+    } else if ext.eq_ignore_ascii_case("mov") {
         "video/quicktime"
-    } else if lower.ends_with(".m4v") {
+    } else if ext.eq_ignore_ascii_case("m4v") {
         "video/x-m4v"
-    } else if lower.ends_with(".mkv") {
+    } else if ext.eq_ignore_ascii_case("mkv") {
         "video/x-matroska"
-    } else if lower.ends_with(".webm") {
+    } else if ext.eq_ignore_ascii_case("webm") {
         "video/webm"
-    } else if lower.ends_with(".avi") {
+    } else if ext.eq_ignore_ascii_case("avi") {
         "video/x-msvideo"
-    } else if lower.ends_with(".wmv") {
+    } else if ext.eq_ignore_ascii_case("wmv") {
         "video/x-ms-wmv"
-    } else if lower.ends_with(".flv") {
+    } else if ext.eq_ignore_ascii_case("flv") {
         "video/x-flv"
-    } else if lower.ends_with(".mp3") {
+    } else if ext.eq_ignore_ascii_case("mp3") {
         "audio/mpeg"
-    } else if lower.ends_with(".wav") {
+    } else if ext.eq_ignore_ascii_case("wav") {
         "audio/wav"
-    } else if lower.ends_with(".ogg") || lower.ends_with(".oga") {
+    } else if ext.eq_ignore_ascii_case("ogg") || ext.eq_ignore_ascii_case("oga") {
         "audio/ogg"
-    } else if lower.ends_with(".flac") {
+    } else if ext.eq_ignore_ascii_case("flac") {
         "audio/flac"
-    } else if lower.ends_with(".aac") || lower.ends_with(".m4a") {
+    } else if ext.eq_ignore_ascii_case("aac") || ext.eq_ignore_ascii_case("m4a") {
         "audio/aac"
-    } else if lower.ends_with(".pdf") {
+    } else if ext.eq_ignore_ascii_case("pdf") {
         "application/pdf"
-    } else if lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".log") {
+    } else if ext.eq_ignore_ascii_case("txt")
+        || ext.eq_ignore_ascii_case("md")
+        || ext.eq_ignore_ascii_case("log")
+    {
         "text/plain; charset=utf-8"
-    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+    } else if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
         "text/html; charset=utf-8"
-    } else if lower.ends_with(".json") {
+    } else if ext.eq_ignore_ascii_case("json") {
         "application/json"
-    } else if lower.ends_with(".zip") {
+    } else if ext.eq_ignore_ascii_case("zip") {
         "application/zip"
-    } else if lower.ends_with(".tar") || lower.ends_with(".gz") {
+    } else if ext.eq_ignore_ascii_case("tar") || ext.eq_ignore_ascii_case("gz") {
         "application/gzip"
     } else {
         "application/octet-stream"

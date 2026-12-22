@@ -19,7 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::http::StatusCode;
-use parking_lot::{Condvar, Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard};
+use tokio::sync::oneshot;
 
 use crate::api_error::{ApiError, ApiResult};
 use crate::DaemonEngine;
@@ -50,7 +51,6 @@ struct Queue {
 pub struct GroupCommitter {
     engine: Arc<Mutex<DaemonEngine>>,
     queue: Mutex<Queue>,
-    settled: Condvar,
     batches: AtomicU64,
     commits: AtomicU64,
 }
@@ -60,63 +60,99 @@ impl GroupCommitter {
         GroupCommitter {
             engine,
             queue: Mutex::default(),
-            settled: Condvar::new(),
             batches: AtomicU64::new(0),
             commits: AtomicU64::new(0),
         }
+    }
+
+    fn make_entry<T, F>(commit: F) -> (Entry, oneshot::Receiver<ApiResult<T>>)
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut DaemonEngine) -> ApiResult<T> + Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel();
+        // Share the single sender between the normal settle path and the
+        // panic/begin-group failure path via an Option inside a Mutex so
+        // exactly one delivery ever happens without cloning results.
+        let sender = Arc::new(Mutex::new(Some(tx)));
+        let settled = sender.clone();
+        let failed = sender;
+        let entry = Entry {
+            commit: Box::new(move |engine| {
+                let result = commit(engine);
+                Box::new(move |failure| {
+                    if let Some(tx) = settled.lock().take() {
+                        let _ = tx.send(settle(result, failure));
+                    }
+                })
+            }),
+            fail: Box::new(move |error| {
+                if let Some(tx) = failed.lock().take() {
+                    let _ = tx.send(Err(error));
+                }
+            }),
+        };
+        (entry, rx)
     }
 
     /// Run `commit` under the engine as part of a group, and return its
     /// result once that group is durable.
     ///
     /// Blocks: call it from a blocking thread, never while holding the engine
-    /// lock. `commit` must journal through the engine's ordinary write
-    /// methods, which hold back the fsync while a group is open, and must not
-    /// run maintenance. A commit that fails before journaling anything gets
-    /// its own error back. Once the group has failed, a commit that journaled
-    /// gets the group's failure instead of its success.
+    /// lock. When another thread is already leading a batch, this caller waits
+    /// directly on its private oneshot channel instead of waking on a shared
+    /// condvar (no thundering herd).
     pub fn run<T, F>(&self, commit: F) -> ApiResult<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut DaemonEngine) -> ApiResult<T> + Send + 'static,
     {
-        let slot: Arc<Mutex<Option<ApiResult<T>>>> = Arc::default();
-        let entry = {
-            let settled = slot.clone();
-            let failed = slot.clone();
-            Entry {
-                commit: Box::new(move |engine| {
-                    let result = commit(engine);
-                    Box::new(move |failure| {
-                        *settled.lock() = Some(settle(result, failure));
-                    })
-                }),
-                fail: Box::new(move |error| {
-                    let mut slot = failed.lock();
-                    if slot.is_none() {
-                        *slot = Some(Err(error));
-                    }
-                }),
+        let (entry, rx) = Self::make_entry(commit);
+        let become_leader = {
+            let mut queue = self.queue.lock();
+            queue.entries.push_back(entry);
+            if !queue.leading {
+                queue.leading = true;
+                true
+            } else {
+                false
             }
         };
 
-        let mut queue = self.queue.lock();
-        queue.entries.push_back(entry);
-        loop {
-            if let Some(result) = slot.lock().take() {
-                return result;
-            }
+        if become_leader {
+            self.drain_as_leader();
+        }
+
+        rx.blocking_recv()
+            .unwrap_or_else(|_| Err(ApiError::engine_unusable()))
+    }
+
+    /// Async entry point: queues `commit` and awaits its per-entry oneshot
+    /// without parking a blocking thread when another leader is already active.
+    pub async fn run_async<T, F>(self: &Arc<Self>, commit: F) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut DaemonEngine) -> ApiResult<T> + Send + 'static,
+    {
+        let (entry, rx) = Self::make_entry(commit);
+        let become_leader = {
+            let mut queue = self.queue.lock();
+            queue.entries.push_back(entry);
             if !queue.leading {
                 queue.leading = true;
-                let take = queue.entries.len().min(MAX_BATCH);
-                let batch: Vec<Entry> = queue.entries.drain(..take).collect();
-                MutexGuard::unlocked(&mut queue, || self.run_batch(batch));
-                queue.leading = false;
-                self.settled.notify_all();
-                continue;
+                true
+            } else {
+                false
             }
-            self.settled.wait(&mut queue);
+        };
+
+        if become_leader {
+            let this = self.clone();
+            tokio::task::spawn_blocking(move || this.drain_as_leader());
         }
+
+        rx.await
+            .unwrap_or_else(|_| Err(ApiError::engine_unusable()))
     }
 
     /// Batches run and commits settled so far.
@@ -125,6 +161,22 @@ impl GroupCommitter {
             self.batches.load(Ordering::Relaxed),
             self.commits.load(Ordering::Relaxed),
         )
+    }
+
+    /// Drain queued commits in bounded batches until the queue is empty.
+    /// Because the leader drains every batch that arrived while syncing,
+    /// followers never need to wake to re-elect a leader.
+    fn drain_as_leader(&self) {
+        let mut queue = self.queue.lock();
+        loop {
+            let take = queue.entries.len().min(MAX_BATCH);
+            if take == 0 {
+                queue.leading = false;
+                return;
+            }
+            let batch: Vec<Entry> = queue.entries.drain(..take).collect();
+            MutexGuard::unlocked(&mut queue, || self.run_batch(batch));
+        }
     }
 
     fn run_batch(&self, batch: Vec<Entry>) {

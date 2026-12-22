@@ -131,13 +131,13 @@ impl RateLimiter {
 
 fn prune_mutations(entries: &mut HashMap<String, RequestWindow>, now: u64) {
     entries.retain(|_, value| value.started_at.saturating_add(MUTATION_WINDOW.as_secs()) > now);
-    trim_entries(entries);
-}
-
-fn trim_entries<T>(entries: &mut HashMap<String, T>) {
     while entries.len() > MAX_KEYS {
-        if let Some(key) = entries.keys().next().cloned() {
-            entries.remove(&key);
+        if let Some(oldest) = entries
+            .iter()
+            .min_by_key(|(_, value)| value.started_at)
+            .map(|(key, _)| key.clone())
+        {
+            entries.remove(&oldest);
         } else {
             break;
         }

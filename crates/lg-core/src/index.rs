@@ -17,6 +17,7 @@
 //! committed together, so replay puts back exactly what was lost. Paying for FULL
 //! would buy nothing the journal is not already buying. See DESIGN.md.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -55,6 +56,10 @@ CREATE TABLE IF NOT EXISTS object_versions (
 DROP INDEX IF EXISTS idx_versions_name;
 CREATE INDEX IF NOT EXISTS idx_versions_name_version ON object_versions(name, version DESC);
 CREATE INDEX IF NOT EXISTS idx_versions_lsn  ON object_versions(lsn);
+CREATE INDEX IF NOT EXISTS idx_versions_deleted_at
+    ON object_versions(deleted_at, lsn) WHERE deleted_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_versions_trash_name
+    ON object_versions(name, version DESC, deleted_at DESC) WHERE deleted_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS version_chunks (
     object_id BLOB    NOT NULL,
@@ -69,7 +74,8 @@ CREATE INDEX IF NOT EXISTS idx_version_chunks_hash ON version_chunks(hash);
 CREATE TABLE IF NOT EXISTS names (
     name      TEXT PRIMARY KEY,
     object_id BLOB    NOT NULL,
-    version   INTEGER NOT NULL
+    version   INTEGER NOT NULL,
+    size      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS chunk_refs (
@@ -77,7 +83,9 @@ CREATE TABLE IF NOT EXISTS chunk_refs (
     refcount      INTEGER NOT NULL,
     tombstoned_at INTEGER
 );
-CREATE INDEX IF NOT EXISTS idx_chunk_refs_tombstoned ON chunk_refs(tombstoned_at);
+DROP INDEX IF EXISTS idx_chunk_refs_tombstoned;
+CREATE INDEX IF NOT EXISTS idx_chunk_refs_tombstoned_partial
+    ON chunk_refs(tombstoned_at, hash) WHERE refcount <= 0 AND tombstoned_at IS NOT NULL;
 
 -- Derived from the reserved meta key on commit records, so a rebuild
 -- reconstructs it and a retry after a rebuild still deduplicates.
@@ -87,6 +95,7 @@ CREATE TABLE IF NOT EXISTS idempotency (
     version   INTEGER NOT NULL,
     lsn       INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_idempotency_object_version ON idempotency(object_id, version);
 
 CREATE TABLE IF NOT EXISTS config (
     key   TEXT PRIMARY KEY,
@@ -142,6 +151,27 @@ CREATE TABLE IF NOT EXISTS pack_entries (
     len     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pack_entries_pack_id ON pack_entries(pack_id);
+
+-- Derived, non-authoritative semantic search metadata populated asynchronously
+-- when an external HTTP embedder is configured. Never journaled; deleting
+-- index.db safely drops and rebuilds these tables asynchronously.
+CREATE TABLE IF NOT EXISTS object_embeddings (
+    content_hash BLOB    NOT NULL,
+    model        TEXT    NOT NULL,
+    dim          INTEGER NOT NULL,
+    vec          BLOB    NOT NULL,
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (content_hash, model, dim)
+);
+
+CREATE TABLE IF NOT EXISTS object_tags (
+    content_hash BLOB    NOT NULL,
+    model        TEXT    NOT NULL,
+    tag          TEXT    NOT NULL,
+    score        REAL    NOT NULL,
+    PRIMARY KEY (content_hash, model, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_object_tags_lookup ON object_tags(model, tag, score DESC);
 "#;
 
 /// One object version as the index holds it.
@@ -198,14 +228,18 @@ impl Index {
         // WAL returns the resulting mode, so it needs a query rather than a
         // plain execute.
         let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
-        conn.execute_batch(
+        #[cfg(target_pointer_width = "64")]
+        const WRITER_MMAP_BYTES: &str = "268435456";
+        #[cfg(not(target_pointer_width = "64"))]
+        const WRITER_MMAP_BYTES: &str = "33554432";
+        conn.execute_batch(&format!(
             "PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
              PRAGMA temp_store = MEMORY;
-             PRAGMA mmap_size = 268435456;
-             PRAGMA cache_size = -64000;",
-        )?;
+             PRAGMA mmap_size = {WRITER_MMAP_BYTES};
+             PRAGMA cache_size = -64000;"
+        ))?;
         conn.execute_batch(SCHEMA)?;
         let _ = conn.execute(
             "ALTER TABLE object_versions ADD COLUMN crypto_scheme INTEGER NOT NULL DEFAULT 0",
@@ -215,6 +249,23 @@ impl Index {
             "ALTER TABLE upload_sessions ADD COLUMN crypto_scheme INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        if conn
+            .execute(
+                "ALTER TABLE names ADD COLUMN size INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .is_ok()
+        {
+            conn.execute(
+                "UPDATE names
+                 SET size = COALESCE(
+                     (SELECT v.size FROM object_versions v
+                      WHERE v.object_id = names.object_id AND v.version = names.version),
+                     0
+                 )",
+                [],
+            )?;
+        }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
 
         Ok(Index {
@@ -373,11 +424,19 @@ impl Index {
     pub fn apply_all(&mut self, records: &[(Lsn, Record)]) -> Result<u64> {
         crate::failpoint!("index.before_apply");
         let tx = self.conn.savepoint()?;
+        let mut cursor = cursor_in(&tx)?.map(|c| c as Lsn);
+        let mut cursor_dirty = false;
         let mut applied = 0;
         for (lsn, record) in records {
             record.validate_at(*lsn)?;
-            if apply_in(&tx, *lsn, record)? {
+            if apply_in_with_cursor(&tx, &mut cursor, *lsn, record)? {
                 applied += 1;
+                cursor_dirty = true;
+            }
+        }
+        if cursor_dirty {
+            if let Some(last) = cursor {
+                set_meta(&tx, "last_applied_lsn", &last.to_string())?;
             }
         }
         tx.commit()?;
@@ -392,16 +451,51 @@ impl Index {
     /// idempotent.
     pub fn apply_entries(&mut self, entries: &[(Lsn, Option<Record>)]) -> Result<u64> {
         let tx = self.conn.savepoint()?;
+        let mut cursor = cursor_in(&tx)?.map(|c| c as Lsn);
+        let mut cursor_dirty = false;
         let mut applied = 0;
         for (lsn, record) in entries {
             match record {
                 Some(record) => {
                     record.validate_at(*lsn)?;
-                    if apply_in(&tx, *lsn, record)? {
+                    if apply_in_with_cursor(&tx, &mut cursor, *lsn, record)? {
                         applied += 1;
+                        cursor_dirty = true;
                     }
                 }
-                None => skip_in(&tx, *lsn)?,
+                None => {
+                    if advance_cursor(&mut cursor, *lsn)? {
+                        cursor_dirty = true;
+                    }
+                }
+            }
+        }
+        if cursor_dirty {
+            if let Some(last) = cursor {
+                set_meta(&tx, "last_applied_lsn", &last.to_string())?;
+            }
+        }
+        tx.commit()?;
+        Ok(applied)
+    }
+
+    /// Apply a slice of decoded `(Lsn, Record)` pairs in one SQLite transaction,
+    /// advancing `last_applied_lsn` atomically before commit.
+    pub fn apply_record_batch(&mut self, records: &[(Lsn, Record)]) -> Result<u64> {
+        let tx = self.conn.savepoint()?;
+        let mut cursor = cursor_in(&tx)?.map(|c| c as Lsn);
+        let mut cursor_dirty = false;
+        let mut applied = 0;
+        for (lsn, record) in records {
+            record.validate_at(*lsn)?;
+            if apply_in_with_cursor(&tx, &mut cursor, *lsn, record)? {
+                applied += 1;
+                cursor_dirty = true;
+            }
+        }
+        if cursor_dirty {
+            if let Some(last) = cursor {
+                set_meta(&tx, "last_applied_lsn", &last.to_string())?;
             }
         }
         tx.commit()?;
@@ -410,37 +504,45 @@ impl Index {
 
     /// Live head for a name, or `None` if it never existed or was deleted.
     pub fn head(&self, name: &str) -> Result<Option<ObjectVersion>> {
-        self.conn
-            .query_row(
-                "SELECT v.object_id, v.version, v.name, v.size, v.content_hash,
-                        v.created_at, v.lsn, v.deleted_at, v.crypto_scheme
-                 FROM names n
-                 JOIN object_versions v
-                   ON v.object_id = n.object_id AND v.version = n.version
-                 WHERE n.name = ?1",
-                params![name],
-                read_version,
-            )
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT v.object_id, v.version, v.name, v.size, v.content_hash,
+                    v.created_at, v.lsn, v.deleted_at, v.crypto_scheme
+             FROM names n
+             JOIN object_versions v
+               ON v.object_id = n.object_id AND v.version = n.version
+             WHERE n.name = ?1",
+        )?;
+        stmt.query_row(params![name], read_version)
             .optional()?
             .transpose()
     }
 
     pub fn version(&self, object_id: &ObjectId, version: u64) -> Result<Option<ObjectVersion>> {
-        self.conn
-            .query_row(
-                "SELECT object_id, version, name, size, content_hash,
-                        created_at, lsn, deleted_at, crypto_scheme
-                 FROM object_versions WHERE object_id = ?1 AND version = ?2",
-                params![&object_id.0[..], i64_of(version)],
-                read_version,
-            )
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT object_id, version, name, size, content_hash,
+                    created_at, lsn, deleted_at, crypto_scheme
+             FROM object_versions WHERE object_id = ?1 AND version = ?2",
+        )?;
+        stmt.query_row(params![&object_id.0[..], i64_of(version)], read_version)
+            .optional()?
+            .transpose()
+    }
+
+    /// Highest version ever recorded for `name` (live or deleted), in O(1) index lookup.
+    pub fn latest_version_of(&self, name: &str) -> Result<Option<ObjectVersion>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT object_id, version, name, size, content_hash,
+                    created_at, lsn, deleted_at, crypto_scheme
+             FROM object_versions WHERE name = ?1 ORDER BY version DESC, lsn DESC LIMIT 1",
+        )?;
+        stmt.query_row(params![name], read_version)
             .optional()?
             .transpose()
     }
 
     /// Every version of a name, highest version first, including deleted ones.
     pub fn versions_of(&self, name: &str) -> Result<Vec<ObjectVersion>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT object_id, version, name, size, content_hash,
                     created_at, lsn, deleted_at, crypto_scheme
              FROM object_versions WHERE name = ?1 ORDER BY version DESC, lsn DESC",
@@ -587,14 +689,12 @@ impl Index {
     /// This is derived from live names, so deleting and rebuilding the index
     /// reconstructs quota state without a second authority.
     pub fn logical_usage(&self, prefix: &str) -> Result<u64> {
-        let value: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(v.size), 0)
-             FROM names n
-             JOIN object_versions v ON n.object_id = v.object_id AND n.version = v.version
-             WHERE n.name >= ?1 AND n.name < ?1 || X'FF'",
-            params![prefix],
-            |row| row.get(0),
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT COALESCE(SUM(size), 0)
+             FROM names
+             WHERE name >= ?1 AND name < ?1 || X'FF'",
         )?;
+        let value: i64 = stmt.query_row(params![prefix], |row| row.get(0))?;
         if value < 0 {
             return Err(Error::IndexCorrupt {
                 detail: "negative logical usage".to_string(),
@@ -873,18 +973,33 @@ impl Index {
         len: u32,
         now_ms: u64,
     ) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO session_chunks (session_id, seq, hash, len)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![session_id, seq, &hash.as_bytes()[..], len],
-        )?;
-        self.conn.execute(
-            "UPDATE upload_sessions
-             SET bytes = (SELECT COALESCE(SUM(len), 0) FROM session_chunks WHERE session_id = ?1),
-                 updated_at = ?2
-             WHERE session_id = ?1",
-            params![session_id, i64_of(now_ms)],
-        )?;
+        let tx = self.conn.savepoint()?;
+        let old_len: i64 = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT len FROM session_chunks WHERE session_id = ?1 AND seq = ?2",
+            )?;
+            stmt.query_row(params![session_id, seq], |row| row.get(0))
+                .optional()?
+                .unwrap_or(0)
+        };
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO session_chunks (session_id, seq, hash, len)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            stmt.execute(params![session_id, seq, &hash.as_bytes()[..], len])?;
+        }
+        {
+            let delta = i64::from(len) - old_len;
+            let mut stmt = tx.prepare_cached(
+                "UPDATE upload_sessions
+                 SET bytes = MAX(0, bytes + ?2),
+                     updated_at = ?3
+                 WHERE session_id = ?1",
+            )?;
+            stmt.execute(params![session_id, delta, i64_of(now_ms)])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1046,6 +1161,75 @@ impl Index {
         }
         tx.commit()?;
         Ok(inserted)
+    }
+
+    /// Store a derived L2-normalized embedding vector and optional zero-shot
+    /// category tags for `content_hash`. Never touches the journal.
+    pub fn put_embedding(
+        &mut self,
+        content_hash: Blake3,
+        model: &str,
+        dim: u32,
+        vec: &[f32],
+        created_at_unix_ms: u64,
+        tags: &[(&str, f32)],
+    ) -> Result<()> {
+        let mut blob = Vec::with_capacity(vec.len().saturating_mul(4));
+        for &v in vec {
+            blob.extend_from_slice(&v.to_le_bytes());
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO object_embeddings (content_hash, model, dim, vec, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                &content_hash.as_bytes()[..],
+                model,
+                i64::from(dim),
+                blob,
+                i64_of(created_at_unix_ms),
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM object_tags WHERE content_hash = ?1 AND model = ?2",
+            params![&content_hash.as_bytes()[..], model],
+        )?;
+        if !tags.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO object_tags (content_hash, model, tag, score)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (tag, score) in tags {
+                stmt.execute(params![
+                    &content_hash.as_bytes()[..],
+                    model,
+                    *tag,
+                    f64::from(*score),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Delete derived embeddings and tags (either for one model or all models).
+    pub fn clear_embeddings(&mut self, model: Option<&str>) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        let removed = match model {
+            Some(m) => {
+                let n = tx.execute("DELETE FROM object_embeddings WHERE model = ?1", params![m])?
+                    as u64;
+                tx.execute("DELETE FROM object_tags WHERE model = ?1", params![m])?;
+                n
+            }
+            None => {
+                let n = tx.execute("DELETE FROM object_embeddings", [])? as u64;
+                tx.execute("DELETE FROM object_tags", [])?;
+                n
+            }
+        };
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// Open a read-only snapshot reader against the index.
@@ -1263,46 +1447,49 @@ fn planned_body_in(
 // ---- record application ----
 
 fn cursor_in(tx: &Connection) -> Result<Option<i64>> {
-    Ok(tx
-        .query_row(
-            "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'last_applied_lsn'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?)
+    let mut stmt = tx
+        .prepare_cached("SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'last_applied_lsn'")?;
+    Ok(stmt.query_row([], |row| row.get(0)).optional()?)
 }
 
-/// Whether `lsn` still needs applying. Records at or below the cursor are
-/// already materialized. Above it, only the very next LSN may be applied: a
-/// gap means a durable record was never materialized, and moving the cursor
-/// past it would hide that record from every later replay.
+/// Validate and advance an in-memory cursor for `lsn`.
 ///
-/// An index that has applied nothing yet starts wherever the retained journal
-/// starts, because compaction may have dropped the oldest segments.
-fn next_in(tx: &Connection, lsn: Lsn) -> Result<bool> {
-    let Some(cursor) = cursor_in(tx)? else {
-        return Ok(true);
-    };
-    let cursor = cursor as Lsn;
-    if lsn <= cursor {
-        return Ok(false);
+/// Records at or below the cursor are already materialized. Above it, only the
+/// very next LSN may be applied: a gap means a durable record was never
+/// materialized, and moving the cursor past it would hide that record from
+/// every later replay.
+fn advance_cursor(cursor: &mut Option<Lsn>, lsn: Lsn) -> Result<bool> {
+    if let Some(current) = *cursor {
+        if lsn <= current {
+            return Ok(false);
+        }
+        if lsn != current + 1 {
+            return Err(Error::IndexGap {
+                cursor: current,
+                lsn,
+            });
+        }
     }
-    if lsn != cursor + 1 {
-        return Err(Error::IndexGap { cursor, lsn });
-    }
+    *cursor = Some(lsn);
     Ok(true)
 }
 
-/// Advance the cursor past a record that changes no derived state.
-fn skip_in(tx: &Connection, lsn: Lsn) -> Result<()> {
-    if next_in(tx, lsn)? {
-        set_meta(tx, "last_applied_lsn", &lsn.to_string())?;
+fn apply_in(tx: &Connection, lsn: Lsn, record: &Record) -> Result<bool> {
+    let mut cursor = cursor_in(tx)?.map(|c| c as Lsn);
+    if !apply_in_with_cursor(tx, &mut cursor, lsn, record)? {
+        return Ok(false);
     }
-    Ok(())
+    set_meta(tx, "last_applied_lsn", &lsn.to_string())?;
+    Ok(true)
 }
 
-fn apply_in(tx: &Connection, lsn: Lsn, record: &Record) -> Result<bool> {
-    if !next_in(tx, lsn)? {
+fn apply_in_with_cursor(
+    tx: &Connection,
+    cursor: &mut Option<Lsn>,
+    lsn: Lsn,
+    record: &Record,
+) -> Result<bool> {
+    if !advance_cursor(cursor, lsn)? {
         return Ok(false);
     }
 
@@ -1312,25 +1499,25 @@ fn apply_in(tx: &Connection, lsn: Lsn, record: &Record) -> Result<bool> {
         Record::ObjectRestore(restore) => apply_restore(tx, restore)?,
         Record::ObjectPurge(purge) => apply_purge(tx, purge)?,
         Record::ConfigSet(set) => {
-            tx.execute(
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO config (key, value, lsn) VALUES (?1, ?2, ?3)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, lsn = excluded.lsn",
-                params![set.key, set.value, i64_of(lsn)],
             )?;
+            stmt.execute(params![set.key, set.value, i64_of(lsn)])?;
         }
         Record::Checkpoint(checkpoint) => {
             set_meta(tx, "checkpoint_lsn", &checkpoint.up_to_lsn.to_string())?;
         }
         Record::QuotaUsage(usage) => {
-            tx.execute(
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO quota_usage (scope_id, bytes) VALUES (?1, ?2)
                  ON CONFLICT(scope_id) DO UPDATE SET
                     bytes = excluded.bytes",
-                params![usage.scope_id, i64_of(usage.bytes)],
             )?;
+            stmt.execute(params![usage.scope_id, i64_of(usage.bytes)])?;
         }
         Record::SecurityEvent(event) => {
-            tx.execute(
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO security_events
                     (event_id, lsn, actor_account_id, target_account_id, target_token_id,
                      action, result, created_at, correlation_id, detail)
@@ -1345,24 +1532,23 @@ fn apply_in(tx: &Connection, lsn: Lsn, record: &Record) -> Result<bool> {
                     created_at = excluded.created_at,
                     correlation_id = excluded.correlation_id,
                     detail = excluded.detail",
-                params![
-                    event.event_id,
-                    i64_of(lsn),
-                    event.actor_account_id,
-                    event.target_account_id,
-                    event.target_token_id,
-                    event.action,
-                    event.result,
-                    i64_of(event.created_at_unix_ms),
-                    event.correlation_id,
-                    event.detail,
-                ],
             )?;
+            stmt.execute(params![
+                event.event_id,
+                i64_of(lsn),
+                event.actor_account_id,
+                event.target_account_id,
+                event.target_token_id,
+                event.action,
+                event.result,
+                i64_of(event.created_at_unix_ms),
+                event.correlation_id,
+                event.detail,
+            ])?;
         }
         Record::Annotation(_) => {}
     }
 
-    set_meta(tx, "last_applied_lsn", &lsn.to_string())?;
     Ok(true)
 }
 
@@ -1373,27 +1559,32 @@ fn apply_commit(tx: &Connection, lsn: Lsn, commit: &ObjectCommit) -> Result<()> 
     };
     let user_meta =
         postcard::to_stdvec(&commit.user_meta).map_err(|e| Error::Encode(e.to_string()))?;
-    let already_existed: bool = tx
-        .query_row(
+    let already_existed: bool = {
+        let mut stmt = tx.prepare_cached(
             "SELECT 1 FROM object_versions WHERE object_id = ?1 AND version = ?2",
+        )?;
+        stmt.query_row(
             params![&commit.object_id.0[..], i64_of(commit.version)],
             |_| Ok(true),
         )
         .optional()?
-        .unwrap_or(false);
+        .unwrap_or(false)
+    };
 
-    tx.execute(
-        "INSERT INTO object_versions
-            (object_id, version, name, size, content_hash, inline_body, user_meta,
-             created_at, lsn, deleted_at, crypto_scheme)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)
-         ON CONFLICT(object_id, version) DO UPDATE SET
-            name = excluded.name, size = excluded.size,
-            content_hash = excluded.content_hash, inline_body = excluded.inline_body,
-            user_meta = excluded.user_meta, created_at = excluded.created_at,
-            lsn = excluded.lsn, deleted_at = object_versions.deleted_at,
-            crypto_scheme = excluded.crypto_scheme",
-        params![
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO object_versions
+                (object_id, version, name, size, content_hash, inline_body, user_meta,
+                 created_at, lsn, deleted_at, crypto_scheme)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)
+             ON CONFLICT(object_id, version) DO UPDATE SET
+                name = excluded.name, size = excluded.size,
+                content_hash = excluded.content_hash, inline_body = excluded.inline_body,
+                user_meta = excluded.user_meta, created_at = excluded.created_at,
+                lsn = excluded.lsn, deleted_at = object_versions.deleted_at,
+                crypto_scheme = excluded.crypto_scheme",
+        )?;
+        stmt.execute(params![
             &commit.object_id.0[..],
             i64_of(commit.version),
             commit.name,
@@ -1404,27 +1595,31 @@ fn apply_commit(tx: &Connection, lsn: Lsn, commit: &ObjectCommit) -> Result<()> 
             i64_of(commit.created_at_unix_ms),
             i64_of(lsn),
             commit.crypto_scheme as i64,
-        ],
-    )?;
+        ])?;
+    }
 
     if let Body::Chunked(chunks) = &commit.body {
         if !already_existed {
-            tx.execute(
-                "DELETE FROM version_chunks WHERE object_id = ?1 AND version = ?2",
-                params![&commit.object_id.0[..], i64_of(commit.version)],
-            )?;
+            {
+                let mut del_stmt = tx.prepare_cached(
+                    "DELETE FROM version_chunks WHERE object_id = ?1 AND version = ?2",
+                )?;
+                del_stmt.execute(params![&commit.object_id.0[..], i64_of(commit.version)])?;
+            }
             for (seq, chunk) in chunks.iter().enumerate() {
-                tx.execute(
-                    "INSERT INTO version_chunks (object_id, version, seq, hash, len)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
+                {
+                    let mut ins_stmt = tx.prepare_cached(
+                        "INSERT INTO version_chunks (object_id, version, seq, hash, len)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )?;
+                    ins_stmt.execute(params![
                         &commit.object_id.0[..],
                         i64_of(commit.version),
                         seq as i64,
                         &chunk.hash.as_bytes()[..],
                         chunk.len as i64,
-                    ],
-                )?;
+                    ])?;
+                }
                 take_reference(tx, &chunk.hash)?;
             }
         }
@@ -1435,17 +1630,17 @@ fn apply_commit(tx: &Connection, lsn: Lsn, commit: &ObjectCommit) -> Result<()> 
         .iter()
         .find(|(key, _)| key == IDEMPOTENCY_META_KEY)
     {
-        tx.execute(
+        let mut stmt = tx.prepare_cached(
             "INSERT INTO idempotency (key, object_id, version, lsn) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(key) DO UPDATE SET
                 object_id = excluded.object_id, version = excluded.version, lsn = excluded.lsn",
-            params![
-                token,
-                &commit.object_id.0[..],
-                i64_of(commit.version),
-                i64_of(lsn)
-            ],
         )?;
+        stmt.execute(params![
+            token,
+            &commit.object_id.0[..],
+            i64_of(commit.version),
+            i64_of(lsn)
+        ])?;
     }
 
     refresh_head(tx, &commit.name)?;
@@ -1456,7 +1651,7 @@ fn apply_delete(tx: &Connection, delete: &ObjectDelete) -> Result<()> {
     // A delete naming no version tombstones every live version of the object.
     let versions: Vec<i64> = match delete.version {
         Some(version) => {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT version FROM object_versions
                  WHERE object_id = ?1 AND version = ?2 AND deleted_at IS NULL",
             )?;
@@ -1467,7 +1662,7 @@ fn apply_delete(tx: &Connection, delete: &ObjectDelete) -> Result<()> {
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         }
         None => {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT version FROM object_versions
                  WHERE object_id = ?1 AND deleted_at IS NULL",
             )?;
@@ -1479,22 +1674,25 @@ fn apply_delete(tx: &Connection, delete: &ObjectDelete) -> Result<()> {
     for version in versions {
         // Only the transition from live to deleted releases references, so a
         // repeated delete cannot drive a refcount negative.
-        let changed = tx.execute(
-            "UPDATE object_versions SET deleted_at = ?3
-             WHERE object_id = ?1 AND version = ?2 AND deleted_at IS NULL",
-            params![
+        let changed = {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE object_versions SET deleted_at = ?3
+                 WHERE object_id = ?1 AND version = ?2 AND deleted_at IS NULL",
+            )?;
+            stmt.execute(params![
                 &delete.object_id.0[..],
                 version,
                 i64_of(delete.deleted_at_unix_ms)
-            ],
-        )?;
+            ])?
+        };
         if changed == 0 {
             continue;
         }
 
         let hashes: Vec<Vec<u8>> = {
-            let mut stmt = tx
-                .prepare("SELECT hash FROM version_chunks WHERE object_id = ?1 AND version = ?2")?;
+            let mut stmt = tx.prepare_cached(
+                "SELECT hash FROM version_chunks WHERE object_id = ?1 AND version = ?2",
+            )?;
             let rows =
                 stmt.query_map(params![&delete.object_id.0[..], version], |row| row.get(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -1513,18 +1711,21 @@ fn apply_delete(tx: &Connection, delete: &ObjectDelete) -> Result<()> {
 }
 
 fn apply_restore(tx: &Connection, restore: &ObjectRestore) -> Result<()> {
-    let changed = tx.execute(
-        "UPDATE object_versions SET deleted_at = NULL
-         WHERE object_id = ?1 AND version = ?2 AND deleted_at IS NOT NULL",
-        params![&restore.object_id.0[..], i64_of(restore.version)],
-    )?;
+    let changed = {
+        let mut stmt = tx.prepare_cached(
+            "UPDATE object_versions SET deleted_at = NULL
+             WHERE object_id = ?1 AND version = ?2 AND deleted_at IS NOT NULL",
+        )?;
+        stmt.execute(params![&restore.object_id.0[..], i64_of(restore.version)])?
+    };
     if changed == 0 {
         return Ok(());
     }
 
     let hashes: Vec<Vec<u8>> = {
-        let mut stmt =
-            tx.prepare("SELECT hash FROM version_chunks WHERE object_id = ?1 AND version = ?2")?;
+        let mut stmt = tx.prepare_cached(
+            "SELECT hash FROM version_chunks WHERE object_id = ?1 AND version = ?2",
+        )?;
         let rows = stmt.query_map(
             params![&restore.object_id.0[..], i64_of(restore.version)],
             |row| row.get(0),
@@ -1539,14 +1740,17 @@ fn apply_restore(tx: &Connection, restore: &ObjectRestore) -> Result<()> {
 }
 
 fn apply_purge(tx: &Connection, purge: &ObjectPurge) -> Result<()> {
-    let deleted_at: Option<Option<i64>> = tx
-        .query_row(
+    let deleted_at: Option<Option<i64>> = {
+        let mut stmt = tx.prepare_cached(
             "SELECT deleted_at FROM object_versions
              WHERE object_id = ?1 AND version = ?2",
+        )?;
+        stmt.query_row(
             params![&purge.object_id.0[..], i64_of(purge.version)],
             |row| row.get(0),
         )
-        .optional()?;
+        .optional()?
+    };
     if deleted_at.flatten().is_none() {
         return Ok(());
     }
@@ -1554,18 +1758,22 @@ fn apply_purge(tx: &Connection, purge: &ObjectPurge) -> Result<()> {
     // ObjectDelete already released this version's chunk references and
     // started their grace period. Purging removes the historical manifest;
     // releasing again would under-count shared chunks.
-    tx.execute(
-        "DELETE FROM version_chunks WHERE object_id = ?1 AND version = ?2",
-        params![&purge.object_id.0[..], i64_of(purge.version)],
-    )?;
-    tx.execute(
-        "DELETE FROM idempotency WHERE object_id = ?1 AND version = ?2",
-        params![&purge.object_id.0[..], i64_of(purge.version)],
-    )?;
-    tx.execute(
-        "DELETE FROM object_versions WHERE object_id = ?1 AND version = ?2 AND deleted_at IS NOT NULL",
-        params![&purge.object_id.0[..], i64_of(purge.version)],
-    )?;
+    {
+        let mut stmt =
+            tx.prepare_cached("DELETE FROM version_chunks WHERE object_id = ?1 AND version = ?2")?;
+        stmt.execute(params![&purge.object_id.0[..], i64_of(purge.version)])?;
+    }
+    {
+        let mut stmt =
+            tx.prepare_cached("DELETE FROM idempotency WHERE object_id = ?1 AND version = ?2")?;
+        stmt.execute(params![&purge.object_id.0[..], i64_of(purge.version)])?;
+    }
+    {
+        let mut stmt = tx.prepare_cached(
+            "DELETE FROM object_versions WHERE object_id = ?1 AND version = ?2 AND deleted_at IS NOT NULL",
+        )?;
+        stmt.execute(params![&purge.object_id.0[..], i64_of(purge.version)])?;
+    }
     refresh_head(tx, &purge.name)?;
     Ok(())
 }
@@ -1575,27 +1783,28 @@ fn apply_purge(tx: &Connection, purge: &ObjectPurge) -> Result<()> {
 /// This is the atomic resurrection rule: a chunk cannot be both referenced and
 /// awaiting collection, and the transition happens without a window.
 fn take_reference(tx: &Connection, hash: &Blake3) -> Result<()> {
-    tx.execute(
+    let mut stmt = tx.prepare_cached(
         "INSERT INTO chunk_refs (hash, refcount, tombstoned_at) VALUES (?1, 1, NULL)
          ON CONFLICT(hash) DO UPDATE SET
             refcount = chunk_refs.refcount + 1,
             tombstoned_at = NULL",
-        params![&hash.as_bytes()[..]],
     )?;
+    stmt.execute(params![&hash.as_bytes()[..]])?;
     Ok(())
 }
 
 /// Release a reference, starting the grace period if it was the last one.
 fn release_reference(tx: &Connection, hash: &Blake3, now_ms: u64) -> Result<()> {
-    tx.execute(
-        "UPDATE chunk_refs SET refcount = refcount - 1 WHERE hash = ?1",
-        params![&hash.as_bytes()[..]],
+    let mut stmt = tx.prepare_cached(
+        "UPDATE chunk_refs
+         SET refcount = refcount - 1,
+             tombstoned_at = CASE
+                 WHEN refcount - 1 <= 0 AND tombstoned_at IS NULL THEN ?2
+                 ELSE tombstoned_at
+             END
+         WHERE hash = ?1",
     )?;
-    tx.execute(
-        "UPDATE chunk_refs SET tombstoned_at = ?2
-         WHERE hash = ?1 AND refcount <= 0 AND tombstoned_at IS NULL",
-        params![&hash.as_bytes()[..], i64_of(now_ms)],
-    )?;
+    stmt.execute(params![&hash.as_bytes()[..], i64_of(now_ms)])?;
     Ok(())
 }
 
@@ -1606,23 +1815,28 @@ fn release_reference(tx: &Connection, hash: &Blake3, now_ms: u64) -> Result<()> 
 /// never by LSN: compaction re-appends old commits at new LSNs, and a rebuilt
 /// index must choose the same head as the live one.
 fn refresh_head(tx: &Connection, name: &str) -> Result<()> {
-    tx.execute("DELETE FROM names WHERE name = ?1", params![name])?;
-    tx.execute(
-        "INSERT INTO names (name, object_id, version)
-         SELECT name, object_id, version FROM object_versions
-         WHERE name = ?1 AND deleted_at IS NULL
-         ORDER BY version DESC, lsn DESC LIMIT 1",
-        params![name],
-    )?;
+    {
+        let mut del = tx.prepare_cached("DELETE FROM names WHERE name = ?1")?;
+        del.execute(params![name])?;
+    }
+    {
+        let mut ins = tx.prepare_cached(
+            "INSERT INTO names (name, object_id, version, size)
+             SELECT name, object_id, version, size FROM object_versions
+             WHERE name = ?1 AND deleted_at IS NULL
+             ORDER BY version DESC, lsn DESC LIMIT 1",
+        )?;
+        ins.execute(params![name])?;
+    }
     Ok(())
 }
 
 fn set_meta(tx: &Connection, key: &str, value: &str) -> Result<()> {
-    tx.execute(
+    let mut stmt = tx.prepare_cached(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![key, value],
     )?;
+    stmt.execute(params![key, value])?;
     Ok(())
 }
 
@@ -1739,11 +1953,17 @@ impl IndexReader {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        conn.execute_batch(
+        #[cfg(target_pointer_width = "64")]
+        const READER_MMAP_BYTES: &str = "134217728";
+        #[cfg(not(target_pointer_width = "64"))]
+        const READER_MMAP_BYTES: &str = "16777216";
+        conn.execute_batch(&format!(
             "PRAGMA busy_timeout = 5000;
-             PRAGMA mmap_size = 268435456;
-             PRAGMA cache_size = -64000;",
-        )?;
+             PRAGMA query_only = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = {READER_MMAP_BYTES};
+             PRAGMA cache_size = -8000;"
+        ))?;
         Ok(IndexReader {
             conn,
             path: path.to_path_buf(),
@@ -1938,14 +2158,12 @@ impl IndexReader {
     }
 
     pub fn logical_usage(&self, prefix: &str) -> Result<u64> {
-        let value: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(v.size), 0)
-             FROM names n
-             JOIN object_versions v ON n.object_id = v.object_id AND n.version = v.version
-             WHERE n.name >= ?1 AND n.name < ?1 || X'FF'",
-            params![prefix],
-            |row| row.get(0),
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT COALESCE(SUM(size), 0)
+             FROM names
+             WHERE name >= ?1 AND name < ?1 || X'FF'",
         )?;
+        let value: i64 = stmt.query_row(params![prefix], |row| row.get(0))?;
         if value < 0 {
             return Err(Error::IndexCorrupt {
                 detail: "negative logical usage".to_string(),
@@ -2114,34 +2332,29 @@ impl IndexReader {
     }
 
     pub fn stats(&self) -> Result<IndexStats> {
-        let live_objects: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM names", [], |row| row.get(0))?;
+        let tx = self.conn.unchecked_transaction()?;
+        let (live_objects, logical_bytes): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM names",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         let total_versions: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM object_versions", [], |row| row.get(0))?;
-        let active_chunks: i64 = self.conn.query_row(
+            tx.query_row("SELECT COUNT(*) FROM object_versions", [], |row| row.get(0))?;
+        let active_chunks: i64 = tx.query_row(
             "SELECT COUNT(*) FROM chunk_refs WHERE refcount > 0",
             [],
             |row| row.get(0),
         )?;
-        let tombstoned_chunks: i64 = self.conn.query_row(
+        let tombstoned_chunks: i64 = tx.query_row(
             "SELECT COUNT(*) FROM chunk_refs WHERE tombstoned_at IS NOT NULL AND refcount <= 0",
             [],
             |row| row.get(0),
         )?;
-        let logical_bytes: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(v.size), 0) FROM names n
-             JOIN object_versions v ON v.object_id = n.object_id AND v.version = n.version",
-            [],
-            |row| row.get(0),
-        )?;
         let active_sessions: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM upload_sessions", [], |row| row.get(0))?;
+            tx.query_row("SELECT COUNT(*) FROM upload_sessions", [], |row| row.get(0))?;
         let security_events: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM security_events", [], |row| row.get(0))?;
+            tx.query_row("SELECT COUNT(*) FROM security_events", [], |row| row.get(0))?;
+        tx.commit()?;
 
         Ok(IndexStats {
             live_objects: live_objects as u64,
@@ -2152,5 +2365,158 @@ impl IndexReader {
             active_sessions: active_sessions as u64,
             security_events: security_events as u64,
         })
+    }
+
+    /// Load derived embedding vectors for the given content hashes.
+    pub fn embeddings_for_hashes(
+        &self,
+        hashes: &[Blake3],
+        model: &str,
+        dim: u32,
+    ) -> Result<HashMap<Blake3, Vec<f32>>> {
+        let mut out = HashMap::new();
+        if hashes.is_empty() {
+            return Ok(out);
+        }
+        let expected_bytes = (dim as usize).saturating_mul(4);
+        for chunk in hashes.chunks(200) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT content_hash, vec FROM object_embeddings
+                 WHERE model = ?1 AND dim = ?2 AND content_hash IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+            bound.push(rusqlite::types::Value::Text(model.to_string()));
+            bound.push(rusqlite::types::Value::Integer(i64::from(dim)));
+            for hash in chunk {
+                bound.push(rusqlite::types::Value::Blob(hash.as_bytes().to_vec()));
+            }
+            let rows = stmt.query_map(rusqlite::params_from_iter(bound), |row| {
+                let hash_bytes: Vec<u8> = row.get(0)?;
+                let vec_bytes: Vec<u8> = row.get(1)?;
+                Ok((hash_bytes, vec_bytes))
+            })?;
+            for row in rows {
+                let (hash_bytes, vec_bytes) = row?;
+                if vec_bytes.len() != expected_bytes {
+                    continue;
+                }
+                let hash = Blake3::from_bytes(bytes32(&hash_bytes)?);
+                let mut vec = Vec::with_capacity(dim as usize);
+                for &bytes in vec_bytes.as_chunks::<4>().0 {
+                    vec.push(f32::from_le_bytes(bytes));
+                }
+                out.insert(hash, vec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Load derived zero-shot tags (ordered by descending score) for the given content hashes.
+    pub fn tags_for_hashes(
+        &self,
+        hashes: &[Blake3],
+        model: &str,
+    ) -> Result<HashMap<Blake3, Vec<String>>> {
+        let mut out: HashMap<Blake3, Vec<String>> = HashMap::new();
+        if hashes.is_empty() {
+            return Ok(out);
+        }
+        for chunk in hashes.chunks(200) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT content_hash, tag FROM object_tags
+                 WHERE model = ?1 AND content_hash IN ({placeholders})
+                 ORDER BY score DESC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+            bound.push(rusqlite::types::Value::Text(model.to_string()));
+            for hash in chunk {
+                bound.push(rusqlite::types::Value::Blob(hash.as_bytes().to_vec()));
+            }
+            let rows = stmt.query_map(rusqlite::params_from_iter(bound), |row| {
+                let hash_bytes: Vec<u8> = row.get(0)?;
+                let tag: String = row.get(1)?;
+                Ok((hash_bytes, tag))
+            })?;
+            for row in rows {
+                let (hash_bytes, tag) = row?;
+                let hash = Blake3::from_bytes(bytes32(&hash_bytes)?);
+                out.entry(hash).or_default().push(tag);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Return up to `limit` live objects whose `content_hash` does not yet have
+    /// an embedding row for `(model, dim)`.
+    pub fn unindexed_live_objects(
+        &self,
+        model: &str,
+        dim: u32,
+        limit: usize,
+    ) -> Result<Vec<ObjectVersion>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT v.object_id, v.version, v.name, v.size, v.content_hash,
+                    v.created_at, v.lsn, v.deleted_at, v.crypto_scheme
+             FROM names n
+             JOIN object_versions v ON v.object_id = n.object_id AND v.version = n.version
+             LEFT JOIN object_embeddings e
+               ON e.content_hash = v.content_hash AND e.model = ?1 AND e.dim = ?2
+             WHERE e.content_hash IS NULL
+             GROUP BY v.content_hash
+             ORDER BY v.created_at DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![model, i64::from(dim), limit.min(i64::MAX as usize) as i64],
+            read_version,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// Return `(indexed_live_distinct, total_live_distinct, available_tags)` for
+    /// live objects under `(model, dim)`.
+    pub fn embedding_stats(&self, model: &str, dim: u32) -> Result<(u64, u64, Vec<String>)> {
+        let total_live: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT v.content_hash)
+             FROM names n
+             JOIN object_versions v ON v.object_id = n.object_id AND v.version = n.version",
+            [],
+            |row| row.get(0),
+        )?;
+        let indexed_live: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT v.content_hash)
+             FROM names n
+             JOIN object_versions v ON v.object_id = n.object_id AND v.version = n.version
+             JOIN object_embeddings e
+               ON e.content_hash = v.content_hash AND e.model = ?1 AND e.dim = ?2",
+            params![model, i64::from(dim)],
+            |row| row.get(0),
+        )?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT t.tag
+             FROM object_tags t
+             JOIN object_versions v ON v.content_hash = t.content_hash
+             JOIN names n ON n.object_id = v.object_id AND n.version = v.version
+             WHERE t.model = ?1
+             ORDER BY t.tag ASC",
+        )?;
+        let rows = stmt.query_map(params![model], |row| row.get::<_, String>(0))?;
+        let mut tags = Vec::new();
+        for row in rows {
+            tags.push(row?);
+        }
+        Ok((indexed_live as u64, total_live as u64, tags))
     }
 }

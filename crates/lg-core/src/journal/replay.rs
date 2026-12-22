@@ -155,7 +155,7 @@ where
             continue;
         }
 
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
         let mut header_bytes = [0u8; SEGMENT_HEADER_LEN];
         reader
             .read_exact(&mut header_bytes)

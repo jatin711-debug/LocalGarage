@@ -33,6 +33,7 @@ pub mod p2p;
 pub mod rate_limit;
 pub mod replication;
 pub mod routes;
+pub mod search;
 pub mod tls;
 
 use std::net::SocketAddr;
@@ -106,6 +107,8 @@ pub struct DaemonConfig {
     pub encryption_key: Option<lg_core::crypto::MasterKey>,
     /// Destination root for verified backup bundles.
     pub backup_root: std::path::PathBuf,
+    /// Optional external HTTP embedder configuration for multimodal semantic search.
+    pub embedder: Option<search::EmbedderConfig>,
 }
 
 impl Default for DaemonConfig {
@@ -125,6 +128,7 @@ impl Default for DaemonConfig {
             accept_sync_replication: false,
             encryption_key: None,
             backup_root: std::path::PathBuf::from("backups"),
+            embedder: None,
         }
     }
 }
@@ -145,23 +149,43 @@ pub struct AppState {
     replication: Arc<replication::ReplicationTracker>,
     /// Client for the synchronous follower, built on first use and reused.
     sync_client: Arc<Mutex<Option<reqwest::Client>>>,
+    /// Serializes synchronous replication pushes and caches the follower's
+    /// last confirmed `next_lsn` so concurrent commits never race into LsnGap.
+    sync_replication_gate: Arc<tokio::sync::Mutex<Option<u64>>>,
+    durability: PlatformDurability,
     node_id: NodeId,
+    node_id_str: String,
     data_root: std::path::PathBuf,
     started: Instant,
+    thumbnail_permits: Arc<tokio::sync::Semaphore>,
+    upload_permits: Arc<tokio::sync::Semaphore>,
+    search: Arc<search::SearchService>,
 }
 
 impl AppState {
     pub fn new(mut engine: DaemonEngine, tokens: TokenStore, config: DaemonConfig) -> Self {
+        let vault_encrypted = config.encryption_key.is_some();
         if let Some(key) = &config.encryption_key {
             engine.set_crypto(Some(lg_core::crypto::CryptoSuite::new(key.clone())));
         }
+        let durability = engine.durability();
         let node_id = engine.node_id();
+        let node_id_str = node_id.to_string();
         let data_root = engine.layout().root().to_path_buf();
         let reader = engine.reader();
         let backup_root = config.backup_root.clone();
         let metrics = Arc::new(Metrics::default());
         let cache = Arc::new(cache::CacheManager::new(metrics.clone()));
         let replication = Arc::new(replication::ReplicationTracker::default());
+        let search = Arc::new(search::SearchService::new(
+            config.embedder.clone(),
+            vault_encrypted,
+        ));
+        if search.encrypted_blocked() {
+            tracing::warn!(
+                "embedder configured on an encrypted vault; semantic indexing is disabled until --embedder-allow-encrypted is set"
+            );
+        }
         // A durable promotion of this node outlives the flags it was started
         // with: following again would splice the old primary's history onto
         // writes this node accepted as primary.
@@ -169,7 +193,7 @@ impl AppState {
             .config(replication::PROMOTED_NODE_KEY)
             .ok()
             .flatten()
-            .is_some_and(|node| node == node_id.to_string());
+            .is_some_and(|node| node == node_id_str);
         if promoted_here {
             if config.follow.is_some() || config.accept_sync_replication {
                 tracing::warn!(
@@ -192,10 +216,20 @@ impl AppState {
             recovery: Arc::new(Mutex::new(RecoverySnapshot::default())),
             replication,
             sync_client: Arc::new(Mutex::new(None)),
+            sync_replication_gate: Arc::new(tokio::sync::Mutex::new(None)),
+            durability,
             node_id,
+            node_id_str,
             data_root,
             started: Instant::now(),
+            thumbnail_permits: Arc::new(tokio::sync::Semaphore::new(4)),
+            upload_permits: Arc::new(tokio::sync::Semaphore::new(64)),
+            search,
         }
+    }
+
+    pub fn search(&self) -> &Arc<search::SearchService> {
+        &self.search
     }
 
     pub fn engine(&self) -> Arc<Mutex<DaemonEngine>> {
@@ -233,6 +267,22 @@ impl AppState {
 
     pub fn replication(&self) -> &Arc<replication::ReplicationTracker> {
         &self.replication
+    }
+
+    /// Bounded concurrency limiter for CPU/memory-heavy image thumbnail decodes.
+    pub fn thumbnail_permits(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.thumbnail_permits
+    }
+
+    /// Bounded concurrency limiter for active streaming upload tasks.
+    pub fn upload_permits(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.upload_permits
+    }
+
+    /// Single-flight gate and last confirmed follower `next_lsn` for
+    /// synchronous replication.
+    pub fn sync_replication_gate(&self) -> &Arc<tokio::sync::Mutex<Option<u64>>> {
+        &self.sync_replication_gate
     }
 
     /// The HTTP client for the synchronous follower. Built once: a client per
@@ -298,6 +348,10 @@ impl AppState {
         self.node_id
     }
 
+    pub fn node_id_str(&self) -> &str {
+        &self.node_id_str
+    }
+
     pub fn uptime_secs(&self) -> u64 {
         self.started.elapsed().as_secs()
     }
@@ -307,7 +361,7 @@ impl AppState {
     }
 
     pub fn durability(&self) -> PlatformDurability {
-        self.engine.lock().durability()
+        self.durability
     }
 
     /// Authorize a request.
@@ -520,6 +574,8 @@ pub fn router(state: AppState) -> axum::Router {
                 .layer(DefaultBodyLimit::max(routes::REPLICATED_BLOB_BODY_LIMIT)),
         )
         .route("/v1/objects", get(routes::list_objects))
+        .route("/v1/search/status", get(routes::search_status))
+        .route("/v1/search/reindex", post(routes::search_reindex))
         .route(
             "/v1/trash",
             get(routes::list_trash).delete(routes::purge_all_trash),
@@ -665,6 +721,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
         let state_worker = state.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
             loop {
                 tokio::select! {
@@ -676,15 +733,15 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                         }).await;
                         match res {
                             Ok(Ok(report)) => {
+                                state_worker.cache().store_last_scrub(report.clone());
                                 if report.is_clean() {
                                     tracing::debug!(blobs = report.blobs_checked, "periodic scrub: clean");
                                 } else {
                                     tracing::error!(corrupt = ?report.corrupt, strays = ?report.strays, "periodic scrub: damaged blobs found");
                                     // Automatic Peer Self-Healing
                                     if let Some(follow_cfg) = state_worker.config.follow.as_ref().filter(|_| state_worker.is_replica()) {
-                                        for corrupt_hash in &report.corrupt {
-                                            let client = crate::replication::create_replication_client(follow_cfg);
-                                            if let Ok(c) = client {
+                                        if let Ok(c) = crate::replication::create_replication_client(follow_cfg) {
+                                            for corrupt_hash in &report.corrupt {
                                                 let blob_url = format!("{}/v1/blobs/{}", follow_cfg.primary_url.trim_end_matches('/'), corrupt_hash.to_hex());
                                                 let mut req = c.get(&blob_url);
                                                 if let Some(token) = &follow_cfg.token {
@@ -724,6 +781,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
         let state_worker = state.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
             loop {
                 tokio::select! {
@@ -774,6 +832,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
         let state_worker = state.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
             loop {
                 tokio::select! {
@@ -806,6 +865,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
             let state_worker = state.clone();
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ticker.tick().await;
                 loop {
                     tokio::select! {
@@ -852,6 +912,41 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
         }
     }
 
+    // Background Semantic Search Indexer (derived index only; never blocks writes)
+    if state.search().is_active() {
+        let state_worker = state.clone();
+        let mut shutdown_rx_search = shutdown_tx.subscribe();
+        let notify = state.search().notifier();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = notify.notified() => {}
+                    _ = ticker.tick() => {}
+                    _ = shutdown_rx_search.recv() => break,
+                }
+                match state_worker
+                    .search()
+                    .index_pending_batch(&state_worker, 16)
+                    .await
+                {
+                    Ok(indexed) if indexed > 0 => {
+                        tracing::debug!(indexed, "semantic indexer processed batch");
+                        // Immediately schedule another batch if the previous batch was full.
+                        if indexed >= 16 {
+                            state_worker.search().notify_work();
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(error = %err, "semantic indexer deferred batch");
+                    }
+                }
+            }
+        });
+    }
+
     let mut shutdown_rx_main = shutdown_tx.subscribe();
     let shutdown_tx_signal = shutdown_tx.clone();
     let shutdown_future = async move {
@@ -864,6 +959,8 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
         let server_config = tls::load_server_config(&tls_cfg.cert_path, &tls_cfg.key_path)?;
         let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
         let app = router(state.clone());
+        let conn_limit = Arc::new(tokio::sync::Semaphore::new(1024));
+        let graceful = hyper_util::server::graceful::GracefulShutdown::new();
 
         tokio::pin!(shutdown_future);
 
@@ -876,31 +973,59 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                         Ok(pair) => pair,
                         Err(e) => {
                             tracing::warn!("accept error: {e}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                             continue;
                         }
                     };
+                    let _ = stream.set_nodelay(true);
+                    let permit = match conn_limit.clone().acquire_owned().await {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    };
                     let acceptor = acceptor.clone();
                     let app = app.clone();
+                    let watcher = graceful.watcher();
                     tokio::spawn(async move {
-                        match acceptor.accept(stream).await {
-                            Ok(tls_stream) => {
+                        let _permit = permit;
+                        match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
+                            Ok(Ok(tls_stream)) => {
                                 let io = hyper_util::rt::TokioIo::new(tls_stream);
                                 let service = hyper_util::service::TowerToHyperService::new(app);
-                                if let Err(e) = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                                    .serve_connection_with_upgrades(io, service)
-                                    .await
-                                {
+                                let mut builder = hyper_util::server::conn::auto::Builder::new(
+                                    hyper_util::rt::TokioExecutor::new(),
+                                );
+                                builder
+                                    .http1()
+                                    .timer(hyper_util::rt::TokioTimer::new())
+                                    .header_read_timeout(Duration::from_secs(30));
+                                builder
+                                    .http2()
+                                    .timer(hyper_util::rt::TokioTimer::new())
+                                    .adaptive_window(true)
+                                    .keep_alive_interval(Some(Duration::from_secs(30)))
+                                    .keep_alive_timeout(Duration::from_secs(20));
+                                let conn = builder.serve_connection_with_upgrades(io, service);
+                                if let Err(e) = watcher.watch(conn).await {
                                     tracing::debug!("tls connection error: {e}");
                                 }
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 tracing::debug!("tls handshake error: {e}");
+                            }
+                            Err(_) => {
+                                tracing::debug!("tls handshake timed out");
                             }
                         }
                     });
                 }
                 _ = &mut shutdown_future => break,
                 _ = shutdown_rx_main.recv() => break,
+            }
+        }
+        tokio::select! {
+            _ = graceful.shutdown() => {}
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                tracing::warn!("TLS graceful shutdown timed out after 30s");
             }
         }
         Ok(())

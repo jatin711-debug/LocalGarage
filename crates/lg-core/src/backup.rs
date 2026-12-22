@@ -138,35 +138,41 @@ where
     fs::create_dir_all(&temp_path).map_err(|e| Error::io(&temp_path, e))?;
 
     let mut files = Vec::new();
-    let mut copy = |source: &Path, relative: &str, limit: Option<u64>| -> Result<()> {
-        let destination = temp_path.join(relative);
-        let entry = copy_file_limited(source, &destination, &durability, limit)?;
-        files.push(BackupFile {
-            path: relative.to_string(),
-            bytes: entry.0,
-            blake3: entry.1,
-        });
-        Ok(())
-    };
+    let mut copy_buf = vec![0u8; 1024 * 1024];
+    let mut dirty_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut created_dirs: BTreeSet<PathBuf> = BTreeSet::new();
 
-    let journal_paths: BTreeSet<&str> = snapshot
+    let journal_limits: std::collections::HashMap<&str, u64> = snapshot
         .journal_lengths
         .iter()
-        .map(|(path, _)| path.as_str())
+        .map(|(path, bytes)| (path.as_str(), *bytes))
         .collect();
     for (source, relative) in authoritative_files(&snapshot.layout)? {
         // A writer may roll the active journal after the cutoff has been
         // captured. Those later segments are outside this snapshot and must
         // not be published with a manifest whose cutoff predates them.
-        if relative.starts_with("journal/") && !journal_paths.contains(relative.as_str()) {
+        if relative.starts_with("journal/") && !journal_limits.contains_key(relative.as_str()) {
             continue;
         }
-        let limit = snapshot
-            .journal_lengths
-            .iter()
-            .find(|(path, _)| path == &relative)
-            .map(|(_, bytes)| *bytes);
-        copy(&source, &relative, limit)?;
+        let limit = journal_limits.get(relative.as_str()).copied();
+        let destination = temp_path.join(&relative);
+        let entry = copy_file_limited_buffered(
+            &source,
+            &destination,
+            &durability,
+            limit,
+            &mut copy_buf,
+            &mut created_dirs,
+            &mut dirty_dirs,
+        )?;
+        files.push(BackupFile {
+            path: relative,
+            bytes: entry.0,
+            blake3: entry.1,
+        });
+    }
+    for dir in &dirty_dirs {
+        durability.sync_dir(dir).map_err(|e| Error::io(dir, e))?;
     }
     crate::failpoint!("backup.after_payload_copy");
 
@@ -174,13 +180,16 @@ where
     // and together they must replay cleanly to the cutoff. A segment that
     // vanished or shrank would otherwise publish a bundle whose cutoff
     // promises history it does not hold.
+    let copied_sizes: std::collections::HashMap<&str, u64> = files
+        .iter()
+        .map(|file| (file.path.as_str(), file.bytes))
+        .collect();
     for (relative, captured) in &snapshot.journal_lengths {
-        match files.iter().find(|file| &file.path == relative) {
-            Some(file) if file.bytes == *captured => {}
-            Some(file) => {
+        match copied_sizes.get(relative.as_str()).copied() {
+            Some(bytes) if bytes == *captured => {}
+            Some(bytes) => {
                 return Err(Error::Encode(format!(
-                    "backup copied {} bytes of {relative}, captured at {captured}",
-                    file.bytes
+                    "backup copied {bytes} bytes of {relative}, captured at {captured}",
                 )))
             }
             None => {
@@ -310,10 +319,21 @@ where
         fs::create_dir_all(target).map_err(|e| Error::io(target, e))?;
     }
 
+    let mut copy_buf = vec![0u8; 1024 * 1024];
+    let mut created_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut dirty_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for file in &manifest.files {
         let source = safe_join(bundle, &file.path)?;
         let destination = safe_join(target, &file.path)?;
-        let (bytes, hash) = copy_file(&source, &destination, &durability)?;
+        let (bytes, hash) = copy_file_limited_buffered(
+            &source,
+            &destination,
+            &durability,
+            None,
+            &mut copy_buf,
+            &mut created_dirs,
+            &mut dirty_dirs,
+        )?;
         if bytes != file.bytes || hash != file.blake3 {
             return Err(Error::Encode(format!(
                 "restored file verification failed: {}",
@@ -323,7 +343,18 @@ where
     }
     let manifest_source = bundle.join(MANIFEST_FILE);
     let manifest_destination = target.join(MANIFEST_FILE);
-    copy_file(&manifest_source, &manifest_destination, &durability)?;
+    copy_file_limited_buffered(
+        &manifest_source,
+        &manifest_destination,
+        &durability,
+        None,
+        &mut copy_buf,
+        &mut created_dirs,
+        &mut dirty_dirs,
+    )?;
+    for dir in &dirty_dirs {
+        durability.sync_dir(dir).map_err(|e| Error::io(dir, e))?;
+    }
     durability
         .sync_dir(target)
         .map_err(|e| Error::io(target, e))?;
@@ -346,6 +377,7 @@ fn read_manifest(bundle: &Path) -> Result<BackupManifest> {
 fn verify_manifest_files(bundle: &Path, manifest: &BackupManifest) -> Result<()> {
     let mut total_bytes = 0u64;
     let mut seen = BTreeSet::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
     for file in &manifest.files {
         if file.path == MANIFEST_FILE || !seen.insert(file.path.as_str()) {
             return Err(Error::Encode(format!(
@@ -354,7 +386,7 @@ fn verify_manifest_files(bundle: &Path, manifest: &BackupManifest) -> Result<()>
             )));
         }
         let path = safe_join(bundle, &file.path)?;
-        let (bytes, hash) = hash_file(&path)?;
+        let (bytes, hash) = hash_file(&path, &mut buffer)?;
         if bytes != file.bytes || hash != file.blake3 {
             return Err(Error::Encode(format!(
                 "backup file verification failed: {}",
@@ -401,37 +433,37 @@ fn collect_files(root: &Path, prefix: &str, out: &mut Vec<(PathBuf, String)>) ->
     }
     for entry in fs::read_dir(root).map_err(|e| Error::io(root, e))? {
         let entry = entry.map_err(|e| Error::io(root, e))?;
+        let file_type = entry.file_type().map_err(|e| Error::io(root, e))?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         let relative = format!("{prefix}/{name}");
-        if path.is_dir() {
+        if file_type.is_dir() {
             collect_files(&path, &relative, out)?;
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             out.push((path, relative));
         }
     }
     Ok(())
 }
 
-fn copy_file(
-    source: &Path,
-    destination: &Path,
-    durability: &impl Durability,
-) -> Result<(u64, String)> {
-    copy_file_limited(source, destination, durability, None)
-}
-
-fn copy_file_limited(
+fn copy_file_limited_buffered(
     source: &Path,
     destination: &Path,
     durability: &impl Durability,
     limit: Option<u64>,
+    buffer: &mut [u8],
+    created_dirs: &mut BTreeSet<PathBuf>,
+    dirty_dirs: &mut BTreeSet<PathBuf>,
 ) -> Result<(u64, String)> {
     let mut input = File::open(source).map_err(|e| Error::io(source, e))?;
     if let Some(parent) = destination.parent() {
-        durability
-            .create_dir_all(parent)
-            .map_err(|e| Error::io(parent, e))?;
+        if !created_dirs.contains(parent) {
+            durability
+                .create_dir_all(parent)
+                .map_err(|e| Error::io(parent, e))?;
+            created_dirs.insert(parent.to_path_buf());
+        }
+        dirty_dirs.insert(parent.to_path_buf());
     }
     let mut output = OpenOptions::new()
         .create(true)
@@ -440,9 +472,6 @@ fn copy_file_limited(
         .open(destination)
         .map_err(|e| Error::io(destination, e))?;
     let mut hasher = Blake3Hasher::new();
-    // Keep the copy buffer on the heap. A 1 MiB stack allocation overflows the
-    // default main-thread stack on Windows before backup failpoints can run.
-    let mut buffer = vec![0u8; 1024 * 1024];
     let mut bytes = 0u64;
     let mut remaining = limit;
     loop {
@@ -478,21 +507,15 @@ fn copy_file_limited(
     durability
         .sync_file(&output)
         .map_err(|e| Error::io(destination, e))?;
-    if let Some(parent) = destination.parent() {
-        durability
-            .sync_dir(parent)
-            .map_err(|e| Error::io(parent, e))?;
-    }
     Ok((bytes, hasher.finish().to_hex()))
 }
 
-fn hash_file(path: &Path) -> Result<(u64, String)> {
+fn hash_file(path: &Path, buffer: &mut [u8]) -> Result<(u64, String)> {
     let mut file = File::open(path).map_err(|e| Error::io(path, e))?;
     let mut hasher = Blake3Hasher::new();
-    let mut buffer = vec![0u8; 1024 * 1024];
     let mut bytes = 0u64;
     loop {
-        let read = file.read(&mut buffer).map_err(|e| Error::io(path, e))?;
+        let read = file.read(buffer).map_err(|e| Error::io(path, e))?;
         if read == 0 {
             break;
         }

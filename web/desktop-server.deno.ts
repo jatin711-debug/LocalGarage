@@ -79,6 +79,30 @@ function errorResponse(status: number, message: string): Response {
   return new Response(message, { status, headers });
 }
 
+type CachedAsset = {
+  body: Uint8Array;
+  contentType: string;
+  etag: string;
+  kind: "app" | "asset";
+};
+
+function etagMatches(request: Request, etag: string): boolean {
+  const raw = request.headers.get("if-none-match");
+  if (!raw) return false;
+  return raw.split(",").some((candidate) => {
+    const trimmed = candidate.trim().replace(/^W\//, "");
+    return trimmed === "*" || trimmed === etag;
+  });
+}
+
+async function computeEtag(body: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", body);
+  const hex = Array.from(new Uint8Array(digest).slice(0, 12), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+  return `"${hex}"`;
+}
+
 async function proxy(request: Request, url: URL): Promise<Response> {
   try {
     const headers = new Headers(request.headers);
@@ -91,15 +115,21 @@ async function proxy(request: Request, url: URL): Promise<Response> {
         request.method === "GET" || request.method === "HEAD"
           ? undefined
           : request.body,
+      redirect: "manual",
+      signal: request.signal,
     });
     const responseHeaders = new Headers(upstream.headers);
+    for (const name of hopByHopHeaders) responseHeaders.delete(name);
     applySecurityHeaders(responseHeaders, "api");
-    return new Response(upstream.body, {
+    return new Response(request.method === "HEAD" ? null : upstream.body, {
       status: upstream.status,
       statusText: upstream.statusText,
       headers: responseHeaders,
     });
   } catch (cause) {
+    if (cause instanceof DOMException && cause.name === "AbortError") {
+      return new Response(null, { status: 499 });
+    }
     console.error("LocalGarage daemon is unavailable", cause);
     const headers = new Headers({ "content-type": "application/json" });
     applySecurityHeaders(headers, "error");
@@ -113,25 +143,6 @@ async function proxy(request: Request, url: URL): Promise<Response> {
   }
 }
 
-function resolveStaticUrl(pathname: string): URL | null {
-  const requested = pathname === "/" ? "/index.html" : pathname;
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(requested);
-  } catch (_) {
-    return null;
-  }
-  if (!decoded.startsWith("/") || decoded.includes("\\") || decoded.includes("\0")) {
-    return null;
-  }
-  const parts = decoded.split("/").filter(Boolean);
-  if (parts.some((part) => part === "." || part === "..")) return null;
-  return new URL(
-    parts.map((part) => encodeURIComponent(part)).join("/"),
-    bundleRoot,
-  );
-}
-
 function contentType(pathname: string): string {
   if (pathname.endsWith(".html")) return "text/html; charset=utf-8";
   if (pathname.endsWith(".js")) return "text/javascript; charset=utf-8";
@@ -143,43 +154,71 @@ function contentType(pathname: string): string {
   return "application/octet-stream";
 }
 
-async function staticFile(pathname: string): Promise<Response> {
-  const fileUrl = resolveStaticUrl(pathname);
-  if (!fileUrl) return errorResponse(404, "Not found");
-  const responsePath = pathname === "/" ? "/index.html" : pathname;
-  try {
-    const info = await Deno.stat(fileUrl);
-    if (!info.isFile) return errorResponse(404, "Not found");
-    const body = await Deno.readFile(fileUrl);
-    const headers = new Headers({ "content-type": contentType(responsePath) });
-    applySecurityHeaders(
-      headers,
-      responsePath.startsWith("/assets/") ? "asset" : "app",
-    );
-    return new Response(body, { headers });
-  } catch (cause) {
-    if (cause instanceof Deno.errors.NotFound) {
-      if (pathname.includes(".")) return errorResponse(404, "Not found");
-      try {
-        const body = await Deno.readFile(indexUrl);
-        const headers = new Headers({ "content-type": "text/html; charset=utf-8" });
-        applySecurityHeaders(headers, "app");
-        return new Response(body, { headers });
-      } catch (_) {
-        return errorResponse(500, "The desktop bundle is unavailable");
-      }
+const assetCache = new Map<string, CachedAsset>();
+
+async function preloadDirectory(dirUrl: URL, prefix: string): Promise<void> {
+  for await (const entry of Deno.readDir(dirUrl)) {
+    const rel = `${prefix}/${entry.name}`;
+    const entryUrl = new URL(entry.isDirectory ? `${entry.name}/` : entry.name, dirUrl);
+    if (entry.isDirectory) {
+      await preloadDirectory(entryUrl, rel);
+    } else if (entry.isFile) {
+      const body = await Deno.readFile(entryUrl);
+      assetCache.set(rel, {
+        body,
+        contentType: contentType(rel),
+        etag: await computeEtag(body),
+        kind: rel.startsWith("/assets/") ? "asset" : "app",
+      });
     }
-    console.error("Could not read desktop asset", cause);
-    return errorResponse(500, "Could not read desktop asset");
   }
 }
 
 try {
   await Deno.stat(indexUrl);
+  await preloadDirectory(bundleRoot, "");
 } catch (_) {
   throw new Error(
     'desktop-dist/index.html is missing; run "deno task desktop:build" before starting the Deno server',
   );
+}
+
+const indexAsset = assetCache.get("/index.html");
+if (!indexAsset) {
+  throw new Error("desktop-dist/index.html could not be cached");
+}
+
+function serveCached(request: Request, asset: CachedAsset): Response {
+  const headers = new Headers({
+    "content-type": asset.contentType,
+    etag: asset.etag,
+  });
+  applySecurityHeaders(headers, asset.kind);
+  if (etagMatches(request, asset.etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+  return new Response(request.method === "HEAD" ? null : asset.body, { headers });
+}
+
+function staticFile(request: Request, pathname: string): Response {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname === "/" ? "/index.html" : pathname);
+  } catch (_) {
+    return errorResponse(404, "Not found");
+  }
+  if (!decoded.startsWith("/") || decoded.includes("\\") || decoded.includes("\0")) {
+    return errorResponse(404, "Not found");
+  }
+  const parts = decoded.split("/").filter(Boolean);
+  if (parts.some((part) => part === "." || part === "..")) {
+    return errorResponse(404, "Not found");
+  }
+  const normalized = `/${parts.join("/")}`;
+  const hit = assetCache.get(normalized);
+  if (hit) return serveCached(request, hit);
+  if (pathname.includes(".")) return errorResponse(404, "Not found");
+  return serveCached(request, indexAsset);
 }
 
 Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
@@ -192,7 +231,7 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
     applySecurityHeaders(headers, "error");
     return new Response("Method not allowed", { status: 405, headers });
   }
-  return staticFile(url.pathname);
+  return staticFile(request, url.pathname);
 });
 
 console.log(

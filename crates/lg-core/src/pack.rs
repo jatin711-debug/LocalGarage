@@ -10,7 +10,9 @@
 //! ```
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Write};
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::durability::{Durability, PlatformDurability};
@@ -20,12 +22,13 @@ use crate::{Error, Result};
 pub const PACK_MAGIC: &[u8; 4] = b"LPK1";
 pub const PACK_HEADER_LEN: usize = 4 + 32 + 4; // magic + hash + len = 40 bytes
 pub const PACK_FOOTER_LEN: usize = 4; // crc32c
+const PACK_WRITE_BUF: usize = 256 * 1024;
 
 /// Writer for building an append-only `.pack` container file.
 pub struct PackWriter {
     path: PathBuf,
     pack_id: String,
-    file: File,
+    file: BufWriter<File>,
     offset: u64,
     entries: Vec<(Blake3, String, u64, u32)>,
 }
@@ -43,7 +46,7 @@ impl PackWriter {
         Ok(PackWriter {
             path,
             pack_id: pack_id.to_string(),
-            file,
+            file: BufWriter::with_capacity(PACK_WRITE_BUF, file),
             offset: 0,
             entries: Vec::new(),
         })
@@ -82,18 +85,19 @@ impl PackWriter {
         Ok(entry_offset)
     }
 
+    /// Current byte size written to this packfile.
+    pub fn bytes_written(&self) -> u64 {
+        self.offset
+    }
+
     /// Where this pack is being written.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// Finish writing, flush to storage, and return the index entries.
-    pub fn finish(mut self) -> Result<Vec<(Blake3, String, u64, u32)>> {
-        self.file.flush().map_err(|e| Error::io(&self.path, e))?;
-        PlatformDurability
-            .sync_file(&self.file)
-            .map_err(|e| Error::io(&self.path, e))?;
-        Ok(self.entries)
+    pub fn finish(self) -> Result<Vec<(Blake3, String, u64, u32)>> {
+        self.finish_with(&PlatformDurability)
     }
 
     /// Finish using the engine's platform durability policy.
@@ -103,10 +107,94 @@ impl PackWriter {
     ) -> Result<Vec<(Blake3, String, u64, u32)>> {
         self.file.flush().map_err(|e| Error::io(&self.path, e))?;
         durability
-            .sync_file(&self.file)
+            .sync_file(self.file.get_ref())
             .map_err(|e| Error::io(&self.path, e))?;
         Ok(self.entries)
     }
+}
+
+#[cfg(unix)]
+fn read_exact_at_offset(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at_offset(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    let mut reader = file;
+    reader.seek(SeekFrom::Start(offset))?;
+    reader.read_exact(buf)
+}
+
+/// Read and verify one pack entry from an already-open packfile handle in a single read.
+pub fn read_pack_blob_from_file(
+    file: &File,
+    pack_path: &Path,
+    offset: u64,
+    expected_len: u32,
+    expected_hash: &Blake3,
+) -> Result<Vec<u8>> {
+    let frame_len = PACK_HEADER_LEN + expected_len as usize + PACK_FOOTER_LEN;
+    let mut frame = vec![0u8; frame_len];
+    read_exact_at_offset(file, offset, &mut frame).map_err(|e| Error::io(pack_path, e))?;
+
+    let header = &frame[..PACK_HEADER_LEN];
+    if &header[0..4] != PACK_MAGIC {
+        return Err(Error::BlobCorrupt {
+            path: pack_path.to_path_buf(),
+            expected: expected_hash.to_hex(),
+            actual: "invalid_pack_magic".to_string(),
+        });
+    }
+
+    if &header[4..36] != expected_hash.as_bytes() {
+        let mut stored_hash = [0u8; 32];
+        stored_hash.copy_from_slice(&header[4..36]);
+        return Err(Error::BlobCorrupt {
+            path: pack_path.to_path_buf(),
+            expected: expected_hash.to_hex(),
+            actual: Blake3::from_bytes(stored_hash).to_hex(),
+        });
+    }
+
+    let stored_len = u32::from_le_bytes([header[36], header[37], header[38], header[39]]);
+    if stored_len != expected_len {
+        return Err(Error::BlobCorrupt {
+            path: pack_path.to_path_buf(),
+            expected: expected_hash.to_hex(),
+            actual: format!("len_mismatch_{stored_len}"),
+        });
+    }
+
+    let payload_end = PACK_HEADER_LEN + expected_len as usize;
+    let payload = &frame[PACK_HEADER_LEN..payload_end];
+    let footer = &frame[payload_end..];
+
+    let expected_crc = u32::from_le_bytes([footer[0], footer[1], footer[2], footer[3]]);
+    let mut actual_crc = crc32c::crc32c(header);
+    actual_crc = crc32c::crc32c_append(actual_crc, payload);
+
+    if actual_crc != expected_crc {
+        return Err(Error::BlobCorrupt {
+            path: pack_path.to_path_buf(),
+            expected: expected_hash.to_hex(),
+            actual: format!("crc_mismatch_{actual_crc:08x}"),
+        });
+    }
+
+    let actual_hash = Blake3::of(payload);
+    if &actual_hash != expected_hash {
+        return Err(Error::BlobCorrupt {
+            path: pack_path.to_path_buf(),
+            expected: expected_hash.to_hex(),
+            actual: actual_hash.to_hex(),
+        });
+    }
+
+    // Shift payload in-place to avoid allocating a second buffer.
+    frame.copy_within(PACK_HEADER_LEN..payload_end, 0);
+    frame.truncate(expected_len as usize);
+    Ok(frame)
 }
 
 /// Read a blob directly from a `.pack` container with cryptographic verification.
@@ -118,61 +206,8 @@ pub fn read_pack_blob(
     expected_hash: &Blake3,
 ) -> Result<Vec<u8>> {
     let pack_path = packs_dir.join(format!("{pack_id}.pack"));
-    let mut file = File::open(&pack_path).map_err(|e| Error::io(&pack_path, e))?;
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|e| Error::io(&pack_path, e))?;
-
-    let mut header = [0u8; PACK_HEADER_LEN];
-    file.read_exact(&mut header)
-        .map_err(|e| Error::io(&pack_path, e))?;
-
-    if &header[0..4] != PACK_MAGIC {
-        return Err(Error::BlobCorrupt {
-            path: pack_path,
-            expected: expected_hash.to_hex(),
-            actual: "invalid_pack_magic".to_string(),
-        });
-    }
-
-    let stored_len = u32::from_le_bytes([header[36], header[37], header[38], header[39]]);
-    if stored_len != expected_len {
-        return Err(Error::BlobCorrupt {
-            path: pack_path,
-            expected: expected_hash.to_hex(),
-            actual: format!("len_mismatch_{stored_len}"),
-        });
-    }
-
-    let mut payload = vec![0u8; expected_len as usize];
-    file.read_exact(&mut payload)
-        .map_err(|e| Error::io(&pack_path, e))?;
-
-    let mut footer = [0u8; PACK_FOOTER_LEN];
-    file.read_exact(&mut footer)
-        .map_err(|e| Error::io(&pack_path, e))?;
-
-    let expected_crc = u32::from_le_bytes(footer);
-    let mut actual_crc = crc32c::crc32c(&header);
-    actual_crc = crc32c::crc32c_append(actual_crc, &payload);
-
-    if actual_crc != expected_crc {
-        return Err(Error::BlobCorrupt {
-            path: pack_path,
-            expected: expected_hash.to_hex(),
-            actual: format!("crc_mismatch_{actual_crc:08x}"),
-        });
-    }
-
-    let actual_hash = Blake3::of(&payload);
-    if &actual_hash != expected_hash {
-        return Err(Error::BlobCorrupt {
-            path: pack_path,
-            expected: expected_hash.to_hex(),
-            actual: actual_hash.to_hex(),
-        });
-    }
-
-    Ok(payload)
+    let file = File::open(&pack_path).map_err(|e| Error::io(&pack_path, e))?;
+    read_pack_blob_from_file(&file, &pack_path, offset, expected_len, expected_hash)
 }
 
 /// Byte length of one pack entry with a payload of `len` bytes.
@@ -201,8 +236,14 @@ enum EntryAt {
     End,
 }
 
-/// Parse and fully verify the entry starting at `offset`.
-fn entry_at(file: &mut File, path: &Path, offset: u64, file_len: u64) -> Result<EntryAt> {
+/// Parse and fully verify the entry starting at `offset`, reusing `scratch`.
+fn entry_at(
+    file: &mut File,
+    path: &Path,
+    offset: u64,
+    file_len: u64,
+    scratch: &mut Vec<u8>,
+) -> Result<EntryAt> {
     if offset >= file_len {
         return Ok(EntryAt::End);
     }
@@ -211,11 +252,8 @@ fn entry_at(file: &mut File, path: &Path, offset: u64, file_len: u64) -> Result<
     if remaining < overhead {
         return Ok(EntryAt::Damaged("truncated entry"));
     }
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|e| Error::io(path, e))?;
     let mut header = [0u8; PACK_HEADER_LEN];
-    file.read_exact(&mut header)
-        .map_err(|e| Error::io(path, e))?;
+    read_exact_at_offset(file, offset, &mut header).map_err(|e| Error::io(path, e))?;
     if &header[0..4] != PACK_MAGIC {
         return Ok(EntryAt::Damaged("invalid entry magic"));
     }
@@ -229,46 +267,47 @@ fn entry_at(file: &mut File, path: &Path, offset: u64, file_len: u64) -> Result<
         ));
     }
 
-    let mut payload = vec![0u8; len as usize];
-    file.read_exact(&mut payload)
+    let body_and_footer = len as usize + PACK_FOOTER_LEN;
+    scratch.resize(body_and_footer, 0);
+    read_exact_at_offset(file, offset + PACK_HEADER_LEN as u64, scratch)
         .map_err(|e| Error::io(path, e))?;
-    let mut footer = [0u8; PACK_FOOTER_LEN];
-    file.read_exact(&mut footer)
-        .map_err(|e| Error::io(path, e))?;
+    let payload = &scratch[..len as usize];
+    let footer = &scratch[len as usize..];
 
-    let expected_crc = u32::from_le_bytes(footer);
+    let expected_crc = u32::from_le_bytes([footer[0], footer[1], footer[2], footer[3]]);
     let mut actual_crc = crc32c::crc32c(&header);
-    actual_crc = crc32c::crc32c_append(actual_crc, &payload);
+    actual_crc = crc32c::crc32c_append(actual_crc, payload);
     if actual_crc != expected_crc {
         return Ok(EntryAt::Damaged("entry checksum mismatch"));
     }
     // The CRC protects the frame against accidental damage; the content hash
     // protects the address/content contract. Never index a payload under a
     // hash it does not have.
-    if Blake3::of(&payload) != hash {
+    if Blake3::of(payload) != hash {
         return Ok(EntryAt::Damaged("entry content does not match its hash"));
     }
     Ok(EntryAt::Valid { hash, len })
 }
 
 /// Offset of the next entry magic at or after `from`, if any.
-fn next_magic(file: &mut File, path: &Path, from: u64, file_len: u64) -> Result<Option<u64>> {
-    const WINDOW: usize = 64 * 1024;
-    let mut buf = vec![0u8; WINDOW];
+fn next_magic(
+    file: &mut File,
+    path: &Path,
+    from: u64,
+    file_len: u64,
+    window: &mut [u8],
+) -> Result<Option<u64>> {
     let mut pos = from;
     while pos + PACK_MAGIC.len() as u64 <= file_len {
-        file.seek(SeekFrom::Start(pos))
-            .map_err(|e| Error::io(path, e))?;
-        let want = WINDOW.min((file_len - pos) as usize);
-        file.read_exact(&mut buf[..want])
-            .map_err(|e| Error::io(path, e))?;
-        if let Some(i) = buf[..want]
+        let want = window.len().min((file_len - pos) as usize);
+        read_exact_at_offset(file, pos, &mut window[..want]).map_err(|e| Error::io(path, e))?;
+        if let Some(i) = window[..want]
             .windows(PACK_MAGIC.len())
             .position(|w| w == PACK_MAGIC)
         {
             return Ok(Some(pos + i as u64));
         }
-        if want < WINDOW {
+        if want < window.len() {
             break;
         }
         // Overlap so a magic straddling two windows is still found.
@@ -294,8 +333,10 @@ pub fn scan_pack_report(pack_path: &Path, pack_id: &str) -> Result<PackScan> {
     let file_len = file.metadata().map_err(|e| Error::io(pack_path, e))?.len();
 
     let mut offset = 0u64;
+    let mut scratch = Vec::new();
+    let mut window = vec![0u8; 64 * 1024];
     loop {
-        match entry_at(&mut file, pack_path, offset, file_len)? {
+        match entry_at(&mut file, pack_path, offset, file_len, &mut scratch)? {
             EntryAt::End => break,
             EntryAt::Valid { hash, len } => {
                 scan.entries.push((hash, pack_id.to_string(), offset, len));
@@ -309,9 +350,11 @@ pub fn scan_pack_report(pack_path: &Path, pack_id: &str) -> Result<PackScan> {
                 });
                 let mut probe = offset + 1;
                 let mut resumed = None;
-                while let Some(candidate) = next_magic(&mut file, pack_path, probe, file_len)? {
+                while let Some(candidate) =
+                    next_magic(&mut file, pack_path, probe, file_len, &mut window)?
+                {
                     if let EntryAt::Valid { .. } =
-                        entry_at(&mut file, pack_path, candidate, file_len)?
+                        entry_at(&mut file, pack_path, candidate, file_len, &mut scratch)?
                     {
                         resumed = Some(candidate);
                         break;

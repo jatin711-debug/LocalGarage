@@ -35,10 +35,17 @@ pub struct RemoteAccessInfo {
 }
 
 /// Resolve the public WAN IP and external port using STUN (RFC 5389).
+/// Races all configured STUN servers concurrently and returns the first valid answer.
 pub async fn resolve_public_ip(stun_servers: &[&str]) -> Option<(IpAddr, u16)> {
+    let mut set = tokio::task::JoinSet::new();
     for &server in stun_servers {
-        if let Ok(result) = query_stun(server).await {
-            return Some(result);
+        let server = server.to_string();
+        set.spawn(async move { query_stun(&server).await });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Ok(addr)) = res {
+            set.abort_all();
+            return Some(addr);
         }
     }
     None

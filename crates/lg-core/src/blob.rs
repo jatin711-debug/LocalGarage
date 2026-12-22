@@ -117,17 +117,27 @@ impl<D: Durability> BlobStore<D> {
     /// Hash a stored blob without returning it. The scrubber path.
     pub fn verify(&self, hash: &Blake3) -> Result<Verification> {
         let path = self.path_for(hash);
-        let mut file = match File::open(&path) {
+        let mut buf = vec![0u8; 64 * 1024];
+        self.verify_path_with_buf(&path, hash, &mut buf)
+    }
+
+    /// Hash a blob at an already-resolved path using a caller-owned scratch buffer.
+    pub fn verify_path_with_buf(
+        &self,
+        path: &Path,
+        hash: &Blake3,
+        buf: &mut [u8],
+    ) -> Result<Verification> {
+        let mut file = match File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Verification::Missing),
-            Err(e) => return Err(Error::io(&path, e)),
+            Err(e) => return Err(Error::io(path, e)),
         };
 
         let mut hasher = Blake3Hasher::new();
-        let mut buf = vec![0u8; 64 * 1024];
         let mut len = 0u64;
         loop {
-            let n = file.read(&mut buf).map_err(|e| Error::io(&path, e))?;
+            let n = file.read(buf).map_err(|e| Error::io(path, e))?;
             if n == 0 {
                 break;
             }
@@ -246,15 +256,16 @@ impl<D: Durability> BlobStore<D> {
         hash: Blake3,
         packed: &dyn Fn(&Blake3) -> Result<bool>,
     ) -> Result<bool> {
-        if self.contains(&hash) {
-            if let Verification::Ok { len } = self.verify(&hash)? {
-                if len == bytes.len() as u64 {
+        match self.verify(&hash)? {
+            Verification::Ok { len } if len == bytes.len() as u64 => return Ok(false),
+            Verification::Ok { .. } | Verification::Corrupt { .. } => {
+                // A corrupt or wrong-length resident is replaced below.
+            }
+            Verification::Missing => {
+                if packed(&hash)? {
                     return Ok(false);
                 }
             }
-            // A corrupt or wrong-length resident is replaced below.
-        } else if packed(&hash)? {
-            return Ok(false);
         }
 
         let mut staged = self.stage(session_id, seq)?;
@@ -283,8 +294,12 @@ impl<D: Durability> BlobStore<D> {
             Err(e) => return Err(Error::io(&path, e)),
         };
 
-        use std::io::Read;
-        let mut data = Vec::new();
+        let cap = file
+            .metadata()
+            .ok()
+            .and_then(|m| usize::try_from(m.len()).ok())
+            .unwrap_or(0);
+        let mut data = Vec::with_capacity(cap);
         file.read_to_end(&mut data)
             .map_err(|e| Error::io(&path, e))?;
 
@@ -314,6 +329,8 @@ impl<D: Durability> BlobStore<D> {
         crate::failpoint!("blob.before_repair_link");
 
         let mut staged = self.stage_direct()?;
+        // Bytes were just verified against `hash` above; avoid hashing a second time.
+        staged.known = Some(*hash);
         staged.write(bytes)?;
         let sealed = staged.seal(&self.durability)?;
         self.link(sealed)?;
@@ -334,6 +351,30 @@ impl<D: Durability> BlobStore<D> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(Error::io(&path, e)),
         }
+    }
+
+    /// Unlink a loose blob without syncing its parent directory yet.
+    ///
+    /// Returns `Ok(Some(parent_dir))` if the file existed and was unlinked, or
+    /// `Ok(None)` if it was already absent. Callers that remove many blobs in a
+    /// batch (GC, packing) collect the unique returned directories and flush
+    /// each one once through [`BlobStore::sync_dir`] before committing.
+    pub(crate) fn remove_unsynced(&self, hash: &Blake3) -> Result<Option<PathBuf>> {
+        let path = self.path_for(hash);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(Some(
+                path.parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.root.clone()),
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::io(&path, e)),
+        }
+    }
+
+    /// Flush a blob fan-out directory to durable storage.
+    pub(crate) fn sync_dir(&self, dir: &Path) -> Result<()> {
+        self.durability.sync_dir(dir).map_err(|e| Error::io(dir, e))
     }
 
     /// Visit every well-formed blob in the store. Enumeration for the scrubber
@@ -398,11 +439,14 @@ impl<D: Durability> BlobStore<D> {
                         .and_then(Blake3::from_hex);
                     match hash {
                         Some(hash) => {
-                            let len = std::fs::metadata(&entry).map(|m| m.len()).unwrap_or(0);
+                            let meta = std::fs::metadata(&entry).ok();
+                            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                            let modified = meta.and_then(|m| m.modified().ok());
                             visit(LooseEntry::Blob {
                                 hash,
                                 len,
                                 path: entry,
+                                modified,
                             })?;
                         }
                         None => visit(LooseEntry::Stray(entry))?,
@@ -463,6 +507,7 @@ pub enum LooseEntry {
         hash: Blake3,
         len: u64,
         path: PathBuf,
+        modified: Option<std::time::SystemTime>,
     },
     /// Anything else in the fan-out.
     Stray(PathBuf),

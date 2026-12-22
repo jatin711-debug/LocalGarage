@@ -64,7 +64,8 @@ async fn main() -> anyhow::Result<()> {
 fn build_http_client(args: &Args) -> anyhow::Result<HttpClient> {
     let mut builder = HttpClient::builder()
         .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .tcp_nodelay(true)
         .user_agent(concat!("localgarage-tui/", env!("CARGO_PKG_VERSION")));
     if args.insecure {
         builder = builder.danger_accept_invalid_certs(true);
@@ -136,8 +137,7 @@ async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
 ) -> anyhow::Result<()> {
-    let tick_rate = Duration::from_millis(250);
-    let mut last_tick = Instant::now();
+    let poll_interval = Duration::from_millis(100);
     let (task_tx, mut task_rx) = tokio::sync::mpsc::channel::<AppEvent>(64);
     let mut dirty = true;
 
@@ -146,6 +146,7 @@ async fn run_app(
     let refresh_tx = task_tx.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
             if refresh_tx.send(AppEvent::RefreshRequested).await.is_err() {
@@ -156,10 +157,20 @@ async fn run_app(
 
     let stats_tx = task_tx.clone();
     tokio::spawn(async move {
+        let collector = std::sync::Arc::new(std::sync::Mutex::new(app::SystemCollector::new()));
         let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            let stats = match tokio::task::spawn_blocking(app::SystemStats::collect).await {
+            let collector = collector.clone();
+            let stats = match tokio::task::spawn_blocking(move || {
+                let mut guard = collector
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.collect()
+            })
+            .await
+            {
                 Ok(stats) => stats,
                 Err(_) => continue,
             };
@@ -169,7 +180,7 @@ async fn run_app(
         }
     });
 
-    request_refresh(app, &task_tx);
+    request_refresh(app, &task_tx, true);
 
     loop {
         if dirty {
@@ -177,13 +188,9 @@ async fn run_app(
             dirty = false;
         }
 
-        let timeout = tick_rate
-            .checked_sub(last_tick.elapsed())
-            .unwrap_or_else(|| Duration::from_secs(0));
-
-        if event::poll(timeout)? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == crossterm::event::KeyEventKind::Press {
+        if event::poll(poll_interval)? {
+            match event::read()? {
+                Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press => {
                     // Global quit
                     if key.modifiers.contains(KeyModifiers::CONTROL)
                         && key.code == KeyCode::Char('c')
@@ -195,6 +202,10 @@ async fn run_app(
                     handle_key(app, key.code, &task_tx);
                     dirty = true;
                 }
+                Event::Resize(_, _) => {
+                    dirty = true;
+                }
+                _ => {}
             }
         }
 
@@ -204,15 +215,14 @@ async fn run_app(
                 AppEvent::Status { message, is_error } => {
                     app.operation_in_flight = false;
                     app.set_status(message, is_error);
-                    request_refresh(app, &task_tx);
+                    request_refresh(app, &task_tx, true);
                     dirty = true;
                 }
                 AppEvent::GcPreviewed => {
                     app.gc_confirm_until = Some(Instant::now() + app::GC_CONFIRM_WINDOW);
                 }
                 AppEvent::RefreshRequested => {
-                    request_refresh(app, &task_tx);
-                    dirty = true;
+                    request_refresh(app, &task_tx, false);
                 }
                 AppEvent::DataRefreshed(data) => {
                     app.apply_fresh_data(*data);
@@ -233,11 +243,6 @@ async fn run_app(
             }
         }
 
-        if last_tick.elapsed() >= tick_rate {
-            last_tick = Instant::now();
-            dirty = true;
-        }
-
         if app.should_quit {
             break;
         }
@@ -246,7 +251,7 @@ async fn run_app(
     Ok(())
 }
 
-fn request_refresh(app: &mut App, task_tx: &tokio::sync::mpsc::Sender<AppEvent>) {
+fn request_refresh(app: &mut App, task_tx: &tokio::sync::mpsc::Sender<AppEvent>, force_list: bool) {
     if app.refresh_in_flight {
         return;
     }
@@ -256,10 +261,21 @@ fn request_refresh(app: &mut App, task_tx: &tokio::sync::mpsc::Sender<AppEvent>)
     let token = app.token.clone();
     let client = app.client.clone();
     let http = app.http.clone();
+    let last_objects_lsn = if force_list {
+        None
+    } else {
+        app.last_objects_lsn
+    };
     let tx = task_tx.clone();
     tokio::spawn(async move {
-        let data =
-            app::fetch_remote_data(&endpoint, token.as_deref(), client.as_ref(), &http).await;
+        let data = app::fetch_remote_data(
+            &endpoint,
+            token.as_deref(),
+            client.as_ref(),
+            &http,
+            last_objects_lsn,
+        )
+        .await;
         let _ = tx.send(AppEvent::DataRefreshed(Box::new(data))).await;
     });
 }
@@ -510,7 +526,7 @@ fn handle_key(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::Sender<
                     };
                 }
                 KeyCode::Char('r') => {
-                    request_refresh(app, task_tx);
+                    request_refresh(app, task_tx, true);
                     app.set_status("Refresh requested; existing requests are coalesced.", false);
                 }
                 _ => handle_tab_keys(app, code, task_tx),
@@ -672,7 +688,7 @@ fn handle_tab_keys(app: &mut App, code: KeyCode, task_tx: &tokio::sync::mpsc::Se
         },
         ActiveTab::Metrics => {
             if let KeyCode::Char('r') = code {
-                request_refresh(app, task_tx);
+                request_refresh(app, task_tx, true);
             }
         }
         ActiveTab::Launcher => match code {
@@ -820,18 +836,21 @@ fn trigger_tool(app: &mut App, idx: usize, task_tx: &tokio::sync::mpsc::Sender<A
 }
 
 fn copy_to_clipboard(text: &str) {
-    #[cfg(not(target_os = "android"))]
-    {
-        if let Ok(mut clipboard) = arboard::Clipboard::new() {
-            let _ = clipboard.set_text(text.to_string());
+    let text = text.to_string();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(not(target_os = "android"))]
+        {
+            if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                let _ = clipboard.set_text(text);
+            }
         }
-    }
-    #[cfg(target_os = "android")]
-    {
-        let _ = std::process::Command::new("termux-clipboard-set")
-            .arg(text)
-            .status();
-    }
+        #[cfg(target_os = "android")]
+        {
+            let _ = std::process::Command::new("termux-clipboard-set")
+                .arg(text)
+                .status();
+        }
+    });
 }
 
 /// Read size for streamed uploads; each read is one blocking file operation.
@@ -896,7 +915,7 @@ async fn write_verified(
 
     // One blocking write per MiB rather than one per network chunk.
     let mut writer = tokio::io::BufWriter::with_capacity(1024 * 1024, file);
-    let mut hasher = lg_core::Blake3Hasher::new();
+    let mut hasher = blake3::Hasher::new();
     while let Some(chunk) = download.chunk().await? {
         hasher.update(&chunk);
         writer.write_all(&chunk).await?;
@@ -911,7 +930,7 @@ async fn write_verified(
         .content_hash()
         .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
     if let Some(expected) = expected {
-        let actual = hasher.finish().to_hex();
+        let actual = hasher.finalize().to_hex();
         if !actual.eq_ignore_ascii_case(expected) {
             anyhow::bail!(
                 "downloaded bytes hash to {actual}, but the object's content hash is {expected}"
@@ -952,7 +971,7 @@ mod tests {
 
     #[tokio::test]
     async fn verified_download_replaces_the_destination() {
-        let expected = lg_core::Blake3::of(b"abcd").to_hex();
+        let expected = blake3::hash(b"abcd").to_hex();
         let response: &'static [u8] = Box::leak(
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"{expected}\"\r\nConnection: close\r\n\r\nabcd"

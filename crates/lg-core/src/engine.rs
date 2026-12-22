@@ -296,6 +296,9 @@ pub struct Engine<D: Durability + Clone, C: Chunker> {
     /// Backups still copying and scrubs still reading. Destructive
     /// maintenance refuses while any is held.
     maintenance_holds: Arc<std::sync::atomic::AtomicUsize>,
+    /// Shared pool of idle read-only SQLite connections reused by detached
+    /// readers, blob readers, and upload stagers.
+    reader_pool: Arc<ReaderPool>,
     /// The open group commit, if any: the LSN its first record received.
     group: Option<Lsn>,
     // Dropped last, releasing the data directory.
@@ -631,6 +634,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             crypto: None,
             pins: Arc::default(),
             maintenance_holds: Arc::default(),
+            reader_pool: Arc::new(ReaderPool::new()),
             group: None,
             _lock: lock,
         };
@@ -701,6 +705,9 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         let cursor = self.index.last_applied_lsn()?;
         let index_next = cursor.map_or(0, |lsn| lsn + 1);
         let journal_next = self.journal.next_lsn();
+        if index_next == journal_next {
+            return Ok(());
+        }
         if cursor.is_some()
             && index_next < journal_next
             && self.journal.durable_next_lsn() == journal_next
@@ -1220,6 +1227,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             index_path: self.layout.index(),
             packs_dir: self.layout.packs(),
             space: self.space_floor(),
+            reader_pool: self.reader_pool.clone(),
         }
     }
 
@@ -1531,6 +1539,7 @@ pub struct BlobReader {
     /// Lets a detached plan find a chunk that packing or pack compaction
     /// moved after the plan was resolved.
     index_path: Option<PathBuf>,
+    reader_pool: Option<Arc<ReaderPool>>,
 }
 
 impl BlobReader {
@@ -1544,6 +1553,7 @@ impl BlobReader {
             packs_dir: packs_dir.into(),
             crypto,
             index_path: None,
+            reader_pool: None,
         }
     }
 
@@ -1551,6 +1561,11 @@ impl BlobReader {
     /// location has gone away.
     pub fn with_index(mut self, index_path: impl Into<PathBuf>) -> Self {
         self.index_path = Some(index_path.into());
+        self
+    }
+
+    pub(crate) fn with_reader_pool(mut self, pool: Arc<ReaderPool>) -> Self {
+        self.reader_pool = Some(pool);
         self
     }
 
@@ -1583,7 +1598,10 @@ impl BlobReader {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(Error::io(&path, e)),
         }
-        let current = crate::index::IndexReader::open(index_path)?.pack_entry(&chunk.hash)?;
+        let current = match &self.reader_pool {
+            Some(pool) => pool.lease(index_path)?.pack_entry(&chunk.hash)?,
+            None => crate::index::IndexReader::open(index_path)?.pack_entry(&chunk.hash)?,
+        };
         match current {
             Some(entry) if Some(&entry) != chunk.pack_entry.as_ref() => {
                 crate::pack::read_pack_blob(
@@ -1600,40 +1618,50 @@ impl BlobReader {
     }
 
     fn fetch_planned(&self, chunk: &ResolvedChunk) -> Result<Vec<u8>> {
+        if let Some(entry) = &chunk.pack_entry {
+            match crate::pack::read_pack_blob(
+                &self.packs_dir,
+                &entry.pack_id,
+                entry.offset,
+                entry.len,
+                &chunk.hash,
+            ) {
+                Ok(bytes) => return Ok(bytes),
+                Err(pack_err) => {
+                    // A freshly repaired loose blob can coexist briefly with a
+                    // stale packed index entry; fall back to loose if valid.
+                    let hex = chunk.hash.to_hex();
+                    let path = self.blobs_dir.join(&hex[0..2]).join(&hex[2..4]).join(&hex);
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        if Blake3::of(&bytes) == chunk.hash {
+                            return Ok(bytes);
+                        }
+                    }
+                    return Err(pack_err);
+                }
+            }
+        }
+
         let hex = chunk.hash.to_hex();
         let path = self.blobs_dir.join(&hex[0..2]).join(&hex[2..4]).join(&hex);
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let actual = Blake3::of(&bytes);
                 if actual == chunk.hash {
-                    return Ok(bytes);
-                }
-                // A freshly repaired loose blob can coexist briefly with a
-                // stale packed index entry. Fall back to the pack only when
-                // the loose override is not valid.
-                if chunk.pack_entry.is_none() {
-                    return Err(Error::BlobCorrupt {
+                    Ok(bytes)
+                } else {
+                    Err(Error::BlobCorrupt {
                         path,
                         expected: hex,
                         actual: actual.to_hex(),
-                    });
+                    })
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::io(&path, e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(Error::BlobMissing { hash: hex })
+            }
+            Err(e) => Err(Error::io(&path, e)),
         }
-
-        if let Some(entry) = &chunk.pack_entry {
-            return crate::pack::read_pack_blob(
-                &self.packs_dir,
-                &entry.pack_id,
-                entry.offset,
-                entry.len,
-                &chunk.hash,
-            );
-        }
-
-        Err(Error::BlobMissing { hash: hex })
     }
 
     /// Recover an inline body's plaintext and prove it against the manifest's
@@ -1663,16 +1691,36 @@ impl BlobReader {
         Ok(plain)
     }
 
-    pub fn stream<W: Write>(&self, plan: &ReadPlan, out: &mut W) -> Result<u64> {
+    /// Verify and return owned bytes directly if `plan` is inline, or `Ok(None)` if chunked.
+    /// Lets HTTP callers serve small inline objects without spawning a streaming task/channel.
+    pub fn resolve_inline(&self, plan: &ReadPlan) -> Result<Option<Vec<u8>>> {
+        if plan.head.crypto_scheme == 1 && self.crypto.is_none() {
+            return Err(Error::KeyRequired);
+        }
+        match &plan.body {
+            ReadBody::Inline(bytes) => Ok(Some(self.verified_inline(plan, bytes)?.into_owned())),
+            ReadBody::Chunked(_) => Ok(None),
+        }
+    }
+
+    /// Stream verified owned chunks to `sink` with zero extra copies.
+    /// Every chunk is BLAKE3-verified (and AEAD-decrypted if encrypted) before reaching `sink`.
+    pub fn stream_owned_chunks<F>(&self, plan: &ReadPlan, mut sink: F) -> Result<u64>
+    where
+        F: FnMut(Vec<u8>) -> std::io::Result<()>,
+    {
         if plan.head.crypto_scheme == 1 && self.crypto.is_none() {
             return Err(Error::KeyRequired);
         }
 
         match &plan.body {
             ReadBody::Inline(bytes) => {
-                let plain = self.verified_inline(plan, bytes)?;
-                out.write_all(&plain).map_err(Error::Stream)?;
-                Ok(plain.len() as u64)
+                let plain = self.verified_inline(plan, bytes)?.into_owned();
+                let len = plain.len() as u64;
+                if len > 0 {
+                    sink(plain).map_err(Error::Stream)?;
+                }
+                Ok(len)
             }
             ReadBody::Chunked(chunks) => {
                 let mut total = 0u64;
@@ -1685,43 +1733,54 @@ impl BlobReader {
                             actual: bytes.len() as u64,
                         });
                     }
-                    if plan.head.crypto_scheme == 1 {
+                    let plain = if plan.head.crypto_scheme == 1 {
                         let c = self.crypto.as_ref().ok_or(Error::KeyRequired)?;
-                        let plain = c.decrypt_chunk(&bytes)?;
-                        out.write_all(&plain).map_err(Error::Stream)?;
-                        total += plain.len() as u64;
+                        c.decrypt_chunk_in_place(bytes)?
                     } else {
-                        out.write_all(&bytes).map_err(Error::Stream)?;
-                        total += bytes.len() as u64;
+                        bytes
+                    };
+                    let len = plain.len() as u64;
+                    if len > 0 {
+                        sink(plain).map_err(Error::Stream)?;
                     }
+                    total += len;
                 }
                 Ok(total)
             }
         }
     }
 
-    pub fn stream_range<W: Write>(
+    /// Stream an inclusive byte range `[start, end]` as verified owned slices.
+    pub fn stream_range_owned_chunks<F>(
         &self,
         plan: &ReadPlan,
         start: u64,
         end: u64,
-        out: &mut W,
-    ) -> Result<u64> {
+        mut sink: F,
+    ) -> Result<u64>
+    where
+        F: FnMut(Vec<u8>) -> std::io::Result<()>,
+    {
         if plan.head.crypto_scheme == 1 && self.crypto.is_none() {
             return Err(Error::KeyRequired);
+        }
+        if start > end {
+            return Ok(0);
         }
 
         match &plan.body {
             ReadBody::Inline(bytes) => {
                 let plain = self.verified_inline(plan, bytes)?;
-
                 if start >= plain.len() as u64 {
                     return Ok(0);
                 }
                 let end_bounded = std::cmp::min(end as usize, plain.len().saturating_sub(1));
-                let slice = &plain[start as usize..=end_bounded];
-                out.write_all(slice).map_err(Error::Stream)?;
-                Ok(slice.len() as u64)
+                let slice = plain[start as usize..=end_bounded].to_vec();
+                let len = slice.len() as u64;
+                if len > 0 {
+                    sink(slice).map_err(Error::Stream)?;
+                }
+                Ok(len)
             }
             ReadBody::Chunked(chunks) => {
                 let mut offset = 0u64;
@@ -1729,7 +1788,7 @@ impl BlobReader {
                 let overhead = if plan.head.crypto_scheme == 1 {
                     crate::crypto::CRYPTO_OVERHEAD as u64
                 } else {
-                    0u64
+                    0
                 };
 
                 for chunk in chunks {
@@ -1738,8 +1797,11 @@ impl BlobReader {
                     let chunk_end = offset + chunk_len.saturating_sub(1);
                     offset += chunk_len;
 
-                    if chunk_end < start || chunk_start > end {
+                    if chunk_len == 0 || chunk_end < start {
                         continue;
+                    }
+                    if chunk_start > end {
+                        break;
                     }
 
                     let bytes = self.fetch_chunk(chunk)?;
@@ -1751,9 +1813,9 @@ impl BlobReader {
                         });
                     }
 
-                    let plain = if plan.head.crypto_scheme == 1 {
+                    let mut plain = if plan.head.crypto_scheme == 1 {
                         let c = self.crypto.as_ref().ok_or(Error::KeyRequired)?;
-                        c.decrypt_chunk(&bytes)?
+                        c.decrypt_chunk_in_place(bytes)?
                     } else {
                         bytes
                     };
@@ -1770,14 +1832,32 @@ impl BlobReader {
                     };
 
                     if slice_start <= slice_end && slice_start < plain.len() {
-                        let slice = &plain[slice_start..=slice_end];
-                        out.write_all(slice).map_err(Error::Stream)?;
-                        total_written += slice.len() as u64;
+                        let out_len = slice_end - slice_start + 1;
+                        if slice_start > 0 {
+                            plain.copy_within(slice_start..=slice_end, 0);
+                        }
+                        plain.truncate(out_len);
+                        sink(plain).map_err(Error::Stream)?;
+                        total_written += out_len as u64;
                     }
                 }
                 Ok(total_written)
             }
         }
+    }
+
+    pub fn stream<W: Write>(&self, plan: &ReadPlan, out: &mut W) -> Result<u64> {
+        self.stream_owned_chunks(plan, |chunk| out.write_all(&chunk))
+    }
+
+    pub fn stream_range<W: Write>(
+        &self,
+        plan: &ReadPlan,
+        start: u64,
+        end: u64,
+        out: &mut W,
+    ) -> Result<u64> {
+        self.stream_range_owned_chunks(plan, start, end, |chunk| out.write_all(&chunk))
     }
 }
 
@@ -1799,8 +1879,14 @@ pub struct EngineReader {
 }
 
 /// Bounded set of idle read-only index connections.
-struct ReaderPool {
+pub(crate) struct ReaderPool {
     idle: std::sync::Mutex<Vec<crate::index::IndexReader>>,
+}
+
+impl std::fmt::Debug for ReaderPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReaderPool")
+    }
 }
 
 /// Idle connections kept per reader family. Callers beyond this open a
@@ -1808,6 +1894,12 @@ struct ReaderPool {
 const READER_POOL_IDLE: usize = 8;
 
 impl ReaderPool {
+    pub(crate) fn new() -> Self {
+        Self {
+            idle: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
     fn take(&self) -> Option<crate::index::IndexReader> {
         self.idle
             .lock()
@@ -1823,6 +1915,17 @@ impl ReaderPool {
         if idle.len() < READER_POOL_IDLE {
             idle.push(reader);
         }
+    }
+
+    pub(crate) fn lease(self: &Arc<Self>, index_path: &Path) -> Result<PooledIndexReader> {
+        let reader = match self.take() {
+            Some(reader) => reader,
+            None => crate::index::IndexReader::open(index_path)?,
+        };
+        Ok(PooledIndexReader {
+            reader: Some(reader),
+            pool: self.clone(),
+        })
     }
 }
 
@@ -1860,33 +1963,43 @@ impl EngineReader {
         crypto: Option<CryptoSuite>,
         node_id: NodeId,
     ) -> Self {
+        Self::with_pool(
+            index_path,
+            blobs_dir,
+            packs_dir,
+            crypto,
+            node_id,
+            Arc::new(ReaderPool::new()),
+        )
+    }
+
+    pub(crate) fn with_pool(
+        index_path: PathBuf,
+        blobs_dir: PathBuf,
+        packs_dir: PathBuf,
+        crypto: Option<CryptoSuite>,
+        node_id: NodeId,
+        pool: Arc<ReaderPool>,
+    ) -> Self {
         EngineReader {
             index_path,
             blobs_dir,
             packs_dir,
             crypto,
             node_id,
-            pool: Arc::new(ReaderPool {
-                idle: std::sync::Mutex::new(Vec::new()),
-            }),
+            pool,
         }
     }
 
     /// Lease a read-only index connection from this reader's pool.
     pub fn index_reader(&self) -> Result<PooledIndexReader> {
-        let reader = match self.pool.take() {
-            Some(reader) => reader,
-            None => crate::index::IndexReader::open(&self.index_path)?,
-        };
-        Ok(PooledIndexReader {
-            reader: Some(reader),
-            pool: self.pool.clone(),
-        })
+        self.pool.lease(&self.index_path)
     }
 
     pub fn blob_reader(&self) -> BlobReader {
         BlobReader::new(&self.blobs_dir, &self.packs_dir, self.crypto.clone())
             .with_index(&self.index_path)
+            .with_reader_pool(self.pool.clone())
     }
 
     pub fn node_id(&self) -> NodeId {
@@ -1976,17 +2089,50 @@ impl EngineReader {
     pub fn config_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
         self.index_reader()?.config_prefix(prefix)
     }
+
+    pub fn embeddings_for_hashes(
+        &self,
+        hashes: &[Blake3],
+        model: &str,
+        dim: u32,
+    ) -> Result<std::collections::HashMap<Blake3, Vec<f32>>> {
+        self.index_reader()?
+            .embeddings_for_hashes(hashes, model, dim)
+    }
+
+    pub fn tags_for_hashes(
+        &self,
+        hashes: &[Blake3],
+        model: &str,
+    ) -> Result<std::collections::HashMap<Blake3, Vec<String>>> {
+        self.index_reader()?.tags_for_hashes(hashes, model)
+    }
+
+    pub fn unindexed_live_objects(
+        &self,
+        model: &str,
+        dim: u32,
+        limit: usize,
+    ) -> Result<Vec<ObjectVersion>> {
+        self.index_reader()?
+            .unindexed_live_objects(model, dim, limit)
+    }
+
+    pub fn embedding_stats(&self, model: &str, dim: u32) -> Result<(u64, u64, Vec<String>)> {
+        self.index_reader()?.embedding_stats(model, dim)
+    }
 }
 
 impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// Return a detached reader for concurrent non-blocking metadata lookups.
     pub fn reader(&self) -> EngineReader {
-        EngineReader::new(
+        EngineReader::with_pool(
             self.layout.index(),
             self.blobs.root().to_path_buf(),
             self.layout.packs(),
             self.crypto.clone(),
             self.node_id,
+            self.reader_pool.clone(),
         )
     }
 
@@ -1994,6 +2140,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     pub fn blob_reader(&self) -> BlobReader {
         BlobReader::new(self.blobs.root(), self.layout.packs(), self.crypto.clone())
             .with_index(self.layout.index())
+            .with_reader_pool(self.reader_pool.clone())
     }
 
     /// Resolve an object's manifest and pack entries into a detached ReadPlan.
@@ -2069,9 +2216,30 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// bytes to a caller. This is the gate used by replication before metadata
     /// is appended to the follower journal.
     pub fn verify_blob(&self, hash: &Blake3) -> Result<bool> {
-        let mut sink = std::io::sink();
-        self.read_blob(hash, &mut sink)
-            .map(|present| present.is_some())
+        match self.blobs.verify(hash)? {
+            Verification::Ok { .. } => return Ok(true),
+            Verification::Corrupt {
+                expected, actual, ..
+            } => {
+                return Err(Error::BlobCorrupt {
+                    path: self.blobs.path_for(hash),
+                    expected: expected.to_hex(),
+                    actual: actual.to_hex(),
+                });
+            }
+            Verification::Missing => {}
+        }
+        if let Some(entry) = self.index.pack_entry(hash)? {
+            let _ = crate::pack::read_pack_blob(
+                &self.layout.packs(),
+                &entry.pack_id,
+                entry.offset,
+                entry.len,
+                hash,
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// The first retained journal LSN. A follower below this floor must do a
@@ -2084,11 +2252,14 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         )
     }
 
-    /// Pack loose small blobs into an append-only `.pack` container file.
+    /// Pack loose small blobs into append-only `.pack` container files (capped
+    /// at 64 MiB per packfile).
     ///
     /// Consolidates blobs <= `max_blob_size` (e.g. 256 KiB) into `blobs/packs/<pack_id>.pack`,
     /// indexes them in SQLite `pack_entries`, and safely reclaims directory inodes.
     pub fn pack_small_blobs(&mut self, max_blob_size: u64) -> Result<PackStats> {
+        const MAX_PACK_BYTES: u64 = 64 * 1024 * 1024;
+
         self.ensure_maintenance_allowed("packing")?;
         let mut stats = PackStats::default();
         let mut candidates = Vec::new();
@@ -2129,42 +2300,69 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             }
         }
 
-        for hash in redundant_loose {
-            self.blobs.remove(&hash)?;
+        if !redundant_loose.is_empty() {
+            let mut dirs = std::collections::HashSet::new();
+            for hash in redundant_loose {
+                if let Some(parent) = self.blobs.remove_unsynced(&hash)? {
+                    dirs.insert(parent);
+                }
+            }
+            for dir in dirs {
+                self.blobs.sync_dir(&dir)?;
+            }
         }
 
         if to_pack.is_empty() {
             return Ok(stats);
         }
 
-        let pack_id = format!("pack_{}", new_session_id()?);
         self.durability
             .create_dir_all(&self.layout.packs())
             .map_err(|e| Error::io(self.layout.packs(), e))?;
-        let mut writer = crate::pack::PackWriter::create(&self.layout.packs(), &pack_id)?;
 
-        let mut loose_to_remove = Vec::new();
-        for hash in &to_pack {
-            let bytes = self.blobs.get(hash)?;
-            writer.append(hash, &bytes)?;
-            stats.blobs_packed += 1;
-            stats.bytes_packed += bytes.len() as u64;
-            loose_to_remove.push(*hash);
-        }
+        let mut pending_idx = 0usize;
+        while pending_idx < to_pack.len() {
+            let pack_id = format!("pack_{}", new_session_id()?);
+            let mut writer = crate::pack::PackWriter::create(&self.layout.packs(), &pack_id)?;
+            let mut loose_to_remove = Vec::new();
 
-        let entries = writer.finish_with(&self.durability)?;
-        self.durability
-            .sync_dir(&self.layout.packs())
-            .map_err(|e| Error::io(self.layout.packs(), e))?;
-        crate::failpoint!("pack.after_write");
-        self.index.insert_pack_entries(&entries)?;
-        crate::failpoint!("pack.after_index_insert");
-        stats.packs_created += 1;
+            while pending_idx < to_pack.len() {
+                let hash = &to_pack[pending_idx];
+                let bytes = self.blobs.get(hash)?;
+                if !loose_to_remove.is_empty()
+                    && writer.bytes_written() + crate::pack::entry_size(bytes.len() as u32)
+                        > MAX_PACK_BYTES
+                {
+                    break;
+                }
+                writer.append(hash, &bytes)?;
+                stats.blobs_packed += 1;
+                stats.bytes_packed += bytes.len() as u64;
+                loose_to_remove.push(*hash);
+                pending_idx += 1;
+            }
 
-        crate::failpoint!("pack.before_loose_unlink");
-        // Safely remove loose blobs now that the pack is durable and indexed
-        for hash in loose_to_remove {
-            let _ = self.blobs.remove(&hash);
+            let entries = writer.finish_with(&self.durability)?;
+            self.durability
+                .sync_dir(&self.layout.packs())
+                .map_err(|e| Error::io(self.layout.packs(), e))?;
+            crate::failpoint!("pack.after_write");
+            self.index.insert_pack_entries(&entries)?;
+            crate::failpoint!("pack.after_index_insert");
+            stats.packs_created += 1;
+
+            crate::failpoint!("pack.before_loose_unlink");
+            // Safely remove loose blobs now that the pack is durable and indexed,
+            // syncing each touched fan-out directory once instead of per blob.
+            let mut dirty_dirs = std::collections::HashSet::new();
+            for hash in loose_to_remove {
+                if let Ok(Some(parent)) = self.blobs.remove_unsynced(&hash) {
+                    dirty_dirs.insert(parent);
+                }
+            }
+            for dir in dirty_dirs {
+                let _ = self.blobs.sync_dir(&dir);
+            }
         }
 
         Ok(stats)
@@ -2175,7 +2373,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         self.blobs.repair_blob(hash, bytes)?;
         // A repaired loose copy must win over a stale pack entry. The loose
         // copy is durable before this derived-index cleanup occurs, so a crash
-        // in between remains readable through BlobReader's loose-first path.
+        // in between remains readable through BlobReader's loose fallback.
         if self.index.pack_entry(hash)?.is_some() {
             self.index.remove_pack_entry(hash)?;
         }
@@ -2205,21 +2403,25 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             let mut header_buf = [0u8; crate::journal::SEGMENT_HEADER_LEN];
             let mut file =
                 File::open(&segment_info.path).map_err(|e| Error::io(&segment_info.path, e))?;
+            let file_len = file
+                .metadata()
+                .map_err(|e| Error::io(&segment_info.path, e))?
+                .len();
             file.read_exact(&mut header_buf)
                 .map_err(|e| Error::io(&segment_info.path, e))?;
             let header = crate::journal::SegmentHeader::decode(&header_buf, &segment_info.path)?;
 
-            let mut reader = std::io::BufReader::new(file);
+            let mut reader = std::io::BufReader::with_capacity(256 * 1024, file);
+            let mut offset = crate::journal::SEGMENT_HEADER_LEN as u64;
             let mut current_lsn = header.first_lsn;
             let mut scratch = Vec::new();
 
             loop {
-                use std::io::Seek;
-                let before = reader.stream_position().map_err(Error::Stream)?;
                 let outcome = crate::journal::frame::read_frame(&mut reader, &mut scratch)
                     .map_err(Error::Stream)?;
                 match outcome {
                     crate::journal::FrameOutcome::Record { kind, .. } => {
+                        offset += crate::journal::frame::frame_len(scratch.len()) as u64;
                         if current_lsn >= from_lsn {
                             let record =
                                 Record::decode(kind, &scratch, current_lsn)?.ok_or_else(|| {
@@ -2236,8 +2438,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                         current_lsn += 1;
                     }
                     crate::journal::FrameOutcome::Incomplete => {
-                        let after = reader.stream_position().map_err(Error::Stream)?;
-                        if after != before {
+                        if offset < file_len {
                             return Err(Error::Decode {
                                 lsn: current_lsn,
                                 reason: "incomplete frame in journal history".to_string(),
@@ -2356,6 +2557,103 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         Ok(())
     }
 
+    /// Apply a contiguous batch of replicated records using one journal fsync
+    /// and one SQLite index transaction.
+    ///
+    /// Durability contract: every referenced chunk is verified durable before
+    /// any record is appended, every record is journaled and fsynced before
+    /// `index.db` is updated, and replay remains idempotent.
+    pub fn apply_replicated_batch(&mut self, records: &[(u64, Record)]) -> Result<usize> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        if records.len() == 1 {
+            self.apply_replicated_record(records[0].0, &records[0].1)?;
+            return Ok(1);
+        }
+
+        // Handle any already-applied prefix with identical divergence checks.
+        let mut start = 0usize;
+        let next_local = self.next_lsn();
+        while start < records.len() && records[start].0 < next_local {
+            let (lsn, record) = &records[start];
+            match self.record_at(*lsn)? {
+                Some(local) if local == *record => {}
+                Some(_) => {
+                    return Err(Error::ReplicationDiverged {
+                        lsn: *lsn,
+                        reason: "it differs from the local record",
+                    });
+                }
+                None => {
+                    return Err(Error::ReplicationDiverged {
+                        lsn: *lsn,
+                        reason: "the local record is no longer retained",
+                    });
+                }
+            }
+            start += 1;
+        }
+        let pending = &records[start..];
+        if pending.is_empty() {
+            return Ok(records.len());
+        }
+
+        // If any record in the batch is an ObjectRestore (which looks up prior
+        // manifests in the index), fall back to sequential per-record apply so
+        // intra-batch commits + restores stay trivially exact.
+        if pending
+            .iter()
+            .any(|(_, r)| matches!(r, Record::ObjectRestore(_)))
+        {
+            for (lsn, record) in pending {
+                self.apply_replicated_record(*lsn, record)?;
+            }
+            return Ok(records.len());
+        }
+
+        // Validate contiguity, record invariants, and chunk residency (Data Before Metadata).
+        let mut checked_chunks = std::collections::HashSet::new();
+        for (expected, (lsn, record)) in (next_local..).zip(pending.iter()) {
+            if *lsn != expected {
+                return Err(Error::LsnGap {
+                    expected,
+                    got: *lsn,
+                });
+            }
+            record.validate_at(*lsn)?;
+            if let Record::ObjectCommit(commit) = record {
+                if let Body::Chunked(chunks) = &commit.body {
+                    for chunk_ref in chunks {
+                        if checked_chunks.insert(chunk_ref.hash)
+                            && !self.verify_blob(&chunk_ref.hash)?
+                        {
+                            return Err(Error::BlobMissing {
+                                hash: chunk_ref.hash.to_hex(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        self.ensure_index_current()?;
+        let mut last_lsn = next_local;
+        for (lsn, record) in pending {
+            last_lsn = self.journal.append_replicated_record(*lsn, record)?;
+        }
+        // Commit point: single fsync covers the entire batch.
+        self.journal.sync()?;
+
+        if let Err(source) = self.index.apply_record_batch(pending) {
+            return Err(Error::IndexBehind {
+                lsn: last_lsn,
+                source: Box::new(source),
+            });
+        }
+        Ok(records.len())
+    }
+
     pub fn head(&self, name: &str) -> Result<Option<ObjectVersion>> {
         self.index.head(name)
     }
@@ -2375,6 +2673,26 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         limit: usize,
     ) -> Result<Vec<ObjectVersion>> {
         self.index.list_details(prefix, after, limit)
+    }
+
+    /// Store a derived semantic embedding vector and optional zero-shot tags
+    /// in the local SQLite index. Never writes to the journal.
+    pub fn put_object_embedding(
+        &mut self,
+        content_hash: Blake3,
+        model: &str,
+        dim: u32,
+        vec: &[f32],
+        tags: &[(&str, f32)],
+    ) -> Result<()> {
+        let now = now_unix_ms();
+        self.index
+            .put_embedding(content_hash, model, dim, vec, now, tags)
+    }
+
+    /// Remove derived semantic embeddings and tags from the local SQLite index.
+    pub fn clear_embeddings(&mut self, model: Option<&str>) -> Result<u64> {
+        self.index.clear_embeddings(model)
     }
 
     pub fn sessions(&self) -> Result<Vec<Session>> {
@@ -2530,18 +2848,15 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         })
     }
 
-    /// Commit a staged upload session into an object version.
-    pub fn commit_upload_session(
-        &mut self,
-        session_id: &str,
-        user_meta: Vec<(String, String)>,
-    ) -> Result<Committed> {
+    /// Prepare a detached verifier for a resumable upload session so chunk
+    /// reading, BLAKE3 verification, and AEAD decryption run outside `&mut Engine`.
+    ///
+    /// Durability contract: nothing is committed here. Active `session_chunks`
+    /// rows keep the staged chunks protected from GC; [`Engine::finish_commit_upload_session`]
+    /// re-checks that the session chunks did not change and are still resident
+    /// before appending the commit record.
+    pub fn begin_commit_upload_session(&mut self, session_id: &str) -> Result<SessionCommitter> {
         self.ensure_index_current()?;
-        if user_meta.iter().any(|(key, _)| key == IDEMPOTENCY_META_KEY) {
-            return Err(Error::ReservedMetaKey {
-                key: IDEMPOTENCY_META_KEY.to_string(),
-            });
-        }
         let session = self
             .index
             .session(session_id)?
@@ -2578,80 +2893,110 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 });
             }
         }
-
-        let now = now_unix_ms();
-
-        let mut content_hasher = crate::hash::Blake3Hasher::new();
-        let mut body_chunks = Vec::with_capacity(chunks.len());
-        let mut total_size = 0u64;
+        let mut resolved = Vec::with_capacity(chunks.len());
         for (_, hash, len) in &chunks {
-            let mut chunk_bytes = Vec::new();
-            if self.read_blob(hash, &mut chunk_bytes)?.is_none() {
-                return Err(Error::BlobMissing {
-                    hash: hash.to_hex(),
-                });
-            }
-            let plain_bytes = if let Some(crypto) = &self.crypto {
-                crypto.decrypt_chunk(&chunk_bytes)?
-            } else {
-                chunk_bytes
-            };
-            let expected_len = if self.crypto.is_some() {
-                plain_bytes.len() as u64 + crate::crypto::CRYPTO_OVERHEAD as u64
-            } else {
-                plain_bytes.len() as u64
-            };
-            if expected_len != u64::from(*len) {
-                return Err(Error::ChunkLenMismatch {
-                    hash: hash.to_hex(),
-                    expected: u64::from(*len),
-                    actual: expected_len,
-                });
-            }
-            content_hasher.update(&plain_bytes);
-            total_size += plain_bytes.len() as u64;
-            body_chunks.push(crate::journal::ChunkRef {
+            let pack_entry = self.index.pack_entry(hash)?;
+            resolved.push(ResolvedChunk {
                 hash: *hash,
                 len: *len,
+                pack_entry,
             });
         }
-        let content_hash = content_hasher.finish();
+        Ok(SessionCommitter {
+            session_id: session_id.to_string(),
+            name: session.name,
+            crypto_scheme: session_scheme,
+            chunks,
+            resolved,
+            reader: self.blob_reader(),
+        })
+    }
 
+    /// Commit a pre-verified resumable upload session under `&mut Engine`.
+    pub fn finish_commit_upload_session(
+        &mut self,
+        prepared: PreparedSessionCommit,
+        user_meta: Vec<(String, String)>,
+    ) -> Result<Committed> {
+        self.ensure_index_current()?;
+        if user_meta.iter().any(|(key, _)| key == IDEMPOTENCY_META_KEY) {
+            return Err(Error::ReservedMetaKey {
+                key: IDEMPOTENCY_META_KEY.to_string(),
+            });
+        }
+        let session =
+            self.index
+                .session(&prepared.session_id)?
+                .ok_or_else(|| Error::SessionNotFound {
+                    session_id: prepared.session_id.clone(),
+                })?;
+        let current_scheme = u8::from(self.crypto.is_some());
+        if prepared.crypto_scheme != current_scheme {
+            if prepared.crypto_scheme == 1 && self.crypto.is_none() {
+                return Err(Error::KeyRequired);
+            }
+            return Err(Error::Crypto(format!(
+                "upload session uses crypto scheme {}, but this engine uses {current_scheme}",
+                prepared.crypto_scheme
+            )));
+        }
+        let live_chunks = self.index.session_chunks(&prepared.session_id)?;
+        if live_chunks != prepared.expected_chunks {
+            return Err(Error::InvalidSessionSequence {
+                session_id: prepared.session_id.clone(),
+                detail: "session chunks changed while preparing commit".to_string(),
+            });
+        }
+        let body = Body::Chunked(prepared.body_chunks);
+        self.ensure_staged_resident(&body)?;
+
+        let now = now_unix_ms();
         let (object_id, version) = self.next_identity(&session.name)?;
         let record = Record::ObjectCommit(ObjectCommit {
             object_id,
             name: session.name.clone(),
             version,
-            size: total_size,
-            content_hash,
-            body: Body::Chunked(body_chunks),
+            size: prepared.total_size,
+            content_hash: prepared.content_hash,
+            body,
             user_meta,
             created_at_unix_ms: now,
-            crypto_scheme: if self.crypto.is_some() { 1 } else { 0 },
+            crypto_scheme: prepared.crypto_scheme,
         });
 
         // ------------------------- COMMIT POINT -------------------------
         let lsn = match self.commit_record(&record, Some("engine.after_commit_point")) {
             Ok(lsn) => lsn,
             Err(error @ Error::IndexBehind { .. }) => {
-                self.discard_session(session_id);
+                self.discard_session(&prepared.session_id);
                 return Err(error);
             }
             Err(error) => return Err(error),
         };
 
         crate::failpoint!("engine.before_session_cleanup");
-        self.discard_session(session_id);
+        self.discard_session(&prepared.session_id);
 
         Ok(Committed {
             object_id,
             name: session.name,
             version,
-            size: total_size,
-            content_hash,
+            size: prepared.total_size,
+            content_hash: prepared.content_hash,
             lsn,
             deduplicated: false,
         })
+    }
+
+    /// Commit a staged upload session into an object version.
+    pub fn commit_upload_session(
+        &mut self,
+        session_id: &str,
+        user_meta: Vec<(String, String)>,
+    ) -> Result<Committed> {
+        let committer = self.begin_commit_upload_session(session_id)?;
+        let prepared = committer.prepare()?;
+        self.finish_commit_upload_session(prepared, user_meta)
     }
 
     /// Abort an upload session and discard its staging data.
@@ -2691,13 +3036,18 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         // Disk candidates stay transient: index.db must not acquire reference
         // rows or timestamps that the journal cannot reconstruct. File age is
         // only an orphan eligibility gate, never authority for a logical object.
+        // Filter by mtime BEFORE querying SQLite so blobs younger than the grace
+        // cutoff skip the index completely (and reuse the mtime from `walk()`).
         let index = &self.index;
         let mut orphans = std::collections::HashSet::new();
-        self.blobs.for_each_blob(|hash, _| {
-            if index.chunk_state(&hash)?.is_none()
-                && physical_blob_expired(&self.blobs.path_for(&hash), cutoff)?
-            {
-                orphans.insert(hash);
+        self.blobs.walk(|entry| {
+            if let crate::blob::LooseEntry::Blob { hash, modified, .. } = entry {
+                let expired = modified
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .is_some_and(|m| m.as_millis() <= u128::from(cutoff));
+                if expired && index.chunk_state(&hash)?.is_none() {
+                    orphans.insert(hash);
+                }
             }
             Ok(())
         })?;
@@ -2721,13 +3071,15 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             ..GcStats::default()
         };
 
+        // Track parent directories of unlinked loose blobs so we sync each
+        // touched fan-out directory once *after* releasing `pins.lock()` rather
+        // than issuing an fsync(dir) per blob while holding the pin mutex.
+        let mut dirty_dirs = std::collections::HashSet::new();
         for hash in collection.hashes().to_vec() {
-            // Hold the pin table across the decision and the removal: an
-            // upload pins before it checks residency, so it either sees the
-            // chunk gone and stores it again, or pinned it first and this
-            // pass leaves it alone.
-            let pins = self.pins.clone();
-            let pinned = pins.lock();
+            // Hold the pin table across the decision and the unlink: an upload
+            // pins before it checks residency, so it either sees the chunk gone
+            // and stores it again, or pinned it first and this pass leaves it.
+            let pinned = self.pins.lock();
             if pinned.contains_key(&hash) {
                 stats.chunks_pinned += 1;
                 continue;
@@ -2745,10 +3097,14 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 }
             } else {
                 crate::failpoint!("gc.before_unlink");
-                match self.blobs.remove(&hash) {
-                    Ok(true) => stats.blobs_removed += 1,
-                    Ok(false) => stats.blobs_absent += 1,
+                match self.blobs.remove_unsynced(&hash) {
+                    Ok(Some(parent)) => {
+                        dirty_dirs.insert(parent);
+                        stats.blobs_removed += 1;
+                    }
+                    Ok(None) => stats.blobs_absent += 1,
                     Err(e) => {
+                        drop(pinned);
                         collection.abort()?;
                         return Err(e);
                     }
@@ -2762,6 +3118,12 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             collection.abort()?;
             return Ok(stats);
         }
+        for dir in dirty_dirs {
+            if let Err(e) = self.blobs.sync_dir(&dir) {
+                collection.abort()?;
+                return Err(e);
+            }
+        }
         collection.commit()?;
 
         if stats.packed_blobs_removed > 0 {
@@ -2771,29 +3133,33 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         Ok(stats)
     }
 
-    /// Compaction for packfiles: rewrites packs containing dead blobs,
+    /// Compaction for packfiles: rewrites fragmented packs containing dead blobs,
     /// permanently reclaiming disk space and removing unlinked packed data.
     pub fn compact_packs(&mut self) -> Result<usize> {
+        // Rewrite a partially dead pack when it is small (< 16 MiB), or for
+        // large packs once at least 25% or 4 MiB is dead (100%-dead packs are
+        // always removed immediately). Avoids rewriting a 64 MiB pack because
+        // a single 5 KiB blob was deleted while keeping small packs compact.
+        const LARGE_PACK_HYSTERESIS_THRESHOLD: u64 = 16 * 1024 * 1024;
+        const MIN_DEAD_BYTES_TO_REWRITE: u64 = 4 * 1024 * 1024;
+
         self.ensure_maintenance_allowed("pack compaction")?;
         let packs_dir = self.layout.packs();
-        let mut packs_compacted = 0;
-        // A pack with no live entries lost them to collections whose index
-        // transactions a power loss could still undo. Make them durable before
-        // removing any pack, or the index could come back pointing into one.
-        self.index.sync_durable()?;
+        let pack_files = crate::pack::list_pack_files(&packs_dir)?;
+        if pack_files.is_empty() {
+            return Ok(0);
+        }
+
+        let mut empty_packs = Vec::new();
+        let mut fragmented_packs = Vec::new();
 
         // Dead space is decided from sizes alone: the index lists every live
         // entry of a pack, so a file larger than its live entries holds dead
         // or damaged bytes. No pack is read unless it is being rewritten.
-        for (pack_id, pack_path) in crate::pack::list_pack_files(&packs_dir)? {
+        for (pack_id, pack_path) in pack_files {
             let live_entries = self.index.pack_entries_for_pack(&pack_id)?;
             if live_entries.is_empty() {
-                // All blobs in this pack are dead; remove packfile from disk
-                crate::failpoint!("pack.compact.before_pack_remove");
-                self.durability
-                    .remove_file(&pack_path)
-                    .map_err(|e| Error::io(&pack_path, e))?;
-                packs_compacted += 1;
+                empty_packs.push(pack_path);
                 continue;
             }
             let file_len = std::fs::metadata(&pack_path)
@@ -2803,54 +3169,107 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 .iter()
                 .map(|(_, _, len)| crate::pack::entry_size(*len))
                 .sum();
-            if file_len > live_bytes {
-                // Pack contains dead blobs: rewrite live blobs into a fresh pack
-                let new_pack_id = format!("pack_{}", new_session_id()?);
-                let mut writer = crate::pack::PackWriter::create(&packs_dir, &new_pack_id)?;
+            let dead_bytes = file_len.saturating_sub(live_bytes);
+            if dead_bytes > 0
+                && (file_len < LARGE_PACK_HYSTERESIS_THRESHOLD
+                    || dead_bytes >= MIN_DEAD_BYTES_TO_REWRITE
+                    || dead_bytes * 4 >= file_len)
+            {
+                fragmented_packs.push((pack_id, pack_path, live_entries));
+            }
+        }
 
-                let mut unreadable = false;
-                for (hash, offset, len) in &live_entries {
-                    match crate::pack::read_pack_blob(&packs_dir, &pack_id, *offset, *len, hash) {
-                        Ok(bytes) => {
-                            writer.append(hash, &bytes)?;
-                        }
-                        Err(_) => {
-                            unreadable = true;
-                            break;
-                        }
+        if empty_packs.is_empty() && fragmented_packs.is_empty() {
+            return Ok(0);
+        }
+
+        let mut packs_compacted = 0;
+        // A pack with no live entries lost them to collections whose index
+        // transactions a power loss could still undo. Make them durable before
+        // removing any pack, or the index could come back pointing into one.
+        if !empty_packs.is_empty() {
+            self.index.sync_durable()?;
+            for pack_path in empty_packs {
+                crate::failpoint!("pack.compact.before_pack_remove");
+                match std::fs::remove_file(&pack_path) {
+                    Ok(()) => packs_compacted += 1,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(Error::io(&pack_path, e)),
+                }
+            }
+            self.durability
+                .sync_dir(&packs_dir)
+                .map_err(|e| Error::io(&packs_dir, e))?;
+        }
+
+        let mut all_new_entries = Vec::new();
+        let mut old_packs_to_remove = Vec::new();
+
+        for (_pack_id, pack_path, live_entries) in fragmented_packs {
+            let source_file = match File::open(&pack_path) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            let new_pack_id = format!("pack_{}", new_session_id()?);
+            let mut writer = crate::pack::PackWriter::create(&packs_dir, &new_pack_id)?;
+
+            let mut unreadable = false;
+            for (hash, offset, len) in &live_entries {
+                match crate::pack::read_pack_blob_from_file(
+                    &source_file,
+                    &pack_path,
+                    *offset,
+                    *len,
+                    hash,
+                ) {
+                    Ok(bytes) => {
+                        writer.append(hash, &bytes)?;
+                    }
+                    Err(_) => {
+                        unreadable = true;
+                        break;
                     }
                 }
-                if unreadable {
-                    // A live entry fails verification. Leave this pack exactly
-                    // as it is for scrub to report and repair to fix; the
-                    // unfinished replacement was never indexed.
-                    let new_path = writer.path().to_path_buf();
-                    drop(writer);
-                    self.durability
-                        .remove_file(&new_path)
-                        .map_err(|e| Error::io(&new_path, e))?;
-                    continue;
-                }
-
-                let new_index_entries = writer.finish_with(&self.durability)?;
-                self.durability
-                    .sync_dir(&packs_dir)
-                    .map_err(|e| Error::io(&packs_dir, e))?;
-                crate::failpoint!("pack.compact.after_write");
-                self.index.insert_pack_entries(&new_index_entries)?;
-                crate::failpoint!("pack.compact.after_index_insert");
-                // The old pack is only safe to remove once no index rolled
-                // back by a power loss can still point into it.
-                self.index.sync_durable()?;
-
-                // Remove old pack file now that the new pack is durable and indexed
-                let old_pack_path = packs_dir.join(format!("{pack_id}.pack"));
-                crate::failpoint!("pack.compact.before_old_remove");
-                self.durability
-                    .remove_file(&old_pack_path)
-                    .map_err(|e| Error::io(&old_pack_path, e))?;
-                packs_compacted += 1;
             }
+            if unreadable {
+                // A live entry fails verification. Leave this pack exactly
+                // as it is for scrub to report and repair to fix; the
+                // unfinished replacement was never indexed.
+                let new_path = writer.path().to_path_buf();
+                drop(writer);
+                self.durability
+                    .remove_file(&new_path)
+                    .map_err(|e| Error::io(&new_path, e))?;
+                continue;
+            }
+
+            let new_index_entries = writer.finish_with(&self.durability)?;
+            all_new_entries.extend(new_index_entries);
+            old_packs_to_remove.push(pack_path);
+        }
+
+        if !old_packs_to_remove.is_empty() {
+            self.durability
+                .sync_dir(&packs_dir)
+                .map_err(|e| Error::io(&packs_dir, e))?;
+            crate::failpoint!("pack.compact.after_write");
+            self.index.insert_pack_entries(&all_new_entries)?;
+            crate::failpoint!("pack.compact.after_index_insert");
+            // Old packs are only safe to remove once no index rolled back by a
+            // power loss can still point into them.
+            self.index.sync_durable()?;
+
+            for old_pack_path in old_packs_to_remove {
+                crate::failpoint!("pack.compact.before_old_remove");
+                match std::fs::remove_file(&old_pack_path) {
+                    Ok(()) => packs_compacted += 1,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(Error::io(&old_pack_path, e)),
+                }
+            }
+            self.durability
+                .sync_dir(&packs_dir)
+                .map_err(|e| Error::io(&packs_dir, e))?;
         }
 
         Ok(packs_compacted)
@@ -3002,13 +3421,15 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         // this pass. One copy carries the complete state, so duplicates left
         // behind by an interrupted earlier pass are not multiplied.
         let mut copied_versions = std::collections::HashSet::new();
+        let mut copied_configs = std::collections::HashSet::new();
+        let mut copied_quotas = std::collections::HashSet::new();
 
         // Only an unbroken run of the oldest segments is ever compacted. The
         // copy rules below drop delete, restore, and purge records on the
         // basis that every commit they refer to sits in the same run or an
         // earlier one, which only holds for a prefix of the journal. Every
         // `break` below therefore ends the pass rather than skipping ahead.
-        for (segment_index, segment_info) in all_segments.into_iter().enumerate() {
+        for (segment_index, segment_info) in all_segments.iter().enumerate() {
             if segment_info.path == current_active_path {
                 break;
             }
@@ -3016,7 +3437,19 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             if newer_bytes[segment_index] < retain_newest_bytes {
                 break;
             }
+            // If the next segment starts above the follower retention floor,
+            // this segment holds LSNs at or above the floor — stop before
+            // reading and decoding 64 MiB unnecessarily.
+            if let Some(floor) = retention_floor_lsn {
+                if all_segments
+                    .get(segment_index + 1)
+                    .is_some_and(|next| next.first_lsn > floor)
+                {
+                    break;
+                }
+            }
 
+            let file_len = sizes[segment_index];
             let mut header_buf = [0u8; crate::journal::SEGMENT_HEADER_LEN];
             let mut file =
                 File::open(&segment_info.path).map_err(|e| Error::io(&segment_info.path, e))?;
@@ -3030,18 +3463,18 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 break;
             }
 
-            let mut reader = std::io::BufReader::new(file);
+            let mut reader = std::io::BufReader::with_capacity(256 * 1024, file);
+            let mut offset = crate::journal::SEGMENT_HEADER_LEN as u64;
             let mut current_lsn = header.first_lsn;
             let mut scratch = Vec::new();
             let mut records_to_copy = Vec::new();
 
             loop {
-                use std::io::Seek;
-                let before = reader.stream_position().map_err(Error::Stream)?;
                 let outcome = crate::journal::frame::read_frame(&mut reader, &mut scratch)
                     .map_err(|e| Error::io(&segment_info.path, e))?;
                 match outcome {
                     crate::journal::FrameOutcome::Record { kind, flags } => {
+                        offset += crate::journal::frame::frame_len(scratch.len()) as u64;
                         // An optional kind this version does not understand
                         // cannot be judged live or dead, so it travels
                         // verbatim; whatever wrote it may need it later.
@@ -3101,15 +3534,20 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                             | Record::ObjectRestore(_)
                             | Record::ObjectPurge(_) => {}
                             Record::ConfigSet(cfg) => {
-                                if let Some(val) = self.index.config(&cfg.key)? {
-                                    if val == cfg.value {
-                                        records_to_copy.push(CompactionCopy::Record(record));
+                                if !copied_configs.contains(&cfg.key) {
+                                    if let Some(val) = self.index.config(&cfg.key)? {
+                                        if val == cfg.value {
+                                            copied_configs.insert(cfg.key.clone());
+                                            records_to_copy.push(CompactionCopy::Record(record));
+                                        }
                                     }
                                 }
                             }
                             Record::QuotaUsage(usage)
-                                if self.index.quota_usage(&usage.scope_id)? == usage.bytes =>
+                                if !copied_quotas.contains(&usage.scope_id)
+                                    && self.index.quota_usage(&usage.scope_id)? == usage.bytes =>
                             {
+                                copied_quotas.insert(usage.scope_id.clone());
                                 records_to_copy.push(CompactionCopy::Record(record));
                             }
                             Record::SecurityEvent(_) => {
@@ -3123,8 +3561,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                         current_lsn += 1;
                     }
                     crate::journal::FrameOutcome::Incomplete => {
-                        let after = reader.stream_position().map_err(Error::Stream)?;
-                        if after != before {
+                        if offset < file_len {
                             return Err(Error::Decode {
                                 lsn: current_lsn,
                                 reason: "incomplete frame in a closed segment".to_string(),
@@ -3178,15 +3615,12 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
                 stats.records_copied += copied.len() as u64;
             }
 
-            let file_size = std::fs::metadata(&segment_info.path)
-                .map(|m| m.len())
-                .unwrap_or(0);
             crate::failpoint!("compact.before_segment_remove");
             self.durability
                 .remove_file(&segment_info.path)
                 .map_err(|e| Error::io(&segment_info.path, e))?;
             stats.segments_compacted += 1;
-            stats.bytes_reclaimed += file_size;
+            stats.bytes_reclaimed += file_len;
         }
 
         self.compact_packs()?;
@@ -3205,7 +3639,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         if let Some(head) = self.index.head(name)? {
             return Ok((head.object_id, head.version + 1));
         }
-        if let Some(previous) = self.index.versions_of(name)?.first() {
+        if let Some(previous) = self.index.latest_version_of(name)? {
             return Ok((previous.object_id, previous.version + 1));
         }
         Ok((ObjectId(random_bytes::<16>()?), 1))
@@ -3354,15 +3788,16 @@ fn scrub_with<D: Durability>(
     let mut report = ScrubReport::default();
 
     // One streaming pass over the loose fan-out: verify blobs and collect
-    // strays together.
+    // strays together, reusing one 64 KiB read buffer across all files.
     let mut corrupt = Vec::new();
     let mut strays = Vec::new();
     let mut checked = 0u64;
     let mut bytes = 0u64;
+    let mut verify_buf = vec![0u8; 64 * 1024];
     blobs.walk(|entry| {
         match entry {
-            crate::blob::LooseEntry::Blob { hash, .. } => {
-                match blobs.verify(&hash)? {
+            crate::blob::LooseEntry::Blob { hash, path, .. } => {
+                match blobs.verify_path_with_buf(&path, &hash, &mut verify_buf)? {
                     Verification::Ok { len } => bytes += len,
                     Verification::Corrupt { len, .. } => {
                         bytes += len;
@@ -3390,7 +3825,7 @@ fn scrub_with<D: Durability>(
     let mut missing = Vec::new();
     crate::index::referenced_chunks_in(conn, &mut |hash| {
         referenced += 1;
-        if !blobs.contains(&hash) && crate::index::pack_entry_in(conn, &hash)?.is_none() {
+        if crate::index::pack_entry_in(conn, &hash)?.is_none() && !blobs.contains(&hash) {
             missing.push(hash);
         }
         Ok(())
@@ -3437,9 +3872,19 @@ fn scrub_with<D: Durability>(
     let mut packed_bytes = 0u64;
     let mut packed_corrupt = Vec::new();
     for pack_id in crate::index::list_pack_ids_in(conn)? {
+        let pack_path = packs_dir.join(format!("{pack_id}.pack"));
+        let pack_file = File::open(&pack_path).ok();
         for (hash, offset, len) in crate::index::pack_entries_for_pack_in(conn, &pack_id)? {
             packed_checked += 1;
-            match crate::pack::read_pack_blob(packs_dir, &pack_id, offset, len, &hash) {
+            let res = match &pack_file {
+                Some(file) => {
+                    crate::pack::read_pack_blob_from_file(file, &pack_path, offset, len, &hash)
+                }
+                None => Err(Error::BlobMissing {
+                    hash: hash.to_hex(),
+                }),
+            };
+            match res {
                 Ok(payload) => packed_bytes += payload.len() as u64,
                 Err(_) => packed_corrupt.push(hash),
             }
@@ -3449,6 +3894,111 @@ fn scrub_with<D: Durability>(
     report.packed_bytes_checked = packed_bytes;
     report.packed_corrupt = packed_corrupt;
     Ok(report)
+}
+
+/// Detached verifier for a resumable upload session.
+///
+/// Obtained from [`Engine::begin_commit_upload_session`] and executed outside
+/// `&mut Engine` so verifying and decrypting multi-gigabyte uploads does not
+/// block concurrent writes.
+#[derive(Debug)]
+pub struct SessionCommitter {
+    session_id: String,
+    name: String,
+    crypto_scheme: u8,
+    chunks: Vec<(u32, Blake3, u32)>,
+    resolved: Vec<ResolvedChunk>,
+    reader: BlobReader,
+}
+
+impl SessionCommitter {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Read, BLAKE3-verify, and optionally AEAD-decrypt every chunk of the
+    /// session outside `&mut Engine`, computing the manifest content hash and
+    /// logical plaintext size.
+    pub fn prepare(self) -> Result<PreparedSessionCommit> {
+        let mut content_hasher = crate::hash::Blake3Hasher::new();
+        let mut body_chunks = Vec::with_capacity(self.resolved.len());
+        let mut total_size = 0u64;
+
+        for chunk in &self.resolved {
+            let chunk_bytes = self.reader.fetch_chunk(chunk)?;
+            if chunk_bytes.len() as u64 != u64::from(chunk.len) {
+                return Err(Error::ChunkLenMismatch {
+                    hash: chunk.hash.to_hex(),
+                    expected: u64::from(chunk.len),
+                    actual: chunk_bytes.len() as u64,
+                });
+            }
+            let plain_bytes = if self.crypto_scheme == 1 {
+                let crypto = self.reader.crypto.as_ref().ok_or(Error::KeyRequired)?;
+                crypto.decrypt_chunk_in_place(chunk_bytes)?
+            } else {
+                chunk_bytes
+            };
+            let expected_len = if self.crypto_scheme == 1 {
+                plain_bytes.len() as u64 + crate::crypto::CRYPTO_OVERHEAD as u64
+            } else {
+                plain_bytes.len() as u64
+            };
+            if expected_len != u64::from(chunk.len) {
+                return Err(Error::ChunkLenMismatch {
+                    hash: chunk.hash.to_hex(),
+                    expected: u64::from(chunk.len),
+                    actual: expected_len,
+                });
+            }
+            content_hasher.update(&plain_bytes);
+            total_size += plain_bytes.len() as u64;
+            body_chunks.push(crate::journal::ChunkRef {
+                hash: chunk.hash,
+                len: chunk.len,
+            });
+        }
+
+        Ok(PreparedSessionCommit {
+            session_id: self.session_id,
+            name: self.name,
+            crypto_scheme: self.crypto_scheme,
+            expected_chunks: self.chunks,
+            body_chunks,
+            total_size,
+            content_hash: content_hasher.finish(),
+        })
+    }
+}
+
+/// Verified resumable upload ready for [`Engine::finish_commit_upload_session`].
+#[derive(Debug)]
+pub struct PreparedSessionCommit {
+    session_id: String,
+    name: String,
+    crypto_scheme: u8,
+    expected_chunks: Vec<(u32, Blake3, u32)>,
+    body_chunks: Vec<crate::journal::ChunkRef>,
+    total_size: u64,
+    content_hash: Blake3,
+}
+
+impl PreparedSessionCommit {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn size(&self) -> u64 {
+        self.total_size
+    }
 }
 
 /// A scrub detached from the engine. See [`Engine::scrubber`].

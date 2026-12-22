@@ -13,7 +13,9 @@
 //! 4. **AEAD Tamper Detection**: Any modified byte in the ciphertext immediately fails
 //!    Poly1305 MAC authentication upon decryption.
 
-use argon2::Argon2;
+use std::sync::Arc;
+
+use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -32,6 +34,12 @@ pub const CRYPTO_OVERHEAD: usize = NONCE_LEN + TAG_LEN;
 
 /// Default salt used for passphrase key derivation if no custom salt is supplied.
 pub const DEFAULT_KDF_SALT: &[u8] = b"LocalGarage.MasterKey.Salt.v1";
+
+/// Pinned Argon2id parameters matching `argon2 0.5` defaults (19 MiB, 2 iterations, 1 lane).
+/// Pinning explicitly ensures future crate upgrades can never silently change vault key derivation.
+const KDF_MEMORY_KIB: u32 = 19_456;
+const KDF_ITERATIONS: u32 = 2;
+const KDF_PARALLELISM: u32 = 1;
 
 /// A 256-bit cryptographic master key that is automatically wiped from memory on drop.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -56,7 +64,7 @@ impl MasterKey {
         &self.bytes
     }
 
-    /// Derive a 256-bit master key from a user passphrase using Argon2id.
+    /// Derive a 256-bit master key from a user passphrase using pinned Argon2id parameters.
     pub fn from_passphrase(passphrase: &str, salt: Option<&[u8]>) -> Result<Self> {
         let salt_bytes = salt.unwrap_or(DEFAULT_KDF_SALT);
         if salt_bytes.len() < 8 {
@@ -66,7 +74,9 @@ impl MasterKey {
         }
 
         let mut key_bytes = [0u8; 32];
-        let argon = Argon2::default();
+        let params = Params::new(KDF_MEMORY_KIB, KDF_ITERATIONS, KDF_PARALLELISM, None)
+            .map_err(|e| Error::Crypto(format!("Invalid Argon2 parameters: {e}")))?;
+        let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
         argon
             .hash_password_into(passphrase.as_bytes(), salt_bytes, &mut key_bytes)
             .map_err(|e| Error::Crypto(format!("Argon2 key derivation failed: {e}")))?;
@@ -116,13 +126,15 @@ impl MasterKey {
 /// Cryptographic suite executing convergent ChaCha20-Poly1305 AEAD chunk encryption.
 #[derive(Debug, Clone)]
 pub struct CryptoSuite {
-    master_key: MasterKey,
+    master_key: Arc<MasterKey>,
 }
 
 impl CryptoSuite {
     /// Instantiate a new cryptographic suite bound to a master key.
     pub fn new(master_key: MasterKey) -> Self {
-        Self { master_key }
+        Self {
+            master_key: Arc::new(master_key),
+        }
     }
 
     /// Retrieve reference to master key.
@@ -141,11 +153,8 @@ impl CryptoSuite {
         nonce
     }
 
-    /// Encrypt a chunk payload using convergent ChaCha20-Poly1305 AEAD in-place.
-    ///
-    /// Encrypted envelope structure: `[12-byte Nonce] + [Ciphertext + 16-byte Poly1305 Tag]`.
-    /// Returns: `(encrypted_payload, cipher_hash)`
-    pub fn encrypt_chunk(&self, plain_bytes: &[u8]) -> Result<(Vec<u8>, Blake3)> {
+    /// Encrypt a chunk payload using convergent ChaCha20-Poly1305 AEAD without hashing the output.
+    fn encrypt_chunk_raw(&self, plain_bytes: &[u8]) -> Result<Vec<u8>> {
         let nonce_bytes = self.derive_chunk_nonce(plain_bytes);
         let cipher = ChaCha20Poly1305::new(Key::from_slice(self.master_key.as_bytes()));
         let nonce = Nonce::from_slice(&nonce_bytes);
@@ -163,7 +172,15 @@ impl CryptoSuite {
             })?;
 
         payload.extend_from_slice(tag.as_slice());
+        Ok(payload)
+    }
 
+    /// Encrypt a chunk payload using convergent ChaCha20-Poly1305 AEAD in-place.
+    ///
+    /// Encrypted envelope structure: `[12-byte Nonce] + [Ciphertext + 16-byte Poly1305 Tag]`.
+    /// Returns: `(encrypted_payload, cipher_hash)`
+    pub fn encrypt_chunk(&self, plain_bytes: &[u8]) -> Result<(Vec<u8>, Blake3)> {
+        let payload = self.encrypt_chunk_raw(plain_bytes)?;
         let cipher_hash = Blake3::of(&payload);
         Ok((payload, cipher_hash))
     }
@@ -196,10 +213,45 @@ impl CryptoSuite {
         Ok(decrypted)
     }
 
-    /// Encrypt an inline payload.
+    /// Decrypt an owned chunk payload in place without allocating a second buffer.
+    ///
+    /// On success, the plaintext occupies `buf[..plain_len]` (`buf` is truncated to `plain_len`).
+    pub fn decrypt_chunk_in_place(&self, mut encrypted_payload: Vec<u8>) -> Result<Vec<u8>> {
+        if encrypted_payload.len() < CRYPTO_OVERHEAD {
+            return Err(Error::Crypto(format!(
+                "Encrypted chunk payload is too short (got {} bytes, minimum is {CRYPTO_OVERHEAD})",
+                encrypted_payload.len()
+            )));
+        }
+
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        nonce_bytes.copy_from_slice(&encrypted_payload[..NONCE_LEN]);
+        let tag_start = encrypted_payload.len() - TAG_LEN;
+        let mut tag_bytes = [0u8; TAG_LEN];
+        tag_bytes.copy_from_slice(&encrypted_payload[tag_start..]);
+        let plain_len = tag_start - NONCE_LEN;
+
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(self.master_key.as_bytes()));
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let tag = Tag::from_slice(&tag_bytes);
+
+        cipher
+            .decrypt_in_place_detached(
+                nonce,
+                b"",
+                &mut encrypted_payload[NONCE_LEN..tag_start],
+                tag,
+            )
+            .map_err(|_| Error::WrongKey)?;
+
+        encrypted_payload.copy_within(NONCE_LEN..tag_start, 0);
+        encrypted_payload.truncate(plain_len);
+        Ok(encrypted_payload)
+    }
+
+    /// Encrypt an inline payload without computing a discarded ciphertext hash.
     pub fn encrypt_inline(&self, plain_bytes: &[u8]) -> Result<Vec<u8>> {
-        let (encrypted, _) = self.encrypt_chunk(plain_bytes)?;
-        Ok(encrypted)
+        self.encrypt_chunk_raw(plain_bytes)
     }
 
     /// Decrypt an inline payload.

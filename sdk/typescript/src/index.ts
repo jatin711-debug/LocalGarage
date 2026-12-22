@@ -1,5 +1,5 @@
 /**
- * Official TypeScript/JavaScript client for LocalGarage v0.7.2.
+ * Official TypeScript/JavaScript client for LocalGarage v0.8.0.
  *
  * The daemon is the authority for authentication, ownership, quota, and
  * integrity. This client only wraps HTTP and validates response boundaries; it
@@ -229,6 +229,7 @@ export interface ClientConfig {
 
 export interface ResumableUploadOptions {
   chunkSize?: number;
+  concurrency?: number;
   signal?: AbortSignal;
   onProgress?: (uploadedBytes: number, totalBytes: number) => void;
 }
@@ -295,6 +296,26 @@ function writeRetryDelay(error: LocalGarageError, attempt: number): number {
   return Math.min(200 * 2 ** attempt, 2000);
 }
 
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  if (signal.aborted) {
+    return Promise.reject(new DOMException("Upload cancelled", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Upload cancelled", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 type JsonRecord = Record<string, unknown>;
 
 export class LocalGarageClient {
@@ -338,13 +359,18 @@ export class LocalGarageClient {
     return this.endpoint;
   }
 
-  private headers(custom?: Record<string, string>, mutating = false): Headers {
-    const headers = new Headers();
-    headers.set("Accept", "application/json");
-    if (this.token) headers.set("Authorization", `Bearer ${this.token}`);
-    if (this.sessionCookie) headers.set("Cookie", this.sessionCookie);
-    if (mutating && this.csrfToken) headers.set("X-CSRF-Token", this.csrfToken);
-    for (const [key, value] of Object.entries(custom ?? {})) headers.set(key, value);
+  private headers(custom?: HeadersInit, mutating = false): Headers {
+    const headers = new Headers(custom);
+    if (!headers.has("Accept")) headers.set("Accept", "application/json");
+    if (this.token && !headers.has("Authorization")) {
+      headers.set("Authorization", `Bearer ${this.token}`);
+    }
+    if (this.sessionCookie && !headers.has("Cookie")) {
+      headers.set("Cookie", this.sessionCookie);
+    }
+    if (mutating && this.csrfToken && !headers.has("X-CSRF-Token")) {
+      headers.set("X-CSRF-Token", this.csrfToken);
+    }
     return headers;
   }
 
@@ -363,10 +389,7 @@ export class LocalGarageClient {
   private async request(path: string, init: RequestInit = {}, mutating = false): Promise<Response> {
     const response = await this.requestFetch(`${this.endpoint}${path}`, {
       ...init,
-      headers: this.headers(
-        Object.fromEntries(new Headers(init.headers).entries()),
-        mutating,
-      ),
+      headers: this.headers(init.headers, mutating),
       credentials: init.credentials ?? this.credentials,
     });
     if (response.ok) return response;
@@ -376,16 +399,22 @@ export class LocalGarageClient {
     let message = `${response.status} ${response.statusText}`;
     let kind = "http_error";
     let durableThroughLsn: number | undefined;
-    try {
-      const payload = (await response.clone().json()) as JsonRecord;
-      if (typeof payload.error === "string") message = payload.error;
-      if (typeof payload.kind === "string") kind = payload.kind;
-      if (typeof payload.durable_through_lsn === "number") {
-        durableThroughLsn = payload.durable_through_lsn;
+    const text = await response.text();
+    if (text) {
+      try {
+        const payload = JSON.parse(text) as JsonRecord;
+        if (payload && typeof payload === "object") {
+          if (typeof payload.error === "string") message = payload.error;
+          if (typeof payload.kind === "string") kind = payload.kind;
+          if (typeof payload.durable_through_lsn === "number") {
+            durableThroughLsn = payload.durable_through_lsn;
+          }
+        } else {
+          message = text;
+        }
+      } catch {
+        message = text;
       }
-    } catch {
-      const text = await response.text();
-      if (text) message = text;
     }
     throw new LocalGarageError(message, response.status, kind, retryAfter, durableThroughLsn);
   }
@@ -453,6 +482,7 @@ export class LocalGarageClient {
     name: string,
     data: Uint8Array | ArrayBuffer | Blob | string,
     idempotencyKey?: string,
+    signal?: AbortSignal,
   ): Promise<ObjectMeta> {
     const headers: Record<string, string> = {
       "Content-Type": "application/octet-stream",
@@ -462,7 +492,7 @@ export class LocalGarageClient {
       try {
         return await this.json<ObjectMeta>(
           `/v1/objects/${this.objectPath(name)}`,
-          { method: "PUT", headers, body: data as unknown as BodyInit },
+          { method: "PUT", headers, body: data as unknown as BodyInit, signal },
           true,
         );
       } catch (error) {
@@ -473,12 +503,15 @@ export class LocalGarageClient {
         ) {
           throw error;
         }
-        await new Promise((resolve) => setTimeout(resolve, writeRetryDelay(error, attempt)));
+        await sleepAbortable(writeRetryDelay(error, attempt), signal);
       }
     }
   }
 
-  async getResponse(name: string, range?: { start: number; end?: number }): Promise<Response> {
+  async getResponse(
+    name: string,
+    range?: { start: number; end?: number; signal?: AbortSignal },
+  ): Promise<Response> {
     const headers: Record<string, string> = {};
     if (range) {
       if (range.start < 0 || range.end !== undefined && range.end < range.start) {
@@ -486,7 +519,79 @@ export class LocalGarageClient {
       }
       headers.Range = `bytes=${range.start}-${range.end ?? ""}`;
     }
-    return this.request(`/v1/objects/${this.objectPath(name)}`, { headers });
+    return this.request(`/v1/objects/${this.objectPath(name)}`, {
+      headers,
+      signal: range?.signal,
+    });
+  }
+
+  /**
+   * Stream an object body while enforcing its declared `Content-Length`.
+   * If the stream ends short, the returned `ReadableStream` errors with a
+   * `LocalGarageError("...", status, "truncated_download")` rather than
+   * closing cleanly.
+   */
+  async getStream(
+    name: string,
+    options?: { start?: number; end?: number; signal?: AbortSignal },
+  ): Promise<ReadableStream<Uint8Array>> {
+    const range =
+      options?.start !== undefined
+        ? { start: options.start, end: options.end, signal: options.signal }
+        : undefined;
+    const response = range
+      ? await this.getResponse(name, range)
+      : await this.request(`/v1/objects/${this.objectPath(name)}`, { signal: options?.signal });
+    if (range && response.status !== 206) {
+      throw new LocalGarageError(
+        `range request returned HTTP ${response.status}`,
+        response.status,
+        "range_not_partial",
+      );
+    }
+    const expectedRaw = response.headers.get("Content-Length");
+    const expected = expectedRaw !== null ? Number(expectedRaw) : null;
+    if (!response.body) {
+      if (expected !== null && expected > 0) {
+        throw new LocalGarageError(
+          `truncated download: expected ${expected} bytes, got 0`,
+          response.status,
+          "truncated_download",
+        );
+      }
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.close();
+        },
+      });
+    }
+    const reader = response.body.getReader();
+    const status = response.status;
+    let received = 0;
+    return new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const { done, value } = await reader.read();
+        if (done) {
+          if (expected !== null && received !== expected) {
+            controller.error(
+              new LocalGarageError(
+                `truncated download: expected ${expected} bytes, got ${received}`,
+                status,
+                "truncated_download",
+              ),
+            );
+            return;
+          }
+          controller.close();
+          return;
+        }
+        received += value.byteLength;
+        controller.enqueue(value);
+      },
+      cancel(reason) {
+        return reader.cancel(reason);
+      },
+    });
   }
 
   async get(name: string): Promise<Uint8Array> {
@@ -572,10 +677,10 @@ export class LocalGarageClient {
     return new Uint8Array(await (await this.request(`/v1/thumbnails/${this.objectPath(name)}`)).arrayBuffer());
   }
 
-  async createUploadSession(name: string): Promise<string> {
+  async createUploadSession(name: string, signal?: AbortSignal): Promise<string> {
     const value = await this.json<{ session_id: string }>(
       "/v1/uploads/sessions",
-      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) },
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }), signal },
       true,
     );
     return value.session_id;
@@ -589,23 +694,42 @@ export class LocalGarageClient {
     sessionId: string,
     seq: number,
     data: Uint8Array | ArrayBuffer | Blob,
+    signal?: AbortSignal,
   ): Promise<StageChunkResponse> {
     const size = data instanceof Blob ? data.size : data instanceof ArrayBuffer ? data.byteLength : data.byteLength;
     if (size > SESSION_CHUNK_MAX) throw new Error(`session chunks must be <= ${SESSION_CHUNK_MAX} bytes`);
-    return this.json<StageChunkResponse>(
-      `/v1/uploads/sessions/${this.component(sessionId)}/chunks/${seq}`,
-      { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: data as unknown as BodyInit },
-      true,
-    );
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.json<StageChunkResponse>(
+          `/v1/uploads/sessions/${this.component(sessionId)}/chunks/${seq}`,
+          {
+            method: "PUT",
+            headers: { "Content-Type": "application/octet-stream" },
+            body: data as unknown as BodyInit,
+            signal,
+          },
+          true,
+        );
+      } catch (error) {
+        if (
+          !(error instanceof LocalGarageError) ||
+          !RETRYABLE_WRITE_KINDS.has(error.kind) ||
+          attempt >= WRITE_RETRIES
+        ) {
+          throw error;
+        }
+        await sleepAbortable(writeRetryDelay(error, attempt), signal);
+      }
+    }
   }
 
   /**
    * Upload through a resumable session in bounded chunks, then commit the
    * object atomically.
    *
-   * A Blob is sliced per request, so only one chunk is read into memory at a
-   * time. Empty input is sent as a plain PUT, because the daemon refuses to
-   * commit a session that staged no chunks.
+   * A Blob is sliced per request, so only the active in-flight chunks are read
+   * into memory at a time. Empty input is sent as a plain PUT, because the
+   * daemon refuses to commit a session that staged no chunks.
    */
   async uploadResumable(
     name: string,
@@ -616,36 +740,48 @@ export class LocalGarageClient {
     if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > SESSION_CHUNK_MAX) {
       throw new Error(`chunkSize must be between 1 and ${SESSION_CHUNK_MAX}`);
     }
+    const concurrency = Math.max(1, Math.min(8, Math.floor(options.concurrency ?? 1)));
     const source: Blob | Uint8Array = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
     const total = source instanceof Blob ? source.size : source.byteLength;
     if (options.signal?.aborted) throw new DOMException("Upload cancelled", "AbortError");
     if (total === 0) {
-      const meta = await this.put(name, new Uint8Array(0));
+      const meta = await this.put(name, new Uint8Array(0), undefined, options.signal);
       options.onProgress?.(0, 0);
       return meta;
     }
-    const sessionId = await this.createUploadSession(name);
+    const sessionId = await this.createUploadSession(name, options.signal);
+    const totalChunks = Math.ceil(total / chunkSize);
+    let uploadedBytes = 0;
+    let nextSeq = 0;
     try {
-      for (let offset = 0, seq = 0; offset < total; offset += chunkSize, seq += 1) {
-        if (options.signal?.aborted) throw new DOMException("Upload cancelled", "AbortError");
-        const end = Math.min(offset + chunkSize, total);
-        // Blob.slice is lazy and subarray is a view: neither copies the input.
-        const chunk = source instanceof Blob ? source.slice(offset, end) : source.subarray(offset, end);
-        await this.stageChunk(sessionId, seq, chunk);
-        options.onProgress?.(end, total);
-      }
+      const workerCount = Math.min(concurrency, totalChunks);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (true) {
+          if (options.signal?.aborted) throw new DOMException("Upload cancelled", "AbortError");
+          const seq = nextSeq++;
+          if (seq >= totalChunks) return;
+          const offset = seq * chunkSize;
+          const end = Math.min(offset + chunkSize, total);
+          // Blob.slice is lazy and subarray is a view: neither copies the input.
+          const chunk = source instanceof Blob ? source.slice(offset, end) : source.subarray(offset, end);
+          await this.stageChunk(sessionId, seq, chunk, options.signal);
+          uploadedBytes += end - offset;
+          options.onProgress?.(uploadedBytes, total);
+        }
+      });
+      await Promise.all(workers);
       // Await here so a failed commit still aborts the session below.
-      return await this.commitUploadSession(sessionId);
+      return await this.commitUploadSession(sessionId, options.signal);
     } catch (error) {
       try { await this.abortUploadSession(sessionId); } catch { /* preserve upload error */ }
       throw error;
     }
   }
 
-  async commitUploadSession(sessionId: string): Promise<ObjectMeta> {
+  async commitUploadSession(sessionId: string, signal?: AbortSignal): Promise<ObjectMeta> {
     return this.json<ObjectMeta>(
       `/v1/uploads/sessions/${this.component(sessionId)}/commit`,
-      { method: "POST" },
+      { method: "POST", signal },
       true,
     );
   }

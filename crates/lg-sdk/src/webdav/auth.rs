@@ -7,9 +7,13 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use digest_auth::{AuthContext, AuthorizationHeader, Qop};
-use std::{collections::VecDeque, io, net::SocketAddr, sync::Arc};
+use std::{
+    collections::VecDeque,
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
 use subtle::ConstantTimeEq;
-use tokio::sync::Mutex;
 
 const REALM: &str = "LocalGarage mount";
 const MAX_CHALLENGES: usize = 256;
@@ -71,7 +75,7 @@ impl MountAuth {
             })
     }
 
-    async fn accepts_digest(&self, params: &str, method: &str, target: &str) -> bool {
+    fn accepts_digest(&self, params: &str, method: &str, target: &str) -> bool {
         let Ok(mut auth) = AuthorizationHeader::parse(params) else {
             return false;
         };
@@ -99,13 +103,13 @@ impl MountAuth {
         }
         self.challenges
             .lock()
-            .await
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter_mut()
             .find(|c| c.nonce == auth.nonce)
             .is_some_and(|c| c.accept(auth.nc))
     }
 
-    async fn challenge(&self) -> Response {
+    fn challenge(&self) -> Response {
         let Ok(nonce) = random_hex() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
@@ -115,15 +119,20 @@ impl MountAuth {
         let Ok(digest) = HeaderValue::from_str(&digest) else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        let mut challenges = self.challenges.lock().await;
-        if challenges.len() == MAX_CHALLENGES {
-            challenges.pop_front();
+        {
+            let mut challenges = self
+                .challenges
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if challenges.len() == MAX_CHALLENGES {
+                challenges.pop_front();
+            }
+            challenges.push_back(Challenge {
+                nonce,
+                highest: 0,
+                seen: 0,
+            });
         }
-        challenges.push_back(Challenge {
-            nonce,
-            highest: 0,
-            seen: 0,
-        });
         let mut response = StatusCode::UNAUTHORIZED.into_response();
         response
             .headers_mut()
@@ -162,13 +171,12 @@ pub(super) async fn authorize(
         }
         Some((scheme, params)) if scheme.eq_ignore_ascii_case("Digest") => {
             auth.accepts_digest(params, req.method().as_str(), target)
-                .await
         }
         _ => false,
     };
     if allowed {
         next.run(req).await
     } else {
-        auth.challenge().await
+        auth.challenge()
     }
 }

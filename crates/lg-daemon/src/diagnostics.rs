@@ -63,19 +63,27 @@ pub struct DiagnosticSnapshot {
     pub replication: Option<crate::replication::FollowerStatus>,
 }
 
-/// Return a short-lived cached snapshot when one is available.
+/// Return a short-lived cached snapshot when one is available, otherwise
+/// rebuild fast metadata using the last completed scrub report (running an
+/// initial full scrub only if none has run yet).
 ///
 /// Diagnostics are derived observations, not authority. The cache is safe to
-/// discard and a caller that needs an immediate scan can use [`collect_fresh`].
+/// discard and a caller that needs an immediate payload scrub can use
+/// [`collect_fresh`].
 pub fn collect(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
     if let Some(snapshot) = state.cache().diagnostics() {
         return Ok((*snapshot).clone());
     }
 
+    if let Some(last_scrub) = state.cache().last_scrub() {
+        return collect_with_scrub(state, Some(last_scrub));
+    }
+
     collect_fresh(state)
 }
 
-/// Run the complete diagnostic scan and replace the short-lived cached view.
+/// Run the complete diagnostic scan (including a full payload scrub) and
+/// replace the short-lived cached view.
 pub fn collect_fresh(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
     // One full scan at a time. Callers that queue behind a scan share its
     // result instead of stacking scrubs on the same disk.
@@ -85,17 +93,27 @@ pub fn collect_fresh(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
             return Ok((*snapshot).clone());
         }
     }
+    collect_with_scrub(state, None)
+}
+
+fn collect_with_scrub(
+    state: &AppState,
+    cached_scrub: Option<lg_core::engine::ScrubReport>,
+) -> lg_core::Result<DiagnosticSnapshot> {
     let reader = state.reader();
     let data_root = state.data_root().to_path_buf();
     let backup_root = state.backups().root().to_path_buf();
-    let (stats, volume, integrity, cursor, checkpoint, usage) = (
-        reader.stats()?,
-        reader.volume_stats()?,
-        reader.integrity_check(true)?,
-        reader.last_applied_lsn()?,
-        reader.index_reader()?.checkpoint_lsn()?,
-        account_usage(&reader, state.tokens().read().accounts())?,
-    );
+    let accounts = state.tokens().read().accounts().to_vec();
+    let (stats, integrity, cursor, checkpoint, usage) = {
+        let index = reader.index_reader()?;
+        let stats = index.stats()?;
+        let integrity = index.integrity_check(true)?;
+        let cursor = index.last_applied_lsn()?;
+        let checkpoint = index.checkpoint_lsn()?;
+        let usage = account_usage(&index, &accounts)?;
+        (stats, integrity, cursor, checkpoint, usage)
+    };
+    let volume = reader.volume_stats()?;
     let (next_lsn, first_lsn, encrypted, durability) = {
         let engine = state.engine();
         let guard = engine.lock();
@@ -108,18 +126,22 @@ pub fn collect_fresh(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
     };
     let filesystem = lg_core::durability::probe_filesystem(&data_root);
     let segments = journal_stats(&data_root.join("journal"))?;
-    let staging_entries = count_entries(&data_root.join("staging"))?;
+    let (staging_entries, staging_bytes) = staging_stats(&data_root.join("staging"))?;
     let recovery = state.recovery();
-    let (scrub, missing_payloads) = {
-        // Held only to set the scrub up; the payload pass runs without the
-        // engine. Scrub already proves every retained manifest's chunks are
-        // present, so the referenced set is not hashed a second time here.
-        let scrubber = state.engine().lock().scrubber();
-        let scrub = scrubber.run()?;
-        let missing = scrub.missing.len() as u64;
-        (scrub, missing)
+    let ran_fresh_scrub = cached_scrub.is_none();
+    let scrub = match cached_scrub {
+        Some(report) => report,
+        None => {
+            // Held only to set the scrub up; the payload pass runs without the
+            // engine. Scrub already proves every retained manifest's chunks are
+            // present, so the referenced set is not hashed a second time here.
+            let scrubber = state.engine().lock().scrubber();
+            let report = scrubber.run()?;
+            state.cache().store_last_scrub(report.clone());
+            report
+        }
     };
-    let accounts = state.tokens().read().accounts().to_vec();
+    let missing_payloads = scrub.missing.len() as u64;
     let enabled_accounts = accounts.iter().filter(|account| account.enabled).count() as u64;
     let status = if integrity == "ok"
         && scrub.is_clean()
@@ -219,15 +241,17 @@ pub fn collect_fresh(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
         .metrics()
         .physical_available_bytes
         .store(snapshot.physical_available_bytes, Ordering::Relaxed);
-    state.metrics().staging_bytes.store(
-        directory_bytes(&data_root.join("staging"))?,
-        Ordering::Relaxed,
-    );
+    state
+        .metrics()
+        .staging_bytes
+        .store(staging_bytes, Ordering::Relaxed);
     state
         .metrics()
         .diagnostic_healthy
         .store(u64::from(snapshot.status == "healthy"), Ordering::Relaxed);
-    Metrics::incr(&state.metrics().scrub_corrupt, snapshot.corrupt_payloads);
+    if ran_fresh_scrub {
+        Metrics::incr(&state.metrics().scrub_corrupt, snapshot.corrupt_payloads);
+    }
     state
         .cache()
         .store_diagnostics(std::sync::Arc::new(snapshot.clone()));
@@ -235,11 +259,11 @@ pub fn collect_fresh(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
 }
 
 fn account_usage(
-    reader: &lg_core::EngineReader,
+    index: &lg_core::index::IndexReader,
     accounts: &[crate::auth::Account],
 ) -> lg_core::Result<u64> {
     accounts.iter().try_fold(0u64, |total, account| {
-        reader
+        index
             .logical_usage(&format!("users/{}/", account.id))
             .map(|value| total.saturating_add(value))
     })
@@ -264,16 +288,25 @@ fn journal_stats(path: &Path) -> lg_core::Result<(u64, u64)> {
     Ok((count, bytes))
 }
 
-fn count_entries(path: &Path) -> lg_core::Result<u64> {
+fn staging_stats(path: &Path) -> lg_core::Result<(u64, u64)> {
     if !path.exists() {
-        return Ok(0);
+        return Ok((0, 0));
     }
-    let mut count = 0u64;
+    let mut entries = 0u64;
+    let mut bytes = 0u64;
     for entry in fs::read_dir(path).map_err(|e| lg_core::Error::io(path, e))? {
-        let _entry = entry.map_err(|e| lg_core::Error::io(path, e))?;
-        count = count.saturating_add(1);
+        let entry = entry.map_err(|e| lg_core::Error::io(path, e))?;
+        entries = entries.saturating_add(1);
+        let metadata = entry
+            .metadata()
+            .map_err(|e| lg_core::Error::io(entry.path(), e))?;
+        if metadata.is_dir() {
+            bytes = bytes.saturating_add(directory_bytes(&entry.path())?);
+        } else {
+            bytes = bytes.saturating_add(metadata.len());
+        }
     }
-    Ok(count)
+    Ok((entries, bytes))
 }
 
 fn directory_bytes(path: &Path) -> lg_core::Result<u64> {

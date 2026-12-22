@@ -68,6 +68,24 @@ function applySecurityHeaders(
   }
 }
 
+const indexFile = Bun.file(indexPath);
+if (!(await indexFile.exists())) {
+  throw new Error(
+    `desktop-dist/index.html is missing; run \"bun run desktop:build\" before starting the production server`,
+  );
+}
+const indexBytes = new Uint8Array(await indexFile.arrayBuffer());
+const indexEtag = `"${Bun.hash(indexBytes).toString(16)}"`;
+
+function etagMatches(request: Request, etag: string): boolean {
+  const raw = request.headers.get("if-none-match");
+  if (!raw) return false;
+  return raw.split(",").some((candidate) => {
+    const trimmed = candidate.trim().replace(/^W\//, "");
+    return trimmed === "*" || trimmed === etag;
+  });
+}
+
 async function proxy(request: Request, url: URL): Promise<Response> {
   try {
     const headers = new Headers(request.headers);
@@ -80,15 +98,23 @@ async function proxy(request: Request, url: URL): Promise<Response> {
         request.method === "GET" || request.method === "HEAD"
           ? undefined
           : request.body,
-    });
+      redirect: "manual",
+      signal: request.signal,
+      // Keep upstream encoding intact without double decompress/recompress.
+      decompress: false,
+    } as RequestInit);
     const responseHeaders = new Headers(upstream.headers);
+    for (const name of hopByHopHeaders) responseHeaders.delete(name);
     applySecurityHeaders(responseHeaders, "api");
-    return new Response(upstream.body, {
+    return new Response(request.method === "HEAD" ? null : upstream.body, {
       status: upstream.status,
       statusText: upstream.statusText,
       headers: responseHeaders,
     });
   } catch (cause) {
+    if (cause instanceof DOMException && cause.name === "AbortError") {
+      return new Response(null, { status: 499 });
+    }
     console.error("LocalGarage daemon is unavailable", cause);
     const headers = new Headers({ "content-type": "application/json" });
     applySecurityHeaders(headers, "error");
@@ -102,40 +128,59 @@ async function proxy(request: Request, url: URL): Promise<Response> {
   }
 }
 
-async function staticFile(pathname: string): Promise<Response> {
+async function staticFile(request: Request, pathname: string): Promise<Response> {
+  const isHead = request.method === "HEAD";
   const requested = pathname === "/" ? "/index.html" : pathname;
   const filePath = resolve(distDir, `.${requested}`);
   const relativePath = relative(distDir, filePath);
   if (relativePath.startsWith("..") || relativePath.includes(`..${sep}`)) {
     const headers = new Headers({ "content-type": "text/plain; charset=utf-8" });
     applySecurityHeaders(headers, "error");
-    return new Response("Not found", { status: 404, headers });
+    return new Response(isHead ? null : "Not found", { status: 404, headers });
+  }
+  if (filePath === indexPath) {
+    const headers = new Headers({
+      "content-type": "text/html; charset=utf-8",
+      etag: indexEtag,
+    });
+    applySecurityHeaders(headers, "app");
+    if (etagMatches(request, indexEtag)) {
+      return new Response(null, { status: 304, headers });
+    }
+    return new Response(isHead ? null : indexBytes, { headers });
   }
   const file = Bun.file(filePath);
   if (await file.exists()) {
-    const headers = new Headers();
+    const etag = `W/"${file.size.toString(16)}-${file.lastModified.toString(16)}"`;
+    const headers = new Headers({ etag });
+    if (file.type) headers.set("content-type", file.type);
     applySecurityHeaders(headers, pathname.startsWith("/assets/") ? "asset" : "app");
-    return new Response(file, { headers });
+    if (etagMatches(request, etag)) {
+      return new Response(null, { status: 304, headers });
+    }
+    return new Response(isHead ? null : file, { headers });
   }
   if (pathname.includes(".")) {
     const headers = new Headers({ "content-type": "text/plain; charset=utf-8" });
     applySecurityHeaders(headers, "error");
-    return new Response("Not found", { status: 404, headers });
+    return new Response(isHead ? null : "Not found", { status: 404, headers });
   }
-  const headers = new Headers({ "content-type": "text/html; charset=utf-8" });
+  const headers = new Headers({
+    "content-type": "text/html; charset=utf-8",
+    etag: indexEtag,
+  });
   applySecurityHeaders(headers, "app");
-  return new Response(Bun.file(indexPath), { headers });
-}
-
-if (!(await Bun.file(indexPath).exists())) {
-  throw new Error(
-    `desktop-dist/index.html is missing; run \"bun run desktop:build\" before starting the production server`,
-  );
+  if (etagMatches(request, indexEtag)) {
+    return new Response(null, { status: 304, headers });
+  }
+  return new Response(isHead ? null : indexBytes, { headers });
 }
 
 Bun.serve({
   hostname: "127.0.0.1",
   port,
+  idleTimeout: 255,
+  maxRequestBodySize: 1024 * 1024 * 1024,
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === "/v1" || url.pathname.startsWith("/v1/")) {
@@ -149,7 +194,7 @@ Bun.serve({
       applySecurityHeaders(headers, "error");
       return new Response("Method not allowed", { status: 405, headers });
     }
-    return staticFile(url.pathname);
+    return staticFile(request, url.pathname);
   },
 });
 

@@ -53,7 +53,10 @@ pub struct ReplicationResponse {
 pub fn create_replication_client(
     cfg: &FollowConfig,
 ) -> Result<reqwest::Client, Box<dyn std::error::Error + Send + Sync>> {
-    let mut builder = reqwest::Client::builder();
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .tcp_nodelay(true);
 
     if let Some(ca) = &cfg.ca_cert {
         let pem = std::fs::read(ca)?;
@@ -83,13 +86,18 @@ pub fn create_pinned_replication_client(
         expected,
         algorithms: provider.signature_verification_algorithms,
     };
-    let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
+    tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
-    let builder = reqwest::Client::builder().use_preconfigured_tls(tls_config);
+    let builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .use_preconfigured_tls(tls_config);
     if let Some(ca) = &cfg.ca_cert {
         // A pinned verifier is authoritative; accepting a CA here would make
         // the ticket fingerprint advisory rather than a pin.
@@ -319,15 +327,23 @@ pub async fn run_replication_loop(
     // Transient failures pulling a chunk back off and retry from the follower's
     // durable position; only protocol violations and divergence stop the loop.
     let mut retry_delay = MIN_RETRY_DELAY;
+    let mut had_more = false;
+    const CHUNK_PULL_CONCURRENCY: usize = 4;
 
     'replication: loop {
-        tokio::select! {
-            _ = shutdown.recv() => {
-                info!("replication worker shutting down");
-                break;
+        if !had_more {
+            tokio::select! {
+                _ = shutdown.recv() => {
+                    info!("replication worker shutting down");
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
             }
-            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        } else if shutdown.try_recv().is_ok() {
+            info!("replication worker shutting down");
+            break;
         }
+        had_more = false;
         if tracker.is_promoted() {
             info!("node was promoted; follower replication stopped");
             break;
@@ -501,173 +517,191 @@ pub async fn run_replication_loop(
             break 'replication;
         }
 
-        for (lsn, record) in decoded {
-            // 2. If object commit references chunked blobs, pull any missing chunks first (Data Before Metadata)
-            if let Record::ObjectCommit(commit) = &record {
+        // 2. Collect unique chunks referenced across the batch and check local
+        // residency lock-free before pulling missing chunks concurrently
+        // (Data Before Metadata).
+        let mut unique_chunks = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (_, record) in &decoded {
+            if let Record::ObjectCommit(commit) = record {
                 if let Body::Chunked(chunks) = &commit.body {
                     for chunk_ref in chunks {
-                        let hash = chunk_ref.hash;
-                        let Some(verified) =
-                            with_engine(&state, move |guard| guard.verify_blob(&hash)).await
-                        else {
-                            tracker.note_failure(FollowerState::Stopped, "engine task panicked");
-                            break 'replication;
-                        };
+                        if seen.insert(chunk_ref.hash) {
+                            unique_chunks.push(chunk_ref.hash);
+                        }
+                    }
+                }
+            }
+        }
 
-                        let needs_pull = match verified {
-                            Ok(true) => false,
-                            Ok(false)
-                            | Err(lg_core::Error::BlobMissing { .. })
-                            | Err(lg_core::Error::BlobCorrupt { .. }) => true,
-                            Err(e) => {
-                                error!(hash = %hash.to_hex(), error = %e, "cannot verify local replicated chunk");
-                                tracker.note_failure(
-                                    FollowerState::Stopped,
-                                    format!("cannot verify local chunk {}: {e}", hash.to_hex()),
-                                );
-                                break 'replication;
-                            }
-                        };
+        if !unique_chunks.is_empty() {
+            let reader = state.reader();
+            let missing_result = tokio::task::spawn_blocking(move || {
+                let index = reader.index_reader()?;
+                let blob_reader = reader.blob_reader();
+                let mut missing = Vec::new();
+                for hash in unique_chunks {
+                    let pack_entry = index.pack_entry(&hash)?;
+                    let chunk = lg_core::engine::ResolvedChunk {
+                        hash,
+                        len: 0,
+                        pack_entry,
+                    };
+                    match blob_reader.fetch_chunk(&chunk) {
+                        Ok(_) => {}
+                        Err(
+                            lg_core::Error::BlobMissing { .. } | lg_core::Error::BlobCorrupt { .. },
+                        ) => missing.push(hash),
+                        Err(lg_core::Error::Io { source, .. })
+                            if source.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            missing.push(hash);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok::<_, lg_core::Error>(missing)
+            })
+            .await;
 
-                        if needs_pull {
-                            // Download chunk from primary: GET /v1/blobs/{hash}
+            let missing = match missing_result {
+                Ok(Ok(missing)) => missing,
+                Ok(Err(e)) => {
+                    error!(error = %e, "cannot verify local replicated chunks");
+                    tracker.note_failure(
+                        FollowerState::Stopped,
+                        format!("cannot verify local chunks: {e}"),
+                    );
+                    break 'replication;
+                }
+                Err(_) => {
+                    tracker.note_failure(FollowerState::Stopped, "chunk verify task panicked");
+                    break 'replication;
+                }
+            };
+
+            if !missing.is_empty() {
+                let mut iter = missing.into_iter();
+                let mut in_flight = tokio::task::JoinSet::new();
+                let mut pull_err: Option<String> = None;
+
+                loop {
+                    while pull_err.is_none() && in_flight.len() < CHUNK_PULL_CONCURRENCY {
+                        let Some(hash) = iter.next() else { break };
+                        let client = client.clone();
+                        let primary_base = primary_base.clone();
+                        let token = cfg.token.clone();
+                        in_flight.spawn(async move {
                             let blob_url = format!("{primary_base}/v1/blobs/{}", hash.to_hex());
                             let mut blob_req = client.get(&blob_url);
-                            if let Some(token) = &cfg.token {
+                            if let Some(tok) = &token {
                                 blob_req =
-                                    blob_req.header("Authorization", format!("Bearer {token}"));
+                                    blob_req.header("Authorization", format!("Bearer {tok}"));
                             }
+                            let blob_resp = blob_req
+                                .send()
+                                .await
+                                .map_err(|e| format!("chunk {} pull failed: {e}", hash.to_hex()))?;
+                            if !blob_resp.status().is_success() {
+                                return Err(format!(
+                                    "chunk {} pull answered HTTP {}",
+                                    hash.to_hex(),
+                                    blob_resp.status()
+                                ));
+                            }
+                            let bytes = blob_resp.bytes().await.map_err(|e| {
+                                format!("chunk {} read incomplete: {e}", hash.to_hex())
+                            })?;
+                            Ok::<_, String>((hash, bytes))
+                        });
+                    }
 
-                            let blob_resp = match blob_req.send().await {
-                                Ok(r) if r.status().is_success() => r,
-                                Ok(r) => {
-                                    warn!(hash = %hash.to_hex(), status = %r.status(), retry_in = ?retry_delay, "failed to pull missing chunk from primary; retrying");
-                                    tracker.note_failure(
-                                        FollowerState::Retrying,
-                                        format!(
-                                            "chunk {} pull answered HTTP {}",
-                                            hash.to_hex(),
-                                            r.status()
-                                        ),
-                                    );
-                                    if !pause(&mut shutdown, &mut retry_delay).await {
-                                        break 'replication;
-                                    }
-                                    continue 'replication;
-                                }
-                                Err(e) => {
-                                    warn!(hash = %hash.to_hex(), error = %e, retry_in = ?retry_delay, "network error while pulling chunk from primary; retrying");
-                                    tracker.note_failure(
-                                        FollowerState::Retrying,
-                                        format!("chunk {} pull failed: {e}", hash.to_hex()),
-                                    );
-                                    if !pause(&mut shutdown, &mut retry_delay).await {
-                                        break 'replication;
-                                    }
-                                    continue 'replication;
-                                }
-                            };
-
-                            let bytes = match blob_resp.bytes().await {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    warn!(hash = %hash.to_hex(), error = %e, retry_in = ?retry_delay, "incomplete chunk read from primary; retrying");
-                                    tracker.note_failure(
-                                        FollowerState::Retrying,
-                                        format!("chunk {} read incomplete: {e}", hash.to_hex()),
-                                    );
-                                    if !pause(&mut shutdown, &mut retry_delay).await {
-                                        break 'replication;
-                                    }
-                                    continue 'replication;
-                                }
-                            };
-
-                            // Verify and store chunk locally. repair_blob
-                            // checks the bytes against their address first.
-                            let Some(stored) = with_engine(&state, move |guard| {
-                                guard
-                                    .repair_blob(&hash, &bytes)
-                                    .and_then(|()| guard.verify_blob(&hash))
-                            })
-                            .await
+                    let Some(joined) = in_flight.join_next().await else {
+                        break;
+                    };
+                    match joined {
+                        Ok(Ok((hash, bytes))) => {
+                            // repair_blob cryptographically verifies bytes against hash before storing.
+                            let Some(stored) =
+                                with_engine(&state, move |guard| guard.repair_blob(&hash, &bytes))
+                                    .await
                             else {
                                 tracker
                                     .note_failure(FollowerState::Stopped, "engine task panicked");
                                 break 'replication;
                             };
-                            match stored {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    warn!(hash = %hash.to_hex(), retry_in = ?retry_delay, "pulled chunk failed local verification; retrying");
-                                    tracker.note_failure(
-                                        FollowerState::Retrying,
-                                        format!(
-                                            "pulled chunk {} failed verification",
-                                            hash.to_hex()
-                                        ),
-                                    );
-                                    if !pause(&mut shutdown, &mut retry_delay).await {
-                                        break 'replication;
-                                    }
-                                    continue 'replication;
-                                }
-                                Err(e) => {
-                                    warn!(hash = %hash.to_hex(), error = %e, retry_in = ?retry_delay, "failed to store pulled chunk; retrying");
-                                    tracker.note_failure(
-                                        FollowerState::Retrying,
-                                        format!("cannot store chunk {}: {e}", hash.to_hex()),
-                                    );
-                                    if !pause(&mut shutdown, &mut retry_delay).await {
-                                        break 'replication;
-                                    }
-                                    continue 'replication;
-                                }
+                            if let Err(e) = stored {
+                                pull_err =
+                                    Some(format!("cannot store chunk {}: {e}", hash.to_hex()));
+                                in_flight.abort_all();
+                            }
+                        }
+                        Ok(Err(msg)) => {
+                            pull_err = Some(msg);
+                            in_flight.abort_all();
+                        }
+                        Err(e) => {
+                            if !e.is_cancelled() {
+                                pull_err = Some(format!("chunk pull task failed: {e}"));
+                                in_flight.abort_all();
                             }
                         }
                     }
                 }
-            }
 
-            // 3. Atomically apply replicated record to local journal and
-            // index.db. Authorization follows the replicated history in apply
-            // order; a revocation must not wait for a restart. A promotion
-            // that won the engine first ends replication here.
-            let tokens = state.tokens().clone();
-            let promoted = tracker.clone();
-            let Some(applied) = with_engine(&state, move |guard| {
-                if promoted.is_promoted() {
-                    return Ok(false);
-                }
-                guard.apply_replicated_record(lsn, &record)?;
-                crate::auth::refresh_after_replicated(&tokens, &record, guard)?;
-                Ok::<bool, lg_core::Error>(true)
-            })
-            .await
-            else {
-                tracker.note_failure(FollowerState::Stopped, "engine task panicked");
-                break 'replication;
-            };
-            match applied {
-                Ok(true) => {}
-                Ok(false) => {
-                    info!(lsn, "node was promoted; follower replication stopped");
-                    break 'replication;
-                }
-                Err(e) => {
-                    error!(lsn, error = %e, "failed to apply replicated record to follower");
-                    tracker.note_failure(
-                        FollowerState::Stopped,
-                        format!("cannot apply lsn {lsn}: {e}"),
-                    );
-                    break 'replication;
+                if let Some(msg) = pull_err {
+                    warn!(error = %msg, retry_in = ?retry_delay, "failed to pull missing chunk from primary; retrying");
+                    tracker.note_failure(FollowerState::Retrying, msg);
+                    if !pause(&mut shutdown, &mut retry_delay).await {
+                        break 'replication;
+                    }
+                    continue 'replication;
                 }
             }
-
-            tracker.update_follower(|status| status.applied_next_lsn = Some(lsn + 1));
-            state.metrics().requests.fetch_add(1, Relaxed);
-            retry_delay = MIN_RETRY_DELAY;
         }
+
+        // 3. Atomically apply the entire batch under one journal fsync and one
+        // SQLite transaction. Authorization follows the replicated history in
+        // apply order; a promotion that won the engine first stops here.
+        let batch_count = decoded.len() as u64;
+        let last_lsn = decoded.last().map_or(local_lsn, |(lsn, _)| *lsn);
+        let tokens = state.tokens().clone();
+        let promoted = tracker.clone();
+        let Some(applied) = with_engine(&state, move |guard| {
+            if promoted.is_promoted() {
+                return Ok(false);
+            }
+            guard.apply_replicated_batch(&decoded)?;
+            for (_, record) in &decoded {
+                crate::auth::refresh_after_replicated(&tokens, record, guard)?;
+            }
+            Ok::<bool, lg_core::Error>(true)
+        })
+        .await
+        else {
+            tracker.note_failure(FollowerState::Stopped, "engine task panicked");
+            break 'replication;
+        };
+        match applied {
+            Ok(true) => {}
+            Ok(false) => {
+                info!(last_lsn, "node was promoted; follower replication stopped");
+                break 'replication;
+            }
+            Err(e) => {
+                error!(last_lsn, error = %e, "failed to apply replicated batch to follower");
+                tracker.note_failure(
+                    FollowerState::Stopped,
+                    format!("cannot apply batch ending at lsn {last_lsn}: {e}"),
+                );
+                break 'replication;
+            }
+        }
+
+        tracker.update_follower(|status| status.applied_next_lsn = Some(last_lsn + 1));
+        state.metrics().requests.fetch_add(batch_count, Relaxed);
+        retry_delay = MIN_RETRY_DELAY;
+        had_more = batch.has_more;
     }
 
     tracker.update_follower(|status| {
