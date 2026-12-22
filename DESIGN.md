@@ -366,7 +366,10 @@ temporary password and `must_change_password=true`. The plaintext onboarding
 secret is returned once by the create endpoint and is not retained in the
 journal. A first-login browser session can call only the CSRF-protected
 `POST /v1/auth/password`; every normal library or administration route rejects
-that session until the password change is durably journaled.
+that session until the password change is durably journaled. The same applies
+after an administrator resets another account's password over HTTP.
+`lg user reset-password` on the daemon host sets a permanent password, so an
+operator can recover their own account without a browser.
 
 The Admin dashboard reads derived logical usage and edits the account's
 plaintext-byte quota. Upload admission checks the authenticated owner prefix

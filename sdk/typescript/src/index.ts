@@ -1,5 +1,5 @@
 /**
- * Official TypeScript/JavaScript client for LocalGarage v0.9.0.
+ * Official TypeScript/JavaScript client for LocalGarage v0.10.0.
  *
  * The daemon is the authority for authentication, ownership, quota, and
  * integrity. This client only wraps HTTP and validates response boundaries; it
@@ -429,6 +429,7 @@ export class LocalGarageClient {
     return this.json<NodeHealth>("/v1/health");
   }
 
+  /** Fetch Prometheus exposition text. Needs an administrator token. */
   async metrics(): Promise<string> {
     return (await this.request("/v1/metrics")).text();
   }

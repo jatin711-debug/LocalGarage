@@ -1397,6 +1397,9 @@ where
 /// Replace an account password by appending a new journaled account state.
 /// Existing sessions are intentionally not retained after a credential reset;
 /// callers must clear them in the node-local session store.
+///
+/// The new password is permanent. This is for an operator on the daemon host,
+/// who may be recovering their own account without a browser.
 pub fn reset_account_password<D, C>(
     engine: &mut Engine<D, C>,
     username: &str,
@@ -1420,15 +1423,17 @@ where
     C: lg_core::chunk::Chunker,
 {
     let password_hash = hash_password_for_storage(password)?;
-    reset_account_password_hash_with_actor(engine, username, password_hash, actor_account_id)
+    reset_account_password_hash_with_actor(engine, username, password_hash, false, actor_account_id)
 }
 
 /// Replace an account password using an Argon2id hash already computed outside
-/// the engine lock.
+/// the engine lock. With `must_change_password` the account can do nothing but
+/// choose its own password after signing in.
 pub fn reset_account_password_hash_with_actor<D, C>(
     engine: &mut Engine<D, C>,
     username: &str,
     password_hash: String,
+    must_change_password: bool,
     actor_account_id: Option<&str>,
 ) -> Result<Account>
 where
@@ -1443,7 +1448,7 @@ where
         .ok_or_else(|| lg_core::Error::NotFound(format!("account not found: {normalized}")))?;
     let updated = Account {
         password_hash,
-        must_change_password: false,
+        must_change_password,
         ..account
     };
     let value = serde_json::to_string(&updated)

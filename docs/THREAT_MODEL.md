@@ -9,8 +9,8 @@ discrepancy is listed in the findings table.
 **Status.** F1, F2, F6 and F8 were fixed together with this review, each with
 a regression test in `crates/lg-daemon/tests/it/authz.rs`; the sections below
 describe the code as reviewed, before those fixes. A later pass fixed F3
-and F4 (524603d) and F5 (bb46bb8), as recorded in the findings table. Remaining work is tracked
-in [`PRODUCTION_HARDENING_PLAN.md`](PRODUCTION_HARDENING_PLAN.md).
+and F4 (524603d) and F5 (bb46bb8), and another fixed F16, F20 and the key file
+part of F17, as recorded in the findings table. Remaining work is tracked in [`PRODUCTION_HARDENING_PLAN.md`](PRODUCTION_HARDENING_PLAN.md).
 
 Severity scale: **high** is directly exploitable for unauthorized data access
 or loss; **medium** is exploitable under realistic conditions or defeats a
@@ -467,11 +467,11 @@ in recoverable form.
 | F13 | P2P | low | A pull-token holder can pin compaction at LSN 0 by polling `from_lsn=0`; the ack is recorded before validation. | `routes.rs:2261`, `crates/lg-daemon/src/replication.rs:236-248` | Record the ack only after a successful, in-range read; cap retention by size. |
 | F14 | P2P | low | Tickets are unsigned, unexpiring, and carry any token the operator supplies, including a node admin token. | `crates/lg-daemon/src/p2p.rs:20-47`, `main.rs:1132-1144` | Mint a dedicated replication token inside `p2p ticket`; add an expiry. |
 | F15 | Proxy | low | Anonymous mode's loopback check does not cover tunnels or DNS rebinding; the daemon does not validate `Host`. | `lib.rs:600-606` | Refuse anonymous mode when tokens exist or require an explicit unsafe flag; validate `Host` on loopback binds. |
-| F16 | Proxy | low | `/v1/metrics` is unauthenticated and exposes node capacity, usage, and auth counters (contradicts DESIGN.md:372). | `routes.rs:780-786` | Require admin or a metrics token, or bind metrics separately. |
-| F17 | Redaction | low | TLS private key and data directory created with default permissions. | `crates/lg-daemon/src/tls.rs:83-84` | Create `key.pem` with mode 0600 (and restrict the data dir) on Unix. |
+| F16 | Proxy | low | **Fixed:** `/v1/metrics` requires an administrator. `/v1/metrics` is unauthenticated and exposes node capacity, usage, and auth counters (contradicts DESIGN.md:372). | `routes.rs:780-786` | Require admin or a metrics token, or bind metrics separately. |
+| F17 | Redaction | low | **Partly fixed:** on Unix `key.pem` is readable by its owner only, also when an older version created it; the data directory still has default permissions. TLS private key and data directory created with default permissions. | `crates/lg-daemon/src/tls.rs:83-84` | Create `key.pem` with mode 0600 (and restrict the data dir) on Unix. |
 | F18 | Redaction | low | Replication tokens, passphrase, and client tokens are accepted on argv; `audit` and `backup` require it. | `main.rs:66-93`, `:336-337`, `:400-412`, `:474-476` | Accept these from stdin, file, or environment only. |
 | F19 | Sessions | low | Account delete is a disable; re-enabling restores the old password. | `auth.rs:1121-1124`, `routes.rs:476-515` | Add a `deleted` flag that blocks re-enable, or clear the verifier on delete. |
-| F20 | Sessions | low | Admin password reset sets `must_change_password = false`. | `auth.rs:1264-1267` | Set it to `true`, as account creation does. |
+| F20 | Sessions | low | **Fixed** for resets over HTTP of another account. `lg user reset-password` on the daemon host stays permanent on purpose, for recovery without a browser. Admin password reset sets `must_change_password = false`. | `auth.rs:1264-1267` | Set it to `true`, as account creation does. |
 | F21 | Bearer / SDK | low | An `lg://` URI with `token=` but no `fp`/`tls` yields plain HTTP carrying the bearer. | `crates/lg-sdk/src/lib.rs:1388`, `:1402`, `:175-176` | Refuse a token on a non-TLS `lg://` URI unless the host is loopback. |
 | F22 | Proxy | low | Discovery binds `0.0.0.0:7701` regardless of the loopback HTTP bind. | `crates/lg-daemon/src/discovery.rs:33-58` | Disable discovery when the HTTP bind is loopback, or bind it to the same interface. |
 | F23 | Redaction | info | API errors include absolute host paths. | `crates/lg-daemon/src/api_error.rs:136-140` | Map path-bearing errors to fixed messages; log the detail. |

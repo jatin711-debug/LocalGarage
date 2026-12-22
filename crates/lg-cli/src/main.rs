@@ -356,10 +356,14 @@ enum Commands {
         #[arg(long)]
         ca_cert: Option<PathBuf>,
     },
-    /// Query node metrics.
+    /// Query node metrics with an administrator token.
     Metrics {
         /// Endpoint URL (e.g. http://127.0.0.1:7700 or https://127.0.0.1:7700).
         endpoint: String,
+        /// Administrator bearer token. Prefer LG_TOKEN, which other users
+        /// of this machine cannot see.
+        #[arg(long)]
+        token: Option<String>,
         /// Trust self-signed TLS certificates without validation.
         #[arg(long)]
         insecure: bool,
@@ -1969,10 +1973,11 @@ Start-Service -Name "LocalGarage""#,
         }
         Commands::Metrics {
             endpoint,
+            token,
             insecure,
             ca_cert,
         } => {
-            let client = create_client(&endpoint, None, insecure, ca_cert.as_ref())?;
+            let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
             let metrics = client.metrics().await?;
             print!("{metrics}");
             Ok(())

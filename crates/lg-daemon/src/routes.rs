@@ -658,6 +658,9 @@ pub async fn delete_user(
     .into_response())
 }
 
+/// Set an account's password as an administrator. Unless administrators reset
+/// their own, someone else now knows it, so the account must replace it at the
+/// next sign-in.
 pub async fn reset_user_password(
     State(state): State<AppState>,
     Path(username): Path<String>,
@@ -667,6 +670,9 @@ pub async fn reset_user_password(
     let principal = require_admin_mutating(&state, &headers)?;
     check_writable(&state)?;
     let password_hash = hash_password_off_lock(req.password).await?;
+    let own_account = principal.account_id.is_some()
+        && crate::auth::normalize_username(&username).map_err(ApiError::from)?
+            == principal.username;
     let engine = state.engine();
     let account = blocking(move || {
         let mut guard = engine_lock(&engine)?;
@@ -674,6 +680,7 @@ pub async fn reset_user_password(
             &mut guard,
             &username,
             password_hash,
+            !own_account,
             principal.account_id.as_deref(),
         )?)
     })
@@ -686,6 +693,7 @@ pub async fn reset_user_password(
         "id": account.id,
         "username": account.username,
         "enabled": account.enabled,
+        "must_change_password": account.must_change_password,
     }))
     .into_response())
 }
@@ -875,13 +883,16 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Response> {
     .into_response())
 }
 
-pub async fn metrics(State(state): State<AppState>) -> Response {
+/// Prometheus counters. They cover the whole node, so only administrators may
+/// read them.
+pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     state.metrics().requests.fetch_add(1, RELAXED);
+    require_admin(authenticate(&state, &headers)?)?;
     state.cache().sync_thumbnail_metrics();
     let body = state
         .metrics()
         .render(state.node_id_str(), state.uptime_secs());
-    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
+    Ok(([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response())
 }
 
 #[derive(Debug, Serialize)]
@@ -1126,6 +1137,12 @@ pub async fn list_objects(
     }
 
     let reader = state.reader();
+    // Members do not see the account folder in front of their names, so a
+    // search must not match it either.
+    let hidden_prefix = principal
+        .owner_prefix()
+        .map(|prefix| format!("{prefix}/"))
+        .unwrap_or_default();
     let tag_model = embedder_active
         .then(|| state.search().model().map(str::to_string))
         .flatten();
@@ -1165,7 +1182,11 @@ pub async fn list_objects(
                     .unwrap_or(true);
                 let search_matches = search_filter
                     .as_deref()
-                    .map(|expected| contains_ignore_ascii_case(&detail.name, expected))
+                    .map(|expected| {
+                        let name = &detail.name;
+                        let visible = name.strip_prefix(&hidden_prefix).unwrap_or(name);
+                        contains_ignore_ascii_case(visible, expected)
+                    })
                     .unwrap_or(true);
                 let mime_matches = mime_filter
                     .as_deref()

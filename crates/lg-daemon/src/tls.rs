@@ -1,6 +1,7 @@
 //! Local TLS / HTTPS certificate generation and configuration.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,12 +27,19 @@ impl TlsConfig {
 
 /// Generate a local self-signed certificate for the node if it does not already exist.
 /// Returns the SHA-256 fingerprint of the certificate.
+///
+/// On Unix only the owner can read the private key, and a key written by an
+/// older version is restricted the same way. On Windows the key inherits the
+/// permissions of the data directory.
 pub fn ensure_node_certificate(
     node_id: &str,
     cert_path: &Path,
     key_path: &Path,
 ) -> std::io::Result<String> {
     if cert_path.exists() && key_path.exists() {
+        if let Err(error) = restrict_to_owner(&fs::File::open(key_path)?) {
+            tracing::warn!(%error, "could not restrict access to the TLS private key");
+        }
         return cert_fingerprint(cert_path);
     }
 
@@ -81,10 +89,32 @@ pub fn ensure_node_certificate(
     let key_pem = key_pair.serialize_pem();
 
     fs::write(cert_path, cert_pem)?;
-    fs::write(key_path, key_pem)?;
+    write_private_key(key_path, &key_pem)?;
 
     let der = cert.der();
     Ok(sha256_hex(der))
+}
+
+fn write_private_key(path: &Path, pem: &str) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    // The mode above applies only to a new file, so set it before writing too.
+    restrict_to_owner(&file)?;
+    file.write_all(pem.as_bytes())
+}
+
+#[cfg(unix)]
+fn restrict_to_owner(file: &fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_to_owner(_file: &fs::File) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Compute the SHA-256 fingerprint of a PEM certificate file.
