@@ -1,7 +1,7 @@
 # LocalGarage Python SDK
 
 The Python client is a standard-library-only synchronous client for the
-LocalGarage v0.8.0 API. It works on desktop Python and Termux without adding a
+LocalGarage v0.8.1 API. It works on desktop Python and Termux without adding a
 runtime dependency.
 
 ```python
