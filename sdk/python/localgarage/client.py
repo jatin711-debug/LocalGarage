@@ -1,4 +1,4 @@
-"""Dependency-free Python client for the LocalGarage v0.9.0 API.
+"""Dependency-free Python client for the LocalGarage v0.10.0 API.
 
 The client intentionally uses only the Python standard library so it can run on
 desktop Python, Termux, and small maintenance scripts. Object downloads are
@@ -522,7 +522,7 @@ class LocalGarageClient:
         return NodeHealth(**self._json("GET", "/v1/health"))
 
     def metrics(self) -> str:
-        """Fetch Prometheus exposition text."""
+        """Fetch Prometheus exposition text. Needs an administrator token."""
         with self._open(self._request("GET", "/v1/metrics")) as response:
             return response.read().decode("utf-8")
 

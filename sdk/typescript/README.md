@@ -1,6 +1,6 @@
 # `@localgarage/client`
 
-Typed browser, Bun, and Node client for the LocalGarage v0.9.0 API.
+Typed browser, Bun, and Node client for the LocalGarage v0.10.0 API.
 
 ```ts
 import { LocalGarageClient } from "@localgarage/client";

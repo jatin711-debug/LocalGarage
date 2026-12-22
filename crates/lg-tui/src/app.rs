@@ -237,7 +237,8 @@ pub struct App {
     pub active_tab: ActiveTab,
     pub health: Option<NodeHealth>,
     pub diagnostics: Option<DiagnosticSnapshot>,
-    pub metrics: NodeMetrics,
+    /// `None` until a token that may read them has fetched them.
+    pub metrics: Option<NodeMetrics>,
     pub sys_stats: SystemStats,
     pub objects: Vec<ObjectItem>,
     /// More objects exist than the explorer loaded.
@@ -284,7 +285,7 @@ impl App {
             active_tab: ActiveTab::Explorer,
             health: None,
             diagnostics: None,
-            metrics: NodeMetrics::default(),
+            metrics: None,
             sys_stats: SystemStats::default(),
             objects: Vec::new(),
             objects_truncated: false,
@@ -520,7 +521,12 @@ pub async fn fetch_remote_data(
         if let Some(value) = &auth {
             request = request.header("Authorization", value);
         }
-        request.send().await?.error_for_status()?.text().await
+        let response = request.send().await?;
+        // Like diagnostics, metrics are administrator-only.
+        if response.status() == reqwest::StatusCode::FORBIDDEN {
+            return Ok(None);
+        }
+        response.error_for_status()?.text().await.map(Some)
     };
     let diagnostics_request = async {
         let mut request = http.get(&diagnostics_url).timeout(POLL_TIMEOUT);
@@ -546,7 +552,7 @@ pub async fn fetch_remote_data(
         }
     };
     let metrics_text = match metrics_result {
-        Ok(value) => Some(value),
+        Ok(value) => value,
         Err(error) => {
             failures.push(format!("metrics: {error}"));
             None
@@ -623,12 +629,14 @@ impl App {
             self.consecutive_failures = 0;
             self.last_error = None;
             self.last_success = Some(Instant::now());
-            self.request_history.push_back(self.metrics.requests_total);
-            trim_history(&mut self.request_history);
+            if let Some(metrics) = &self.metrics {
+                push_history(&mut self.request_history, metrics.requests_total);
+            }
         }
     }
 
     pub fn parse_metrics(&mut self, text: &str) {
+        let metrics = self.metrics.get_or_insert_default();
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('#') || line.is_empty() {
@@ -637,14 +645,15 @@ impl App {
             let mut parts = line.split_whitespace();
             if let (Some(key), Some(val)) = (parts.next(), parts.next()) {
                 if let Ok(v) = val.parse::<u64>() {
-                    match key {
-                        "lg_requests_total" => self.metrics.requests_total = v,
-                        "lg_puts_total" => self.metrics.puts_total = v,
-                        "lg_gets_total" => self.metrics.gets_total = v,
-                        "lg_deletes_total" => self.metrics.deletes_total = v,
-                        "lg_bytes_in_total" => self.metrics.bytes_in_total = v,
-                        "lg_bytes_out_total" => self.metrics.bytes_out_total = v,
-                        "lg_active_sessions" => self.metrics.active_sessions = v,
+                    // The daemon labels every sample with its node ID.
+                    match key.split('{').next().unwrap_or(key) {
+                        "lg_requests_total" => metrics.requests_total = v,
+                        "lg_puts_total" => metrics.puts_total = v,
+                        "lg_gets_total" => metrics.gets_total = v,
+                        "lg_deletes_total" => metrics.deletes_total = v,
+                        "lg_bytes_in_total" => metrics.bytes_in_total = v,
+                        "lg_bytes_out_total" => metrics.bytes_out_total = v,
+                        "lg_active_sessions" => metrics.active_sessions = v,
                         _ => {}
                     }
                 }
@@ -1162,14 +1171,15 @@ mod tests {
     }
 
     #[test]
-    fn metrics_parser_ignores_comments_labels_and_float_samples() {
+    fn metrics_parser_reads_labelled_samples_and_ignores_comments_and_floats() {
         let mut app = app();
         app.parse_metrics(
-            "# HELP lg_requests_total requests\n# TYPE lg_requests_total counter\nlg_requests_total 42\nlg_active_sessions{state=\"open\"} 7\nlg_bytes_in_total 1.5\n",
+            "# HELP lg_requests_total requests\n# TYPE lg_requests_total counter\nlg_requests_total{node=\"7f3a\"} 42\nlg_active_sessions 7\nlg_bytes_in_total 1.5\n",
         );
-        assert_eq!(app.metrics.requests_total, 42);
-        assert_eq!(app.metrics.active_sessions, 0);
-        assert_eq!(app.metrics.bytes_in_total, 0);
+        let metrics = app.metrics.unwrap();
+        assert_eq!(metrics.requests_total, 42);
+        assert_eq!(metrics.active_sessions, 7);
+        assert_eq!(metrics.bytes_in_total, 0);
     }
 
     #[test]

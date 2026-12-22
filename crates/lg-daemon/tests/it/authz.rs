@@ -579,7 +579,7 @@ async fn drop_prefixes_are_validated_when_minted() {
 #[tokio::test]
 async fn a_member_cannot_administer_the_node() {
     let h = harness();
-    let attempts: [(&str, &str, Body); 17] = [
+    let attempts: [(&str, &str, Body); 18] = [
         ("POST", "/v1/system/pack", Body::from("{}")),
         ("POST", "/v1/system/scrub", Body::empty()),
         ("POST", "/v1/system/gc", Body::from("{}")),
@@ -592,6 +592,7 @@ async fn a_member_cannot_administer_the_node() {
         ),
         ("GET", "/v1/system/backups/anything", Body::empty()),
         ("GET", "/v1/system/diagnostics", Body::empty()),
+        ("GET", "/v1/metrics", Body::empty()),
         ("GET", "/v1/admin/users", Body::empty()),
         (
             "POST",
@@ -789,6 +790,94 @@ async fn a_non_bearer_authorization_header_does_not_skip_the_csrf_check() {
         status(&h.app, delete(Some(&csrf))).await,
         StatusCode::NO_CONTENT
     );
+}
+
+/// Names are stored as `users/<account>/…`. An account id is random hex, so a
+/// search that matched it would now and then return the whole library.
+#[tokio::test]
+async fn searching_names_ignores_the_hidden_account_folder() {
+    let h = harness();
+    assert_eq!(
+        put(&h, &h.alice, "beach.png", b"sand").await,
+        StatusCode::CREATED
+    );
+    for (query, expected) in [
+        ("BEACH", json!(["beach.png"])),
+        ("users", json!([])),
+        (h.alice_id.as_str(), json!([])),
+    ] {
+        let uri = format!("/v1/objects?q={query}");
+        let (_, body) = send(
+            &h.app,
+            request(As::Bearer(&h.alice), "GET", &uri, Body::empty()),
+        )
+        .await;
+        assert_eq!(body["names"], expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn metrics_need_an_administrator() {
+    let h = harness();
+    let metrics = |who| request(who, "GET", "/v1/metrics", Body::empty());
+    assert_eq!(
+        status(&h.app, metrics(As::Nobody)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status(&h.app, metrics(As::Bearer(&h.bob))).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status(&h.app, metrics(As::Bearer(&h.admin))).await,
+        StatusCode::OK
+    );
+}
+
+/// An administrator who sets someone's password knows it, so it only lets the
+/// account holder in far enough to choose another. Their own stays as chosen.
+#[tokio::test]
+async fn a_password_set_by_an_administrator_must_be_replaced() {
+    let h = harness();
+    let reset = |name: &str, password: &str| {
+        request(
+            As::Bearer(&h.admin),
+            "POST",
+            &format!("/v1/admin/users/{name}/password"),
+            json!({ "password": password }).to_string(),
+        )
+    };
+    let list = |cookie: &str| {
+        request(
+            As::Browser(cookie, None),
+            "GET",
+            "/v1/objects",
+            Body::empty(),
+        )
+    };
+
+    let (code, body) = send(&h.app, reset("alice", "set-by-the-admin-1")).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["must_change_password"], true);
+    let (cookie, csrf) = login(&h, "alice", "set-by-the-admin-1").await;
+    let (code, body) = send(&h.app, list(&cookie)).await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    assert_eq!(body["kind"], "password_reset_required");
+
+    let change = request(
+        As::Browser(&cookie, Some(&csrf)),
+        "POST",
+        "/v1/auth/password",
+        json!({ "password": "chosen-by-alice-1" }).to_string(),
+    );
+    assert_eq!(status(&h.app, change).await, StatusCode::OK);
+    assert_eq!(status(&h.app, list(&cookie)).await, StatusCode::OK);
+
+    let (code, body) = send(&h.app, reset("ROOT", "chosen-by-the-admin-2")).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["must_change_password"], false);
+    let (cookie, _) = login(&h, "root", "chosen-by-the-admin-2").await;
+    assert_eq!(status(&h.app, list(&cookie)).await, StatusCode::OK);
 }
 
 /// Whoever else signed in with a temporary password loses that session when

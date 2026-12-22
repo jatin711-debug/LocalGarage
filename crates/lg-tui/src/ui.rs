@@ -6,7 +6,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use crate::app::{ActiveTab, App, Modal};
+use crate::app::{ActiveTab, App, Modal, NodeMetrics};
 
 const COLOR_ACCENT: Color = Color::Rgb(56, 189, 248); // Sky 400
 const COLOR_SUCCESS: Color = Color::Rgb(74, 222, 128); // Green 400
@@ -672,17 +672,23 @@ fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
     // 2. Diagnostic & Cluster State Table
     let h = app.health.as_ref();
     let node_id_str = h.map(|x| x.node_id.as_str()).unwrap_or("-");
-    let active_uploads_str = app.metrics.active_sessions.to_string();
+    let metric = |show: fn(&NodeMetrics) -> String| {
+        app.metrics
+            .as_ref()
+            .map(show)
+            .unwrap_or_else(|| "-".to_string())
+    };
+    let active_uploads_str = metric(|m| m.active_sessions.to_string());
     let role_str = h.map(|x| x.role.as_str()).unwrap_or("-");
-    let requests_str = app.metrics.requests_total.to_string();
+    let requests_str = metric(|m| m.requests_total.to_string());
     let next_lsn_str = h
         .map(|x| format!("#{}", x.next_lsn))
         .unwrap_or_else(|| "-".into());
-    let bytes_in_str = format_bytes(app.metrics.bytes_in_total);
+    let bytes_in_str = metric(|m| format_bytes(m.bytes_in_total));
     let uptime_str = h
         .map(|x| format_uptime(x.uptime_seconds))
         .unwrap_or_else(|| "-".into());
-    let bytes_out_str = format_bytes(app.metrics.bytes_out_total);
+    let bytes_out_str = metric(|m| format_bytes(m.bytes_out_total));
     let latency_str = app
         .last_refresh_latency
         .map(|latency| format!("{} ms", latency.as_millis()))
@@ -778,7 +784,7 @@ fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
     let puts_box = Paragraph::new(vec![
         Line::from(""),
         Line::from(Span::styled(
-            format!("{}", app.metrics.puts_total),
+            metric(|m| m.puts_total.to_string()),
             Style::default()
                 .fg(COLOR_SUCCESS)
                 .add_modifier(Modifier::BOLD),
@@ -798,7 +804,7 @@ fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
     let gets_box = Paragraph::new(vec![
         Line::from(""),
         Line::from(Span::styled(
-            format!("{}", app.metrics.gets_total),
+            metric(|m| m.gets_total.to_string()),
             Style::default()
                 .fg(COLOR_ACCENT)
                 .add_modifier(Modifier::BOLD),
@@ -818,7 +824,7 @@ fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
     let deletes_box = Paragraph::new(vec![
         Line::from(""),
         Line::from(Span::styled(
-            format!("{}", app.metrics.deletes_total),
+            metric(|m| m.deletes_total.to_string()),
             Style::default().fg(COLOR_WARN).add_modifier(Modifier::BOLD),
         )),
         Line::from("Tombstoned Versions"),

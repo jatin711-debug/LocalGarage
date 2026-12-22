@@ -1,11 +1,13 @@
-# LocalGarage (`lg`) — v0.9.0
+# LocalGarage (`lg`) — v0.10.0
 
 [![Rust](https://img.shields.io/badge/rust-stable-brightgreen.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.9.0-blue.svg)](https://github.com/jatin711-debug/LocalGarage/releases)
+[![Release](https://img.shields.io/badge/version-v0.10.0-blue.svg)](https://github.com/jatin711-debug/LocalGarage/releases)
 
 > **A durable, content-addressed storage engine and private cloud in a single binary.**  
 > Turn any ordinary machine — Linux box, Windows PC, macOS, NAS, Raspberry Pi, or Android phone (Termux) — into a bitrot-proof, verifiable, searchable storage node for your LAN and personal devices.
+
+> ⚠️ **Early-stage software.** LocalGarage is a 0.x project: commands, the API and on-disk formats can still change between releases. It is tested hard against crashes and corruption, but one node is never a backup. Keep a separate copy of anything you cannot replace, and read [SECURITY.md](SECURITY.md) before exposing a node to the internet.
 
 > 📚 **New here?** Explore the [architecture guide](docs/ARCHITECTURE.md), the [documentation index](docs/README.md), and the locked [system design](DESIGN.md).
 
@@ -375,7 +377,7 @@ with Client("http://127.0.0.1:7700", token="YOUR_TOKEN") as client:
 import { LocalGarageClient } from "./sdk/typescript/src/index";
 
 const client = new LocalGarageClient({ baseUrl: "http://127.0.0.1:7700", token: "YOUR_TOKEN" });
-await client.put("notes/todo.txt", new TextEncoder().encode("Ship v0.9.0"));
+await client.put("notes/todo.txt", new TextEncoder().encode("Ship v0.10.0"));
 const bytes = await client.get("notes/todo.txt");
 ```
 
@@ -391,7 +393,7 @@ Authenticate via `Authorization: Bearer <TOKEN>` or browser session cookie (`POS
 - **People**: `GET|POST /v1/people`, `PATCH|DELETE /v1/people/{id}`, `POST /v1/people/{id}/confirm`, `POST /v1/people/{id}/reject`.
 - **Resumable Uploads**: `POST /v1/uploads/sessions`, `PUT /v1/uploads/sessions/{id}/chunks/{seq}`, `GET /v1/uploads/sessions/{id}`, `POST /v1/uploads/sessions/{id}/commit`, `DELETE /v1/uploads/sessions/{id}`.
 - **Trash**: `GET /v1/trash`, `POST /v1/trash/restore`, `POST /v1/trash/restore-all`, `POST /v1/trash/purge`, `DELETE /v1/trash`.
-- **System & Admin**: `GET /v1/health`, `GET /v1/metrics`, `GET /v1/system/diagnostics`, `POST /v1/system/{pack,scrub,gc,compact,backups}`, `GET /v1/admin/{users,audit}`.
+- **System & Admin**: `GET /v1/health`, `GET /v1/metrics` (Prometheus format, admin only), `GET /v1/system/diagnostics`, `POST /v1/system/{pack,scrub,gc,compact,backups}`, `GET /v1/admin/{users,audit}`.
 
 Structured JSON errors (`{"error": "...", "kind": "<slug>"}`):
 - `503 index_behind` (`"committed": true`, `"durable_through_lsn"`) — write **is durable**; retry with the same `x-lg-idempotency-key`.

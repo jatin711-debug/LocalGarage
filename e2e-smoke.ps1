@@ -105,6 +105,14 @@ function Invoke-Bun([string[]]$BunArgs) {
     }
 }
 
+# Session cookies are always Secure. Browsers trust loopback addresses and send
+# them over HTTP there; .NET does not, so do what a browser would.
+function Enable-LoopbackCookies($Session) {
+    foreach ($cookie in $Session.Cookies.GetCookies("https://127.0.0.1/")) {
+        $cookie.Secure = $false
+    }
+}
+
 function Mint-Token([string]$DataPath, [string]$Label, [switch]$Replication) {
     $args = @("token", "mint", $DataPath, $Label)
     if ($Replication) {
@@ -384,6 +392,7 @@ try {
 
     $loginBody = @{ username = "alice"; password = "alice-password-123" } | ConvertTo-Json -Compress
     $null = Invoke-WebRequest -Method Post -Uri "$PrimaryBase/v1/auth/login" -Body $loginBody -ContentType "application/json" -SessionVariable aliceSession
+    Enable-LoopbackCookies $aliceSession
     $me = Invoke-RestMethod -Method Get -Uri "$PrimaryBase/v1/auth/me" -WebSession $aliceSession
     Assert-True ($me.username -eq "alice" -and -not [string]::IsNullOrWhiteSpace($me.csrf_token)) "browser login returns a scoped session and CSRF token"
     Assert-True ($null -eq $me.node_capacity_bytes -and $null -eq $me.node_logical_usage_bytes) "member session does not expose node-wide storage telemetry"
@@ -401,6 +410,7 @@ try {
     Assert-True ([int64]$updatedOnboarding.quota_bytes -eq 12000) "administrator can edit a user quota"
     $onboardingLogin = @{ username = "onboarding"; password = $onboarding.temporary_password } | ConvertTo-Json -Compress
     $onboardingAuth = Invoke-WebRequest -Method Post -Uri "$PrimaryBase/v1/auth/login" -Body $onboardingLogin -ContentType "application/json" -SessionVariable onboardingSession
+    Enable-LoopbackCookies $onboardingSession
     $onboardingLoginResult = $onboardingAuth.Content | ConvertFrom-Json
     Assert-True ($onboardingLoginResult.must_change_password -eq $true) "temporary login is marked for mandatory password change"
     $onboardingMe = Invoke-RestMethod -Method Get -Uri "$PrimaryBase/v1/auth/me" -WebSession $onboardingSession
@@ -426,7 +436,11 @@ try {
     Assert-True ($revokedAliceTokenStatus -eq 401) "password reset revokes existing user tokens"
     $aliceLoginAfterReset = @{ username = "alice"; password = "alice-password-reset" } | ConvertTo-Json -Compress
     $aliceResetAuth = Invoke-WebRequest -Method Post -Uri "$PrimaryBase/v1/auth/login" -Body $aliceLoginAfterReset -ContentType "application/json" -SessionVariable aliceSession
+    Enable-LoopbackCookies $aliceSession
     $aliceResetLoginResult = $aliceResetAuth.Content | ConvertFrom-Json
+    Assert-True ($aliceResetLoginResult.must_change_password -eq $true) "a password set by an administrator must be replaced"
+    $aliceChosenPassword = @{ password = "alice-password-chosen" } | ConvertTo-Json -Compress
+    $null = Invoke-WebRequest -Method Post -Uri "$PrimaryBase/v1/auth/password" -Body $aliceChosenPassword -ContentType "application/json" -Headers @{ "X-CSRF-Token" = $aliceResetLoginResult.csrf_token } -WebSession $aliceSession
 
     $pngPath = Join-Path $TestRoot "e2e-photo.png"
     [System.IO.File]::WriteAllBytes($pngPath, [Convert]::FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))

@@ -146,9 +146,6 @@
         LocalGarage
         <span class="badge" id="health-badge"><span class="badge-dot"></span> <span id="health-status">ONLINE</span></span>
       </div>
-      <div style="font-size: 0.85rem; color: var(--text-muted); font-family: var(--font-mono);">
-        v0.0.1
-      </div>
     </header>
 
     <div class="grid">
@@ -170,7 +167,7 @@
       <div class="card">
         <div class="card-title">Total Operations</div>
         <div class="card-value" id="val-requests">-</div>
-        <div class="card-sub">Handled requests</div>
+        <div class="card-sub">Handled requests, shown to administrators</div>
       </div>
     </div>
 
@@ -220,6 +217,8 @@ lg get <span id="val-endpoint2">https://127.0.0.1:7700</span> my-file.dat ./down
   </div>
 
   <script>
+    let metricsRefused = false;
+
     async function updateStatus() {
       try {
         const res = await fetch('/v1/health');
@@ -252,11 +251,14 @@ lg get <span id="val-endpoint2">https://127.0.0.1:7700</span> my-file.dat ./down
         document.getElementById('health-badge').style.color = '#f85149';
       }
 
+      // Only administrators may read metrics; stop asking once refused.
+      if (metricsRefused) return;
       try {
         const resMetrics = await fetch('/v1/metrics');
+        metricsRefused = resMetrics.status === 401 || resMetrics.status === 403;
         if (resMetrics.ok) {
           const text = await resMetrics.text();
-          const match = text.match(/lg_requests_total\s+(\d+)/);
+          const match = text.match(/^lg_requests_total(?:\{.*\})?\s+(\d+)/m);
           if (match) {
             document.getElementById('val-requests').textContent = match[1];
           }

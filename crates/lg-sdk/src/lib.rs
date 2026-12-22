@@ -704,9 +704,14 @@ impl Client {
         Ok(res.json().await?)
     }
 
-    /// Fetch Prometheus exposition metrics.
+    /// Fetch Prometheus exposition metrics. Needs an administrator token.
     pub async fn metrics(&self) -> Result<String> {
-        let res = self.http.get(self.url("/v1/metrics")).send().await?;
+        let res = self
+            .http
+            .get(self.url("/v1/metrics"))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
         if !res.status().is_success() {
             return Err(api_error(res, "error").await);
         }
