@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS object_versions (
 DROP INDEX IF EXISTS idx_versions_name;
 CREATE INDEX IF NOT EXISTS idx_versions_name_version ON object_versions(name, version DESC);
 CREATE INDEX IF NOT EXISTS idx_versions_lsn  ON object_versions(lsn);
+CREATE INDEX IF NOT EXISTS idx_versions_content ON object_versions(content_hash);
 CREATE INDEX IF NOT EXISTS idx_versions_deleted_at
     ON object_versions(deleted_at, lsn) WHERE deleted_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_versions_trash_name
@@ -172,6 +173,64 @@ CREATE TABLE IF NOT EXISTS object_tags (
     PRIMARY KEY (content_hash, model, tag)
 );
 CREATE INDEX IF NOT EXISTS idx_object_tags_lookup ON object_tags(model, tag, score DESC);
+
+-- Derived face data, populated asynchronously when a face server is configured.
+-- Never journaled. A face_scans row with no faces rows means the photo was
+-- scanned and nobody was found, so it is not scanned again.
+CREATE TABLE IF NOT EXISTS face_scans (
+    content_hash BLOB    NOT NULL,
+    model        TEXT    NOT NULL,
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (content_hash, model)
+);
+
+CREATE TABLE IF NOT EXISTS faces (
+    content_hash BLOB    NOT NULL,
+    model        TEXT    NOT NULL,
+    seq          INTEGER NOT NULL,
+    x            REAL    NOT NULL,
+    y            REAL    NOT NULL,
+    w            REAL    NOT NULL,
+    h            REAL    NOT NULL,
+    score        REAL    NOT NULL,
+    vec          BLOB    NOT NULL,
+    PRIMARY KEY (content_hash, model, seq)
+);
+
+-- Derived face-to-person matches. `owner` is the account's object name prefix.
+-- A face has one row per person it resembles; the highest score wins, so each
+-- person can be recomputed without looking at the others.
+CREATE TABLE IF NOT EXISTS face_matches (
+    owner        TEXT    NOT NULL,
+    model        TEXT    NOT NULL,
+    person       TEXT    NOT NULL,
+    content_hash BLOB    NOT NULL,
+    seq          INTEGER NOT NULL,
+    score        REAL    NOT NULL,
+    PRIMARY KEY (owner, model, person, content_hash, seq)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_face_matches_photo
+    ON face_matches(content_hash, model, owner, seq);
+
+-- Photos already compared with everyone the account has named.
+CREATE TABLE IF NOT EXISTS face_matched_photos (
+    owner        TEXT NOT NULL,
+    model        TEXT NOT NULL,
+    content_hash BLOB NOT NULL,
+    PRIMARY KEY (owner, model, content_hash)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_face_matched_photos_hash
+    ON face_matched_photos(content_hash, model);
+
+-- What each person's matches were computed from. A different fingerprint means
+-- they are out of date, whatever the reason.
+CREATE TABLE IF NOT EXISTS face_people (
+    owner       TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    person      TEXT NOT NULL,
+    fingerprint BLOB NOT NULL,
+    PRIMARY KEY (owner, model, person)
+) WITHOUT ROWID;
 "#;
 
 /// One object version as the index holds it.
@@ -211,6 +270,97 @@ pub struct PackEntry {
     pub pack_id: String,
     pub offset: u64,
     pub len: u32,
+}
+
+/// One face found in a photo. Derived data: recomputed by rescanning.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Face {
+    /// Left, top, width, height as fractions of the upright image.
+    pub rect: [f32; 4],
+    /// Detector confidence in `0.0..=1.0`.
+    pub score: f32,
+    /// L2-normalized recognition vector.
+    pub vec: Vec<f32>,
+}
+
+/// How strongly one stored face resembles a person. Derived data.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FaceMatch {
+    pub content_hash: Blake3,
+    /// Position of the face among the photo's stored faces.
+    pub seq: u32,
+    pub score: f32,
+}
+
+/// How often one person appears in an account's live photos.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PersonPhotos {
+    pub person: String,
+    pub count: u64,
+    /// Name of the photo that shows the person best: one the user confirmed
+    /// if possible, then the one where the face is largest.
+    pub cover: String,
+    /// Where the face is in it. See [`Face::rect`].
+    pub cover_rect: [f32; 4],
+}
+
+/// Node-wide face indexing progress for one model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaceStats {
+    /// Distinct live photos already scanned.
+    pub scanned: u64,
+    /// Distinct live photos.
+    pub photos: u64,
+    /// Faces found in live photos.
+    pub faces: u64,
+}
+
+/// Live photos, matched by extension case-insensitively. The same types the
+/// daemon can decode; anything else is never offered for scanning.
+const LIVE_PHOTOS: &str = "FROM names n
+     JOIN object_versions v ON v.object_id = n.object_id AND v.version = n.version
+     WHERE (n.name LIKE '%.jpg' OR n.name LIKE '%.jpeg'
+            OR n.name LIKE '%.png' OR n.name LIKE '%.webp')";
+
+/// Restricts [`LIVE_PHOTOS`] to names under the owner prefix bound to `?1`.
+const OWNED_NAMES: &str = "n.name >= ?1 AND n.name < ?1 || X'FF'";
+
+/// Keeps only the match `m` that decides who a face is shown as. Without the
+/// index hint SQLite compares every match with all the others.
+const BEST_MATCH: &str = "NOT EXISTS (
+    SELECT 1 FROM face_matches o INDEXED BY idx_face_matches_photo
+    WHERE o.content_hash = m.content_hash AND o.model = m.model
+      AND o.owner = m.owner AND o.seq = m.seq
+      AND (o.score > m.score OR (o.score = m.score AND o.person < m.person)))";
+
+fn insert_match(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &str,
+    model: &str,
+    person: &str,
+    found: &FaceMatch,
+) -> Result<()> {
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO face_matches (owner, model, person, content_hash, seq, score)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    .execute(params![
+        owner,
+        model,
+        person,
+        &found.content_hash.as_bytes()[..],
+        found.seq,
+        f64::from(found.score)
+    ])?;
+    Ok(())
+}
+
+fn vector_from_blob(blob: &[u8]) -> Vec<f32> {
+    blob.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect()
 }
 
 pub struct Index {
@@ -1230,6 +1380,187 @@ impl Index {
         };
         tx.commit()?;
         Ok(removed)
+    }
+
+    /// Replace the faces recorded for one photo and mark it scanned, in one
+    /// transaction. An empty slice records "scanned, nobody found".
+    ///
+    /// Derived state only: nothing is journaled, and losing it costs a rescan.
+    pub fn put_faces(
+        &mut self,
+        content_hash: Blake3,
+        model: &str,
+        faces: &[Face],
+        created_at_unix_ms: u64,
+    ) -> Result<()> {
+        let hash = &content_hash.as_bytes()[..];
+        let tx = self.conn.transaction()?;
+        for table in ["faces", "face_matches", "face_matched_photos"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE content_hash = ?1 AND model = ?2"),
+                params![hash, model],
+            )?;
+        }
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO faces (content_hash, model, seq, x, y, w, h, score, vec)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            for (seq, face) in faces.iter().enumerate() {
+                let [x, y, w, h] = face.rect.map(f64::from);
+                let blob: Vec<u8> = face.vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+                stmt.execute(params![
+                    hash,
+                    model,
+                    i64_of(seq as u64),
+                    x,
+                    y,
+                    w,
+                    h,
+                    f64::from(face.score),
+                    blob
+                ])?;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO face_scans (content_hash, model, created_at)
+             VALUES (?1, ?2, ?3)",
+            params![hash, model, i64_of(created_at_unix_ms)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Forget all faces and scan markers for `model`, returning the number of
+    /// photos that will be scanned again.
+    pub fn clear_faces(&mut self, model: &str) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        for table in [
+            "faces",
+            "face_matches",
+            "face_matched_photos",
+            "face_people",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE model = ?1"),
+                params![model],
+            )?;
+        }
+        let scans = tx.execute("DELETE FROM face_scans WHERE model = ?1", params![model])?;
+        tx.commit()?;
+        Ok(scans as u64)
+    }
+
+    /// Drop face data, for every model, whose photo is no longer live.
+    ///
+    /// Face vectors are biometric, so they must not outlive the photo. A photo
+    /// restored from the trash is simply scanned again.
+    pub fn prune_faces(&mut self) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        let any: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM face_scans)", [], |row| {
+            row.get(0)
+        })?;
+        if !any {
+            return Ok(0);
+        }
+        let live = format!("SELECT v.content_hash {LIVE_PHOTOS}");
+        tx.execute(
+            &format!("DELETE FROM faces WHERE content_hash NOT IN ({live})"),
+            [],
+        )?;
+        let scans = tx.execute(
+            &format!("DELETE FROM face_scans WHERE content_hash NOT IN ({live})"),
+            [],
+        )?;
+        // Matches go as soon as their own account drops the photo, even if
+        // another account still has it.
+        let owners: Vec<String> = tx
+            .prepare("SELECT DISTINCT owner FROM face_matched_photos")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for owner in owners {
+            for table in ["face_matches", "face_matched_photos"] {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE owner = ?1
+                           AND content_hash NOT IN ({live} AND {OWNED_NAMES})"
+                    ),
+                    params![owner],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(scans as u64)
+    }
+
+    /// Replace the matches of one account's `photos` and mark them compared
+    /// with everyone the account has named.
+    pub fn put_photo_matches(
+        &mut self,
+        owner: &str,
+        model: &str,
+        photos: &[Blake3],
+        matches: &[(String, FaceMatch)],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut clear = tx.prepare_cached(
+                "DELETE FROM face_matches WHERE content_hash = ?1 AND model = ?2 AND owner = ?3",
+            )?;
+            let mut mark = tx.prepare_cached(
+                "INSERT OR REPLACE INTO face_matched_photos (owner, model, content_hash)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for photo in photos {
+                let hash = &photo.as_bytes()[..];
+                clear.execute(params![hash, model, owner])?;
+                mark.execute(params![owner, model, hash])?;
+            }
+            for (person, found) in matches {
+                insert_match(&tx, owner, model, person, found)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replace one person's matches, recording what they were computed from.
+    pub fn put_person_matches(
+        &mut self,
+        owner: &str,
+        model: &str,
+        person: &str,
+        fingerprint: Blake3,
+        matches: &[FaceMatch],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM face_matches WHERE owner = ?1 AND model = ?2 AND person = ?3",
+            params![owner, model, person],
+        )?;
+        for found in matches {
+            insert_match(&tx, owner, model, person, found)?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO face_people (owner, model, person, fingerprint)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![owner, model, person, &fingerprint.as_bytes()[..]],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Drop everything derived about one person, for every model.
+    pub fn forget_person(&mut self, owner: &str, person: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for table in ["face_matches", "face_people"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE owner = ?1 AND person = ?2"),
+                params![owner, person],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Open a read-only snapshot reader against the index.
@@ -2483,6 +2814,233 @@ impl IndexReader {
             out.push(row??);
         }
         Ok(out)
+    }
+
+    /// Up to `limit` distinct live photos not yet scanned for faces by `model`,
+    /// newest first.
+    pub fn unscanned_live_photos(&self, model: &str, limit: usize) -> Result<Vec<ObjectVersion>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT v.object_id, v.version, v.name, v.size, v.content_hash,
+                    v.created_at, v.lsn, v.deleted_at, v.crypto_scheme
+             {LIVE_PHOTOS}
+               AND NOT EXISTS (SELECT 1 FROM face_scans s
+                               WHERE s.content_hash = v.content_hash AND s.model = ?1)
+             GROUP BY v.content_hash
+             ORDER BY MAX(v.created_at) DESC
+             LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![model, i64_of(limit as u64)], read_version)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// Faces recorded for one photo, or `None` if `model` has not scanned it.
+    pub fn faces_for_hash(&self, content_hash: Blake3, model: &str) -> Result<Option<Vec<Face>>> {
+        let hash = &content_hash.as_bytes()[..];
+        let scanned: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM face_scans WHERE content_hash = ?1 AND model = ?2)",
+            params![hash, model],
+            |row| row.get(0),
+        )?;
+        if !scanned {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT x, y, w, h, score, vec FROM faces
+             WHERE content_hash = ?1 AND model = ?2 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![hash, model], |row| {
+            let vec: Vec<u8> = row.get(5)?;
+            Ok(Face {
+                rect: [row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?],
+                score: row.get(4)?,
+                vec: vector_from_blob(&vec),
+            })
+        })?;
+        Ok(Some(rows.collect::<std::result::Result<_, _>>()?))
+    }
+
+    /// One account's live photos that `model` has scanned but that have not
+    /// been compared with the people it has named.
+    pub fn unmatched_photos(&self, owner: &str, model: &str) -> Result<Vec<Blake3>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT DISTINCT v.content_hash {LIVE_PHOTOS} AND {OWNED_NAMES}
+               AND EXISTS (SELECT 1 FROM face_scans s
+                           WHERE s.content_hash = v.content_hash AND s.model = ?2)
+               AND NOT EXISTS (SELECT 1 FROM face_matched_photos p
+                               WHERE p.owner = ?1 AND p.model = ?2
+                                 AND p.content_hash = v.content_hash)"
+        ))?;
+        let rows = stmt.query_map(params![owner, model], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(Blake3::from_bytes(bytes32(&row?)?));
+        }
+        Ok(out)
+    }
+
+    /// Visit every face in the photos [`Index::put_photo_matches`] has marked
+    /// for this account, without holding them all in memory.
+    pub fn for_each_matched_face(
+        &self,
+        owner: &str,
+        model: &str,
+        mut visit: impl FnMut(Blake3, u32, &[f32]),
+    ) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT f.content_hash, f.seq, f.vec FROM face_matched_photos p
+             JOIN faces f ON f.content_hash = p.content_hash AND f.model = p.model
+             WHERE p.owner = ?1 AND p.model = ?2",
+        )?;
+        let mut rows = stmt.query(params![owner, model])?;
+        while let Some(row) = rows.next()? {
+            let hash = Blake3::from_bytes(bytes32(&row.get::<_, Vec<u8>>(0)?)?);
+            let vec = vector_from_blob(&row.get::<_, Vec<u8>>(2)?);
+            visit(hash, row.get(1)?, &vec);
+        }
+        Ok(())
+    }
+
+    /// The fingerprints last given to [`Index::put_person_matches`].
+    pub fn matched_people(&self, owner: &str, model: &str) -> Result<Vec<(String, Blake3)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT person, fingerprint FROM face_people WHERE owner = ?1 AND model = ?2",
+        )?;
+        let rows = stmt.query_map(params![owner, model], |row| {
+            Ok((row.get(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (person, fingerprint) = row?;
+            out.push((person, Blake3::from_bytes(bytes32(&fingerprint)?)));
+        }
+        Ok(out)
+    }
+
+    /// Every match currently recorded for one person.
+    pub fn person_matches(&self, owner: &str, model: &str, person: &str) -> Result<Vec<FaceMatch>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT content_hash, seq, score FROM face_matches
+             WHERE owner = ?1 AND model = ?2 AND person = ?3",
+        )?;
+        let rows = stmt.query_map(params![owner, model, person], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (hash, seq, score) = row?;
+            out.push(FaceMatch {
+                content_hash: Blake3::from_bytes(bytes32(&hash)?),
+                seq,
+                score,
+            });
+        }
+        Ok(out)
+    }
+
+    /// `(face seq, person, score)` for one photo, best match first.
+    pub fn photo_matches(
+        &self,
+        owner: &str,
+        model: &str,
+        content_hash: Blake3,
+    ) -> Result<Vec<(u32, String, f32)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, person, score FROM face_matches
+             WHERE content_hash = ?1 AND model = ?2 AND owner = ?3
+             ORDER BY score DESC, person",
+        )?;
+        let rows = stmt.query_map(params![&content_hash.as_bytes()[..], model, owner], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One entry per person with at least one live photo in the account.
+    pub fn people_photos(&self, owner: &str, model: &str) -> Result<Vec<PersonPhotos>> {
+        // SQLite takes the other columns from the row that has the MAX().
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "WITH live(hash, name) AS MATERIALIZED (
+                 SELECT v.content_hash, MIN(n.name) {LIVE_PHOTOS} AND {OWNED_NAMES}
+                 GROUP BY v.content_hash)
+             SELECT m.person, COUNT(DISTINCT m.content_hash), live.name, f.x, f.y, f.w, f.h,
+                    MAX((m.score > 1.0) * 2.0 + f.w * f.h)
+             FROM face_matches m
+             JOIN live ON live.hash = m.content_hash
+             JOIN faces f ON f.content_hash = m.content_hash AND f.model = m.model
+                         AND f.seq = m.seq
+             WHERE m.owner = ?1 AND m.model = ?2 AND {BEST_MATCH}
+             GROUP BY m.person"
+        ))?;
+        let rows = stmt.query_map(params![owner, model], |row| {
+            Ok(PersonPhotos {
+                person: row.get(0)?,
+                count: row.get::<_, i64>(1)?.max(0) as u64,
+                cover: row.get(2)?,
+                cover_rect: [row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?],
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Like [`Index::list_details`], with only the photos `person` is in.
+    /// `prefix` must lie within `owner`.
+    pub fn list_person_details(
+        &self,
+        (owner, model, person): (&str, &str, &str),
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ObjectVersion>> {
+        // Starting from the person's photos keeps the cost independent of the
+        // size of the library.
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "WITH photos(hash) AS MATERIALIZED (
+                 SELECT DISTINCT m.content_hash FROM face_matches m
+                 WHERE m.owner = ?4 AND m.model = ?5 AND m.person = ?6 AND {BEST_MATCH})
+             SELECT v.object_id, v.version, v.name, v.size, v.content_hash,
+                    v.created_at, v.lsn, v.deleted_at, v.crypto_scheme
+             FROM photos
+             CROSS JOIN object_versions v INDEXED BY idx_versions_content
+                     ON v.content_hash = photos.hash
+             CROSS JOIN names n
+                     ON n.name = v.name AND n.object_id = v.object_id AND n.version = v.version
+             WHERE {lower} AND n.name < ?1 || X'FF'
+             ORDER BY n.name LIMIT ?3",
+            lower = cursor_lower("n.name", prefix, after)
+        ))?;
+        let rows = stmt.query_map(
+            params![prefix, after, i64_of(limit as u64), owner, model, person],
+            read_version,
+        )?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .collect()
+    }
+
+    /// Node-wide face indexing progress for `model`.
+    pub fn face_stats(&self, model: &str) -> Result<FaceStats> {
+        let live = format!("SELECT DISTINCT v.content_hash {LIVE_PHOTOS}");
+        let (photos, scanned, faces): (i64, i64, i64) = self.conn.query_row(
+            &format!(
+                "WITH live(hash) AS MATERIALIZED ({live})
+                 SELECT (SELECT COUNT(*) FROM live),
+                        (SELECT COUNT(*) FROM live JOIN face_scans s
+                           ON s.content_hash = live.hash AND s.model = ?1),
+                        (SELECT COUNT(*) FROM live JOIN faces f
+                           ON f.content_hash = live.hash AND f.model = ?1)"
+            ),
+            params![model],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        Ok(FaceStats {
+            scanned: scanned as u64,
+            photos: photos as u64,
+            faces: faces as u64,
+        })
     }
 
     /// Return `(indexed_live_distinct, total_live_distinct, available_tags)` for

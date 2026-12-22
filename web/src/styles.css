@@ -401,3 +401,31 @@ label { display: grid; gap: 8px; color: #d4d4d8; font-size: 12px; font-weight: 7
 .drop-overlay-card span { font-size: 32px; color: #7dd3fc; }
 .drop-overlay-card strong { font-size: 18px; color: #fff; }
 .drop-overlay-card small { color: var(--muted); font-size: 12px; }
+
+/* People: named faces, their photos, and naming faces in a photo */
+.people-grid { display: grid; margin-top: 16px; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 14px; }
+.person-card { display: grid; justify-items: center; gap: 5px; min-width: 0; border: 1px solid var(--line); border-radius: 12px; padding: 18px 12px 14px; background: var(--panel); color: inherit; }
+.person-card:hover { border-color: var(--line-strong); }
+.person-card strong { overflow: hidden; max-width: 100%; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.person-card small, .person-bar small, .face-note { color: var(--muted); font-size: 11px; }
+.face-avatar { position: relative; display: grid; flex: 0 0 auto; place-items: center; overflow: hidden; width: 40px; height: 40px; border-radius: 50%; background: #27272a; color: #d4d4d8; font-weight: 700; }
+.face-avatar img { position: absolute; max-width: none; max-height: none; border-radius: 0; }
+.person-card .face-avatar { width: 84px; height: 84px; margin-bottom: 5px; font-size: 28px; }
+.person-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 16px 0; border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; background: var(--panel); }
+.person-bar .face-avatar { width: 46px; height: 46px; }
+.person-bar-name { display: grid; flex: 1 1 120px; gap: 2px; min-width: 0; }
+.person-bar-name strong { overflow: hidden; text-overflow: ellipsis; }
+.person-bar p { flex-basis: 100%; margin: 0; color: var(--muted); font-size: 12px; }
+.photo-stage { position: relative; width: fit-content; max-width: 100%; margin: 0 auto; }
+.face-box { position: absolute; border: 2px solid transparent; border-radius: 6px; padding: 0; background: transparent; transition: border-color .15s; }
+.photo-stage:hover .face-box { border-color: #ffffff8c; }
+.photo-stage .face-box:hover, .photo-stage .face-box:focus-visible, .photo-stage .face-box.active { border-color: #38bdf8; box-shadow: 0 0 0 1px #0009; }
+.face-panel { display: grid; gap: 10px; justify-items: center; width: 100%; padding: 12px; }
+.face-strip { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.face-chip { display: inline-flex; align-items: center; gap: 8px; max-width: 220px; border: 1px solid var(--line); border-radius: 999px; padding: 3px 13px 3px 3px; background: var(--panel); color: #e4e4e7; font-size: 12px; }
+.face-chip:hover { border-color: var(--line-strong); }
+.face-chip.active { border-color: #38bdf8; background: rgba(56, 189, 248, .14); }
+.face-chip .face-avatar { width: 32px; height: 32px; }
+.face-form { display: flex; flex: 1 1 auto; margin: 0; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; }
+.face-form .ui-input { flex: 1 1 170px; width: auto; min-width: 0; max-width: 280px; }
+.face-note { margin: 0; padding: 10px; text-align: center; }

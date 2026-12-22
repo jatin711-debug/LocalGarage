@@ -334,3 +334,60 @@ async fn semantic_search_multimodal_tags_owner_isolation_and_delete_test() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(post_rebuild_search["names"], json!(["scans/file_99.txt"]));
 }
+
+/// Files the embedder cannot read must not get a vector made from their
+/// filename, must still be found by filename, and must not stay pending.
+#[tokio::test]
+async fn unreadable_files_are_found_by_name_but_never_by_meaning() {
+    let (embedder_url, _server) = spawn_mock_embedder(Arc::new(AtomicBool::new(false))).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("vault");
+    init(&root).unwrap();
+    let (mut engine, _) = Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
+    let token = mint(&mut engine, "admin").unwrap().secret;
+    let tokens = TokenStore::load(&engine).unwrap();
+    let config = DaemonConfig {
+        embedder: Some(EmbedderConfig::new(embedder_url)),
+        ..DaemonConfig::default()
+    };
+    let app = router(AppState::new(engine, tokens, config));
+
+    let photo = make_solid_png(20, 220, 30);
+    for (name, bytes) in [
+        ("IMG_0042.png", photo),
+        ("dog_backup.bin", vec![0xff, 0x00, 0x7f]),
+        ("dog_broken.png", b"not really a png".to_vec()),
+        ("dog_blank.txt", b"  ".to_vec()),
+    ] {
+        let status = put_bytes(&app, name, &token, bytes).await;
+        assert_eq!(status, StatusCode::CREATED, "{name}");
+    }
+
+    // One object per batch: a file with nothing to embed must leave the queue
+    // instead of being picked again ahead of the others.
+    let mut last = json!(null);
+    for _ in 0..4 {
+        let body = Some(json!({"sync_batch": 1}));
+        let (status, res) = send_json(&app, "POST", "/v1/search/reindex", &token, body).await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        assert_eq!(res["indexed_now"], 1, "{res}");
+        last = res;
+    }
+    assert_eq!(last["status"]["pending_count"], 0, "{last}");
+
+    // "dog" is in three filenames, but only the photo's content is a dog.
+    let uri = "/v1/objects?q=dog&mode=semantic";
+    let (_, semantic) = send_json(&app, "GET", uri, &token, None).await;
+    assert_eq!(semantic["names"], json!(["IMG_0042.png"]));
+    let (_, tagged) = send_json(&app, "GET", "/v1/objects?tag=pets", &token, None).await;
+    assert_eq!(tagged["names"], json!(["IMG_0042.png"]));
+
+    let uri = "/v1/objects?q=dog&mode=hybrid";
+    let (_, hybrid) = send_json(&app, "GET", uri, &token, None).await;
+    let objects = hybrid["objects"].as_array().unwrap();
+    assert_eq!(objects.len(), 4, "{hybrid}");
+    for object in objects {
+        let has_score = object.get("score").is_some_and(|s| !s.is_null());
+        assert_eq!(has_score, object["name"] == "IMG_0042.png", "{object}");
+    }
+}

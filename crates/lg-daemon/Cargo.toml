@@ -37,6 +37,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 [[bin]]
 name = "lgd"
 path = "src/bin/lgd.rs"
+test = false
 
 [dev-dependencies]
 tempfile.workspace = true

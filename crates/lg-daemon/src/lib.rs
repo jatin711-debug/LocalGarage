@@ -26,10 +26,12 @@ pub mod cache;
 pub mod diagnostics;
 pub mod discovery;
 pub mod drop_ui;
+pub mod faces;
 pub mod group;
 pub mod metrics;
 pub mod nat;
 pub mod p2p;
+pub mod people;
 pub mod rate_limit;
 pub mod replication;
 pub mod routes;
@@ -109,6 +111,8 @@ pub struct DaemonConfig {
     pub backup_root: std::path::PathBuf,
     /// Optional external HTTP embedder configuration for multimodal semantic search.
     pub embedder: Option<search::EmbedderConfig>,
+    /// Optional external HTTP face server. Photos are not scanned without it.
+    pub faces: Option<faces::FaceConfig>,
 }
 
 impl Default for DaemonConfig {
@@ -129,6 +133,7 @@ impl Default for DaemonConfig {
             encryption_key: None,
             backup_root: std::path::PathBuf::from("backups"),
             embedder: None,
+            faces: None,
         }
     }
 }
@@ -160,6 +165,7 @@ pub struct AppState {
     thumbnail_permits: Arc<tokio::sync::Semaphore>,
     upload_permits: Arc<tokio::sync::Semaphore>,
     search: Arc<search::SearchService>,
+    faces: Arc<faces::FaceService>,
 }
 
 impl AppState {
@@ -184,6 +190,15 @@ impl AppState {
         if search.encrypted_blocked() {
             tracing::warn!(
                 "embedder configured on an encrypted vault; semantic indexing is disabled until --embedder-allow-encrypted is set"
+            );
+        }
+        let faces = Arc::new(faces::FaceService::new(
+            config.faces.clone(),
+            vault_encrypted,
+        ));
+        if faces.encrypted_blocked() {
+            tracing::warn!(
+                "face server configured on an encrypted vault; face scanning is disabled until --faces-allow-encrypted is set"
             );
         }
         // A durable promotion of this node outlives the flags it was started
@@ -225,11 +240,22 @@ impl AppState {
             thumbnail_permits: Arc::new(tokio::sync::Semaphore::new(4)),
             upload_permits: Arc::new(tokio::sync::Semaphore::new(64)),
             search,
+            faces,
         }
     }
 
     pub fn search(&self) -> &Arc<search::SearchService> {
         &self.search
+    }
+
+    pub fn faces(&self) -> &Arc<faces::FaceService> {
+        &self.faces
+    }
+
+    /// Wake every derived-data indexer after an object commit.
+    pub fn notify_indexers(&self) {
+        self.search.notify_work();
+        self.faces.notify_work();
     }
 
     pub fn engine(&self) -> Arc<Mutex<DaemonEngine>> {
@@ -523,7 +549,7 @@ fn parse_session_cookie(cookie: &str) -> Option<&str> {
 /// without binding a socket.
 pub fn router(state: AppState) -> axum::Router {
     use axum::extract::DefaultBodyLimit;
-    use axum::routing::{get, post, put};
+    use axum::routing::{get, patch, post, put};
     use tower_http::limit::RequestBodyLimitLayer;
 
     // Bounded conversion at the transport interface; see `max_object_bytes`.
@@ -576,6 +602,16 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/v1/objects", get(routes::list_objects))
         .route("/v1/search/status", get(routes::search_status))
         .route("/v1/search/reindex", post(routes::search_reindex))
+        .route("/v1/faces/status", get(routes::faces_status))
+        .route("/v1/faces/rescan", post(routes::faces_rescan))
+        .route("/v1/faces/objects/{*name}", get(routes::object_faces))
+        .route("/v1/people", get(people::list).post(people::name_face))
+        .route(
+            "/v1/people/{id}",
+            patch(people::rename).delete(people::delete),
+        )
+        .route("/v1/people/{id}/confirm", post(people::confirm_face))
+        .route("/v1/people/{id}/reject", post(people::reject_face))
         .route(
             "/v1/trash",
             get(routes::list_trash).delete(routes::purge_all_trash),
@@ -942,6 +978,56 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                     Err(err) => {
                         tracing::debug!(error = %err, "semantic indexer deferred batch");
                     }
+                }
+            }
+        });
+    }
+
+    // Background face scanner (derived index only; never blocks writes)
+    if state.faces().is_active() {
+        const BATCH: usize = 16;
+        let state_worker = state.clone();
+        let mut shutdown_rx_faces = shutdown_tx.subscribe();
+        let notify = state.faces().notifier();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = notify.notified() => {}
+                    _ = ticker.tick() => {}
+                    _ = shutdown_rx_faces.recv() => break,
+                }
+                let faces = state_worker.faces();
+                match faces.scan_pending_batch(&state_worker, BATCH).await {
+                    // A full batch means there is probably more to do.
+                    Ok(BATCH) => faces.notify_work(),
+                    Ok(_) => {}
+                    Err(error) => tracing::debug!(%error, "face scanner deferred batch"),
+                }
+            }
+        });
+    }
+
+    // Face vectors must not outlive their photo. This runs on replicas too, and
+    // when no face server is configured, because old rows may still exist.
+    if let Some(interval) = state.config.gc_interval {
+        let state_worker = state.clone();
+        let mut shutdown_rx_prune = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = shutdown_rx_prune.recv() => break,
+                }
+                let engine = state_worker.engine();
+                match tokio::task::spawn_blocking(move || engine.lock().prune_faces()).await {
+                    Ok(Ok(0)) => {}
+                    Ok(Ok(photos)) => tracing::info!(photos, "pruned faces of removed photos"),
+                    Ok(Err(error)) => tracing::warn!(%error, "face pruning failed"),
+                    Err(error) => tracing::warn!(%error, "face pruning task failed"),
                 }
             }
         });

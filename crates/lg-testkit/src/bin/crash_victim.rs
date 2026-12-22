@@ -41,6 +41,14 @@ fn main() -> ExitCode {
                 ExitCode::from(70)
             }
         }
+    } else if args.len() == 4 && args[1] == "--configs" {
+        match lg_testkit::workload::run_configs(Path::new(&args[2]), Path::new(&args[3])) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("config victim failed: {e}");
+                ExitCode::from(70)
+            }
+        }
     } else if args.len() == 4 && args[1] == "--compaction" {
         match lg_testkit::workload::run_compaction(Path::new(&args[2]), Path::new(&args[3])) {
             Ok(()) => ExitCode::SUCCESS,

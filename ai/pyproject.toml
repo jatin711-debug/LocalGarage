@@ -1,0 +1,49 @@
+[project]
+name = "localgarage-ai"
+version = "0.1.0"
+description = "Local model server for LocalGarage: embeddings and face detection"
+requires-python = "==3.12.*"
+dependencies = [
+    "huggingface-hub==1.33.0",
+    "numpy==2.2.6",
+    "opencv-python-headless==5.0.0.93",
+    "pillow==12.3.0",
+    "sentence-transformers==6.1.0",
+    "transformers==5.20.1",
+]
+
+# setup.sh and setup.ps1 install exactly one of these.
+[project.optional-dependencies]
+cpu = ["torch==2.8.0", "torchvision==0.23.0"]
+cuda = ["torch==2.8.0", "torchvision==0.23.0"]
+
+[tool.uv]
+package = false
+conflicts = [[{ extra = "cpu" }, { extra = "cuda" }]]
+environments = [
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+# macOS and ARM Linux have no CUDA build here and use the normal PyPI one.
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform != 'darwin'" },
+    { index = "pytorch-cu126", extra = "cuda", marker = "sys_platform == 'win32' or (sys_platform == 'linux' and platform_machine == 'x86_64')" },
+]
+torchvision = [
+    { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform != 'darwin'" },
+    { index = "pytorch-cu126", extra = "cuda", marker = "sys_platform == 'win32' or (sys_platform == 'linux' and platform_machine == 'x86_64')" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true

@@ -1,4 +1,4 @@
-"""Dependency-free Python client for the LocalGarage v0.8.1 API.
+"""Dependency-free Python client for the LocalGarage v0.9.0 API.
 
 The client intentionally uses only the Python standard library so it can run on
 desktop Python, Termux, and small maintenance scripts. Object downloads are

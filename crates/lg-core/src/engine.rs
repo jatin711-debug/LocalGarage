@@ -33,7 +33,9 @@ use crate::chunk::{ChunkEngine, Chunker, FixedChunker};
 use crate::crypto::CryptoSuite;
 use crate::durability::Durability;
 use crate::hash::Blake3;
-use crate::index::{Index, IndexStats, ObjectVersion, Session};
+use crate::index::{
+    Face, FaceMatch, FaceStats, Index, IndexStats, ObjectVersion, PersonPhotos, Session,
+};
 use crate::journal::{
     Body, Checkpoint, ConfigSet, JournalConfig, JournalWriter, ObjectCommit, ObjectDelete,
     ObjectId, ObjectPurge, ObjectRestore, Record, ReplayOutcome, SecurityEvent,
@@ -1255,6 +1257,23 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
 
     /// Commit one configuration mutation and its redacted security event in
     /// the same journal fsync boundary.
+    /// Set several keys with one fsync. All of them are durable once this
+    /// returns; after a crash before that, any leading part may have applied.
+    pub fn set_configs(&mut self, entries: &[(String, String)]) -> Result<Vec<Lsn>> {
+        let now = now_unix_ms();
+        let records: Vec<Record> = entries
+            .iter()
+            .map(|(key, value)| {
+                Record::ConfigSet(ConfigSet {
+                    key: key.clone(),
+                    value: value.clone(),
+                    set_at_unix_ms: now,
+                })
+            })
+            .collect();
+        self.commit_batch(&records)
+    }
+
     pub fn set_config_with_security_event(
         &mut self,
         key: &str,
@@ -2121,6 +2140,76 @@ impl EngineReader {
     pub fn embedding_stats(&self, model: &str, dim: u32) -> Result<(u64, u64, Vec<String>)> {
         self.index_reader()?.embedding_stats(model, dim)
     }
+
+    /// Distinct live photos not yet scanned for faces by `model`, newest first.
+    pub fn unscanned_live_photos(&self, model: &str, limit: usize) -> Result<Vec<ObjectVersion>> {
+        self.index_reader()?.unscanned_live_photos(model, limit)
+    }
+
+    /// Faces recorded for one photo, or `None` if `model` has not scanned it.
+    pub fn faces_for_hash(&self, content_hash: Blake3, model: &str) -> Result<Option<Vec<Face>>> {
+        self.index_reader()?.faces_for_hash(content_hash, model)
+    }
+
+    /// One account's scanned photos not yet compared with its named people.
+    pub fn unmatched_photos(&self, owner: &str, model: &str) -> Result<Vec<Blake3>> {
+        self.index_reader()?.unmatched_photos(owner, model)
+    }
+
+    /// Visit every face in the account's already compared photos.
+    pub fn for_each_matched_face(
+        &self,
+        owner: &str,
+        model: &str,
+        visit: impl FnMut(Blake3, u32, &[f32]),
+    ) -> Result<()> {
+        self.index_reader()?
+            .for_each_matched_face(owner, model, visit)
+    }
+
+    /// What each person's matches were last computed from.
+    pub fn matched_people(&self, owner: &str, model: &str) -> Result<Vec<(String, Blake3)>> {
+        self.index_reader()?.matched_people(owner, model)
+    }
+
+    /// Every match currently recorded for one person.
+    pub fn person_matches(&self, owner: &str, model: &str, person: &str) -> Result<Vec<FaceMatch>> {
+        self.index_reader()?.person_matches(owner, model, person)
+    }
+
+    /// `(face seq, person, score)` for one photo, best match first.
+    pub fn photo_matches(
+        &self,
+        owner: &str,
+        model: &str,
+        content_hash: Blake3,
+    ) -> Result<Vec<(u32, String, f32)>> {
+        self.index_reader()?
+            .photo_matches(owner, model, content_hash)
+    }
+
+    /// One entry per person with at least one live photo in the account.
+    pub fn people_photos(&self, owner: &str, model: &str) -> Result<Vec<PersonPhotos>> {
+        self.index_reader()?.people_photos(owner, model)
+    }
+
+    /// Like [`EngineReader::list_details`], with only the photos `person`,
+    /// given as owner, model and person id, is in.
+    pub fn list_person_details(
+        &self,
+        person: (&str, &str, &str),
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ObjectVersion>> {
+        self.index_reader()?
+            .list_person_details(person, prefix, after, limit)
+    }
+
+    /// Node-wide face indexing progress for `model`.
+    pub fn face_stats(&self, model: &str) -> Result<FaceStats> {
+        self.index_reader()?.face_stats(model)
+    }
 }
 
 impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
@@ -2693,6 +2782,52 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// Remove derived semantic embeddings and tags from the local SQLite index.
     pub fn clear_embeddings(&mut self, model: Option<&str>) -> Result<u64> {
         self.index.clear_embeddings(model)
+    }
+
+    /// Record the faces found in one photo in the derived index. Never writes
+    /// to the journal; an empty slice marks the photo as scanned.
+    pub fn put_faces(&mut self, content_hash: Blake3, model: &str, faces: &[Face]) -> Result<()> {
+        self.index
+            .put_faces(content_hash, model, faces, now_unix_ms())
+    }
+
+    /// Forget all derived face data for `model` so every photo is rescanned.
+    pub fn clear_faces(&mut self, model: &str) -> Result<u64> {
+        self.index.clear_faces(model)
+    }
+
+    /// Replace the derived person matches of one account's photos.
+    pub fn put_photo_matches(
+        &mut self,
+        owner: &str,
+        model: &str,
+        photos: &[Blake3],
+        matches: &[(String, FaceMatch)],
+    ) -> Result<()> {
+        self.index.put_photo_matches(owner, model, photos, matches)
+    }
+
+    /// Replace one person's derived matches.
+    pub fn put_person_matches(
+        &mut self,
+        owner: &str,
+        model: &str,
+        person: &str,
+        fingerprint: Blake3,
+        matches: &[FaceMatch],
+    ) -> Result<()> {
+        self.index
+            .put_person_matches(owner, model, person, fingerprint, matches)
+    }
+
+    /// Drop everything derived about one person.
+    pub fn forget_person(&mut self, owner: &str, person: &str) -> Result<()> {
+        self.index.forget_person(owner, person)
+    }
+
+    /// Drop derived face data whose photo is no longer live.
+    pub fn prune_faces(&mut self) -> Result<u64> {
+        self.index.prune_faces()
     }
 
     pub fn sessions(&self) -> Result<Vec<Session>> {
