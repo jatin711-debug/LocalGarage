@@ -4,6 +4,22 @@ on:
   push:
     tags:
       - 'v*'
+  # Rebuild one download of an existing release, e.g. after a runner shortage.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag, such as v0.10.0
+        required: true
+        type: string
+      target:
+        description: Download to build or replace
+        required: true
+        type: choice
+        options:
+          - x86_64-pc-windows-msvc
+          - x86_64-unknown-linux-gnu
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
 
 permissions:
   contents: write
@@ -11,35 +27,27 @@ permissions:
 jobs:
   build-release:
     name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    # Both macOS targets build on Intel: GitHub often has no Apple Silicon runner
+    # free and then cancels the job. Apple's tools build for either chip.
+    runs-on: >-
+      ${{ contains(matrix.target, 'windows') && 'windows-latest'
+      || contains(matrix.target, 'linux') && 'ubuntu-latest'
+      || 'macos-15-intel' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            binary_name: lg.exe
-            daemon_name: lgd.exe
-            archive_format: zip
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            binary_name: lg
-            daemon_name: lgd
-            archive_format: tar.gz
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            binary_name: lg
-            daemon_name: lgd
-            archive_format: tar.gz
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            binary_name: lg
-            daemon_name: lgd
-            archive_format: tar.gz
+        target: >-
+          ${{ fromJSON(inputs.target && format('["{0}"]', inputs.target)
+          || '["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu",
+          "aarch64-apple-darwin", "x86_64-apple-darwin"]') }}
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -50,28 +58,35 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package Windows binaries
-        if: matrix.archive_format == 'zip'
+        if: runner.os == 'Windows'
         shell: bash
         run: |
-          ARCHIVE_NAME="localgarage-${GITHUB_REF_NAME}-${{ matrix.target }}.zip"
+          ARCHIVE_NAME="localgarage-${TAG}-${{ matrix.target }}.zip"
           cd target/${{ matrix.target }}/release
-          7z a "../../../${ARCHIVE_NAME}" ${{ matrix.binary_name }} ${{ matrix.daemon_name }}
+          7z a "../../../${ARCHIVE_NAME}" lg.exe lgd.exe
           cd ../../..
           echo "ASSET_PATH=${ARCHIVE_NAME}" >> $GITHUB_ENV
 
+      - name: Check Apple Silicon signature
+        # macOS refuses to start unsigned Apple Silicon programs, and this
+        # runner cannot run them to find out.
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: codesign --verify --verbose target/${{ matrix.target }}/release/lg target/${{ matrix.target }}/release/lgd
+
       - name: Package Unix binaries
-        if: matrix.archive_format == 'tar.gz'
+        if: runner.os != 'Windows'
         shell: bash
         run: |
-          ARCHIVE_NAME="localgarage-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
+          ARCHIVE_NAME="localgarage-${TAG}-${{ matrix.target }}.tar.gz"
           cd target/${{ matrix.target }}/release
-          tar -czvf "../../../${ARCHIVE_NAME}" ${{ matrix.binary_name }} ${{ matrix.daemon_name }}
+          tar -czvf "../../../${ARCHIVE_NAME}" lg lgd
           cd ../../..
           echo "ASSET_PATH=${ARCHIVE_NAME}" >> $GITHUB_ENV
 
       - name: Upload Release Asset
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.TAG }}
           files: ${{ env.ASSET_PATH }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
