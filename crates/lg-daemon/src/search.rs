@@ -5,11 +5,11 @@
 //! replicated. Deleting `index.db` loses zero authoritative state and triggers
 //! asynchronous re-indexing when an embedder endpoint is configured.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use image::imageops::FilterType;
@@ -20,7 +20,7 @@ use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
-use crate::retry::FailedLast;
+use crate::retry::{FailedLast, Progress};
 use crate::AppState;
 
 /// Default model name matching Ollama's `google/embeddinggemma-2` package.
@@ -499,7 +499,8 @@ impl SearchService {
         select_tags(scored, self.score_profile().tag_rule)
     }
 
-    /// Index up to `batch_limit` unindexed live objects. Returns the count indexed.
+    /// Index up to `batch_limit` unindexed live objects, starting no new one
+    /// after `time`.
     ///
     /// Stops at the first error, so an offline embedder is not hammered. That
     /// object stays pending and is retried after the rest.
@@ -507,19 +508,20 @@ impl SearchService {
         &self,
         state: &AppState,
         batch_limit: usize,
-    ) -> Result<usize, String> {
+        time: Option<Duration>,
+    ) -> Result<Progress, String> {
         let Some(cfg) = self.config.clone() else {
-            return Ok(0);
+            return Ok(Progress::default());
         };
         if !self.is_active() {
-            return Ok(0);
+            return Ok(Progress::default());
         }
         if self
             .indexing
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Ok(0);
+            return Ok(Progress::default());
         }
         struct ResetFlag<'a>(&'a AtomicBool);
         impl Drop for ResetFlag<'_> {
@@ -539,13 +541,17 @@ impl SearchService {
                 .map_err(|e| format!("index reader join failed: {e}"))?
                 .map_err(|e| format!("failed to list unindexed objects: {e}"))?;
 
-        if candidates.is_empty() {
-            self.set_error(None);
-            return Ok(0);
-        }
-
-        let mut indexed = 0usize;
-        for object in self.failed.next_batch(candidates, window, batch_limit) {
+        let batch = self.failed.next_batch(candidates, window, batch_limit);
+        let mut progress = Progress {
+            done: 0,
+            more: batch.len() == batch_limit,
+        };
+        let started = Instant::now();
+        for object in batch {
+            if time.is_some_and(|time| started.elapsed() >= time) {
+                progress.more = true;
+                break;
+            }
             match self.embed_object(state, &object).await {
                 Ok(ObjectEmbedding::Changed) => {}
                 Ok(outcome) => {
@@ -575,7 +581,7 @@ impl SearchService {
                         return Err(msg);
                     }
                     self.failed.record_success(hash);
-                    indexed += 1;
+                    progress.done += 1;
                 }
                 Err(err) => {
                     tracing::debug!(object = %object.name, error = %err, "semantic embed failed");
@@ -586,7 +592,7 @@ impl SearchService {
             }
         }
         self.set_error(None);
-        Ok(indexed)
+        Ok(progress)
     }
 
     /// Embed an object's content. A filename alone is never embedded: such
@@ -875,88 +881,98 @@ fn select_tags(mut scored: Vec<(&'static str, f32)>, rule: TagRule) -> Vec<(&'st
     scored
 }
 
-/// Query parameters for [`rank_candidates`].
-pub struct RankQuery<'a> {
-    pub query_vec: Option<&'a [f32]>,
-    pub lexical_query_lower: Option<&'a str>,
-    pub mode: SearchMode,
-    pub tag_filter: Option<&'a str>,
-    pub min_score: f32,
+/// What a [`Ranking`] looks for.
+pub(crate) struct RankQuery<'a> {
+    pub(crate) lexical_query_lower: Option<&'a str>,
+    pub(crate) mode: SearchMode,
+    pub(crate) min_score: f32,
+    /// Similarity of each content to the query. Contents without a vector are
+    /// missing, and so is everything when the query was not embedded.
+    pub(crate) scores: HashMap<Blake3, f32>,
+    /// Contents with the wanted smart tag, if the listing asks for one.
+    pub(crate) tagged: Option<HashSet<Blake3>>,
 }
 
-/// Score owner-scoped candidate objects against an embedded query vector and
-/// fuse with lexical filename hits.
-pub fn rank_candidates(
-    details: Vec<ObjectVersion>,
-    embeddings: &HashMap<Blake3, Vec<f32>>,
-    tags_map: &HashMap<Blake3, Vec<String>>,
-    query: &RankQuery<'_>,
-) -> Vec<RankedObject> {
-    let mut ranked = Vec::with_capacity(details.len());
-    for detail in details {
-        let obj_tags = tags_map.get(&detail.content_hash).cloned();
-        if let Some(wanted_tag) = query.tag_filter {
-            let has_tag = obj_tags
-                .as_ref()
-                .is_some_and(|list| list.iter().any(|t| t.eq_ignore_ascii_case(wanted_tag)));
-            if !has_tag {
-                continue;
-            }
+/// Picks the best `limit` of the objects offered to it, fusing semantic scores
+/// with filename matches. It holds only a few times `limit` objects, so the
+/// size of the library does not matter. Offer them in name order: that is the
+/// order of the result when there is nothing to rank by.
+pub(crate) struct Ranking<'a> {
+    query: RankQuery<'a>,
+    limit: usize,
+    hits: Vec<RankedObject>,
+}
+
+impl<'a> Ranking<'a> {
+    pub(crate) fn new(query: RankQuery<'a>, limit: usize) -> Self {
+        Self {
+            query,
+            limit,
+            hits: Vec::new(),
         }
+    }
 
-        let lexical_match = query
-            .lexical_query_lower
-            .map(|needle| contains_ignore_ascii_case(strip_user_prefix(&detail.name), needle))
-            .unwrap_or(true);
+    fn by_score(&self) -> bool {
+        self.query.mode != SearchMode::Lexical && self.query.lexical_query_lower.is_some()
+    }
 
-        let semantic_score = query.query_vec.and_then(|q| {
-            embeddings
-                .get(&detail.content_hash)
-                .map(|v| dot_product(q, v))
-        });
+    /// True once no later object can change the result.
+    pub(crate) fn is_complete(&self) -> bool {
+        !self.by_score() && self.hits.len() >= self.limit
+    }
 
-        let keep_score = match (query.mode, query.lexical_query_lower) {
-            (_, None) => Some(None),
-            (SearchMode::Lexical, Some(_)) => lexical_match.then_some(None),
-            (SearchMode::Semantic, Some(_)) => {
-                semantic_score.filter(|&s| s >= query.min_score).map(Some)
+    pub(crate) fn offer(&mut self, object: ObjectVersion) {
+        let query = &self.query;
+        let hash = &object.content_hash;
+        if query.tagged.as_ref().is_some_and(|t| !t.contains(hash)) {
+            return;
+        }
+        let score = if let Some(needle) = query.lexical_query_lower {
+            let semantic = query.scores.get(hash).copied();
+            let named = contains_ignore_ascii_case(strip_user_prefix(&object.name), needle);
+            match query.mode {
+                SearchMode::Lexical if named => None,
+                // A filename match is always kept, and boosted even below the
+                // cutoff so raising the cutoff cannot demote it. Without a
+                // vector there is no score to report, only a rank.
+                SearchMode::Hybrid if named => semantic.map(|s| (s + LEXICAL_BOOST).min(1.0)),
+                SearchMode::Lexical => return,
+                SearchMode::Hybrid | SearchMode::Semantic => match semantic {
+                    Some(s) if s >= query.min_score => Some(s),
+                    _ => return,
+                },
             }
-            (SearchMode::Hybrid, Some(_)) => {
-                if lexical_match {
-                    // A filename match is always kept, and boosted even below
-                    // the cutoff so raising the cutoff cannot demote it. Without
-                    // a vector there is no score to report, only a rank.
-                    Some(semantic_score.map(|s| (s + LEXICAL_BOOST).min(1.0)))
-                } else {
-                    semantic_score.filter(|&s| s >= query.min_score).map(Some)
-                }
-            }
+        } else {
+            None
         };
+        self.hits.push(RankedObject {
+            version: object,
+            score,
+        });
+        if self.hits.len() >= self.limit.saturating_mul(2).max(1024) {
+            self.keep_best();
+        }
+    }
 
-        if let Some(score) = keep_score {
-            ranked.push(RankedObject {
-                version: detail,
-                score,
-                tags: obj_tags.filter(|t| !t.is_empty()),
+    fn keep_best(&mut self) {
+        if self.by_score() {
+            // Only filename matches lack a score here; rank them like a boosted
+            // hit at the cutoff, above typical semantic-only hits.
+            let unscored = self.query.min_score + LEXICAL_BOOST;
+            self.hits.sort_by(|a, b| {
+                let sa = a.score.unwrap_or(unscored);
+                let sb = b.score.unwrap_or(unscored);
+                sb.total_cmp(&sa)
+                    .then_with(|| a.version.name.cmp(&b.version.name))
             });
         }
+        self.hits.truncate(self.limit);
     }
 
-    if matches!(query.mode, SearchMode::Semantic | SearchMode::Hybrid)
-        && query.lexical_query_lower.is_some()
-    {
-        // Only filename matches lack a score here; rank them like a boosted
-        // hit at the cutoff, above typical semantic-only hits.
-        let unscored = query.min_score + LEXICAL_BOOST;
-        ranked.sort_by(|a, b| {
-            let sa = a.score.unwrap_or(unscored);
-            let sb = b.score.unwrap_or(unscored);
-            sb.total_cmp(&sa)
-                .then_with(|| a.version.name.cmp(&b.version.name))
-        });
+    pub(crate) fn finish(mut self) -> Vec<RankedObject> {
+        self.keep_best();
+        self.hits
     }
-
-    ranked
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -983,10 +999,9 @@ impl SearchMode {
     }
 }
 
-pub struct RankedObject {
-    pub version: ObjectVersion,
-    pub score: Option<f32>,
-    pub tags: Option<Vec<String>>,
+pub(crate) struct RankedObject {
+    pub(crate) version: ObjectVersion,
+    pub(crate) score: Option<f32>,
 }
 
 fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
@@ -1070,36 +1085,61 @@ mod tests {
         }
     }
 
-    /// Unit vector whose dot product with `[1, 0]` is exactly `score`.
-    fn scoring(score: f32) -> Vec<f32> {
-        vec![score, (1.0 - score * score).sqrt()]
+    fn ranked_names(mode: SearchMode, needle: &str, scores: &[(&str, Option<f32>)]) -> Vec<String> {
+        let objects = scores.iter().enumerate();
+        let objects = objects.map(|(i, (name, score))| (object(name, i as u8), *score));
+        let query = RankQuery {
+            lexical_query_lower: Some(needle),
+            mode,
+            min_score: ScoreProfile::for_model(GEMMA2, 256).min_score,
+            scores: objects
+                .clone()
+                .filter_map(|(object, score)| Some((object.content_hash, score?)))
+                .collect(),
+            tagged: None,
+        };
+        let mut ranking = Ranking::new(query, 100);
+        objects.for_each(|(object, _)| ranking.offer(object));
+        let hits = ranking.finish().into_iter();
+        hits.map(|hit| hit.version.name).collect()
     }
 
-    fn ranked_names(mode: SearchMode, needle: &str, scores: &[(&str, Option<f32>)]) -> Vec<String> {
-        let mut embeddings = HashMap::new();
-        let mut objects = Vec::new();
-        for (i, (name, score)) in scores.iter().enumerate() {
-            let detail = object(name, i as u8);
-            if let Some(score) = score {
-                embeddings.insert(detail.content_hash, scoring(*score));
-            }
-            objects.push(detail);
-        }
-        rank_candidates(
-            objects,
-            &embeddings,
-            &HashMap::new(),
-            &RankQuery {
-                query_vec: Some(&[1.0, 0.0]),
-                lexical_query_lower: Some(needle),
+    #[test]
+    fn a_ranking_keeps_the_best_however_many_are_offered() {
+        let hash = |i: u32| Blake3::of(&i.to_le_bytes());
+        let ranking = |mode, needle| {
+            let query = RankQuery {
+                lexical_query_lower: needle,
                 mode,
-                tag_filter: None,
-                min_score: ScoreProfile::for_model(GEMMA2, 256).min_score,
-            },
-        )
-        .into_iter()
-        .map(|r| r.version.name)
-        .collect()
+                min_score: 0.5,
+                scores: (0..5000).map(|i| (hash(i), i as f32 / 5000.0)).collect(),
+                tagged: None,
+            };
+            let mut ranking = Ranking::new(query, 3);
+            for i in 0..5000 {
+                let mut object = object(&format!("{i:04}.jpg"), 0);
+                object.content_hash = hash(i);
+                ranking.offer(object);
+                assert!(ranking.hits.len() < 1024, "the library must not pile up");
+            }
+            ranking
+        };
+        let names = |ranking: Ranking| -> Vec<String> {
+            let hits = ranking.finish().into_iter();
+            hits.map(|hit| hit.version.name).collect()
+        };
+
+        let semantic = ranking(SearchMode::Semantic, Some("x"));
+        assert!(!semantic.is_complete(), "a later object could score higher");
+        assert_eq!(names(semantic), ["4999.jpg", "4998.jpg", "4997.jpg"]);
+        // A filename match in the middle outranks the best scores at the end.
+        let hybrid = names(ranking(SearchMode::Hybrid, Some("4500.jpg")));
+        assert_eq!(hybrid, ["4500.jpg", "4999.jpg", "4998.jpg"]);
+
+        // Without anything to rank by, the first ones by name.
+        let listed = ranking(SearchMode::Lexical, None);
+        assert!(listed.is_complete());
+        assert_eq!(names(listed), ["0000.jpg", "0001.jpg", "0002.jpg"]);
     }
 
     #[test]

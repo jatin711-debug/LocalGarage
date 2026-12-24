@@ -449,7 +449,7 @@ try {
     $photoListing = Invoke-RestMethod -Method Get -Uri "$PrimaryBase/v1/objects?kind=photo" -WebSession $aliceSession
     Assert-True ($photoListing.names -contains "e2e-photo.png") "server-side photo filtering returns media rows"
     $thumbnail = Invoke-WebRequest -Method Get -Uri "$PrimaryBase/v1/thumbnails/e2e-photo.png" -WebSession $aliceSession
-    Assert-True ([int]$thumbnail.StatusCode -eq 200 -and $thumbnail.Headers["Content-Type"] -like "image/webp*") "photo thumbnail endpoint returns WebP"
+    Assert-True ([int]$thumbnail.StatusCode -eq 200 -and $thumbnail.Headers["Content-Type"] -match "^image/(jpeg|webp)") "photo thumbnail endpoint returns an image"
     $app = Invoke-WebRequest -Method Get -Uri "$PrimaryBase/app"
     Assert-True ($app.Content -match "LocalGarage Library") "embedded frontend is available"
     $null = Invoke-Api -Method Post -Uri "$PrimaryBase/v1/admin/users/bob" -Token $primaryToken -Body @{ enabled = $false }

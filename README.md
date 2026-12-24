@@ -29,7 +29,7 @@ Every file is split into content-addressed **BLAKE3** chunks, committed through 
 
 | Use Case | How LocalGarage Helps |
 |---|---|
-| **Private Family & Personal Cloud** | Multi-user local accounts (Argon2id), per-user logical quotas, on-demand WebP photo thumbnails, full-resolution lightbox viewer, native HTTP Range video streaming, and a 30-day Trash bin. |
+| **Private Family & Personal Cloud** | Multi-user local accounts (Argon2id), per-user logical quotas, on-demand photo thumbnails, full-resolution lightbox viewer, native HTTP Range video streaming, and a 30-day Trash bin. |
 | **Local AI Semantic Search & Smart Filters** | Connect an optional HTTP embedder such as [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) (via Ollama or any OpenAI-compatible `/v1/embeddings` endpoint) to search photos and documents by meaning (*"dog"*, *"receipts"*, *"passport"*, *"sunset"*) — even when files have opaque names like `IMG_4821.jpg` — plus one-click Smart Filter Chips. |
 | **Find People in Your Photos** | Name a face once and see every photo that person is in. Faces are found by an optional server you run yourself, and names stay private to each account. |
 | **Bitrot-Proof Homelab / Pi / Termux NAS** | Runs comfortably on Raspberry Pis and Android/Termux. Every read is BLAKE3-verified *before* a single byte reaches the client; background scrubbers detect disk corruption and packfiles prevent inode exhaustion on millions of small files. |

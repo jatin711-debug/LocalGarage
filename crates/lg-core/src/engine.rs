@@ -2119,6 +2119,26 @@ impl EngineReader {
             .embeddings_for_hashes(hashes, model, dim)
     }
 
+    /// Visit every vector of `model` with `dim` dimensions, whoever owns the
+    /// content.
+    pub fn for_each_embedding(
+        &self,
+        model: &str,
+        dim: u32,
+        visit: impl FnMut(Blake3, &[f32]),
+    ) -> Result<()> {
+        self.index_reader()?.for_each_embedding(model, dim, visit)
+    }
+
+    /// Every content that `model` gave this smart tag, whoever owns it.
+    pub fn hashes_with_tag(
+        &self,
+        model: &str,
+        tag: &str,
+    ) -> Result<std::collections::HashSet<Blake3>> {
+        self.index_reader()?.hashes_with_tag(model, tag)
+    }
+
     pub fn tags_for_hashes(
         &self,
         hashes: &[Blake3],

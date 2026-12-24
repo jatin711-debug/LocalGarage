@@ -1023,77 +1023,71 @@ pub async fn list_objects(
             .dim()
             .unwrap_or(crate::search::DEFAULT_EMBEDDER_DIM);
         let reader = state.reader();
-        let search_filter_clone = search_filter.clone();
-        let tag_filter_clone = tag_filter.clone();
-        let ranked = blocking(move || {
-            let mut candidates = Vec::new();
-            let mut cursor: Option<String> = None;
-            const MAX_SEMANTIC_SCAN: usize = 20_000;
+        let (ranked, tags) = blocking(move || {
+            use crate::search::{dot_product, RankQuery, Ranking};
+            const PAGE: usize = 2000;
+            let list = |after: Option<&str>| match &person_filter {
+                Some(person) => person.list(&reader, &internal_prefix, after, PAGE),
+                None => reader.list_details(&internal_prefix, after, PAGE),
+            };
+            let matches = |detail: &lg_core::index::ObjectVersion| {
+                let created = detail.created_at_unix_ms;
+                kind_filter
+                    .as_deref()
+                    .is_none_or(|expected| media_kind(&detail.name) == expected)
+                    && mime_filter
+                        .as_deref()
+                        .is_none_or(|expected| content_type_for_name(&detail.name) == expected)
+                    && from_unix_ms.is_none_or(|value| created >= value)
+                    && to_unix_ms.is_none_or(|value| created <= value)
+                    && min_size.is_none_or(|value| detail.size >= value)
+                    && max_size.is_none_or(|value| detail.size <= value)
+            };
+
+            let mut page = list(None)?;
+            let mut scores = std::collections::HashMap::new();
+            match &query_vec {
+                // Few objects: look up their own vectors, so a small account's
+                // searches do not slow down as the other accounts grow.
+                Some(query) if page.len() < PAGE => {
+                    let hashes: Vec<_> = page.iter().map(|d| d.content_hash).collect();
+                    for (hash, vec) in reader.embeddings_for_hashes(&hashes, &model, dim)? {
+                        scores.insert(hash, dot_product(query, &vec));
+                    }
+                }
+                Some(query) => reader.for_each_embedding(&model, dim, |hash, vec| {
+                    scores.insert(hash, dot_product(query, vec));
+                })?,
+                None => {}
+            }
+            let tagged = match &tag_filter {
+                Some(tag) => Some(reader.hashes_with_tag(&model, tag)?),
+                None => None,
+            };
+            let query = RankQuery {
+                lexical_query_lower: search_filter.as_deref(),
+                mode: effective_mode,
+                min_score,
+                scores,
+                tagged,
+            };
+            let mut ranking = Ranking::new(query, limit);
             loop {
-                let batch = match &person_filter {
-                    Some(person) => {
-                        person.list(&reader, &internal_prefix, cursor.as_deref(), 2000)?
-                    }
-                    None => reader.list_details(&internal_prefix, cursor.as_deref(), 2000)?,
-                };
-                if batch.is_empty() {
-                    break;
-                }
-                let batch_len = batch.len();
-                cursor = batch.last().map(|value| value.name.clone());
-                for detail in batch {
-                    let kind_matches = kind_filter
-                        .as_deref()
-                        .map(|expected| media_kind(&detail.name) == expected)
-                        .unwrap_or(true);
-                    let mime_matches = mime_filter
-                        .as_deref()
-                        .map(|expected| content_type_for_name(&detail.name) == expected)
-                        .unwrap_or(true);
-                    let date_matches = from_unix_ms
-                        .map(|value| detail.created_at_unix_ms >= value)
-                        .unwrap_or(true)
-                        && to_unix_ms
-                            .map(|value| detail.created_at_unix_ms <= value)
-                            .unwrap_or(true);
-                    let size_matches = min_size.map(|value| detail.size >= value).unwrap_or(true)
-                        && max_size.map(|value| detail.size <= value).unwrap_or(true);
-                    if kind_matches && mime_matches && date_matches && size_matches {
-                        candidates.push(detail);
-                        if candidates.len() >= MAX_SEMANTIC_SCAN {
-                            break;
-                        }
-                    }
-                }
-                if batch_len < 2000 || candidates.len() >= MAX_SEMANTIC_SCAN {
-                    break;
+                let next = (page.len() == PAGE)
+                    .then(|| page.last().map(|detail| detail.name.clone()))
+                    .flatten();
+                page.into_iter()
+                    .filter(&matches)
+                    .for_each(|detail| ranking.offer(detail));
+                match next {
+                    Some(after) if !ranking.is_complete() => page = list(Some(&after))?,
+                    _ => break,
                 }
             }
-
-            let mut hashes: Vec<lg_core::Blake3> =
-                candidates.iter().map(|d| d.content_hash).collect();
-            hashes.sort_unstable();
-            hashes.dedup();
-            let embeddings = if query_vec.is_some() {
-                reader.embeddings_for_hashes(&hashes, &model, dim)?
-            } else {
-                std::collections::HashMap::new()
-            };
-            let tags_map = reader.tags_for_hashes(&hashes, &model)?;
-            let mut ranked = crate::search::rank_candidates(
-                candidates,
-                &embeddings,
-                &tags_map,
-                &crate::search::RankQuery {
-                    query_vec: query_vec.as_deref(),
-                    lexical_query_lower: search_filter_clone.as_deref(),
-                    mode: effective_mode,
-                    tag_filter: tag_filter_clone.as_deref(),
-                    min_score,
-                },
-            );
-            ranked.truncate(limit);
-            Ok(ranked)
+            let ranked = ranking.finish();
+            let hashes: Vec<_> = ranked.iter().map(|r| r.version.content_hash).collect();
+            let tags = reader.tags_for_hashes(&hashes, &model)?;
+            Ok((ranked, tags))
         })
         .await?;
 
@@ -1111,7 +1105,10 @@ pub async fn list_objects(
                 created_at_unix_ms: item.version.created_at_unix_ms,
                 kind: media_kind(&item.version.name),
                 score: item.score,
-                tags: item.tags,
+                tags: tags
+                    .get(&item.version.content_hash)
+                    .filter(|tags| !tags.is_empty())
+                    .cloned(),
             });
         }
         let search_mode_str = match effective_mode {
@@ -1320,9 +1317,10 @@ pub async fn search_reindex(
         let count = batch.clamp(1, 256);
         indexed_now = state
             .search()
-            .index_pending_batch(&state, count)
+            .index_pending_batch(&state, count, None)
             .await
-            .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "embedder_error", e))?;
+            .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "embedder_error", e))?
+            .done;
     }
     state.search().notify_work();
 
@@ -1391,9 +1389,10 @@ pub async fn faces_rescan(
     if let Some(batch) = req.sync_batch {
         scanned_now = state
             .faces()
-            .scan_pending_batch(&state, batch.clamp(1, 256))
+            .scan_pending_batch(&state, batch.clamp(1, 256), None)
             .await
-            .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "face_server_error", e))?;
+            .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "face_server_error", e))?
+            .done;
     }
     state.faces().notify_work();
     let status = blocking(move || Ok(state.faces().status(&state.reader()))).await?;
@@ -1905,12 +1904,32 @@ pub async fn head_object(
     Ok(response)
 }
 
-fn is_valid_webp_header(bytes: &[u8]) -> bool {
+/// Content type of an encoded thumbnail, or `None` if a cached file was cut off
+/// or is something else.
+fn thumbnail_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xff, 0xd8]) && bytes.ends_with(&[0xff, 0xd9]) {
+        return Some("image/jpeg");
+    }
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
-        return false;
+        return None;
     }
     let declared = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    declared.saturating_add(8) <= bytes.len()
+    (declared.saturating_add(8) <= bytes.len()).then_some("image/webp")
+}
+
+/// JPEG, unless the image is really see-through. The WebP encoder is lossless
+/// only, which makes a photo about five times larger.
+fn encode_thumbnail(thumbnail: &image::DynamicImage) -> image::ImageResult<Vec<u8>> {
+    let mut output = std::io::Cursor::new(Vec::new());
+    let transparent =
+        thumbnail.color().has_alpha() && thumbnail.to_rgba8().pixels().any(|pixel| pixel[3] < 255);
+    if transparent {
+        thumbnail.write_to(&mut output, image::ImageFormat::WebP)?;
+    } else {
+        let rgb = thumbnail.to_rgb8();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, 80).encode_image(&rgb)?;
+    }
+    Ok(output.into_inner())
 }
 
 /// Generate a bounded photo thumbnail on demand. Thumbnail files are derived
@@ -1961,7 +1980,7 @@ pub async fn thumbnail(
             ));
         }
         let hash_hex = plan.head.content_hash.to_hex();
-        let etag = format!("\"thumb-v2-{hash_hex}\"");
+        let etag = format!("\"thumb-v3-{hash_hex}\"");
         if let Some(raw) = if_none_match.as_deref() {
             let matched = raw.split(',').any(|candidate| {
                 let candidate = candidate.trim();
@@ -1972,17 +1991,17 @@ pub async fn thumbnail(
                 return Ok(ThumbnailOutcome::NotModified(etag));
             }
         }
-        let cache_path = cache_root.join(format!("{hash_hex}.v2.webp"));
+        let cache_path = cache_root.join(format!("{hash_hex}.v3"));
         let key = crate::cache::ThumbnailKey {
             content_hash: hash_hex.clone(),
             width: 320,
             height: 320,
-            format_version: 2,
+            format_version: 3,
         };
         let result = cache.get_or_generate_thumbnail(key, || {
             if persist_cache {
                 if let Ok(cached) = std::fs::read(&cache_path) {
-                    if is_valid_webp_header(&cached) {
+                    if thumbnail_type(&cached).is_some() {
                         return Ok(std::sync::Arc::<[u8]>::from(cached));
                     }
                 }
@@ -2001,20 +2020,19 @@ pub async fn thumbnail(
             })?;
             let mut thumbnail = decoded.thumbnail(320, 320);
             thumbnail.apply_orientation(orientation);
-            let mut output = std::io::Cursor::new(Vec::new());
-            thumbnail
-                .write_to(&mut output, image::ImageFormat::WebP)
-                .map_err(|error| {
-                    crate::cache::ThumbnailFailure::new(
-                        crate::cache::ThumbnailFailureKind::Internal,
-                        format!("thumbnail encode failed: {error}"),
-                    )
-                })?;
-            let bytes = output.into_inner();
+            let bytes = encode_thumbnail(&thumbnail).map_err(|error| {
+                crate::cache::ThumbnailFailure::new(
+                    crate::cache::ThumbnailFailureKind::Internal,
+                    format!("thumbnail encode failed: {error}"),
+                )
+            })?;
 
             if persist_cache && std::fs::create_dir_all(&cache_root).is_ok() {
-                // Version 1 ignored the photo's orientation.
-                let _ = std::fs::remove_file(cache_root.join(format!("{hash_hex}.webp")));
+                // Version 1 ignored the photo's orientation, and version 2 was
+                // several times larger.
+                for old in ["webp", "v2.webp"] {
+                    let _ = std::fs::remove_file(cache_root.join(format!("{hash_hex}.{old}")));
+                }
                 // Derived cache: write atomically via rename so readers never
                 // see a partial file, without issuing costly fsyncs per photo.
                 let temp = cache_root.join(format!(".{hash_hex}.tmp"));
@@ -2047,10 +2065,11 @@ pub async fn thumbnail(
             Ok(response)
         }
         ThumbnailOutcome::Bytes(etag, bytes) => {
+            let content_type = thumbnail_type(&bytes).unwrap_or("application/octet-stream");
             let mut response = (StatusCode::OK, Bytes::from_owner(bytes)).into_response();
             response.headers_mut().insert(
                 header::CONTENT_TYPE,
-                header::HeaderValue::from_static("image/webp"),
+                header::HeaderValue::from_static(content_type),
             );
             set_header(response.headers_mut(), "etag", etag);
             response.headers_mut().insert(
