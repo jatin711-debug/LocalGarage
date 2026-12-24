@@ -213,7 +213,7 @@ async fn faces_are_scanned_once_isolated_by_owner_and_rebuildable() {
 
     // Deleting one owner's copy keeps the other's faces.
     call(&app, "DELETE", "/v1/objects/me.png", &alice, vec![]).await;
-    state.engine().lock().prune_faces().unwrap();
+    lg_daemon::faces::prune(&state).unwrap();
     let (_, same) = call(&app, "GET", "/v1/faces/objects/same.png", &bob, vec![]).await;
     assert_eq!(same["faces"].as_array().unwrap().len(), 1, "{same}");
 
@@ -288,6 +288,38 @@ async fn a_photo_that_always_fails_does_not_block_the_others() {
         (&st["face_count"], &st["pending_count"]),
         (&json!(1), &json!(2))
     );
+}
+
+/// The hourly cleanup reads all face data. Uploads must not wait for that, so
+/// it takes the engine lock only when there is something to delete.
+#[tokio::test]
+async fn pruning_nothing_does_not_wait_for_the_engine() {
+    let (url, _mock) = spawn_mock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("vault");
+    init(&root).unwrap();
+    let admin = {
+        let (mut engine, _) =
+            Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
+        mint(&mut engine, "admin").unwrap().secret
+    };
+    let (state, app) = open(&root, Some(FaceConfig::new(url)), None);
+    let (status, _) = call(&app, "PUT", "/v1/objects/me.png", &admin, png(RED)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(scan(&app, &admin).await.1["status"]["face_count"], 1);
+
+    let (done, pruned) = std::sync::mpsc::channel();
+    let engine = state.engine();
+    let held = engine.lock();
+    let worker = state.clone();
+    std::thread::spawn(move || done.send(lg_daemon::faces::prune(&worker).unwrap()));
+    let result = pruned.recv_timeout(std::time::Duration::from_secs(20));
+    drop(held);
+    assert_eq!(result, Ok(0), "pruning waited for the engine lock");
+
+    call(&app, "DELETE", "/v1/objects/me.png", &admin, vec![]).await;
+    assert_eq!(lg_daemon::faces::prune(&state).unwrap(), 1);
+    assert_eq!(lg_daemon::faces::prune(&state).unwrap(), 0);
 }
 
 /// A photo whose faces look in the given directions, in degrees. Faces less
@@ -563,7 +595,7 @@ async fn people_are_named_corrected_isolated_and_survive_an_index_rebuild() {
     // Deleting the only confirmed photo keeps what was found, and says that
     // new photos need another face.
     call(&app, "DELETE", "/v1/objects/mum.png", &alice, vec![]).await;
-    state.engine().lock().prune_faces().unwrap();
+    lg_daemon::faces::prune(&state).unwrap();
     put(app.clone(), alice.clone(), "newest.png", portrait(12, 0)).await;
     scan(&app, &admin).await;
     assert_eq!(

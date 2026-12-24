@@ -20,6 +20,7 @@ use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
+use crate::retry::FailedLast;
 use crate::AppState;
 
 /// Default model name matching Ollama's `google/embeddinggemma-2` package.
@@ -231,6 +232,7 @@ pub struct SearchService {
     notify: Arc<Notify>,
     indexing: AtomicBool,
     last_error: SyncMutex<Option<String>>,
+    failed: FailedLast,
 }
 
 impl SearchService {
@@ -257,6 +259,7 @@ impl SearchService {
             notify: Arc::new(Notify::new()),
             indexing: AtomicBool::new(false),
             last_error: SyncMutex::new(None),
+            failed: FailedLast::default(),
         }
     }
 
@@ -497,6 +500,9 @@ impl SearchService {
     }
 
     /// Index up to `batch_limit` unindexed live objects. Returns the count indexed.
+    ///
+    /// Stops at the first error, so an offline embedder is not hammered. That
+    /// object stays pending and is retried after the rest.
     pub async fn index_pending_batch(
         &self,
         state: &AppState,
@@ -526,12 +532,12 @@ impl SearchService {
         let dim = cfg.normalized_dim();
         let model = cfg.model.clone();
         let reader = state.reader();
-        let candidates = tokio::task::spawn_blocking(move || {
-            reader.unindexed_live_objects(&model, dim, batch_limit)
-        })
-        .await
-        .map_err(|e| format!("index reader join failed: {e}"))?
-        .map_err(|e| format!("failed to list unindexed objects: {e}"))?;
+        let window = self.failed.window(batch_limit);
+        let candidates =
+            tokio::task::spawn_blocking(move || reader.unindexed_live_objects(&model, dim, window))
+                .await
+                .map_err(|e| format!("index reader join failed: {e}"))?
+                .map_err(|e| format!("failed to list unindexed objects: {e}"))?;
 
         if candidates.is_empty() {
             self.set_error(None);
@@ -539,7 +545,7 @@ impl SearchService {
         }
 
         let mut indexed = 0usize;
-        for object in candidates {
+        for object in self.failed.next_batch(candidates, window, batch_limit) {
             match self.embed_object(state, &object).await {
                 Ok(ObjectEmbedding::Changed) => {}
                 Ok(outcome) => {
@@ -568,12 +574,13 @@ impl SearchService {
                         self.set_error(Some(msg.clone()));
                         return Err(msg);
                     }
+                    self.failed.record_success(hash);
                     indexed += 1;
                 }
                 Err(err) => {
                     tracing::debug!(object = %object.name, error = %err, "semantic embed failed");
                     self.set_error(Some(err.clone()));
-                    // Stop this batch on transport/server error so we don't hammer an offline server.
+                    self.failed.record_failure(object.content_hash);
                     return Err(err);
                 }
             }

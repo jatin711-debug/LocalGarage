@@ -314,6 +314,7 @@ on a machine running `lg mount`.
   mode is refused on non-loopback binds (`lib.rs:600-606`); that check cannot
   see a tunnel or proxy in front of a loopback bind.
 - `/v1/health` and `/v1/metrics` are unauthenticated (`routes.rs:747-786`).
+  Since fixed for metrics, which now require an administrator (F16).
   Health returns a follower's `primary_url` (`routes.rs:770`); metrics return
   node capacity, logical and physical usage, and auth counters
   (`crates/lg-daemon/src/metrics.rs:10-44`).
@@ -335,8 +336,8 @@ on a machine running `lg mount`.
   credential-free admin if tunnelled, and is reachable by DNS-rebinding pages
   on the same machine because `Host` is not validated. The README warns
   against it (`ops/cloudflared/README.md:17-18`); the code does not enforce it.
-- F16: unauthenticated metrics expose node-wide capacity and usage, which
-  DESIGN.md says members do not see.
+- F16 (since fixed): unauthenticated metrics expose node-wide capacity and
+  usage, which DESIGN.md says members do not see.
 - F22: discovery ignores the loopback-only intent; on a host with a public
   address it leaks node identity and is a small UDP reflector (~9x).
 - The tunnel and desktop proxy add no authorization, as intended. Two
@@ -440,7 +441,8 @@ in recoverable form.
 - `DESIGN.md:931` says bearer tokens are hashed at rest; Drop capabilities are
   not.
 - `DESIGN.md:372-373` says member responses do not expose node-wide capacity
-  or usage; `/v1/metrics` exposes them without authentication.
+  or usage; `/v1/metrics` exposes them without authentication (since fixed,
+  F16).
 - `ops/cloudflared/README.md:8` lists WebDAV on the daemon hostname and
   `:82` asks to test "WebDAV Basic authentication". The daemon serves no
   WebDAV and accepts no Basic authentication; the WebDAV bridge is local to

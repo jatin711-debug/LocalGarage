@@ -16,7 +16,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Intel, because GitHub often has no Apple Silicon runner free and then
+        # cancels the job.
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
 
     steps:
       - name: Checkout repository

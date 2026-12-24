@@ -4,18 +4,17 @@
 //! (`face_scans`, `faces`) and are never journaled or replicated, so deleting
 //! `index.db` costs a rescan and nothing else. See DESIGN.md, "People".
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use lg_core::index::{Face, ObjectVersion};
-use lg_core::Blake3;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
+use crate::retry::FailedLast;
 use crate::search::{read_verified_prefix, upright_jpeg, MAX_IMAGE_EMBED_BYTES};
 use crate::AppState;
 
@@ -106,9 +105,7 @@ pub struct FaceService {
     notify: Arc<Notify>,
     indexing: AtomicBool,
     last_error: Mutex<Option<String>>,
-    /// Photos whose last scan failed, by order of failure. They go to the back
-    /// of the queue so one photo that always fails cannot block the others.
-    failed: Mutex<HashMap<Blake3, u64>>,
+    failed: FailedLast,
     /// Held while matches are computed and written, so an older result can
     /// never replace a newer one. Take it before the engine lock.
     matching: Mutex<()>,
@@ -135,7 +132,7 @@ impl FaceService {
             notify: Arc::new(Notify::new()),
             indexing: AtomicBool::new(false),
             last_error: Mutex::new(None),
-            failed: Mutex::new(HashMap::new()),
+            failed: FailedLast::default(),
             matching: Mutex::new(()),
         }
     }
@@ -243,38 +240,24 @@ async fn scan_batch(
     client: &reqwest::Client,
     state: &AppState,
     limit: usize,
-    failed: &Mutex<HashMap<Blake3, u64>>,
+    failed: &FailedLast,
 ) -> Result<usize, String> {
     let reader = state.reader();
     let model = cfg.model.clone();
-    // Look past the failed photos so there is always something else to try.
-    let window = limit.saturating_add(failed.lock().len());
-    let mut photos =
-        tokio::task::spawn_blocking(move || reader.unscanned_live_photos(&model, window))
-            .await
-            .map_err(|e| format!("index reader join failed: {e}"))?
-            .map_err(|e| format!("failed to list unscanned photos: {e}"))?;
-
-    {
-        let mut failed = failed.lock();
-        if photos.len() < window {
-            // This is every pending photo, so forget failures that are gone.
-            failed.retain(|hash, _| photos.iter().any(|p| p.content_hash == *hash));
-        }
-        photos.sort_by_key(|p| failed.get(&p.content_hash).copied().unwrap_or(0));
-        photos.truncate(limit);
-    }
+    let window = failed.window(limit);
+    let photos = tokio::task::spawn_blocking(move || reader.unscanned_live_photos(&model, window))
+        .await
+        .map_err(|e| format!("index reader join failed: {e}"))?
+        .map_err(|e| format!("failed to list unscanned photos: {e}"))?;
 
     let mut recorded = 0;
-    for photo in photos {
+    for photo in failed.next_batch(photos, window, limit) {
         let faces = match scan_photo(cfg, client, state, &photo).await {
             Ok(Some(faces)) => faces,
             // The name was deleted or overwritten since it was listed.
             Ok(None) => continue,
             Err(e) => {
-                let mut failed = failed.lock();
-                let last = failed.values().copied().max().unwrap_or(0);
-                failed.insert(photo.content_hash, last + 1);
+                failed.record_failure(photo.content_hash);
                 return Err(e);
             }
         };
@@ -286,10 +269,29 @@ async fn scan_batch(
         .await
         .map_err(|e| format!("face write task failed: {e}"))?
         .map_err(|e| format!("failed to persist faces: {e}"))?;
-        failed.lock().remove(&photo.content_hash);
+        failed.record_success(photo.content_hash);
         recorded += 1;
     }
     Ok(recorded)
+}
+
+/// Face data deleted per index transaction, so uploads are not held up.
+const PRUNE_BATCH: usize = 256;
+
+/// Delete derived face data whose photo is no longer live, returning the number
+/// of scans dropped. Blocking. The engine is locked only to delete, and not at
+/// all when there is nothing to delete.
+pub fn prune(state: &AppState) -> lg_core::Result<u64> {
+    let dead = state.reader().dead_faces()?;
+    let engine = state.engine();
+    let mut scans = 0;
+    for photos in dead.photos.chunks(PRUNE_BATCH) {
+        scans += engine.lock().prune_faces(photos)?;
+    }
+    for matches in dead.matches.chunks(PRUNE_BATCH) {
+        engine.lock().prune_face_matches(matches)?;
+    }
+    Ok(scans)
 }
 
 /// Faces in one photo, empty when it can never be scanned, or `None` when the

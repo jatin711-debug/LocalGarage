@@ -304,6 +304,16 @@ pub struct PersonPhotos {
     pub cover_rect: [f32; 4],
 }
 
+/// Derived face data whose photo is no longer live.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeadFaces {
+    /// Scanned photos that no account has any more.
+    pub photos: Vec<Blake3>,
+    /// Photos compared with an account's people that this account, given by its
+    /// object name prefix, has no more.
+    pub matches: Vec<(String, Blake3)>,
+}
+
 /// Node-wide face indexing progress for one model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FaceStats {
@@ -321,6 +331,10 @@ const LIVE_PHOTOS: &str = "FROM names n
      JOIN object_versions v ON v.object_id = n.object_id AND v.version = n.version
      WHERE (n.name LIKE '%.jpg' OR n.name LIKE '%.jpeg'
             OR n.name LIKE '%.png' OR n.name LIKE '%.webp')";
+
+/// Restricts [`LIVE_PHOTOS`] to one content, given after an `=`. Joining the
+/// names by name makes that two index lookups instead of a scan of all names.
+const NAMED_AS: &str = "n.name = v.name AND v.content_hash";
 
 /// Restricts [`LIVE_PHOTOS`] to names under the owner prefix bound to `?1`.
 const OWNED_NAMES: &str = "n.name >= ?1 AND n.name < ?1 || X'FF'";
@@ -1451,46 +1465,55 @@ impl Index {
         Ok(scans as u64)
     }
 
-    /// Drop face data, for every model, whose photo is no longer live.
+    /// Drop the faces, of every model, of those `photos` that are not live,
+    /// returning the number of scans dropped.
     ///
     /// Face vectors are biometric, so they must not outlive the photo. A photo
-    /// restored from the trash is simply scanned again.
-    pub fn prune_faces(&mut self) -> Result<u64> {
+    /// restored from the trash is simply scanned again. The candidates come
+    /// from [`IndexReader::dead_faces`]; each is checked again here, because
+    /// the photo may have been uploaded again since.
+    pub fn prune_faces(&mut self, photos: &[Blake3]) -> Result<u64> {
+        let gone = format!("NOT EXISTS (SELECT 1 {LIVE_PHOTOS} AND {NAMED_AS} = ?1)");
+        let mut scans = 0;
         let tx = self.conn.transaction()?;
-        let any: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM face_scans)", [], |row| {
-            row.get(0)
-        })?;
-        if !any {
-            return Ok(0);
-        }
-        let live = format!("SELECT v.content_hash {LIVE_PHOTOS}");
-        tx.execute(
-            &format!("DELETE FROM faces WHERE content_hash NOT IN ({live})"),
-            [],
-        )?;
-        let scans = tx.execute(
-            &format!("DELETE FROM face_scans WHERE content_hash NOT IN ({live})"),
-            [],
-        )?;
-        // Matches go as soon as their own account drops the photo, even if
-        // another account still has it.
-        let owners: Vec<String> = tx
-            .prepare("SELECT DISTINCT owner FROM face_matched_photos")?
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for owner in owners {
-            for table in ["face_matches", "face_matched_photos"] {
-                tx.execute(
-                    &format!(
-                        "DELETE FROM {table} WHERE owner = ?1
-                           AND content_hash NOT IN ({live} AND {OWNED_NAMES})"
-                    ),
-                    params![owner],
-                )?;
-            }
+        for photo in photos {
+            let hash = &photo.as_bytes()[..];
+            tx.prepare_cached(&format!(
+                "DELETE FROM faces WHERE content_hash = ?1 AND {gone}"
+            ))?
+            .execute(params![hash])?;
+            scans += tx
+                .prepare_cached(&format!(
+                    "DELETE FROM face_scans WHERE content_hash = ?1 AND {gone}"
+                ))?
+                .execute(params![hash])?;
         }
         tx.commit()?;
         Ok(scans as u64)
+    }
+
+    /// Drop person matches of those `(owner, photo)` pairs that are not live.
+    ///
+    /// Matches go as soon as their own account drops the photo, even if another
+    /// account still has it. Checked again like [`Index::prune_faces`].
+    pub fn prune_face_matches(&mut self, photos: &[(String, Blake3)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for (owner, photo) in photos {
+            // Without the index hints SQLite walks all of the owner's rows.
+            for table in [
+                "face_matches INDEXED BY idx_face_matches_photo",
+                "face_matched_photos INDEXED BY idx_face_matched_photos_hash",
+            ] {
+                tx.prepare_cached(&format!(
+                    "DELETE FROM {table} WHERE owner = ?1 AND content_hash = ?2
+                       AND NOT EXISTS (SELECT 1 {LIVE_PHOTOS} AND {OWNED_NAMES}
+                                         AND {NAMED_AS} = ?2)"
+                ))?
+                .execute(params![owner, &photo.as_bytes()[..]])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Replace the matches of one account's `photos` and mark them compared
@@ -2835,6 +2858,38 @@ impl IndexReader {
             out.push(row??);
         }
         Ok(out)
+    }
+
+    /// Face data to give to [`Index::prune_faces`] and
+    /// [`Index::prune_face_matches`]. This visits all face data, so it is done
+    /// here, where it holds up no writes.
+    pub fn dead_faces(&self) -> Result<DeadFaces> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT DISTINCT f.content_hash FROM face_scans f
+             WHERE NOT EXISTS (SELECT 1 {LIVE_PHOTOS} AND {NAMED_AS} = f.content_hash)"
+        ))?;
+        let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut dead = DeadFaces::default();
+        for row in rows {
+            dead.photos.push(Blake3::from_bytes(bytes32(&row?)?));
+        }
+
+        let gone = format!(
+            "NOT EXISTS (SELECT 1 {LIVE_PHOTOS} AND {NAMED_AS} = m.content_hash
+                           AND n.name >= m.owner AND n.name < m.owner || X'FF')"
+        );
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT m.owner, m.content_hash FROM face_matched_photos m WHERE {gone}
+             UNION
+             SELECT m.owner, m.content_hash FROM face_matches m WHERE {gone}"
+        ))?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get::<_, Vec<u8>>(1)?)))?;
+        for row in rows {
+            let (owner, hash) = row?;
+            dead.matches
+                .push((owner, Blake3::from_bytes(bytes32(&hash)?)));
+        }
+        Ok(dead)
     }
 
     /// Faces recorded for one photo, or `None` if `model` has not scanned it.

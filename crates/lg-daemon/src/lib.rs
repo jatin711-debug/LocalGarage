@@ -34,6 +34,7 @@ pub mod p2p;
 pub mod people;
 pub mod rate_limit;
 pub mod replication;
+mod retry;
 pub mod routes;
 pub mod search;
 pub mod tls;
@@ -1022,8 +1023,8 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                     _ = ticker.tick() => {}
                     _ = shutdown_rx_prune.recv() => break,
                 }
-                let engine = state_worker.engine();
-                match tokio::task::spawn_blocking(move || engine.lock().prune_faces()).await {
+                let state = state_worker.clone();
+                match tokio::task::spawn_blocking(move || faces::prune(&state)).await {
                     Ok(Ok(0)) => {}
                     Ok(Ok(photos)) => tracing::info!(photos, "pruned faces of removed photos"),
                     Ok(Err(error)) => tracing::warn!(%error, "face pruning failed"),

@@ -35,6 +35,13 @@ async fn spawn_mock_embedder(fail_flag: Arc<AtomicBool>) -> (String, tokio::task
             );
         }
 
+        if body["input"].as_str().is_some_and(|s| s.contains("poison")) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "mock embedder cannot embed this"})),
+            );
+        }
+
         let mut vec = vec![0.01f32; 768];
         if let Some(images) = body.get("images").and_then(|v| v.as_array()) {
             if let Some(b64) = images.first().and_then(|v| v.as_str()) {
@@ -333,6 +340,48 @@ async fn semantic_search_multimodal_tags_owner_isolation_and_delete_test() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(post_rebuild_search["names"], json!(["scans/file_99.txt"]));
+}
+
+/// A file the embedder always rejects is retried after the others, so it
+/// cannot keep them from being indexed.
+#[tokio::test]
+async fn a_file_that_always_fails_does_not_block_the_others() {
+    let (embedder_url, _server) = spawn_mock_embedder(Arc::new(AtomicBool::new(false))).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("vault");
+    init(&root).unwrap();
+    let (mut engine, _) = Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
+    let token = mint(&mut engine, "admin").unwrap().secret;
+    let tokens = TokenStore::load(&engine).unwrap();
+    let config = DaemonConfig {
+        embedder: Some(EmbedderConfig::new(embedder_url)),
+        ..DaemonConfig::default()
+    };
+    let app = router(AppState::new(engine, tokens, config));
+
+    // The rejected files are the newest, so they are tried first.
+    for (name, text) in [
+        ("old.txt", "holiday plans"),
+        ("a.txt", "poison a"),
+        ("b.txt", "poison b"),
+    ] {
+        let status = put_bytes(&app, name, &token, text.as_bytes().to_vec()).await;
+        assert_eq!(status, StatusCode::CREATED, "{name}");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let mut results = Vec::new();
+    for _ in 0..4 {
+        let body = Some(json!({"sync_batch": 1}));
+        let (status, _) = send_json(&app, "POST", "/v1/search/reindex", &token, body).await;
+        results.push(status.as_u16());
+    }
+    assert_eq!(results, [502, 502, 200, 502]);
+    let (_, status) = send_json(&app, "GET", "/v1/search/status", &token, None).await;
+    assert_eq!(
+        (&status["indexed_count"], &status["pending_count"]),
+        (&json!(1), &json!(2)),
+        "{status}"
+    );
 }
 
 /// Files the embedder cannot read must not get a vector made from their
