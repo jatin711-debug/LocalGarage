@@ -34,7 +34,7 @@ use crate::crypto::CryptoSuite;
 use crate::durability::Durability;
 use crate::hash::Blake3;
 use crate::index::{
-    Face, FaceMatch, FaceStats, Index, IndexStats, ObjectVersion, PersonPhotos, Session,
+    DeadFaces, Face, FaceMatch, FaceStats, Index, IndexStats, ObjectVersion, PersonPhotos, Session,
 };
 use crate::journal::{
     Body, Checkpoint, ConfigSet, JournalConfig, JournalWriter, ObjectCommit, ObjectDelete,
@@ -1255,8 +1255,6 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         Ok(lsn)
     }
 
-    /// Commit one configuration mutation and its redacted security event in
-    /// the same journal fsync boundary.
     /// Set several keys with one fsync. All of them are durable once this
     /// returns; after a crash before that, any leading part may have applied.
     pub fn set_configs(&mut self, entries: &[(String, String)]) -> Result<Vec<Lsn>> {
@@ -1274,6 +1272,8 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         self.commit_batch(&records)
     }
 
+    /// Commit one configuration mutation and its redacted security event in
+    /// the same journal fsync boundary.
     pub fn set_config_with_security_event(
         &mut self,
         key: &str,
@@ -2146,6 +2146,11 @@ impl EngineReader {
         self.index_reader()?.unscanned_live_photos(model, limit)
     }
 
+    /// Derived face data whose photo is no longer live.
+    pub fn dead_faces(&self) -> Result<DeadFaces> {
+        self.index_reader()?.dead_faces()
+    }
+
     /// Faces recorded for one photo, or `None` if `model` has not scanned it.
     pub fn faces_for_hash(&self, content_hash: Blake3, model: &str) -> Result<Option<Vec<Face>>> {
         self.index_reader()?.faces_for_hash(content_hash, model)
@@ -2825,9 +2830,16 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         self.index.forget_person(owner, person)
     }
 
-    /// Drop derived face data whose photo is no longer live.
-    pub fn prune_faces(&mut self) -> Result<u64> {
-        self.index.prune_faces()
+    /// Drop the derived faces of those `photos` that are no longer live,
+    /// returning the number of scans dropped. See [`EngineReader::dead_faces`].
+    pub fn prune_faces(&mut self, photos: &[Blake3]) -> Result<u64> {
+        self.index.prune_faces(photos)
+    }
+
+    /// Drop the derived person matches of those `(owner, photo)` pairs that are
+    /// no longer live.
+    pub fn prune_face_matches(&mut self, photos: &[(String, Blake3)]) -> Result<()> {
+        self.index.prune_face_matches(photos)
     }
 
     pub fn sessions(&self) -> Result<Vec<Session>> {

@@ -2435,20 +2435,65 @@ fn faces_are_derived_per_photo_and_never_journaled() {
 #[test]
 fn faces_do_not_outlive_the_last_live_copy_of_a_photo() {
     let (_tmp, mut engine) = fresh();
+    let prune = |engine: &mut TestEngine| {
+        let dead = engine.reader().dead_faces().unwrap();
+        engine.prune_faces(&dead.photos).unwrap()
+    };
     let hash = engine.put("one.jpg", &big(1)[..]).unwrap().content_hash;
     engine.put("copy.jpg", &big(1)[..]).unwrap();
-    assert_eq!(engine.prune_faces().unwrap(), 0);
+    assert_eq!(prune(&mut engine), 0);
     engine.put_faces(hash, "m", &[face(0.0)]).unwrap();
     engine.put_faces(hash, "old-model", &[face(0.0)]).unwrap();
 
     engine.delete("one.jpg").unwrap();
-    assert_eq!(engine.prune_faces().unwrap(), 0, "a live copy remains");
+    assert_eq!(prune(&mut engine), 0, "a live copy remains");
     engine.delete("copy.jpg").unwrap();
-    assert_eq!(engine.prune_faces().unwrap(), 2, "every model is pruned");
+    assert_eq!(prune(&mut engine), 2, "every model is pruned");
     assert_eq!(engine.reader().faces_for_hash(hash, "m").unwrap(), None);
 
-    engine.put("again.jpg", &big(1)[..]).unwrap();
+    // The photo comes back after the search for dead faces, before the deletion.
     engine.put_faces(hash, "m", &[face(0.0)]).unwrap();
+    let dead = engine.reader().dead_faces().unwrap();
+    assert_eq!(dead.photos, [hash]);
+    engine.put("again.jpg", &big(1)[..]).unwrap();
+    assert_eq!(engine.prune_faces(&dead.photos).unwrap(), 0);
+    assert_eq!(engine.reader().face_stats("m").unwrap().faces, 1);
     assert_eq!(engine.clear_faces("m").unwrap(), 1);
     assert_eq!(engine.reader().face_stats("m").unwrap().faces, 0);
+}
+
+#[test]
+fn person_matches_go_with_their_own_accounts_copy() {
+    let (_tmp, mut engine) = fresh();
+    let hash = engine.put("users/a/x.jpg", &big(1)[..]).unwrap();
+    let hash = hash.content_hash;
+    engine.put("users/b/y.jpg", &big(1)[..]).unwrap();
+    engine.put_faces(hash, "m", &[face(0.0)]).unwrap();
+    let found = lg_core::index::FaceMatch {
+        content_hash: hash,
+        seq: 0,
+        score: 0.9,
+    };
+    for owner in ["users/a/", "users/b/"] {
+        engine
+            .put_photo_matches(owner, "m", &[hash], &[("p".to_string(), found)])
+            .unwrap();
+    }
+    let reader = engine.reader();
+    let matches = |owner: &str| reader.person_matches(owner, "m", "p").unwrap().len();
+    assert_eq!(reader.dead_faces().unwrap(), Default::default());
+
+    engine.delete("users/a/x.jpg").unwrap();
+    let dead = reader.dead_faces().unwrap();
+    assert!(dead.photos.is_empty(), "the other account still has it");
+    assert_eq!(dead.matches, [("users/a/".to_string(), hash)]);
+    engine.put("users/a/z.jpg", &big(1)[..]).unwrap();
+    engine.prune_face_matches(&dead.matches).unwrap();
+    assert_eq!(matches("users/a/"), 1, "live again before the deletion");
+
+    engine.delete("users/a/z.jpg").unwrap();
+    let dead = reader.dead_faces().unwrap();
+    engine.prune_face_matches(&dead.matches).unwrap();
+    assert_eq!((matches("users/a/"), matches("users/b/")), (0, 1));
+    assert_eq!(reader.dead_faces().unwrap(), Default::default());
 }
