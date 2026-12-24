@@ -342,6 +342,79 @@ async fn semantic_search_multimodal_tags_owner_isolation_and_delete_test() {
     assert_eq!(post_rebuild_search["names"], json!(["scans/file_99.txt"]));
 }
 
+/// Search once stopped after 20,000 files, so anything later in the alphabet
+/// could not be found, not even by its exact name.
+#[tokio::test]
+async fn a_large_library_is_searched_to_the_end() {
+    let (embedder_url, _server) = spawn_mock_embedder(Arc::new(AtomicBool::new(false))).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("vault");
+    init(&root).unwrap();
+    let (mut engine, _) = Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
+    let token = mint(&mut engine, "admin").unwrap().secret;
+    engine.begin_group().unwrap();
+    for i in 0..20_001 {
+        engine.put(&format!("a/{i:05}.bin"), &b"x"[..]).unwrap();
+    }
+    engine.finish_group().unwrap();
+    let tokens = TokenStore::load(&engine).unwrap();
+    let config = DaemonConfig {
+        embedder: Some(EmbedderConfig::new(embedder_url)),
+        ..DaemonConfig::default()
+    };
+    let app = router(AppState::new(engine, tokens, config));
+    let status = put_bytes(&app, "zz-last.txt", &token, b"my dog".to_vec()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let body = Some(json!({"sync_batch": 2}));
+    let (_, res) = send_json(&app, "POST", "/v1/search/reindex", &token, body).await;
+    assert_eq!(res["indexed_now"], 2, "{res}");
+
+    for query in [
+        "q=zz-last&mode=hybrid",
+        "q=puppy&mode=hybrid",
+        "q=puppy&mode=semantic",
+        "tag=pets",
+    ] {
+        let uri = format!("/v1/objects?{query}");
+        let (_, found) = send_json(&app, "GET", &uri, &token, None).await;
+        assert_eq!(found["names"], json!(["zz-last.txt"]), "{query}");
+        assert_eq!(found["objects"][0]["tags"], json!(["pets"]), "{query}");
+    }
+}
+
+/// The background indexer continues at once only when a batch ended early, and
+/// stops for new uploads when its time is up.
+#[tokio::test]
+async fn an_indexing_batch_is_bounded_by_count_and_time() {
+    use lg_daemon::retry::Progress;
+    use std::time::Duration;
+
+    let (embedder_url, _server) = spawn_mock_embedder(Arc::new(AtomicBool::new(false))).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("vault");
+    init(&root).unwrap();
+    let (mut engine, _) = Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        engine.put(name, name.as_bytes()).unwrap();
+    }
+    let tokens = TokenStore::load(&engine).unwrap();
+    let config = DaemonConfig {
+        embedder: Some(EmbedderConfig::new(embedder_url)),
+        ..DaemonConfig::default()
+    };
+    let state = AppState::new(engine, tokens, config);
+
+    let progress = |done, more| Ok(Progress { done, more });
+    let run = |limit, time| state.search().index_pending_batch(&state, limit, time);
+    assert_eq!(run(2, Some(Duration::ZERO)).await, progress(0, true));
+    assert_eq!(run(2, None).await, progress(2, true));
+    assert_eq!(
+        run(2, Some(Duration::from_secs(60))).await,
+        progress(1, false)
+    );
+    assert_eq!(run(2, None).await, progress(0, false));
+}
+
 /// A file the embedder always rejects is retried after the others, so it
 /// cannot keep them from being indexed.
 #[tokio::test]

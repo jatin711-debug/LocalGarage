@@ -17,7 +17,7 @@
 //! committed together, so replay puts back exactly what was lost. Paying for FULL
 //! would buy nothing the journal is not already buying. See DESIGN.md.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -2770,6 +2770,54 @@ impl IndexReader {
     }
 
     /// Load derived zero-shot tags (ordered by descending score) for the given content hashes.
+    /// Visit every vector of `model` with `dim` dimensions, whoever owns the
+    /// content. Reading them in stored order is several times faster than
+    /// looking each one up, so this is how a large library is searched.
+    pub fn for_each_embedding(
+        &self,
+        model: &str,
+        dim: u32,
+        mut visit: impl FnMut(Blake3, &[f32]),
+    ) -> Result<()> {
+        let blob_error = rusqlite::Error::from;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT content_hash, vec FROM object_embeddings WHERE model = ?1 AND dim = ?2",
+        )?;
+        let mut rows = stmt.query(params![model, i64::from(dim)])?;
+        let mut vec = Vec::with_capacity(dim as usize);
+        while let Some(row) = rows.next()? {
+            let bytes = row.get_ref(1)?.as_blob().map_err(blob_error)?;
+            // An empty vector marks content that has nothing to embed.
+            if bytes.len() != dim as usize * 4 {
+                continue;
+            }
+            let hash = bytes32(row.get_ref(0)?.as_blob().map_err(blob_error)?)?;
+            vec.clear();
+            vec.extend(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b)),
+            );
+            visit(Blake3::from_bytes(hash), &vec);
+        }
+        Ok(())
+    }
+
+    /// Every content that `model` gave this smart tag, whoever owns it.
+    pub fn hashes_with_tag(&self, model: &str, tag: &str) -> Result<HashSet<Blake3>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT content_hash FROM object_tags WHERE model = ?1 AND tag = ?2")?;
+        let rows = stmt.query_map(params![model, tag], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            out.insert(Blake3::from_bytes(bytes32(&row?)?));
+        }
+        Ok(out)
+    }
+
     pub fn tags_for_hashes(
         &self,
         hashes: &[Blake3],

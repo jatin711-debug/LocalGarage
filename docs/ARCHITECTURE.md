@@ -679,7 +679,8 @@ flowchart TD
 
 1. Classify from MIME, extension, and file signature.
 2. Extract dimensions and available EXIF capture time asynchronously.
-3. Generate a bounded WebP thumbnail keyed by content hash and size.
+3. Generate a bounded thumbnail keyed by content hash and size: JPEG, or lossless
+   WebP when the image is transparent.
 4. Atomically install the thumbnail through the durability abstraction.
 5. Keep the original untouched and serve it through the verified range reader.
 

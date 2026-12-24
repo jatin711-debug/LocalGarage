@@ -1,10 +1,28 @@
 //! Order of work shared by the background indexers.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use lg_core::index::ObjectVersion;
 use lg_core::Blake3;
 use parking_lot::Mutex;
+
+/// Most objects a background indexer lists at once. Finding pending objects
+/// reads the whole library, so doing it for every few of them would dominate
+/// the indexing of a large one.
+pub(crate) const BATCH: usize = 512;
+/// How long a background indexer works through one list before it makes a new
+/// one, so that new uploads, which go first, do not wait for a slow model.
+pub(crate) const BATCH_TIME: Duration = Duration::from_secs(10);
+
+/// What one batch of a background indexer did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    /// Objects indexed.
+    pub done: usize,
+    /// The batch ended at a limit, so there may be more to do right away.
+    pub more: bool,
+}
 
 /// Contents whose last indexing attempt failed, by order of failure.
 ///

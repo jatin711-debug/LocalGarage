@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use lg_core::index::{Face, ObjectVersion};
@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
-use crate::retry::FailedLast;
+use crate::retry::{FailedLast, Progress};
 use crate::search::{read_verified_prefix, upright_jpeg, MAX_IMAGE_EMBED_BYTES};
 use crate::AppState;
 
@@ -196,8 +196,8 @@ impl FaceService {
         status
     }
 
-    /// Scan up to `limit` pending photos, match them with the named people, and
-    /// return how many were recorded.
+    /// Scan up to `limit` pending photos, starting no new one after `time`, and
+    /// match them with the named people.
     ///
     /// Stops at the first server or storage error, so an offline face server
     /// is not hammered. That photo stays pending and is retried after the rest.
@@ -205,12 +205,13 @@ impl FaceService {
         &self,
         state: &AppState,
         limit: usize,
-    ) -> Result<usize, String> {
+        time: Option<Duration>,
+    ) -> Result<Progress, String> {
         let Some((cfg, client)) = &self.active else {
-            return Ok(0);
+            return Ok(Progress::default());
         };
         if self.indexing.swap(true, Ordering::AcqRel) {
-            return Ok(0);
+            return Ok(Progress::default());
         }
         struct Reset<'a>(&'a AtomicBool);
         impl Drop for Reset<'_> {
@@ -220,7 +221,7 @@ impl FaceService {
         }
         let _reset = Reset(&self.indexing);
 
-        let result = scan_batch(cfg, client, state, limit, &self.failed).await;
+        let result = scan_batch(cfg, client, state, limit, time, &self.failed).await;
         // Also after a failed scan: matching needs no face server, and this is
         // what finishes an edit that was interrupted.
         let worker = state.clone();
@@ -229,7 +230,7 @@ impl FaceService {
                 .await
                 .map_err(|e| format!("matching task failed: {e}"))
                 .and_then(|res| res.map_err(|e| format!("matching people failed: {e}")));
-        let result = result.and_then(|count| matched.map(|()| count));
+        let result = result.and_then(|progress| matched.map(|()| progress));
         *self.last_error.lock() = result.as_ref().err().cloned();
         result
     }
@@ -240,8 +241,9 @@ async fn scan_batch(
     client: &reqwest::Client,
     state: &AppState,
     limit: usize,
+    time: Option<Duration>,
     failed: &FailedLast,
-) -> Result<usize, String> {
+) -> Result<Progress, String> {
     let reader = state.reader();
     let model = cfg.model.clone();
     let window = failed.window(limit);
@@ -250,8 +252,17 @@ async fn scan_batch(
         .map_err(|e| format!("index reader join failed: {e}"))?
         .map_err(|e| format!("failed to list unscanned photos: {e}"))?;
 
-    let mut recorded = 0;
-    for photo in failed.next_batch(photos, window, limit) {
+    let photos = failed.next_batch(photos, window, limit);
+    let mut progress = Progress {
+        done: 0,
+        more: photos.len() == limit,
+    };
+    let started = Instant::now();
+    for photo in photos {
+        if time.is_some_and(|time| started.elapsed() >= time) {
+            progress.more = true;
+            break;
+        }
         let faces = match scan_photo(cfg, client, state, &photo).await {
             Ok(Some(faces)) => faces,
             // The name was deleted or overwritten since it was listed.
@@ -270,9 +281,9 @@ async fn scan_batch(
         .map_err(|e| format!("face write task failed: {e}"))?
         .map_err(|e| format!("failed to persist faces: {e}"))?;
         failed.record_success(photo.content_hash);
-        recorded += 1;
+        progress.done += 1;
     }
-    Ok(recorded)
+    Ok(progress)
 }
 
 /// Face data deleted per index transaction, so uploads are not held up.

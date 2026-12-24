@@ -34,7 +34,7 @@ pub mod p2p;
 pub mod people;
 pub mod rate_limit;
 pub mod replication;
-mod retry;
+pub mod retry;
 pub mod routes;
 pub mod search;
 pub mod tls;
@@ -963,19 +963,17 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                     _ = ticker.tick() => {}
                     _ = shutdown_rx_search.recv() => break,
                 }
-                match state_worker
-                    .search()
-                    .index_pending_batch(&state_worker, 16)
+                let search = state_worker.search();
+                match search
+                    .index_pending_batch(&state_worker, retry::BATCH, Some(retry::BATCH_TIME))
                     .await
                 {
-                    Ok(indexed) if indexed > 0 => {
-                        tracing::debug!(indexed, "semantic indexer processed batch");
-                        // Immediately schedule another batch if the previous batch was full.
-                        if indexed >= 16 {
-                            state_worker.search().notify_work();
+                    Ok(progress) => {
+                        tracing::debug!(indexed = progress.done, "semantic indexer batch done");
+                        if progress.more {
+                            search.notify_work();
                         }
                     }
-                    Ok(_) => {}
                     Err(err) => {
                         tracing::debug!(error = %err, "semantic indexer deferred batch");
                     }
@@ -986,7 +984,6 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
 
     // Background face scanner (derived index only; never blocks writes)
     if state.faces().is_active() {
-        const BATCH: usize = 16;
         let state_worker = state.clone();
         let mut shutdown_rx_faces = shutdown_tx.subscribe();
         let notify = state.faces().notifier();
@@ -1000,9 +997,11 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                     _ = shutdown_rx_faces.recv() => break,
                 }
                 let faces = state_worker.faces();
-                match faces.scan_pending_batch(&state_worker, BATCH).await {
-                    // A full batch means there is probably more to do.
-                    Ok(BATCH) => faces.notify_work(),
+                match faces
+                    .scan_pending_batch(&state_worker, retry::BATCH, Some(retry::BATCH_TIME))
+                    .await
+                {
+                    Ok(progress) if progress.more => faces.notify_work(),
                     Ok(_) => {}
                     Err(error) => tracing::debug!(%error, "face scanner deferred batch"),
                 }
