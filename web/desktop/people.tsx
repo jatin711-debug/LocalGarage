@@ -1,6 +1,6 @@
 import { useEffect, useId, useState } from "react";
-import type { CSSProperties, FormEvent } from "react";
-import { AlertDialog, Button, Input } from "./components";
+import type { CSSProperties, FormEvent, ReactNode } from "react";
+import { AlertDialog, Button, Empty, Input } from "./components";
 import { thumbnailApiUrl } from "../src/shared/helpers";
 import type { RequestFn } from "../src/shared/helpers";
 import {
@@ -38,11 +38,7 @@ export function PersonAvatar({ person }: { person: Person }) {
 export function PeopleScreen({ people, onOpen }: { people: Person[]; onOpen: (person: Person) => void }) {
   if (!people.length)
     return (
-      <div className="empty-library">
-        <div className="empty-orb">☺</div>
-        <h2>No people yet.</h2>
-        <p>Open a photo, choose a face under it, and type a name. That person's other photos are then found for you.</p>
-      </div>
+      <Empty icon="people" title="Name someone to start" text="Open a photo, choose a face beside it and type a name. Other photos of that person are then found for you." />
     );
   return (
     <div className="people-grid">
@@ -98,12 +94,11 @@ export function PersonBar({
       {draft === null ? (
         <>
           <div className="person-bar-name">
-            <strong>{person.name}</strong>
-            <small>{photoCountLabel(person.photo_count)}</small>
+            <h1 title={person.name}>{person.name}</h1>
           </div>
           <Button size="sm" variant="outline" onClick={() => setDraft(person.name)}>Rename</Button>
           <Button size="sm" variant="ghost" onClick={() => setForgetting(true)}>Forget</Button>
-          <Button size="sm" variant="ghost" onClick={onClose}>Show all files</Button>
+          <Button size="sm" variant="ghost" onClick={onClose}>All people</Button>
         </>
       ) : (
         <form className="face-form" onSubmit={rename}>
@@ -112,7 +107,7 @@ export function PersonBar({
           <Button size="sm" type="button" variant="ghost" onClick={() => { setDraft(null); setError(""); }}>Cancel</Button>
         </form>
       )}
-      {person.needs_face && <p>None of the photos you confirmed are left. Confirm a face in another photo so new ones are found.</p>}
+      {person.needs_face && <p className="quiet">None of the photos you confirmed are left. Confirm a face in another photo so new ones are found.</p>}
       {error && <p className="form-error" role="alert">{error}</p>}
       <AlertDialog
         open={forgetting}
@@ -127,15 +122,17 @@ export function PersonBar({
   );
 }
 
-/** A photo with its faces marked, and a row below it to say who they are. */
+/** A photo with its faces marked, and a panel beside it to say who they are. */
 export function PhotoWithFaces({
-  photo, src, people, request, onChanged,
+  photo, src, people, request, onChanged, controls, details,
 }: {
   photo: string;
   src: string;
   people: Person[];
   request: RequestFn;
   onChanged: () => void;
+  controls: ReactNode;
+  details: ReactNode;
 }) {
   const [found, setFound] = useState<PhotoFaces | null>(null);
   const [active, setActive] = useState<number | null>(null);
@@ -178,6 +175,7 @@ export function PhotoWithFaces({
 
   return (
     <>
+      <div className="stage">
       <div className="photo-stage">
         <img src={src} decoding="async" alt={photo} />
         {faces.map((item, index) => (
@@ -192,9 +190,14 @@ export function PhotoWithFaces({
           />
         ))}
       </div>
-      {found && !found.scanned && <p className="face-note">This photo has not been checked for faces yet.</p>}
+      {controls}
+      </div>
+      <aside className="viewer-side">
+      {details}
+      {found && !found.scanned && <p className="quiet">This photo has not been checked for faces yet.</p>}
       {faces.length > 0 && (
-        <div className="face-panel">
+        <section>
+          <h3>People in this photo</h3>
           <div className="face-strip" role="group" aria-label="Faces in this photo">
             {faces.map((item, index) => (
               <button
@@ -205,7 +208,7 @@ export function PhotoWithFaces({
                 onClick={() => choose(index)}
               >
                 <span className="face-avatar" aria-hidden="true"><FaceImage src={src} box={item.box} /></span>
-                {label(item)}
+                <span className={item.person ? "" : "unnamed"}>{label(item)}</span>
               </button>
             ))}
           </div>
@@ -244,8 +247,9 @@ export function PhotoWithFaces({
             </form>
           )}
           {error && <p className="form-error" role="alert">{error}</p>}
-        </div>
+        </section>
       )}
+      </aside>
     </>
   );
 }

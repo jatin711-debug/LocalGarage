@@ -1,7 +1,8 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import type { ChangeEvent, DragEvent, FormEvent } from "react";
-import { AlertDialog, Badge, Button, Card, Dialog, Icon, Input } from "./components";
+import type { ChangeEvent, DragEvent, FormEvent, ReactNode } from "react";
+import { AlertDialog, Button, Empty, Icon, Input, Logo, Modal } from "./components";
+import type { IconName } from "./components";
 import type {
   AdminUser,
   LibraryKind,
@@ -14,7 +15,8 @@ import type {
   TrashResponse,
 } from "../src/shared/types";
 import { groupObjectsByTimeline, timelineTimestamp } from "../src/shared/timeline";
-import { nextSearchMode, objectApiUrl, runPool, SEARCH_MODE_LABELS, SMART_TAG_META, thumbnailApiUrl, uploadSingleFile } from "../src/shared/helpers";
+import type { TimelineBucket } from "../src/shared/timeline";
+import { objectApiUrl, runPool, SMART_TAG_META, thumbnailApiUrl, uploadSingleFile } from "../src/shared/helpers";
 import { appendTrashPage, bulkTrashDescription, bulkTrashTitle, nextTrashCursor, trashCountLabel, trashPageUrl } from "../src/shared/trash";
 import type { PeopleResponse } from "../src/shared/people";
 import { PeopleScreen, PersonBar, PhotoWithFaces } from "./people";
@@ -123,279 +125,179 @@ const percent = (used: number, total?: number | null) =>
 
 const objectUrl = objectApiUrl;
 const thumbnailUrl = thumbnailApiUrl;
-const KIND_ICONS: Record<string, string> = {
-  photo: "◉",
-  video: "▶",
-  audio: "◌",
-  document: "▤",
-  archive: "▧",
-  code: "⌘",
+const SECTIONS: Array<[LibraryKind, string, IconName]> = [
+  ["all", "All files", "all"],
+  ["photo", "Photos", "photo"],
+  ["video", "Videos", "video"],
+  ["document", "Documents", "document"],
+  ["audio", "Audio", "audio"],
+  ["archive", "Archives", "archive"],
+];
+const KIND_LABELS: Record<string, string> = {
+  photo: "Photo", video: "Video", audio: "Audio", document: "Document", archive: "Archive", code: "Code",
 };
-const kindIcon = (kind: string) => KIND_ICONS[kind] || "◇";
+const kindLabel = (kind: string) => KIND_LABELS[kind] || "File";
+const kindIcon = (kind: string): IconName => (kind in KIND_LABELS ? (kind as IconName) : "other");
+const tagLabel = (tag: string) => SMART_TAG_META[tag]?.[0] || tag;
 
-function MobileNav({
-  sections,
-  active,
-  onNavigate,
-  trashOpen,
-  onTrash,
-  adminOpen,
-  isAdmin,
-  onAdmin,
-  peopleActive,
-  onPeople,
-}: {
-  sections: Array<[LibraryKind, string, string]>;
-  active: LibraryKind;
-  onNavigate: (kind: LibraryKind) => void;
-  trashOpen: boolean;
-  onTrash: () => void;
-  adminOpen: boolean;
-  isAdmin: boolean;
-  onAdmin: () => void;
-  peopleActive: boolean;
-  onPeople?: () => void;
-}) {
-  const [moreOpen, setMoreOpen] = useState(false);
-  const primary = sections.slice(0, 4);
-  const secondary = sections.slice(4);
-  const moreActive = moreOpen || peopleActive || trashOpen || adminOpen || secondary.some(([key]) => key === active);
-  const closeMore = () => setMoreOpen(false);
+type NavItem = { key: string; label: string; icon: IconName; active: boolean; open: () => void };
 
+function NavLinks({ items }: { items: NavItem[] }) {
+  return items.map((item) => (
+    <button type="button" className="side-link" aria-current={item.active ? "page" : undefined} onClick={item.open} key={item.key}>
+      <Icon name={item.icon} />
+      {item.label}
+    </button>
+  ));
+}
+
+function MobileNav({ library, places, user, onLogout }: { library: NavItem[]; places: NavItem[]; user: SessionUser; onLogout: () => void }) {
+  const [open, setOpen] = useState(false);
+  const primary = library.slice(0, 4);
+  const more = [...library.slice(4), ...places];
+  const sheetItems = more.map((item) => ({ ...item, open: () => { setOpen(false); item.open(); } }));
   return (
     <>
-      <nav className="mobile-nav" aria-label="Mobile library navigation">
-        {primary.map(([key, label, icon]) => (
-          <button
-            type="button"
-            className={`mobile-nav-item ${active === key && !peopleActive ? "active" : ""}`}
-            aria-current={active === key && !peopleActive ? "page" : undefined}
-            onClick={() => { closeMore(); onNavigate(key); }}
-            key={key}
-          >
-            <Icon name={icon} />
-            <small>{label === "Overview" ? "Home" : label}</small>
+      <nav className="mobile-nav" aria-label="Library">
+        {primary.map((item) => (
+          <button type="button" aria-current={item.active ? "page" : undefined} onClick={item.open} key={item.key}>
+            <Icon name={item.icon} />
+            {item.key === "document" ? "Docs" : item.label}
           </button>
         ))}
-        <button type="button" className={`mobile-nav-item ${moreActive ? "active" : ""}`} aria-expanded={moreOpen} onClick={() => setMoreOpen((current) => !current)}>
-          <Icon name="•••" />
-          <small>More</small>
+        <button type="button" aria-current={more.some((item) => item.active) ? "page" : undefined} aria-haspopup="dialog" onClick={() => setOpen(true)}>
+          <Icon name="more" />
+          More
         </button>
       </nav>
-      {moreOpen && (
-        <>
-          <button type="button" className="mobile-nav-backdrop" aria-label="Close navigation menu" onClick={closeMore} />
-          <div className="mobile-nav-menu" role="dialog" aria-label="More navigation">
-            <div className="mobile-nav-menu-heading"><strong>More</strong><button type="button" onClick={closeMore} aria-label="Close navigation menu">×</button></div>
-            <div className="mobile-nav-menu-grid">
-              {onPeople && <button type="button" className={`mobile-nav-menu-item ${peopleActive ? "active" : ""}`} onClick={() => { closeMore(); onPeople(); }}><Icon name="☺" />People</button>}
-              {secondary.map(([key, label, icon]) => (
-                <button type="button" className={`mobile-nav-menu-item ${active === key ? "active" : ""}`} onClick={() => { closeMore(); onNavigate(key); }} key={key}>
-                  <Icon name={icon} />{label}
-                </button>
-              ))}
-              <button type="button" className={`mobile-nav-menu-item ${trashOpen ? "active" : ""}`} onClick={() => { closeMore(); onTrash(); }}><Icon name="♢" />Trash</button>
-              {isAdmin && <button type="button" className={`mobile-nav-menu-item ${adminOpen ? "active" : ""}`} onClick={() => { closeMore(); onAdmin(); }}><Icon name="⚙" />Admin</button>}
-            </div>
+      {open && (
+        <Modal label="More" className="sheet" onClose={() => setOpen(false)}>
+          <div className="sheet-body">
+            <NavLinks items={sheetItems} />
+            <button type="button" className="side-link" onClick={onLogout}><Icon name="signout" />Sign out</button>
+            <StorageMeter user={user} />
           </div>
-        </>
+        </Modal>
       )}
     </>
   );
 }
 
-function ScreenLoader({ label }: { label: string }) {
-  return (
-    <div className="screen-loader" role="status" aria-live="polite">
-      <div className="screen-loader-card">
-        <div className="screen-loader-spinner" aria-hidden="true" />
-        <strong>{label}</strong>
-        <span className="shimmer">Preparing your library…</span>
-      </div>
-    </div>
-  );
-}
-
-function TrashCanIcon() {
-  return (
-    <svg className="trash-can-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M4 7h16" /><path d="M9 7V4h6v3" /><path d="M6 7l1 13h10l1-13" /><path d="M10 11v5M14 11v5" />
-    </svg>
-  );
-}
-
 function DeleteProgress({ progress }: { progress: DeleteProgressState }) {
-  const { total, completed, failed, bytes: cleanedBytes, totalBytes } = progress;
-  const completion = total ? Math.min(100, ((completed + failed) / total) * 100) : 0;
+  const done = progress.completed + progress.failed;
   return (
-    <div className="delete-progress-backdrop" role="status" aria-live="polite">
-      <section className="delete-progress-card">
-        <div className="delete-progress-ring" style={{ background: `conic-gradient(#f87171 ${completion}%, #27272a 0)` }}>
-          <div className="delete-progress-inner"><TrashCanIcon /><strong>{Math.round(completion)}%</strong></div>
-        </div>
-        <p className="eyebrow">CLEANING UP</p>
+    <Modal label="Moving files to Trash" className="alert" onClose={() => {}}>
+      <div className="progress-body" role="status">
         <h2>Moving files to Trash</h2>
-        <p className="muted">{completed + failed} of {total} processed · {formatBytes(cleanedBytes)} of {formatBytes(totalBytes)}</p>
-        {failed > 0 && <small className="delete-progress-warning">{plural(failed, "item")} could not be moved.</small>}
-      </section>
-    </div>
+        <div className="meter"><span style={{ width: `${percent(done, progress.total)}%` }} /></div>
+        <p className="quiet">
+          {done} of {progress.total} done
+          {progress.failed > 0 && `, ${plural(progress.failed, "file")} could not be moved`}
+        </p>
+      </div>
+    </Modal>
   );
 }
 
-function CleanupToast({ result, onClose }: { result: CleanupResult; onClose: () => void }) {
+function CleanupToast({ result, onTrash, onClose }: { result: CleanupResult; onTrash: () => void; onClose: () => void }) {
   return (
-    <div className="cleanup-toast" role="status" aria-live="polite">
-      <div className="cleanup-toast-icon">✦</div>
-      <div className="cleanup-toast-copy">
-        <strong>{result.failed ? "Cleanup partially complete" : "Cleanup complete"}</strong>
-        <span>{plural(result.moved, "file")} moved to Trash · {formatBytes(result.bytes)} logical space released</span>
-        {result.failed > 0 && <small>{plural(result.failed, "item")} failed. You can retry them.</small>}
+    <div className="toast" role="status">
+      <div>
+        <strong>{result.moved ? `${plural(result.moved, "file")} moved to Trash` : "Nothing was moved"}</strong>
+        <small>{result.failed ? `${plural(result.failed, "file")} could not be moved. Select them and try again.` : formatBytes(result.bytes)}</small>
       </div>
-      <Button size="sm" variant="ghost" onClick={onClose} aria-label="Dismiss cleanup summary">×</Button>
+      <Button size="sm" variant="ghost" onClick={onTrash}>Open Trash</Button>
+      <Button size="icon" variant="ghost" onClick={onClose} aria-label="Dismiss"><Icon name="close" /></Button>
     </div>
   );
 }
 
 function CommandPalette({
-  section,
-  search,
   view,
-  sections,
+  places,
   onSearch,
-  onSection,
   onFilters,
   onToggleView,
   onClose,
 }: {
-  section: LibraryKind;
-  search: string;
   view: "grid" | "list";
-  sections: Array<[LibraryKind, string, string]>;
+  places: NavItem[];
   onSearch: (value: string) => void;
-  onSection: (value: LibraryKind) => void;
   onFilters: () => void;
   onToggleView: () => void;
   onClose: () => void;
 }) {
-  const [query, setQuery] = useState(search);
+  const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    inputRef.current?.focus();
-  }, []);
-
-  const commands = [
-    ...(query.trim()
-      ? [{
-          id: "search",
-          label: `Search for “${query.trim()}”`,
-          detail: "Apply server-side library search",
-          icon: "⌕",
-          run: () => { onSearch(query.trim()); onClose(); },
-        }]
-      : []),
-    ...sections.map(([key, label, icon]) => ({
-      id: key,
-      label: `Open ${label.toLowerCase()}`,
-      detail: key === section ? "Currently open" : "Switch library view",
-      icon,
-      run: () => { onSection(key); onClose(); },
-    })),
-    {
-      id: "filters",
-      label: "Open filters",
-      detail: "Narrow by path, size, or metadata",
-      icon: "≡",
-      run: () => { onFilters(); onClose(); },
-    },
-    {
-      id: "view",
-      label: view === "grid" ? "Switch to list view" : "Switch to grid view",
-      detail: "Change how your library is arranged",
-      icon: view === "grid" ? "☷" : "▦",
-      run: () => { onToggleView(); onClose(); },
-    },
+  const wanted = query.trim();
+  const actions: Array<{ id: string; label: string; icon: IconName; run: () => void }> = [
+    ...places.map((place) => ({ id: place.key, label: `Go to ${place.label}`, icon: place.icon, run: place.open })),
+    { id: "filters", label: "Filter by folder or size", icon: "filters", run: onFilters },
+    { id: "view", label: view === "grid" ? "Show as a list" : "Show as a grid", icon: view === "grid" ? "list" : "grid", run: onToggleView },
   ];
-  const normalizedQuery = query.trim().toLowerCase();
-  const filtered = commands.filter((command) =>
-    !normalizedQuery || `${command.label} ${command.detail}`.toLowerCase().includes(normalizedQuery),
-  );
-
-  useEffect(() => {
-    setActiveIndex((current) => filtered.length ? Math.min(current, filtered.length - 1) : 0);
-  }, [query, filtered.length]);
+  const commands = [
+    ...(wanted ? [{ id: "search", label: `Search files for “${wanted}”`, icon: "search" as const, run: () => onSearch(wanted) }] : []),
+    ...actions.filter((action) => action.label.toLowerCase().includes(wanted.toLowerCase())),
+  ];
+  const active = Math.min(activeIndex, commands.length - 1);
+  const run = (action: () => void) => { onClose(); action(); };
 
   function onKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
-    if (event.key === "Escape") { event.preventDefault(); onClose(); }
-    else if (event.key === "ArrowDown") { event.preventDefault(); setActiveIndex((current) => filtered.length ? (current + 1) % filtered.length : 0); }
-    else if (event.key === "ArrowUp") { event.preventDefault(); setActiveIndex((current) => filtered.length ? (current - 1 + filtered.length) % filtered.length : 0); }
-    else if (event.key === "Enter") { event.preventDefault(); filtered[activeIndex]?.run(); }
+    const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+    if (step) {
+      event.preventDefault();
+      setActiveIndex((active + step + commands.length) % commands.length);
+    } else if (event.key === "Enter" && commands[active]) {
+      event.preventDefault();
+      run(commands[active].run);
+    }
   }
 
   return (
-    <div className="command-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <section className="command-palette" role="dialog" aria-modal="true" aria-label="Library command palette" onMouseDown={(event) => event.stopPropagation()}>
-        <div className="command-input-row"><Icon name="⌕" /><input ref={inputRef} value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={onKeyDown} placeholder="Search files, views, and actions…" aria-label="Search commands" /><kbd>ESC</kbd></div>
-        <div className="command-list scroll-fade-y" role="listbox" aria-label="Commands">
-          {filtered.length ? filtered.map((command, index) => (
-            <button className={`command-item ${index === activeIndex ? "active" : ""}`} key={command.id} type="button" role="option" aria-selected={index === activeIndex} onMouseEnter={() => setActiveIndex(index)} onClick={command.run}>
-              <span className="command-item-icon"><Icon name={command.icon} /></span>
-              <span className="command-item-copy"><strong>{command.label}</strong><small>{command.detail}</small></span>
-              <span className="command-item-arrow">↵</span>
-            </button>
-          )) : <div className="command-empty">No matching actions.</div>}
-        </div>
-        <footer className="command-footer"><span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span><span><kbd>↵</kbd> Select</span><span><kbd>ESC</kbd> Close</span></footer>
-      </section>
+    <Modal label="Quick actions" className="palette" onClose={onClose}>
+      <div className="palette-input">
+        <Icon name="search" />
+        <input data-autofocus value={query} onChange={(event) => { setQuery(event.target.value); setActiveIndex(0); }} onKeyDown={onKeyDown} placeholder="Search files or jump to a section" aria-label="Search files or jump to a section" />
+      </div>
+      <div className="palette-list" role="listbox" aria-label="Actions">
+        {commands.map((command, index) => (
+          <button key={command.id} type="button" role="option" aria-selected={index === active} onMouseEnter={() => setActiveIndex(index)} onClick={() => run(command.run)}>
+            <Icon name={command.icon} />
+            {command.label}
+          </button>
+        ))}
+        {!commands.length && <p>Type to search your files.</p>}
+      </div>
+    </Modal>
+  );
+}
+
+function StorageMeter({ user }: { user: SessionUser }) {
+  const hasQuota = user.quota_bytes !== null && user.quota_bytes !== undefined;
+  const total = hasQuota ? user.quota_bytes! : user.node_capacity_bytes;
+  const used = hasQuota ? user.usage_bytes || 0 : user.node_used_bytes || 0;
+  if (total === undefined)
+    return <div className="storage"><p>{formatBytes(user.usage_bytes || 0)} used</p></div>;
+  const free = hasQuota ? Math.max(total - used, 0) : user.node_available_bytes || 0;
+  const share = percent(used, total);
+  return (
+    <div className="storage">
+      <strong>{formatBytes(free)} free</strong>
+      <div className="meter"><span className={share > 90 ? "danger" : ""} style={{ width: `${share}%` }} /></div>
+      <p>{formatBytes(used)} of {formatBytes(total)} used {hasQuota ? "by you" : "on this device"}</p>
     </div>
   );
 }
 
-function StorageWidget({ user, className = "" }: { user: SessionUser; className?: string }) {
-  const hasQuota = user.quota_bytes !== null && user.quota_bytes !== undefined;
-  const hasDevice = user.node_capacity_bytes !== undefined;
-  if (!hasQuota && !hasDevice) {
-    return (
-      <Card className={`storage-widget ${className}`.trim()}>
-        <div>
-          <span>Storage</span>
-          <strong>Unlimited</strong>
-        </div>
-        <small className="storage-meta">
-          <span>{formatBytes(user.usage_bytes || 0)} used</span>
-          <span>No quota limit</span>
-        </small>
-      </Card>
-    );
-  }
-  const total = hasQuota ? user.quota_bytes! : user.node_capacity_bytes!;
-  const used = hasQuota ? user.usage_bytes || 0 : user.node_used_bytes || 0;
-  const free = hasQuota
-    ? Math.max(total - used, 0)
-    : user.node_available_bytes || 0;
+function AuthFrame({ children }: { children: ReactNode }) {
   return (
-    <Card className={`storage-widget ${className}`.trim()}>
-      <div>
-        <span>{hasQuota ? "Your quota" : "Device storage"}</span>
-        <strong>
-          {formatBytes(total)} {hasQuota ? "allocated" : "total"}
-        </strong>
-      </div>
-      <div className="progress">
-        <span style={{ width: `${percent(used, total)}%` }} />
-      </div>
-      <small className="storage-meta">
-        <span>{formatBytes(used)} used</span>
-        <span>{formatBytes(free)} {hasQuota ? "remaining" : "free"}</span>
-      </small>
-      {!hasQuota && user.role === "admin" && (
-        <small className="storage-overall">
-          All libraries: {formatBytes(user.node_logical_usage_bytes || 0)}{" "}
-          logical
-        </small>
-      )}
-    </Card>
+    <main className="auth">
+      <section className="auth-door">
+        <h1>Your files, on your own machine.</h1>
+        <p>Photos, documents and backups stay on hardware you control.</p>
+      </section>
+      <section className="auth-side">{children}</section>
+    </main>
   );
 }
 
@@ -416,74 +318,30 @@ function Login({ onLogin }: { onLogin: (user: SessionUser) => void }) {
       csrfToken = result.csrf_token || "";
       onLogin(result);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Sign in failed");
+      setError(errMsg(cause, "Could not sign in"));
     } finally {
       setBusy(false);
     }
   }
   return (
-    <main className="auth-shell">
-      <section className="auth-pitch">
-        <div className="logo-mark">LG</div>
-        <Badge>PRIVATE BY DESIGN</Badge>
-        <h1>
-          Your files.
-          <br />
-          <em>Your machine.</em>
-        </h1>
-        <p>
-          LocalGarage keeps your library close, verifiable, and under your
-          control.
-        </p>
-        <div className="pitch-points">
-          <span>
-            <Icon name="✦" /> Content-addressed storage
-          </span>
-          <span>
-            <Icon name="◈" /> Journal-backed durability
-          </span>
-          <span>
-            <Icon name="⌁" /> Built for your devices
-          </span>
-        </div>
-      </section>
-      <Card className="auth-card">
-        <div className="auth-card-heading">
-          <span className="eyebrow">WELCOME BACK</span>
-          <h2>Sign in</h2>
-          <p>Access your private LocalGarage library.</p>
-        </div>
-        <form onSubmit={submit}>
-          <label>
-            Username
-            <Input
-              value={username}
-              onChange={(event) => setUsername(event.target.value)}
-              autoComplete="username"
-              required
-            />
-          </label>
-          <label>
-            Password
-            <Input
-              type="password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              autoComplete="current-password"
-              required
-            />
-          </label>
-          {error && <div className="form-error">{error}</div>}
-          <Button disabled={busy}>
-            {busy ? "Signing in…" : "Continue"}
-            <span>↗</span>
-          </Button>
-        </form>
-        <p className="auth-footnote">
-          Self-hosted · Offline-capable · No external identity provider
-        </p>
-      </Card>
-    </main>
+    <AuthFrame>
+      <form className="auth-form" onSubmit={submit}>
+        <header>
+          <Logo />
+          <h2>Sign in to LocalGarage</h2>
+        </header>
+        <label className="field">
+          Username
+          <Input value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" autoFocus required />
+        </label>
+        <label className="field">
+          Password
+          <Input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" required />
+        </label>
+        {error && <p className="form-error" role="alert">{error}</p>}
+        <Button disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
+      </form>
+    </AuthFrame>
   );
 }
 
@@ -514,140 +372,74 @@ function PasswordReset({
       csrfToken = result.csrf_token || csrfToken;
       onComplete({ ...user, ...result, must_change_password: false });
     } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : "Could not update password",
-      );
+      setError(errMsg(cause, "Could not update password"));
     } finally {
       setBusy(false);
     }
   }
   return (
-    <main className="auth-shell">
-      <Card className="auth-card reset-card">
-        <Badge>FIRST LOGIN</Badge>
-        <span className="eyebrow">SECURE YOUR ACCOUNT</span>
-        <h2>Choose a new password.</h2>
-        <p>
-          Set a permanent password for <strong>{user.username}</strong> before
-          entering the library.
-        </p>
-        <form onSubmit={submit}>
-          <label>
-            New password
-            <Input
-              type="password"
-              minLength={12}
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              required
-            />
-          </label>
-          <label>
-            Confirm password
-            <Input
-              type="password"
-              minLength={12}
-              value={confirmation}
-              onChange={(event) => setConfirmation(event.target.value)}
-              required
-            />
-          </label>
-          {error && <div className="form-error">{error}</div>}
-          <Button disabled={busy}>{busy ? "Saving…" : "Set password"}</Button>
-          <Button type="button" variant="ghost" onClick={onLogout}>
-            Sign out
-          </Button>
-        </form>
-      </Card>
-    </main>
+    <AuthFrame>
+      <form className="auth-form" onSubmit={submit}>
+        <header>
+          <Logo />
+          <h2>Choose your own password</h2>
+          <p className="quiet">You signed in as {user.username} with a temporary password. Replace it to open your library.</p>
+        </header>
+        <label className="field">
+          New password (at least 12 characters)
+          <Input type="password" minLength={12} value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="new-password" required />
+        </label>
+        <label className="field">
+          Repeat new password
+          <Input type="password" minLength={12} value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="new-password" required />
+        </label>
+        {error && <p className="form-error" role="alert">{error}</p>}
+        <Button disabled={busy}>{busy ? "Saving…" : "Save password"}</Button>
+        <Button type="button" variant="ghost" onClick={onLogout}>Sign out</Button>
+      </form>
+    </AuthFrame>
   );
 }
 
-function UploadPanel({
-  items,
-  onClose,
-}: {
-  items: UploadItem[];
-  onClose: () => void;
-}) {
-  if (!items.length) return null;
-  const active = items.filter((item) => item.state === "uploading").length;
-  return (
-    <aside className="upload-panel">
-      <div className="panel-heading">
-        <div>
-          <Badge>{active ? "IN PROGRESS" : "COMPLETE"}</Badge>
-          <h3>Upload queue</h3>
-        </div>
-        <Button
-          size="icon"
-          variant="ghost"
-          onClick={onClose}
-          aria-label="Close upload queue"
-        >
-          ×
-        </Button>
-      </div>
-      <div className="upload-items scroll-fade-y">
-        {items.map((item) => (
-          <div className="upload-item" key={item.id}>
-            <div>
-              <strong>{item.name}</strong>
-              <small>
-                {item.state === "error"
-                  ? item.error
-                  : item.state === "done"
-                    ? "Uploaded"
-                    : `${Math.round(item.progress)}%`}
-              </small>
-            </div>
-            <div className="progress">
-              <span
-                className={item.state === "error" ? "danger" : ""}
-                style={{ width: `${item.progress}%` }}
-              />
-            </div>
-          </div>
-        ))}
-      </div>
-    </aside>
-  );
-}
-
-function UploadStatusBar({
+function UploadTray({
   items,
   fading,
-  onDetails,
+  open,
+  onToggle,
   onDismiss,
 }: {
   items: UploadItem[];
   fading: boolean;
-  onDetails: () => void;
+  open: boolean;
+  onToggle: () => void;
   onDismiss: () => void;
 }) {
-  if (!items.length) return null;
-  let active = 0, failed = 0, completed = 0, total = 0;
-  let current: UploadItem | undefined;
-  for (const item of items) {
-    total += item.progress;
-    if (item.state === "uploading") { active += 1; current ??= item; }
-    else if (item.state === "error") failed += 1;
-    else completed += 1;
-  }
-  const progress = total / items.length;
-  const label = active ? `Uploading ${plural(active, "file")}` : failed ? `${plural(failed, "upload")} failed` : "Uploads complete";
-  const detail = current?.name || (failed ? "Review the upload queue for details" : `${plural(completed, "file")} saved`);
+  const active = items.filter((item) => item.state === "uploading").length;
+  const failed = items.filter((item) => item.state === "error").length;
+  const progress = items.reduce((total, item) => total + (item.state === "error" ? 100 : item.progress), 0) / items.length;
+  const label = active ? `Uploading ${plural(active, "file")}` : failed ? `${plural(failed, "upload")} failed` : `${plural(items.length, "file")} uploaded`;
   return (
-    <div className={`upload-status-bar ${failed ? "has-error" : ""} ${fading ? "is-fading" : ""}`} role="status" aria-live="polite">
-      <div className="upload-status-heading">
-        <span className={`upload-status-dot ${failed ? "danger" : active ? "active" : "complete"}`} aria-hidden="true" />
-        <strong>{label}</strong>
-        <button className="upload-status-detail" type="button" title={detail} aria-label="Open upload details" onClick={onDetails}>{detail}</button>
-        <span className="upload-status-percent">{Math.round(progress)}%</span>
-        {!active && <button className="upload-status-dismiss" type="button" onClick={onDismiss} aria-label="Dismiss upload status">×</button>}
+    <section className={`tray ${fading ? "is-fading" : ""}`} aria-label="Uploads">
+      <div className="tray-head">
+        <strong role="status">{label}</strong>
+        <Button size="icon" variant="ghost" className={open ? "is-open" : "is-closed"} onClick={onToggle} aria-label={open ? "Hide upload list" : "Show upload list"}><Icon name="down" /></Button>
+        {!active && <Button size="icon" variant="ghost" onClick={onDismiss} aria-label="Dismiss uploads"><Icon name="close" /></Button>}
       </div>
-      <div className="upload-status-track" aria-hidden="true"><span style={{ width: `${progress}%` }} /></div>
-    </div>
+      <div className="meter"><span className={failed ? "danger" : ""} style={{ width: `${progress}%` }} /></div>
+      {open && (
+        <ul className="tray-items">
+          {items.map((item) => (
+            <li key={item.id}>
+              <div>
+                <span title={item.name}>{item.name}</span>
+                <small>{item.state === "error" ? "Failed" : item.state === "done" ? "Uploaded" : `${Math.round(item.progress)}%`}</small>
+              </div>
+              {item.state === "error" && <p>{item.error}</p>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }
 
@@ -678,7 +470,7 @@ function Preview({
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      if (confirmOpen || total <= 1 || event.target instanceof HTMLInputElement) return;
+      if (confirmOpen || total <= 1 || event.target instanceof HTMLInputElement || event.target instanceof HTMLMediaElement) return;
       if (event.key === "ArrowLeft") onPrev();
       else if (event.key === "ArrowRight") onNext();
     }
@@ -698,65 +490,76 @@ function Preview({
       setBusy(false);
     }
   }
-  const tagMeta = row.tags?.length ? ` · ${row.tags.join(", ")}` : "";
-  const posMeta = total > 1 ? `${index + 1} / ${total} · ` : "";
+  const arrows = total > 1 && (
+    <>
+      <button type="button" className="viewer-nav viewer-prev" onClick={onPrev} aria-label="Previous file"><Icon name="left" /></button>
+      <button type="button" className="viewer-nav viewer-next" onClick={onNext} aria-label="Next file"><Icon name="right" /></button>
+    </>
+  );
+  const details = (
+    <section>
+      <h3>Details</h3>
+      <dl className="facts">
+        <dt>Name</dt><dd>{row.name}</dd>
+        <dt>Type</dt><dd>{kindLabel(row.kind)}</dd>
+        <dt>Size</dt><dd>{formatBytes(row.size)}</dd>
+        <dt>Date</dt><dd>{formatDate(timelineTimestamp(row))}</dd>
+        {row.width && row.height && <><dt>Pixels</dt><dd>{row.width} × {row.height}</dd></>}
+        {row.tags && row.tags.length > 0 && <><dt>Tags</dt><dd>{row.tags.map(tagLabel).join(", ")}</dd></>}
+      </dl>
+      {error && <p className="form-error" role="alert">{error}</p>}
+    </section>
+  );
   return (
-    <Dialog
-      title={row.name}
-      description={`${posMeta}${row.kind} · ${formatBytes(row.size)} · ${formatDate(timelineTimestamp(row))}${tagMeta}`}
-      onClose={onClose}
-      className="preview-dialog"
-    >
-      <div className="preview-content">
-        {total > 1 && (
-          <>
-            <button type="button" className="lightbox-nav lightbox-prev" onClick={onPrev} aria-label="Previous file">‹</button>
-            <button type="button" className="lightbox-nav lightbox-next" onClick={onNext} aria-label="Next file">›</button>
-          </>
-        )}
-        {row.kind === "photo" && people?.active ? (
-          <PhotoWithFaces
-            key={row.name}
-            photo={row.name}
-            src={objectUrl(row.name)}
-            people={people.people}
-            request={request}
-            onChanged={onPeopleChanged}
-          />
-        ) : row.kind === "photo" ? (
-          <img src={objectUrl(row.name)} decoding="async" alt={row.name} />
-        ) : row.kind === "video" ? (
-          <video src={objectUrl(row.name)} controls autoPlay playsInline preload="metadata" />
-        ) : (
-          <div className="generic-preview">
-            <span>{kindIcon(row.kind)}</span>
-            <strong>{row.name}</strong>
-            <p>Preview is not available for this file type.</p>
+    <Modal label={row.name} className="viewer" onClose={onClose}>
+      <header className="viewer-bar">
+        <h2 title={row.name}>{row.name.split("/").pop()}</h2>
+        {total > 1 && <span className="quiet">{index + 1} of {total}</span>}
+        <a className="button button-default" href={objectUrl(row.name)} download data-autofocus><Icon name="download" />Download</a>
+        <Button variant="outline" disabled={busy} onClick={() => setConfirmOpen(true)}><Icon name="trash" />{busy ? "Moving…" : "Move to Trash"}</Button>
+        <Button size="icon" variant="ghost" onClick={onClose} aria-label="Close"><Icon name="close" /></Button>
+      </header>
+      {row.kind === "photo" && people?.active ? (
+        <PhotoWithFaces
+          key={row.name}
+          photo={row.name}
+          src={objectUrl(row.name)}
+          people={people.people}
+          request={request}
+          onChanged={onPeopleChanged}
+          controls={arrows}
+          details={details}
+        />
+      ) : (
+        <>
+          <div className="stage">
+            {row.kind === "photo" ? (
+              <img src={objectUrl(row.name)} decoding="async" alt={row.name} />
+            ) : row.kind === "video" ? (
+              <video key={row.name} src={objectUrl(row.name)} controls autoPlay playsInline preload="metadata" />
+            ) : row.kind === "audio" ? (
+              <div className="stage-none"><Icon name="audio" /><audio key={row.name} src={objectUrl(row.name)} controls preload="metadata" /></div>
+            ) : (
+              <div className="stage-none">
+                <Icon name={kindIcon(row.kind)} />
+                <p>This type of file has no preview. Download it to open it.</p>
+              </div>
+            )}
+            {arrows}
           </div>
-        )}
-      </div>
-      {error && <div className="form-error banner">{error}</div>}
-      <div className="preview-actions">
-        <a className="button button-default" href={objectUrl(row.name)} download>
-          Download ↗
-        </a>
-        <Button variant="destructive" disabled={busy} onClick={() => setConfirmOpen(true)}>
-          {busy ? "Moving…" : "Delete"}
-        </Button>
-        <Button variant="ghost" onClick={onClose}>
-          Close
-        </Button>
-      </div>
+          <aside className="viewer-side">{details}</aside>
+        </>
+      )}
       <AlertDialog
         open={confirmOpen}
-        title="Move file to Trash?"
-        description={`“${row.name}” will be recoverable for 30 days before automatic purge.`}
+        title="Move this file to Trash?"
+        description={`You can restore “${row.name}” from Trash for 30 days.`}
         confirmLabel="Move to Trash"
         busy={busy}
         onConfirm={() => void deleteObject()}
         onCancel={() => setConfirmOpen(false)}
       />
-    </Dialog>
+    </Modal>
   );
 }
 
@@ -767,7 +570,6 @@ function TrashScreen({
   loadingMore,
   onLoadMore,
   error,
-  onClose,
   onRestore,
   onPurge,
   onRestoreAll,
@@ -779,13 +581,13 @@ function TrashScreen({
   loadingMore: boolean;
   onLoadMore: () => void;
   error: string;
-  onClose: () => void;
   onRestore: (row: TrashObject) => void;
   onPurge: (row: TrashObject) => void;
   onRestoreAll: () => void;
   onPurgeAll: () => void;
 }) {
   const [confirmation, setConfirmation] = useState<"restore-all" | "purge-all" | TrashObject | null>(null);
+  const bulk = confirmation === "restore-all" || confirmation === "purge-all" ? confirmation : null;
   const confirmAction = () => {
     const action = confirmation;
     setConfirmation(null);
@@ -794,46 +596,74 @@ function TrashScreen({
     else if (action) onPurge(action);
   };
   return (
-    <Dialog
-      title="Trash"
-      description="Deleted files stay recoverable for 30 days, then are permanently purged."
-      onClose={onClose}
-      className="trash-dialog"
-    >
-      <div className="trash-toolbar">
-        <Badge>{trashCountLabel(rows.length, hasMore)}</Badge>
-        <div className="trash-actions">
-          <Button size="sm" variant="outline" disabled={!rows.length || loading} onClick={() => setConfirmation("restore-all")}>Restore all in Trash</Button>
-          <Button size="sm" variant="destructive" disabled={!rows.length || loading} onClick={() => setConfirmation("purge-all")}>Delete all in Trash forever</Button>
+    <>
+      <PageHead title="Trash" note="Files are deleted for good after 30 days.">
+        {rows.length > 0 && (
+          <>
+            <span className="quiet">{trashCountLabel(rows.length, hasMore)}</span>
+            <Button size="sm" variant="outline" disabled={loading} onClick={() => setConfirmation("restore-all")}>Restore all</Button>
+            <Button size="sm" variant="destructive" disabled={loading} onClick={() => setConfirmation("purge-all")}>Empty Trash</Button>
+          </>
+        )}
+      </PageHead>
+      {error && <p className="form-error" role="alert">{error}</p>}
+      {loading && !rows.length ? (
+        <p className="note" role="status"><span className="spinner" />Loading Trash…</p>
+      ) : rows.length ? (
+        <div className={`library rows ${loading ? "is-refreshing" : ""}`}>
+          {rows.map((row) => (
+            <div className="trash-row" key={`${row.name}-${row.version}`}>
+              <Icon name={kindIcon(row.kind)} />
+              <div className="file-copy">
+                <strong title={row.name}>{row.name}</strong>
+                <small>{formatBytes(row.size)}, deleted {formatDate(row.deleted_at_unix_ms)}, <span className={row.expires_at_unix_ms - Date.now() < 3 * 86_400_000 ? "soon" : ""}>kept until {formatDate(row.expires_at_unix_ms)}</span></small>
+              </div>
+              <div className="page-tools">
+                <Button size="sm" variant="outline" onClick={() => onRestore(row)}>Restore</Button>
+                <Button size="sm" variant="ghost" onClick={() => setConfirmation(row)}>Delete forever</Button>
+              </div>
+            </div>
+          ))}
+          {hasMore && <div className="pages"><Button size="sm" variant="outline" disabled={loadingMore} onClick={onLoadMore}>{loadingMore ? "Loading…" : "Show more"}</Button></div>}
         </div>
-      </div>
-      {error && <div className="form-error banner">{error}</div>}
-      {loading ? <div className="trash-loading"><div className="spinner" />Loading deleted files…</div> : rows.length ? <div className="trash-list">{rows.map((row) => <div className="trash-row" key={`${row.name}-${row.version}`}><div className={`trash-icon kind-${row.kind}`}>{kindIcon(row.kind)}</div><div className="trash-copy"><strong title={row.name}>{row.name}</strong><small>{row.kind} · {formatBytes(row.size)} · deleted {formatDate(row.deleted_at_unix_ms)}</small><small className="trash-expiry">Auto-purges {formatDate(row.expires_at_unix_ms)}</small></div><div className="trash-row-actions"><Button size="sm" variant="outline" onClick={() => onRestore(row)}>Restore</Button><Button size="sm" variant="ghost" onClick={() => setConfirmation(row)}>Delete forever</Button></div></div>)}{hasMore && <div className="trash-more"><Button size="sm" variant="outline" disabled={loadingMore} onClick={onLoadMore}>{loadingMore ? "Loading…" : "Load more"}</Button></div>}</div> : <div className="empty-library trash-empty"><div className="empty-orb">♢</div><h2>Trash is empty.</h2><p>Deleted files will appear here for 30 days.</p></div>}
+      ) : (
+        <Empty icon="trash" title="Trash is empty" text="Files you move to Trash wait here for 30 days, so you can restore them." />
+      )}
       <AlertDialog
         open={confirmation !== null}
-        title={confirmation === "restore-all" || confirmation === "purge-all" ? bulkTrashTitle(confirmation) : "Delete forever?"}
-        description={confirmation === "restore-all" || confirmation === "purge-all" ? bulkTrashDescription(confirmation, rows.length, hasMore) : `“${confirmation?.name || "This file"}” will be permanently removed. This cannot be undone.`}
-        confirmLabel={confirmation === "restore-all" ? "Restore all" : confirmation === "purge-all" ? "Delete all forever" : "Delete forever"}
-        confirmVariant={confirmation === "restore-all" ? "default" : "destructive"}
+        title={bulk ? bulkTrashTitle(bulk) : "Delete this file forever?"}
+        description={confirmation && typeof confirmation === "object" ? `“${confirmation.name}” will be removed permanently. This cannot be undone.` : bulk && bulkTrashDescription(bulk, rows.length, hasMore)}
+        confirmLabel={bulk === "restore-all" ? "Restore all" : bulk ? "Delete all forever" : "Delete forever"}
+        confirmVariant={bulk === "restore-all" ? "default" : "destructive"}
         busy={loading}
         onConfirm={confirmAction}
         onCancel={() => setConfirmation(null)}
       />
-    </Dialog>
+    </>
   );
 }
 
-function AdminDialog({
+function PageHead({ title, note, children }: { title?: string; note?: string; children?: ReactNode }) {
+  return (
+    <header className="page-head">
+      <div className="page-title">
+        {title && <h1>{title}</h1>}
+        {note && <p>{note}</p>}
+      </div>
+      {children && <div className="page-tools">{children}</div>}
+    </header>
+  );
+}
+
+function AdminScreen({
   user,
   searchStatus,
   onSearchRefresh,
-  onClose,
   onUserRefresh,
 }: {
   user: SessionUser;
   searchStatus: SearchStatus | null;
   onSearchRefresh: () => void;
-  onClose: () => void;
   onUserRefresh: () => Promise<void>;
 }) {
   const [users, setUsers] = useState<AdminUser[]>([]);
@@ -933,146 +763,103 @@ function AdminDialog({
     }
   }
   const totalUsage = users.reduce((sum, a) => sum + a.usage_bytes, 0);
-  const totalAllocated = users.reduce((sum, a) => sum + (a.quota_bytes || 0), 0);
   return (
-    <Dialog
-      title="Accounts & storage"
-      description="Provision private accounts and manage logical plaintext quotas."
-      onClose={onClose}
-      className="admin-dialog"
-    >
-      <div className="admin-overview">
-        <Card>
-          <span>Total users</span>
-          <strong>{users.length}</strong>
-          <small>{users.filter((a) => a.quota_bytes === null).length} unlimited</small>
-        </Card>
-        <Card>
-          <span>Device capacity</span>
-          <strong>{formatBytes(user.node_capacity_bytes || 0)}</strong>
-          <small>{formatBytes(user.node_available_bytes || 0)} free</small>
-        </Card>
-        <Card>
-          <span>Logical usage</span>
-          <strong>{formatBytes(user.node_logical_usage_bytes || totalUsage)}</strong>
-          <small>Across all libraries</small>
-        </Card>
-        <Card>
-          <span>Allocated quotas</span>
-          <strong>{formatBytes(totalAllocated)}</strong>
-          <small>Member allocations</small>
-        </Card>
+    <>
+      <PageHead title="Administration" note="Accounts, storage limits and the health of this device." />
+      {error && <p className="form-error" role="alert">{error}</p>}
+      <div className="stack">
+        <dl className="figures">
+          <div><dt>Free on this device</dt><dd>{formatBytes(user.node_available_bytes || 0)}</dd><small>of {formatBytes(user.node_capacity_bytes || 0)}</small></div>
+          <div><dt>Stored by everyone</dt><dd>{formatBytes(user.node_logical_usage_bytes || totalUsage)}</dd><small>in all libraries</small></div>
+          <div><dt>Accounts</dt><dd>{users.length}</dd><small>{users.filter((a) => a.quota_bytes === null).length} without a limit</small></div>
+          <div><dt>Smart search</dt><dd>{searchStatus?.active ? "On" : "Off"}</dd><small>{searchStatus?.active ? `${searchStatus.indexed_count} of ${searchStatus.total_count} files ready` : "No AI server connected"}</small></div>
+        </dl>
+        <section>
+          <h2>Accounts</h2>
+          <table className="accounts">
+            <thead><tr><th>Name</th><th>Used</th><th>Limit in GB</th><th aria-label="Actions" /></tr></thead>
+            <tbody>
+              {users.map((account) => {
+                const self = account.username === user.username;
+                const state = [account.role === "admin" ? "Administrator" : "Member", self && "you", !account.enabled && "turned off", account.must_change_password && "has not set a password yet"].filter(Boolean).join(", ");
+                return (
+                  <tr key={account.id}>
+                    <td><strong>{account.username}</strong><small>{state}</small></td>
+                    <td>{formatBytes(account.usage_bytes)}</td>
+                    <td>
+                      <Input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        placeholder="No limit"
+                        aria-label={`Limit in GB for ${account.username}`}
+                        value={quotaInputs[account.username] || ""}
+                        onChange={(e) => setQuotaInputs({ ...quotaInputs, [account.username]: e.target.value })}
+                      />
+                    </td>
+                    <td>
+                      <div className="account-actions">
+                        <Button size="sm" variant="outline" onClick={() => void save(account)}>Save limit</Button>
+                        {!self && <Button size="sm" variant="ghost" onClick={() => void toggle(account)}>{account.enabled ? "Turn off" : "Turn on"}</Button>}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </section>
+        <section>
+          <div className="section-head">
+            <div>
+              <h2>Add someone</h2>
+              <p>They get their own private library and choose a password when they first sign in.</p>
+            </div>
+          </div>
+          <form className="admin-form" onSubmit={create}>
+            <label className="field">
+              Username
+              <Input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="off" required />
+            </label>
+            <label className="field">
+              Limit in GB
+              <Input type="number" min="0" step="0.01" value={quota} onChange={(e) => setQuota(e.target.value)} placeholder="No limit" />
+            </label>
+            <Button disabled={busy}>{busy ? "Creating…" : "Create account"}</Button>
+          </form>
+          {temporaryPassword && (
+            <div className="secret">
+              <div>
+                <strong>Temporary password</strong>
+                <code>{temporaryPassword}</code>
+                <small className="quiet">Copy it now. It is not shown again.</small>
+              </div>
+              <Button size="sm" onClick={() => void navigator.clipboard?.writeText(temporaryPassword)}>Copy</Button>
+            </div>
+          )}
+        </section>
+        <section>
+          <div className="section-head">
+            <div>
+              <h2>Device health</h2>
+              <p>{searchStatus?.active ? `Smart search uses ${searchStatus.model || "a local model"}.` : "Checks stored files and free space."}</p>
+            </div>
+            <div className="page-tools">
+              {searchStatus?.active && <Button size="sm" variant="outline" onClick={() => void triggerReindex()}>Rebuild smart search</Button>}
+              <Button size="sm" variant="outline" onClick={() => void inspectDiagnostics()}>{diagnostic ? "Check again" : "Check now"}</Button>
+            </div>
+          </div>
+          {diagnostic && (
+            <dl className="figures">
+              <div><dt>Status</dt><dd>{diagnostic.status}</dd><small>recovery {diagnostic.recovery_state}</small></div>
+              <div><dt>Stored files</dt><dd>{diagnostic.corrupt_payloads ? `${diagnostic.corrupt_payloads} damaged` : "No damage found"}</dd><small>{diagnostic.missing_payloads} missing, {diagnostic.stray_payloads} unused</small></div>
+              <div><dt>Disk</dt><dd>{formatBytes(diagnostic.physical_used_bytes)} used</dd><small>{formatBytes(diagnostic.physical_available_bytes)} free</small></div>
+              <div><dt>Journal</dt><dd>{formatBytes(diagnostic.journal_bytes)}</dd><small>{plural(diagnostic.journal_segments, "segment")}, entry {diagnostic.next_lsn}</small></div>
+            </dl>
+          )}
+        </section>
       </div>
-      <Card className="provision">
-        <div className="section-heading">
-          <div>
-            <h3>Create member</h3>
-            <p className="muted">A one-time password is shown once.</p>
-          </div>
-          <Badge>ADMIN ONLY</Badge>
-        </div>
-        <form className="admin-form" onSubmit={create}>
-          <label>
-            Username
-            <Input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="alice" required />
-          </label>
-          <label>
-            Quota (GB)
-            <Input type="number" min="0" step="0.01" value={quota} onChange={(e) => setQuota(e.target.value)} placeholder="Optional" />
-          </label>
-          <Button disabled={busy}>{busy ? "Creating…" : "Create user"}</Button>
-        </form>
-        {temporaryPassword && (
-          <div className="secret-callout">
-            <div>
-              <strong>Temporary password</strong>
-              <small>Copy this now; it will not be shown again.</small>
-              <code>{temporaryPassword}</code>
-            </div>
-            <Button size="sm" variant="outline" onClick={() => void navigator.clipboard?.writeText(temporaryPassword)}>
-              Copy
-            </Button>
-          </div>
-        )}
-      </Card>
-      <Card className="diagnostics-card">
-        <div className="section-heading">
-          <div>
-            <h3>Node diagnostics</h3>
-            <p className="muted">
-              {searchStatus?.active
-                ? `AI search: ${searchStatus.model || "embedder"} (${searchStatus.indexed_count}/${searchStatus.total_count} indexed)`
-                : "Integrity and capacity from the daemon."}
-            </p>
-          </div>
-          <div className="trash-actions">
-            {searchStatus?.active && (
-              <Button size="sm" variant="outline" onClick={() => void triggerReindex()}>Reindex AI</Button>
-            )}
-            <Button size="sm" variant="outline" onClick={() => void inspectDiagnostics()}>
-              Refresh diagnostics
-            </Button>
-          </div>
-        </div>
-        {diagnostic && (
-          <div className="diagnostics-grid">
-            <span>Health<strong>{diagnostic.status}</strong></span>
-            <span>Journal<strong>LSN {diagnostic.next_lsn}</strong><small>{diagnostic.journal_segments} segments · {formatBytes(diagnostic.journal_bytes)} · recovery {diagnostic.recovery_state}</small></span>
-            <span>Capacity<strong>{formatBytes(diagnostic.physical_used_bytes)} used</strong><small>{formatBytes(diagnostic.physical_available_bytes)} free / {formatBytes(diagnostic.physical_capacity_bytes)} total</small></span>
-            <span>Integrity<strong>{diagnostic.corrupt_payloads ? `${diagnostic.corrupt_payloads} corrupt` : "clean"}</strong><small>{diagnostic.stray_payloads} stray payloads · {diagnostic.missing_payloads} missing · {diagnostic.durability}</small></span>
-          </div>
-        )}
-      </Card>
-      {error && <div className="form-error banner">{error}</div>}
-      <div className="account-list">
-        <div className="account-list-heading">
-          <span>User</span>
-          <span>Usage</span>
-          <span>Quota</span>
-          <span>State</span>
-          <span />
-        </div>
-        {users.map((account) => (
-          <div className="account-row" key={account.id}>
-            <div>
-              <strong>{account.username}</strong>
-              <small>
-                {account.role}
-                {account.must_change_password ? " · reset pending" : ""}
-                {account.username === user.username ? " · current account" : ""}
-              </small>
-            </div>
-            <div>
-              <strong>{formatBytes(account.usage_bytes)}</strong>
-              <small>
-                {account.quota_bytes === null
-                  ? "Unlimited"
-                  : `${formatBytes(Math.max(account.quota_bytes - account.usage_bytes, 0))} remaining`}
-              </small>
-            </div>
-            <Input
-              type="number"
-              min="0"
-              step="0.01"
-              placeholder="Unlimited"
-              value={quotaInputs[account.username] || ""}
-              onChange={(e) => setQuotaInputs({ ...quotaInputs, [account.username]: e.target.value })}
-            />
-            <Button
-              size="sm"
-              disabled={account.username === user.username}
-              variant={account.enabled ? "outline" : "default"}
-              onClick={() => void toggle(account)}
-            >
-              {account.username === user.username ? "Current" : account.enabled ? "Disable" : "Enable"}
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => void save(account)}>
-              Save
-            </Button>
-          </div>
-        ))}
-      </div>
-    </Dialog>
+    </>
   );
 }
 
@@ -1101,7 +888,6 @@ function Library({
   const [page, setPage] = useState(1);
   const [pageCursors, setPageCursors] = useState<Array<string | null>>([null]);
   const [loading, setLoading] = useState(true);
-  const [screenTransitioning, setScreenTransitioning] = useState(true);
   const [error, setError] = useState("");
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [view, setView] = useState<"grid" | "list">("grid");
@@ -1129,17 +915,6 @@ function Library({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const dragDepth = useRef(0);
   const person = people?.people.find((item) => item.id === personId);
-  const peopleActive = peopleOpen || personId !== null;
-  const sectionLabel = peopleOpen ? "People" : person ? person.name : section === "all" ? "Library" : `${section[0].toUpperCase()}${section.slice(1)}s`;
-  const sections: Array<[LibraryKind, string, string]> = [
-    ["all", "Overview", "⌂"],
-    ["photo", "Photos", "◉"],
-    ["video", "Videos", "▶"],
-    ["document", "Documents", "▤"],
-    ["audio", "Audio", "◌"],
-    ["archive", "Archives", "▧"],
-  ];
-
   async function refreshSearchStatus() {
     try {
       setSearchStatus(await request<SearchStatus>("/v1/search/status"));
@@ -1155,14 +930,14 @@ function Library({
   }
 
   function openPeople() {
+    leavePanels();
+    setPersonId(null);
     setPeopleOpen(true);
-    setSelectMode(false);
-    setSelectedNames([]);
     void refreshPeople();
   }
 
   function showPerson(id: string | null) {
-    setPeopleOpen(false);
+    leavePanels();
     setSection("all");
     setSearch("");
     setActiveTag("");
@@ -1173,6 +948,13 @@ function Library({
     void refreshSearchStatus();
     void refreshPeople();
   }, []);
+
+  // While files are being read, keep the count on screen current.
+  useEffect(() => {
+    if (!searchStatus?.pending_count) return;
+    const timer = window.setTimeout(() => void refreshSearchStatus(), 4000);
+    return () => window.clearTimeout(timer);
+  }, [searchStatus]);
 
   async function loadPage(targetPage: number, after: string | null) {
     const id = ++loadId.current;
@@ -1191,8 +973,8 @@ function Library({
       if (activeTag) params.set("tag", activeTag);
       if (personId) params.set("person", personId);
       if (prefix.trim()) params.set("prefix", prefix.trim());
-      if (minSize.trim()) params.set("min_size", minSize.trim());
-      if (maxSize.trim()) params.set("max_size", maxSize.trim());
+      if (minSize.trim()) params.set("min_size", String(Math.round(Number(minSize) * 1024 ** 2)));
+      if (maxSize.trim()) params.set("max_size", String(Math.round(Number(maxSize) * 1024 ** 2)));
       if (after) params.set("after", after);
       const result = await request<LibraryResponse>(`/v1/objects?${params}`, { signal: controller.signal });
       if (id !== loadId.current) return;
@@ -1213,21 +995,17 @@ function Library({
       if (loadAbort.current === controller) loadAbort.current = null;
       if (!controller.signal.aborted && id === loadId.current) {
         setLoading(false);
-        setScreenTransitioning(false);
       }
     }
   }
 
   function navigate(nextSection: LibraryKind) {
-    setPeopleOpen(false);
+    leavePanels();
     if (nextSection === section && !personId) return;
     loadId.current += 1;
     loadAbort.current?.abort();
     setLoading(true);
-    setScreenTransitioning(true);
     setSelected(null);
-    setSelectMode(false);
-    setSelectedNames([]);
     setPage(1);
     setPageCursors([null]);
     setNextAfter(null);
@@ -1266,7 +1044,6 @@ function Library({
   }, [trashOpen]);
 
   async function refreshAfterTrashChange() {
-    setTrashOpen(true);
     setPage(1);
     setPageCursors([null]);
     await Promise.all([fetchTrash(null), loadPage(1, null)]);
@@ -1364,11 +1141,9 @@ function Library({
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setCommandOpen(true);
-      } else if (event.key === "/" && !typing) {
+      } else if (event.key === "/" && !typing && !document.querySelector("dialog[open]")) {
         event.preventDefault();
         searchInputRef.current?.focus();
-      } else if (event.key === "Escape") {
-        setCommandOpen(false);
       }
     }
     window.addEventListener("keydown", onKeyDown);
@@ -1449,21 +1224,65 @@ function Library({
     if (files.length) void uploadFiles(files);
   }
 
-  const visibleRows = rows;
+  const ranked = Boolean(search.trim() && searchStatus?.active && searchMode !== "lexical");
+  const timeline = view === "grid" && !ranked;
+  const buckets = useMemo(() => (timeline ? groupObjectsByTimeline(rows).map(mediaFirst) : []), [rows, timeline]);
+  // The viewer steps through files in the order they are shown.
+  const visibleRows = useMemo(() => (timeline ? buckets.flatMap((bucket) => bucket.rows) : rows), [buckets, rows, timeline]);
   const selectedNameSet = useMemo(() => new Set(selectedNames), [selectedNames]);
   const selectedSize = useMemo(() => rows.reduce((total, row) => total + (selectedNameSet.has(row.name) ? row.size : 0), 0), [rows, selectedNameSet]);
-  const loadedPhotoCount = useMemo(() => rows.reduce((count, row) => count + (row.kind === "photo" ? 1 : 0), 0), [rows]);
   const selectedIndex = selected ? visibleRows.findIndex((r) => r.name === selected.name && r.version === selected.version) : -1;
   const semanticReady = Boolean(searchStatus?.active);
   const smartChips = useMemo(() => {
     if (!searchStatus?.active) return [];
     return searchStatus.available_tags.length ? searchStatus.available_tags : searchStatus.smart_tags;
   }, [searchStatus]);
-  const isSemanticRanked = Boolean(search.trim() && semanticReady && searchMode !== "lexical");
+  const filterCount = [prefix, minSize, maxSize].filter((value) => value.trim()).length;
+  const narrowed = Boolean(search.trim() || activeTag || filterCount);
+  const libraryOpen = !trashOpen && !adminOpen && !peopleOpen;
+
+  function leavePanels() {
+    setTrashOpen(false);
+    setAdminOpen(false);
+    setPeopleOpen(false);
+    setSelectMode(false);
+    setSelectedNames([]);
+  }
+  function openTrash() {
+    leavePanels();
+    setTrashOpen(true);
+  }
+  function openAdmin() {
+    leavePanels();
+    setAdminOpen(true);
+  }
+  function searchFor(value: string) {
+    if (!libraryOpen) leavePanels();
+    setSearch(value);
+  }
+  function clearFilters() {
+    setSearch("");
+    setActiveTag("");
+    setPrefix("");
+    setMinSize("");
+    setMaxSize("");
+  }
+
+  const library: NavItem[] = SECTIONS.map(([key, label, icon]) => ({
+    key, label, icon, active: libraryOpen && !personId && section === key, open: () => navigate(key),
+  }));
+  const places: NavItem[] = [
+    ...(people?.active ? [{ key: "people", label: "People", icon: "people" as const, active: peopleOpen || (libraryOpen && personId !== null), open: openPeople }] : []),
+    { key: "trash", label: "Trash", icon: "trash", active: trashOpen, open: openTrash },
+    ...(user.role === "admin" ? [{ key: "admin", label: "Administration", icon: "admin" as const, active: adminOpen, open: openAdmin }] : []),
+  ];
+  const wanted = search.trim();
+  const shown = nextAfter || page > 1 ? `Page ${page}` : `${plural(rows.length, "file")}${wanted ? ` for “${wanted}”` : ""}`;
+  const cardProps = { selecting: selectMode, onOpen: setSelected, onSelect: toggleSelection };
 
   return (
     <div
-      className="desktop-shell"
+      className="shell"
       onDragEnter={(event) => {
         event.preventDefault();
         dragDepth.current += 1;
@@ -1478,325 +1297,225 @@ function Library({
       }}
       onDrop={onDrop}
     >
-      <aside className="desktop-sidebar">
-        <div className="desktop-brand">
-          <div className="logo-mark small">LG</div>
-          <span>LocalGarage</span>
-          <Badge>DESKTOP</Badge>
-        </div>
-        <div className="workspace-label">YOUR LIBRARY</div>
-        <nav>
-          {sections.map(([key, label, icon]) => (
-            <button
-              className={`side-link ${section === key && !peopleActive ? "active" : ""}`}
-              key={key}
-              onClick={() => navigate(key)}
-            >
-              <Icon name={icon} />
-              <span>{label}</span>
-              {key === "photo" && <small>{loadedPhotoCount || ""}</small>}
-            </button>
-          ))}
-          {people?.active && (
-            <button className={`side-link ${peopleActive ? "active" : ""}`} onClick={openPeople}>
-              <Icon name="☺" />
-              <span>People</span>
-              <small>{people.people.length || ""}</small>
-            </button>
-          )}
+      <aside className="sidebar">
+        <div className="brand"><Logo />LocalGarage</div>
+        <nav aria-label="Library">
+          <NavLinks items={library} />
+          <div className="nav-gap" />
+          <NavLinks items={places} />
         </nav>
-        <button className={`side-link trash-link ${trashOpen ? "active" : ""}`} onClick={() => setTrashOpen(true)}>
-          <Icon name="♢" />
-          <span>Trash</span>
-        </button>
-        <div className="sidebar-spacer" />
-        {user.role === "admin" && (
-          <button
-            className="side-link admin-side-link"
-            onClick={() => setAdminOpen(true)}
-          >
-            <Icon name="⚙" />
-            <span>Administration</span>
-          </button>
-        )}
-        <StorageWidget user={user} className="sidebar-storage" />
-        <div className="desktop-user">
-          <div className="avatar">
-            {user.username.slice(0, 1).toUpperCase()}
+        <div className="sidebar-foot">
+          <StorageMeter user={user} />
+          <div className="account">
+            <div>
+              <strong>{user.username}</strong>
+              <small>{user.role === "admin" ? "Administrator" : "Member"}</small>
+            </div>
+            <Button size="icon" variant="ghost" onClick={onLogout} aria-label="Sign out" title="Sign out"><Icon name="signout" /></Button>
           </div>
-          <div>
-            <strong>{user.username}</strong>
-            <small>{user.role === "admin" ? "Administrator" : "Member"}</small>
-          </div>
-          <Button
-            size="icon"
-            variant="ghost"
-            onClick={onLogout}
-            aria-label="Sign out"
-          >
-            ↪
-          </Button>
         </div>
       </aside>
-      <main className="desktop-main">
-        <header className="desktop-header">
-          <div>
-            <p className="eyebrow">PRIVATE LIBRARY</p>
-            <h1>{sectionLabel}</h1>
-            <p className="header-subtitle">
-              {peopleOpen
-                ? "Faces you have named, found across your photos."
-                : person
-                ? "Photos this person was found in."
-                : section === "all"
-                ? "Everything in your personal storage space."
-                : `Your ${section} collection, indexed and ready.`}
-            </p>
-          </div>
-          <div className="header-actions">
-            <StorageWidget user={user} className="header-storage" />
-            <label className="upload-button">
-              <span>＋</span> Upload
-              <input type="file" multiple onChange={onFiles} />
-            </label>
-          </div>
-        </header>
-        {peopleOpen ? <PeopleScreen people={people?.people ?? []} onOpen={(item) => showPerson(item.id)} /> : <>
-        {person && (
-          <PersonBar
-            key={person.id}
-            person={person}
-            request={request}
-            onChanged={() => void refreshPeople()}
-            onClose={() => showPerson(null)}
-          />
-        )}
-        <section className="toolbar">
-          <div className={`search-field ${semanticReady ? "has-ai" : ""}`}>
-            <Icon name="⌕" />
+      <main className="main">
+        <div className="topbar">
+          <div className="search" role="search">
+            <Icon name="search" />
             <input
               ref={searchInputRef}
-              className="input"
               value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder={semanticReady ? "Search by meaning or name (dog, receipts, invoice…)" : "Search your library…"}
+              onChange={(event) => searchFor(event.target.value)}
+              aria-label="Search files"
+              placeholder={semanticReady ? "Search names and contents" : "Search by name"}
             />
             {search && (
-              <button type="button" className="search-clear" onClick={() => setSearch("")} aria-label="Clear search">×</button>
+              <button type="button" className="search-clear" onClick={() => setSearch("")} aria-label="Clear search"><Icon name="close" /></button>
             )}
-            {semanticReady && (
-              <button
-                type="button"
-                className={`mode-pill ${searchMode !== "lexical" ? "is-ai" : ""}`}
-                onClick={() => setSearchMode((m) => nextSearchMode(m))}
-                title="Switch search mode"
-              >
-                {SEARCH_MODE_LABELS[searchMode]}
-              </button>
+            {semanticReady && (search || searchMode !== "hybrid") && (
+              <select value={searchMode} onChange={(event) => setSearchMode(event.target.value as SearchMode)} aria-label="Search in">
+                <option value="hybrid">Everything</option>
+                <option value="semantic">Contents only</option>
+                <option value="lexical">Names only</option>
+              </select>
             )}
-            <kbd role="button" tabIndex={0} onClick={() => setCommandOpen(true)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") setCommandOpen(true); }}>⌘ K</kbd>
           </div>
-          <Button
-            size="sm"
-            variant={filtersOpen ? "default" : "outline"}
-            onClick={() => setFiltersOpen(!filtersOpen)}
-          >
-            <Icon name="≡" /> Filters
-          </Button>
-          <Button
-            size="sm"
-            variant={selectMode ? "default" : "outline"}
-            onClick={() => {
-              setSelectMode((current) => !current);
-              setSelectedNames([]);
-            }}
-          >
-            {selectMode ? "Cancel selection" : "Delete multiple"}
-          </Button>
-          <div className="view-toggle">
-            <Button
-              size="icon"
-              variant={view === "grid" ? "default" : "ghost"}
-              onClick={() => setView("grid")}
-              aria-label="Grid view"
-            >
-              ▦
-            </Button>
-            <Button
-              size="icon"
-              variant={view === "list" ? "default" : "ghost"}
-              onClick={() => setView("list")}
-              aria-label="List view"
-            >
-              ☷
-            </Button>
-          </div>
-        </section>
-        {semanticReady && smartChips.length > 0 && (
-          <div className="smart-chips scroll-fade-x" role="toolbar" aria-label="Smart filters">
-            <button type="button" className={`smart-chip ${activeTag === "" ? "active" : ""}`} onClick={() => setActiveTag("")}>All</button>
-            {smartChips.map((tag) => {
-              const [label, icon] = SMART_TAG_META[tag] || [tag, "✦"];
-              return (
-                <button
-                  type="button"
-                  key={tag}
-                  className={`smart-chip ${activeTag === tag ? "active" : ""}`}
-                  onClick={() => setActiveTag((cur) => (cur === tag ? "" : tag))}
-                >
-                  <span aria-hidden="true">{icon}</span>{label}
-                </button>
-              );
-            })}
-            <span className="ai-status-pill" title={searchStatus?.model || undefined}>
-              {searchStatus?.pending_count ? `✦ Indexing ${searchStatus.indexed_count}/${searchStatus.total_count}` : `✦ AI Ready (${searchStatus?.indexed_count || 0})`}
-            </span>
-          </div>
-        )}
-        {selectMode && (
-          <div className="selection-toolbar">
-            <span><strong>{selectedNames.length}</strong> selected{selectedNames.length > 0 && ` · ${formatBytes(selectedSize)}`}</span>
-            <div>
-              <Button size="sm" variant="ghost" onClick={() => setSelectedNames([])} disabled={!selectedNames.length}>Clear</Button>
-              <Button size="sm" variant="destructive" onClick={() => setDeleteDialogOpen(true)} disabled={!selectedNames.length}>Delete selected</Button>
-            </div>
-          </div>
-        )}
-        {filtersOpen && (
-          <Card className="filter-panel">
-            <label>
-              Path prefix
-              <Input
-                value={prefix}
-                onChange={(event) => setPrefix(event.target.value)}
-                placeholder="projects/"
-              />
-            </label>
-            <label>
-              Minimum bytes
-              <Input
-                type="number"
-                min="0"
-                value={minSize}
-                onChange={(event) => setMinSize(event.target.value)}
-              />
-            </label>
-            <label>
-              Maximum bytes
-              <Input
-                type="number"
-                min="0"
-                value={maxSize}
-                onChange={(event) => setMaxSize(event.target.value)}
-              />
-            </label>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                setPrefix("");
-                setMinSize("");
-                setMaxSize("");
-                setActiveTag("");
-              }}
-            >
-              Clear filters
-            </Button>
-          </Card>
-        )}
-        <div className="content-meta">
-          <span>
-            {visibleRows.length} loaded{nextAfter ? " · more available" : ""}
-          </span>
-          <span className="meta-right">
-            {isSemanticRanked ? "Semantic ranking · verified reads" : "Server-side filtering · verified reads"}
-          </span>
+          <label className="button button-default upload-button">
+            <Icon name="upload" />
+            <span>Upload</span>
+            <input type="file" multiple onChange={onFiles} />
+          </label>
         </div>
-        {loading && visibleRows.length > 0 && (
-          <div className="refresh-strip" role="status">
-            <span className="mini-spinner" />
-            Refreshing {sectionLabel.toLowerCase()}…
-          </div>
-        )}
-        {error && <div className="form-error banner">{error}</div>}
-        {loading && !visibleRows.length ? (
-          <div className="loading-grid">
-            {Array.from({ length: 8 }, (_, index) => (
-              <div className="skeleton" key={index} />
-            ))}
-          </div>
-        ) : !visibleRows.length ? (
-          <div className="empty-library">
-            <div className="empty-orb">⌁</div>
-            <h2>{search || activeTag || personId ? "No matching files." : "Your library is quiet."}</h2>
-            <p>
-              {search || activeTag || personId
-                ? "Try another query, switch search mode, or clear active filters."
-                : "Drop files anywhere or use Upload to start building your private collection."}
-            </p>
-            {search || activeTag || personId ? (
-              <Button size="sm" variant="outline" onClick={() => { showPerson(null); setPrefix(""); }}>
-                Clear filters
-              </Button>
-            ) : (
-              <label className="button button-default">
-                Upload files
-                <input type="file" multiple onChange={onFiles} />
-              </label>
-            )}
-          </div>
-        ) : view === "grid" && !isSemanticRanked ? (
-          <TimelineGrid
-            rows={visibleRows}
-            refreshing={loading}
-            onOpen={(row) => setSelected(row)}
-            selecting={selectMode}
-            selectedNames={selectedNameSet}
-            onSelect={toggleSelection}
+        {trashOpen ? (
+          <TrashScreen
+            rows={trashRows}
+            loading={trashLoading}
+            hasMore={trashNextAfter !== null}
+            loadingMore={trashLoadingMore}
+            onLoadMore={() => void fetchTrash(trashNextAfter)}
+            error={trashError}
+            onRestore={(row) => void trashAction("/v1/trash/restore", "POST", { name: row.name }, "Could not restore file")}
+            onPurge={(row) => void trashAction("/v1/trash/purge", "POST", { name: row.name }, "Could not permanently delete file")}
+            onRestoreAll={() => void trashAction("/v1/trash/restore-all", "POST", undefined, "Could not restore files")}
+            onPurgeAll={() => void trashAction("/v1/trash", "DELETE", undefined, "Could not empty trash")}
           />
+        ) : adminOpen ? (
+          <AdminScreen
+            user={user}
+            searchStatus={searchStatus}
+            onSearchRefresh={() => void refreshSearchStatus()}
+            onUserRefresh={onUserRefresh}
+          />
+        ) : peopleOpen ? (
+          <>
+            <PageHead title="People" note={people?.people.length ? "Choose someone to see their photos." : undefined} />
+            <PeopleScreen people={people?.people ?? []} onOpen={(item) => showPerson(item.id)} />
+          </>
         ) : (
-          <div className={`${view === "grid" ? "desktop-grid" : "desktop-list"} ${loading ? "is-refreshing" : ""}`} aria-busy={loading}>
-            {visibleRows.map((row) => (
-              <ObjectCard
-                row={row}
-                key={`${row.name}-${row.version}`}
-                view={view}
-                onOpen={() => setSelected(row)}
-                selecting={selectMode}
-                selected={selectedNameSet.has(row.name)}
-                onSelect={toggleSelection}
-              />
-            ))}
-          </div>
+          <>
+            {person ? (
+              <header className="page-head">
+                <PersonBar
+                  key={person.id}
+                  person={person}
+                  request={request}
+                  onChanged={() => void refreshPeople()}
+                  onClose={openPeople}
+                />
+              </header>
+            ) : null}
+            <PageHead title={person ? undefined : SECTIONS.find(([key]) => key === section)?.[1]} note={loading && !rows.length ? undefined : shown}>
+              <Button size="sm" variant="outline" aria-expanded={filtersOpen} onClick={() => setFiltersOpen(!filtersOpen)}>
+                <Icon name="filters" />{filterCount ? `Filters (${filterCount})` : "Filters"}
+              </Button>
+              <Button size="sm" variant="outline" aria-pressed={selectMode} onClick={() => { setSelectMode(!selectMode); setSelectedNames([]); }}>
+                <Icon name="select" />Select
+              </Button>
+              <div className="toggle" role="group" aria-label="Layout">
+                <Button size="icon" variant="outline" aria-pressed={view === "grid"} onClick={() => setView("grid")} aria-label="Grid" title="Grid"><Icon name="grid" /></Button>
+                <Button size="icon" variant="outline" aria-pressed={view === "list"} onClick={() => setView("list")} aria-label="List" title="List"><Icon name="list" /></Button>
+              </div>
+            </PageHead>
+            {filtersOpen && (
+              <div className="filters">
+                <label className="field">
+                  Folder
+                  <Input value={prefix} onChange={(event) => setPrefix(event.target.value)} placeholder="projects/" />
+                </label>
+                <label className="field">
+                  At least (MB)
+                  <Input type="number" min="0" step="any" value={minSize} onChange={(event) => setMinSize(event.target.value)} />
+                </label>
+                <label className="field">
+                  At most (MB)
+                  <Input type="number" min="0" step="any" value={maxSize} onChange={(event) => setMaxSize(event.target.value)} />
+                </label>
+                <Button variant="ghost" disabled={!filterCount} onClick={() => { setPrefix(""); setMinSize(""); setMaxSize(""); }}>Clear</Button>
+              </div>
+            )}
+            {semanticReady && !person && smartChips.length > 0 && (
+              <div className="chips" role="group" aria-label="Show only">
+                {["", ...smartChips].map((tag) => (
+                  <button type="button" className="chip" key={tag} aria-pressed={activeTag === tag} onClick={() => setActiveTag((current) => (current === tag ? "" : tag))}>
+                    {tag ? tagLabel(tag) : "All"}
+                  </button>
+                ))}
+              </div>
+            )}
+            {selectMode && (
+              <div className="selection" role="status">
+                <span>{selectedNames.length ? <><strong>{plural(selectedNames.length, "file")}</strong> selected, {formatBytes(selectedSize)}</> : "Choose the files to move to Trash"}</span>
+                <Button size="sm" variant="ghost" onClick={() => setSelectedNames(selectedNames.length === rows.length ? [] : rows.map((row) => row.name))}>{selectedNames.length === rows.length ? "Select none" : "Select all"}</Button>
+                <Button size="sm" variant="ghost" onClick={() => { setSelectMode(false); setSelectedNames([]); }}>Cancel</Button>
+                <Button size="sm" variant="destructive" onClick={() => setDeleteDialogOpen(true)} disabled={!selectedNames.length}><Icon name="trash" />Move to Trash</Button>
+              </div>
+            )}
+            {semanticReady && Boolean(searchStatus?.pending_count) && (
+              <p className="note">Smart search is still reading your files: {searchStatus!.indexed_count} of {searchStatus!.total_count} ready.</p>
+            )}
+            {error && <p className="form-error" role="alert">{error}</p>}
+            {loading && !rows.length ? (
+              <div className="tiles" role="status" aria-label="Loading files">
+                {Array.from({ length: 18 }, (_, index) => <div className="skeleton" key={index} />)}
+              </div>
+            ) : !rows.length ? (
+              narrowed ? (
+                <Empty icon="search" title="No files match" text="Try other words, or clear the search and filters to see everything here.">
+                  <Button variant="outline" onClick={clearFilters}>Clear search and filters</Button>
+                </Empty>
+              ) : person ? (
+                <Empty icon="people" title={`No photos of ${person.name}`} text="Open a photo and confirm a face, and matching photos appear here." />
+              ) : (
+                <Empty icon={section === "all" ? "upload" : kindIcon(section)} title={section === "all" ? "Add your first files" : "Nothing here yet"} text="Drop files anywhere on this page, or choose them from your device.">
+                  <label className="button button-default upload-button">
+                    Choose files
+                    <input type="file" multiple onChange={onFiles} />
+                  </label>
+                </Empty>
+              )
+            ) : (
+              <div className={`library ${loading ? "is-refreshing" : ""}`} aria-busy={loading}>
+                {timeline ? (
+                  buckets.map((bucket, index) => (
+                    <section className="day" key={bucket.dayKey}>
+                      {buckets[index - 1]?.monthKey !== bucket.monthKey && (
+                        <h2 className="month">{bucket.yearLabel === bucket.monthLabel ? bucket.monthLabel : `${bucket.monthLabel} ${bucket.yearLabel}`}</h2>
+                      )}
+                      <div className="day-row">
+                        <div className="day-label">
+                          <strong>{bucket.dayLabel}</strong>
+                          <small>{plural(bucket.rows.length, "file")}</small>
+                        </div>
+                        <div className="day-content">
+                          <FileGroup rows={bucket.rows.filter(isMedia)} className="tiles" look="tile" picked={selectedNameSet} {...cardProps} />
+                          <FileGroup rows={bucket.rows.filter((row) => !isMedia(row))} className="files" look="file" picked={selectedNameSet} {...cardProps} />
+                        </div>
+                      </div>
+                    </section>
+                  ))
+                ) : view === "grid" ? (
+                  <FileGroup rows={rows} className="tiles tiles-named" look="named" picked={selectedNameSet} {...cardProps} />
+                ) : (
+                  <FileGroup rows={rows} className="rows" look="row" picked={selectedNameSet} {...cardProps} />
+                )}
+              </div>
+            )}
+            {(page > 1 || nextAfter) && (
+              <nav className="pages" aria-label="Pages">
+                <Button variant="outline" size="sm" disabled={page <= 1 || loading} onClick={goPrevious}><Icon name="left" />Previous</Button>
+                <span className="quiet" aria-live="polite">Page {page}</span>
+                <Button variant="outline" size="sm" disabled={!nextAfter || loading} onClick={goNext}>Next<Icon name="right" /></Button>
+              </nav>
+            )}
+          </>
         )}
-        {visibleRows.length > 0 && (
-          <Pagination
-            page={page}
-            pageSize={120}
-            hasPrevious={page > 1}
-            hasNext={Boolean(nextAfter)}
-            loading={loading}
-            onPrevious={goPrevious}
-            onNext={goNext}
-          />
-        )}
-        </>}
       </main>
+      <MobileNav library={library} places={places} user={user} onLogout={onLogout} />
       {dragging && (
-        <div className="drop-overlay" aria-hidden="true">
-          <div className="drop-overlay-card">
-            <span>⬆</span>
-            <strong>Drop files to upload</strong>
-            <small>Stored directly in your private LocalGarage library</small>
-          </div>
+        <div className="drop" aria-hidden="true">
+          <Icon name="upload" />
+          <h2>Drop files to upload</h2>
         </div>
       )}
-      <MobileNav sections={sections} active={section} onNavigate={navigate} trashOpen={trashOpen} onTrash={() => setTrashOpen(true)} adminOpen={adminOpen} isAdmin={user.role === "admin"} onAdmin={() => setAdminOpen(true)} peopleActive={peopleActive} onPeople={people?.active ? openPeople : undefined} />
-      {uploadItems.length > 0 && uploadPanelOpen && (
-        <UploadPanel items={uploadItems} onClose={() => setUploadPanelOpen(false)} />
+      <div className="corner">
+        {cleanupResult && <CleanupToast result={cleanupResult} onTrash={() => { setCleanupResult(null); openTrash(); }} onClose={() => setCleanupResult(null)} />}
+        {uploadItems.length > 0 && (
+          <UploadTray
+            items={uploadItems}
+            fading={uploadFading}
+            open={uploadPanelOpen}
+            onToggle={() => setUploadPanelOpen(!uploadPanelOpen)}
+            onDismiss={() => { setUploadItems([]); setUploadFading(false); setUploadPanelOpen(false); }}
+          />
+        )}
+      </div>
+      {commandOpen && (
+        <CommandPalette
+          view={view}
+          places={[...library, ...places]}
+          onSearch={searchFor}
+          onFilters={() => { if (!libraryOpen) leavePanels(); setFiltersOpen(true); }}
+          onToggleView={() => { if (!libraryOpen) leavePanels(); setView(view === "grid" ? "list" : "grid"); }}
+          onClose={() => setCommandOpen(false)}
+        />
       )}
-      <UploadStatusBar items={uploadItems} fading={uploadFading} onDetails={() => setUploadPanelOpen(true)} onDismiss={() => { setUploadItems([]); setUploadFading(false); setUploadPanelOpen(false); }} />
-      {commandOpen && <CommandPalette section={section} search={search} view={view} sections={sections} onSearch={setSearch} onSection={navigate} onFilters={() => setFiltersOpen(true)} onToggleView={() => setView((current) => current === "grid" ? "list" : "grid")} onClose={() => setCommandOpen(false)} />}
       {selected && (
         <Preview
           row={selected}
@@ -1818,207 +1537,86 @@ function Library({
             setPageCursors([null]);
             void loadPage(1, null);
             void onUserRefresh();
-            if (trashOpen) void fetchTrash(null);
           }}
         />
-      )}
-      {trashOpen && (
-        <TrashScreen
-          rows={trashRows}
-          loading={trashLoading}
-          hasMore={trashNextAfter !== null}
-          loadingMore={trashLoadingMore}
-          onLoadMore={() => void fetchTrash(trashNextAfter)}
-          error={trashError}
-          onClose={() => setTrashOpen(false)}
-          onRestore={(row) => void trashAction("/v1/trash/restore", "POST", { name: row.name }, "Could not restore file")}
-          onPurge={(row) => void trashAction("/v1/trash/purge", "POST", { name: row.name }, "Could not permanently delete file")}
-          onRestoreAll={() => void trashAction("/v1/trash/restore-all", "POST", undefined, "Could not restore files")}
-          onPurgeAll={() => void trashAction("/v1/trash", "DELETE", undefined, "Could not empty trash")}
-        />
-      )}
-      {adminOpen && (
-        <AdminDialog
-          user={user}
-          searchStatus={searchStatus}
-          onSearchRefresh={() => void refreshSearchStatus()}
-          onClose={() => setAdminOpen(false)}
-          onUserRefresh={onUserRefresh}
-        />
-      )}
-      {screenTransitioning && loading && (
-        <ScreenLoader label={`Loading ${sectionLabel.toLowerCase()}`} />
       )}
       <AlertDialog
         open={deleteDialogOpen}
         title={`Move ${plural(selectedNames.length, "file")} to Trash?`}
-        description={<span>These files will be recoverable for 30 days. <strong>{formatBytes(selectedSize)}</strong> of logical quota will be released.</span>}
+        description={`This frees ${formatBytes(selectedSize)}. You can restore ${selectedNames.length === 1 ? "it" : "them"} from Trash for 30 days.`}
         confirmLabel="Move to Trash"
         onConfirm={() => void deleteSelected()}
         onCancel={() => setDeleteDialogOpen(false)}
       />
       {deleteProgress && <DeleteProgress progress={deleteProgress} />}
-      {cleanupResult && <CleanupToast result={cleanupResult} onClose={() => setCleanupResult(null)} />}
     </div>
   );
 }
 
-function TimelineGrid({
-  rows,
-  refreshing,
-  onOpen,
-  selecting,
-  selectedNames,
-  onSelect,
-}: {
-  rows: LibraryObject[];
-  refreshing: boolean;
+const isMedia = (row: LibraryObject) => row.kind === "photo" || row.kind === "video";
+
+/** Within a day, photos and videos come first and other files follow. */
+function mediaFirst(bucket: TimelineBucket): TimelineBucket {
+  return { ...bucket, rows: [...bucket.rows.filter(isMedia), ...bucket.rows.filter((row) => !isMedia(row))] };
+}
+
+type CardLook = "tile" | "named" | "file" | "row";
+type CardActions = {
+  look: CardLook;
+  selecting: boolean;
   onOpen: (row: LibraryObject) => void;
-  selecting: boolean;
-  selectedNames: ReadonlySet<string>;
-  onSelect: (name: string) => void;
-}) {
-  const buckets = useMemo(() => groupObjectsByTimeline(rows), [rows]);
-  return (
-    <div className={`timeline-library ${refreshing ? "is-refreshing" : ""}`} aria-busy={refreshing}>
-      {buckets.map((bucket, index) => {
-        const previous = buckets[index - 1];
-        const showYear = !previous || previous.yearKey !== bucket.yearKey;
-        const showMonth = showYear || previous.monthKey !== bucket.monthKey;
-        return (
-          <section className="timeline-day" key={bucket.dayKey}>
-            {showYear && <h2 className="timeline-year">{bucket.yearLabel}</h2>}
-            {showMonth && <h3 className="timeline-month">{bucket.monthLabel}</h3>}
-            <div className="timeline-day-heading">
-              <strong>{bucket.dayLabel}</strong>
-              <small>{bucket.rows.length} item{bucket.rows.length === 1 ? "" : "s"}</small>
-            </div>
-            <div className="desktop-grid timeline-grid">
-              {bucket.rows.map((row) => (
-                <ObjectCard
-                  row={row}
-                  key={`${row.name}-${row.version}`}
-                  view="grid"
-                  onOpen={() => onOpen(row)}
-                  selecting={selecting}
-                  selected={selectedNames.has(row.name)}
-                  onSelect={onSelect}
-                />
-              ))}
-            </div>
-          </section>
-        );
-      })}
-    </div>
-  );
-}
-
-function Pagination({
-  page,
-  pageSize,
-  hasPrevious,
-  hasNext,
-  loading,
-  onPrevious,
-  onNext,
-}: {
-  page: number;
-  pageSize: number;
-  hasPrevious: boolean;
-  hasNext: boolean;
-  loading: boolean;
-  onPrevious: () => void;
-  onNext: () => void;
-}) {
-  return (
-    <nav className="pagination" aria-label="Library pagination">
-      <Button variant="outline" size="sm" disabled={!hasPrevious || loading} onClick={onPrevious}>
-        ← Previous
-      </Button>
-      <span className="pagination-status" aria-live="polite">
-        <strong>Page {page}</strong>
-        <small>{pageSize} per page</small>
-      </span>
-      <Button variant="outline" size="sm" disabled={!hasNext || loading} onClick={onNext}>
-        {loading ? "Loading…" : "Next →"}
-      </Button>
-    </nav>
-  );
-}
-
-type ObjectCardProps = {
-  row: LibraryObject;
-  view: "grid" | "list";
-  onOpen: () => void;
-  selecting: boolean;
-  selected: boolean;
   onSelect: (name: string) => void;
 };
 
-const ObjectCard = memo(function ObjectCard({
-  row,
-  view,
-  onOpen,
-  selecting,
-  selected,
-  onSelect,
-}: ObjectCardProps) {
-  const activate = () => selecting ? onSelect(row.name) : onOpen();
-  const state = `${selecting ? " is-selecting" : ""}${selected ? " is-selected" : ""}`;
-  const scorePct = row.score !== undefined ? `${Math.round(Math.max(0, Math.min(1, row.score)) * 100)}%` : null;
-  if (view === "list")
+function FileGroup({ rows, className, picked, ...card }: CardActions & { rows: LibraryObject[]; className: string; picked: ReadonlySet<string> }) {
+  if (!rows.length) return null;
+  return (
+    <div className={className}>
+      {rows.map((row) => <FileCard key={`${row.name}-${row.version}`} row={row} selected={picked.has(row.name)} {...card} />)}
+    </div>
+  );
+}
+
+const FileCard = memo(function FileCard({ row, look, selecting, selected, onOpen, onSelect }: CardActions & { row: LibraryObject; selected: boolean }) {
+  const name = row.name.split("/").pop();
+  const match = row.score === undefined ? "" : `${Math.round(Math.max(0, Math.min(1, row.score)) * 100)}% match`;
+  const button = {
+    type: "button" as const,
+    title: row.name,
+    "aria-pressed": selecting ? selected : undefined,
+    "aria-label": `${selecting ? "Select" : "Open"} ${row.name}`,
+    onClick: () => (selecting ? onSelect(row.name) : onOpen(row)),
+  };
+  const pick = selecting && <span className="pick"><Icon name="check" /></span>;
+  if (look === "row")
     return (
-      <button className={`object-row${state}`} aria-pressed={selecting ? selected : undefined} aria-label={selecting ? `${selected ? "Deselect" : "Select"} ${row.name}` : `Open ${row.name}`} onClick={activate}>
-        {selecting && <span className="selection-check" aria-hidden="true">{selected ? "✓" : ""}</span>}
-        <span className={`row-icon kind-${row.kind}`}>
-          {kindIcon(row.kind)}
-        </span>
-        <span className="row-name">
-          <strong>{row.name}</strong>
-          <small>
-            {row.kind} · {formatDate(timelineTimestamp(row))}
-            {row.tags?.length ? ` · ${row.tags.join(", ")}` : ""}
-            {scorePct ? ` · ${scorePct} match` : ""}
-          </small>
-        </span>
-        <span>{formatBytes(row.size)}</span>
+      <button className="row" {...button}>
+        {pick || <Icon name={kindIcon(row.kind)} />}
+        <span className="row-name">{row.name}</span>
+        <span className="row-kind">{match || kindLabel(row.kind)}</span>
+        <span className="row-size">{formatBytes(row.size)}</span>
         <span className="row-date">{formatDate(timelineTimestamp(row))}</span>
-        <span>→</span>
       </button>
     );
+  if (look === "file")
+    return (
+      <button className="file" {...button}>
+        {pick || <Icon name={kindIcon(row.kind)} />}
+        <span className="file-copy">
+          <strong>{name}</strong>
+          <small>{kindLabel(row.kind)}, {formatBytes(row.size)}</small>
+        </span>
+      </button>
+    );
+  const photo = row.kind === "photo";
   return (
-    <button className={`object-card${state}`} aria-pressed={selecting ? selected : undefined} aria-label={selecting ? `${selected ? "Deselect" : "Select"} ${row.name}` : `Open ${row.name}`} onClick={activate}>
-      {selecting && <span className="selection-check selection-check-card" aria-hidden="true">{selected ? "✓" : ""}</span>}
-      {scorePct && <span className="score-pill">{scorePct}</span>}
-      {row.kind === "photo" ? (
-        <img src={thumbnailUrl(row.name)} loading="lazy" decoding="async" draggable={false} alt={row.name} />
-      ) : row.kind === "video" ? (
-        <div className="video-tile video-placeholder" aria-hidden="true">
-          <span className="play-mark">▶</span>
-        </div>
-      ) : (
-        <div className={`file-tile kind-${row.kind}`}>
-          <span>{kindIcon(row.kind)}</span>
-          <Badge>{row.kind}</Badge>
-        </div>
-      )}
-      <div className="object-card-footer">
-        <strong title={row.name}>{row.name}</strong>
-        <small>
-          {formatBytes(row.size)} · {formatDate(timelineTimestamp(row))}
-        </small>
-        {row.tags && row.tags.length > 0 && (
-          <span className="tag-pills">
-            {row.tags.map((tag) => <span className="tag-pill" key={tag}>{tag}</span>)}
-          </span>
-        )}
-      </div>
+    <button className={`tile ${photo && look === "tile" ? "tile-quiet" : ""}`} {...button}>
+      {photo ? <img src={thumbnailUrl(row.name)} loading="lazy" decoding="async" draggable={false} alt="" /> : <span className="tile-face"><Icon name={row.kind === "video" ? "play" : kindIcon(row.kind)} /></span>}
+      {pick}
+      <span className="tile-name"><span>{name}</span>{match && <small>{match}</small>}</span>
     </button>
   );
-}, (previous, next) => previous.row === next.row
-  && previous.view === next.view
-  && previous.selecting === next.selecting
-  && previous.selected === next.selected);
+});
 
 function App() {
   const [user, setUser] = useState<SessionUser | null>(null);
@@ -2043,10 +1641,9 @@ function App() {
   }
   if (loading)
     return (
-      <div className="boot-screen">
-        <div className="logo-mark">LG</div>
-        <div className="spinner" />
-        <span>Connecting to your node…</span>
+      <div className="boot" role="status">
+        <span className="spinner" />
+        Opening LocalGarage…
       </div>
     );
   if (!user) return <Login onLogin={setUser} />;
