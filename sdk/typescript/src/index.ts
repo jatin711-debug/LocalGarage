@@ -344,7 +344,10 @@ export class LocalGarageClient {
       endpoint = `${isTls ? "https" : "http"}://${host}`;
     }
 
-    this.endpoint = endpoint.replace(/\/+$/, "");
+    // Not a regex: `/\/+$/` takes quadratic time on a long run of slashes.
+    let end = endpoint.length;
+    while (endpoint[end - 1] === "/") end--;
+    this.endpoint = endpoint.slice(0, end);
     this.token = token;
     this.credentials = config.credentials ?? "include";
     this.requestFetch = config.fetch ?? globalThis.fetch.bind(globalThis);
