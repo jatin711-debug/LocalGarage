@@ -4,18 +4,18 @@ version = "0.1.0"
 description = "Local model server for LocalGarage: embeddings and face detection"
 requires-python = "==3.12.*"
 dependencies = [
-    "huggingface-hub==1.33.0",
+    "huggingface-hub==2.8.0",
     "numpy==2.2.6",
     "opencv-python-headless==5.0.0.93",
-    "pillow==12.3.0",
-    "sentence-transformers==6.1.0",
-    "transformers==5.20.1",
+    "pillow==13.0.0",
+    "sentence-transformers==6.3.0",
+    "transformers==5.27.1",
 ]
 
 # setup.sh and setup.ps1 install exactly one of these.
 [project.optional-dependencies]
-cpu = ["torch==2.8.0", "torchvision==0.23.0"]
-cuda = ["torch==2.8.0", "torchvision==0.23.0"]
+cpu = ["torch==2.14.1", "torchvision==0.29.1"]
+cuda = ["torch==2.14.1", "torchvision==0.29.1"]
 
 [tool.uv]
 package = false

@@ -37,6 +37,9 @@ pinned and checked: uv and the models by SHA-256, packages by the hashes in
 `uv.lock`. It then runs the models once to prove they work. Running it again only
 does what is missing. To uninstall, delete `ai/.tools` and `ai/.venv`.
 
+After updating LocalGarage, run setup again before starting the server. A new
+version can need newer packages, often to fix security problems in them.
+
 Allow about 8 GB of disk space with a GPU, most of it NVIDIA's libraries. GPU use
 needs an NVIDIA card with a current driver. Without one, everything runs
 on the CPU, more slowly.

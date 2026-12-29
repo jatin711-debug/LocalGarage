@@ -16,7 +16,7 @@ with open(MANIFEST, encoding="utf-8") as handle:
 
 
 def model_dir(name, offline=True, force=False):
-    import httpx
+    import httpx2
     from huggingface_hub import snapshot_download
     from huggingface_hub.errors import LocalEntryNotFoundError
 
@@ -29,7 +29,7 @@ def model_dir(name, offline=True, force=False):
             local_files_only=offline,
             force_download=force,
         )
-    except (LocalEntryNotFoundError, httpx.TransportError):
+    except (LocalEntryNotFoundError, httpx2.TransportError):
         if offline:
             sys.exit(f"The model {spec['repo']} is missing. Run setup.sh or setup.ps1 first.")
         sys.exit(f"Could not download {spec['repo']}. Check the internet connection.")
