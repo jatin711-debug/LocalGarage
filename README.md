@@ -1,8 +1,8 @@
-# LocalGarage (`lg`) — v0.10.2
+# LocalGarage (`lg`) — v0.11.0
 
 [![Rust](https://img.shields.io/badge/rust-stable-brightgreen.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.10.2-blue.svg)](https://github.com/jatin711-debug/LocalGarage/releases)
+[![Release](https://img.shields.io/badge/version-v0.11.0-blue.svg)](https://github.com/jatin711-debug/LocalGarage/releases)
 
 > **A durable, content-addressed storage engine and private cloud in a single binary.**  
 > Turn any ordinary machine — Linux box, Windows PC, macOS, NAS, Raspberry Pi, or Android phone (Termux) — into a bitrot-proof, verifiable, searchable storage node for your LAN and personal devices.
@@ -31,7 +31,7 @@ Every file is split into content-addressed **BLAKE3** chunks, committed through 
 |---|---|
 | **Private Family & Personal Cloud** | Multi-user local accounts (Argon2id), per-user logical quotas, on-demand photo thumbnails, full-resolution lightbox viewer, native HTTP Range video streaming, and a 30-day Trash bin. |
 | **Local AI Semantic Search & Smart Filters** | Connect an optional HTTP embedder such as [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) (via Ollama or any OpenAI-compatible `/v1/embeddings` endpoint) to search photos and documents by meaning (*"dog"*, *"receipts"*, *"passport"*, *"sunset"*) — even when files have opaque names like `IMG_4821.jpg` — plus one-click Smart Filter Chips. |
-| **Photos on the Day You Took Them** | The timeline uses the date saved by the camera in JPEG, PNG and WebP photos. Works without any extra server; other files, and photos in encrypted vaults, use the upload date. |
+| **Photos on the Day You Took Them** | The timeline runs newest first across the whole library, using the date saved by the camera in JPEG, PNG and WebP photos. Works without any extra server; other files, and photos in encrypted vaults, use the upload date. |
 | **Find People in Your Photos** | Name a face once and see every photo that person is in. Faces are found by an optional server you run yourself, and names stay private to each account. |
 | **Bitrot-Proof Homelab / Pi / Termux NAS** | Runs comfortably on Raspberry Pis and Android/Termux. Every read is BLAKE3-verified *before* a single byte reaches the client; background scrubbers detect disk corruption and packfiles prevent inode exhaustion on millions of small files. |
 | **Zero-RPO Two-Node & WAN Backups** | Mirror a primary to a local follower asynchronously or with **zero-RPO synchronous replication**, or sync across the internet with TLS-pinned `lg-ticket://` WAN P2P tickets. |
@@ -378,7 +378,7 @@ with Client("http://127.0.0.1:7700", token="YOUR_TOKEN") as client:
 import { LocalGarageClient } from "./sdk/typescript/src/index";
 
 const client = new LocalGarageClient({ baseUrl: "http://127.0.0.1:7700", token: "YOUR_TOKEN" });
-await client.put("notes/todo.txt", new TextEncoder().encode("Ship v0.10.2"));
+await client.put("notes/todo.txt", new TextEncoder().encode("Ship v0.11.0"));
 const bytes = await client.get("notes/todo.txt");
 ```
 
