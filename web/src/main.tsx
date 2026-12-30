@@ -2,7 +2,7 @@ import { render } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { AlertDialog, Badge, Button, Card, Input } from "./components/ui";
 import type { AdminUser, LibraryObject, SearchMode, SearchStatus, SessionUser, TrashObject } from "./shared/types";
-import { groupObjectsByTimeline, timelineTimestamp } from "./shared/timeline";
+import { DATE_RETRIES, DATE_RETRY_MS, groupObjectsByTimeline, timelineTimestamp } from "./shared/timeline";
 import { nextSearchMode, objectApiUrl, runPool, SEARCH_MODE_LABELS, SMART_TAG_META, thumbnailApiUrl, uploadSingleFile } from "./shared/helpers";
 import { appendTrashPage, bulkTrashDescription, bulkTrashTitle, nextTrashCursor, trashCountLabel, trashPageUrl } from "./shared/trash";
 import type { PeopleResponse } from "./shared/people";
@@ -821,13 +821,16 @@ function Library(props: { user: User; logout: () => void }) {
 
   useEffect(() => { void refreshSearchStatus(); void refreshPeople(); }, []);
 
-  async function loadPage(targetPage: number, after: string | null) {
+  /** `retry` counts quiet reloads that only pick up photo dates still being read. */
+  async function loadPage(targetPage: number, after: string | null, retry = 0) {
     const id = ++loadId.current;
     loadAbort.current?.abort();
     const controller = new AbortController();
     loadAbort.current = controller;
-    setLoading(true);
-    setError("");
+    if (!retry) {
+      setLoading(true);
+      setError("");
+    }
     try {
       const params = new URLSearchParams({ limit: "120" });
       if (kind !== "all") params.set("kind", kind);
@@ -849,9 +852,14 @@ function Library(props: { user: User; logout: () => void }) {
           return updated;
         });
       }
-      setError("");
+      if (!retry) setError("");
+      if (result.dates_pending && retry < DATE_RETRIES) {
+        setTimeout(() => {
+          if (id === loadId.current) void loadPage(targetPage, after, retry + 1);
+        }, DATE_RETRY_MS);
+      }
     } catch (cause) {
-      if (!isAbortError(cause) && id === loadId.current) setError(cause instanceof Error ? cause.message : "Could not load library");
+      if (!retry && !isAbortError(cause) && id === loadId.current) setError(cause instanceof Error ? cause.message : "Could not load library");
     } finally {
       if (loadAbort.current === controller) loadAbort.current = null;
       if (!controller.signal.aborted && id === loadId.current) {
@@ -1069,6 +1077,7 @@ function Library(props: { user: User; logout: () => void }) {
   }, [kind, search, searchMode, activeTag, personId]);
 
   useEffect(() => () => {
+    loadId.current += 1;
     loadAbort.current?.abort();
     trashAbort.current?.abort();
   }, []);

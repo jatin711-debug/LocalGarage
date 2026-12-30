@@ -231,6 +231,14 @@ CREATE TABLE IF NOT EXISTS face_people (
     fingerprint BLOB NOT NULL,
     PRIMARY KEY (owner, model, person)
 ) WITHOUT ROWID;
+
+-- When each photo was taken, read from the photo itself. Never journaled.
+-- `captured_at` is the camera's own clock as YYYY-MM-DDTHH:MM:SS; NULL means
+-- the photo was read and has no date, so it is not read again.
+CREATE TABLE IF NOT EXISTS photo_dates (
+    content_hash BLOB PRIMARY KEY,
+    captured_at  TEXT
+) WITHOUT ROWID;
 "#;
 
 /// One object version as the index holds it.
@@ -1490,6 +1498,42 @@ impl Index {
         }
         tx.commit()?;
         Ok(scans as u64)
+    }
+
+    /// Record when photos were taken; `None` means "read, but it has no date".
+    ///
+    /// Derived state only: nothing is journaled, and losing it costs a reread.
+    pub fn put_photo_dates(&mut self, dates: &[(Blake3, Option<String>)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO photo_dates (content_hash, captured_at) VALUES (?1, ?2)",
+            )?;
+            for (hash, captured_at) in dates {
+                stmt.execute(params![&hash.as_bytes()[..], captured_at])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Drop the dates of those `photos` that no object version has any more.
+    ///
+    /// The candidates come from [`IndexReader::dead_photo_dates`]; each is
+    /// checked again here, because it may have been uploaded again since.
+    pub fn prune_photo_dates(&mut self, photos: &[Blake3]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "DELETE FROM photo_dates WHERE content_hash = ?1
+                   AND NOT EXISTS (SELECT 1 FROM object_versions WHERE content_hash = ?1)",
+            )?;
+            for photo in photos {
+                stmt.execute(params![&photo.as_bytes()[..]])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Drop person matches of those `(owner, photo)` pairs that are not live.
@@ -2904,6 +2948,70 @@ impl IndexReader {
         let mut out = Vec::new();
         for row in rows {
             out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// Up to `limit` photos committed at `from_lsn` or later whose date has not
+    /// been read yet, in journal order. Copies and superseded versions are
+    /// listed too.
+    ///
+    /// The cost follows what was committed since `from_lsn` and not the size of
+    /// the library, because this is asked after every upload.
+    pub fn undated_photos(&self, from_lsn: Lsn, limit: usize) -> Result<Vec<ObjectVersion>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT v.object_id, v.version, v.name, v.size, v.content_hash,
+                    v.created_at, v.lsn, v.deleted_at, v.crypto_scheme
+             FROM object_versions v INDEXED BY idx_versions_lsn
+             WHERE v.lsn >= ?1 AND v.deleted_at IS NULL
+               AND (v.name LIKE '%.jpg' OR v.name LIKE '%.jpeg'
+                    OR v.name LIKE '%.png' OR v.name LIKE '%.webp')
+               AND NOT EXISTS (SELECT 1 FROM photo_dates d
+                               WHERE d.content_hash = v.content_hash)
+             ORDER BY v.lsn
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![i64_of(from_lsn), i64_of(limit as u64)],
+            read_version,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// When each of `hashes` was taken. A photo without a date maps to `None`;
+    /// one that has not been read yet is missing.
+    pub fn photo_dates(&self, hashes: &[Blake3]) -> Result<HashMap<Blake3, Option<String>>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT captured_at FROM photo_dates WHERE content_hash = ?1")?;
+        let mut out = HashMap::with_capacity(hashes.len());
+        for hash in hashes {
+            let found = stmt
+                .query_row(params![&hash.as_bytes()[..]], |row| row.get(0))
+                .optional()?;
+            if let Some(captured_at) = found {
+                out.insert(*hash, captured_at);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Photos to give to [`Index::prune_photo_dates`]. This visits every date,
+    /// so it is done here, where it holds up no writes.
+    pub fn dead_photo_dates(&self) -> Result<Vec<Blake3>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT d.content_hash FROM photo_dates d
+             WHERE NOT EXISTS (SELECT 1 FROM object_versions v
+                               WHERE v.content_hash = d.content_hash)",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(Blake3::from_bytes(bytes32(&row?)?));
         }
         Ok(out)
     }

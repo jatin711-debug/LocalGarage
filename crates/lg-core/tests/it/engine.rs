@@ -2497,3 +2497,73 @@ fn person_matches_go_with_their_own_accounts_copy() {
     assert_eq!((matches("users/a/"), matches("users/b/")), (0, 1));
     assert_eq!(reader.dead_faces().unwrap(), Default::default());
 }
+
+// ---- derived photo dates ----
+
+#[test]
+fn photo_dates_are_derived_per_photo_and_never_journaled() {
+    let (tmp, mut engine) = fresh();
+    let dated = engine.put("a/One.JPG", &big(1)[..]).unwrap().content_hash;
+    engine.put("a/copy.jpeg", &big(1)[..]).unwrap();
+    let plain = engine.put("two.png", &big(2)[..]).unwrap().content_hash;
+    engine.put("notes.txt", &big(3)[..]).unwrap();
+
+    let reader = engine.reader();
+    let names = |reader: &lg_core::EngineReader, from| -> Vec<(String, u64)> {
+        let photos = reader.undated_photos(from, 10).unwrap().into_iter();
+        photos.map(|photo| (photo.name, photo.lsn)).collect()
+    };
+    let all = names(&reader, 0);
+    let listed: Vec<_> = all.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(listed, ["a/One.JPG", "a/copy.jpeg", "two.png"]);
+    assert_eq!(
+        names(&reader, all[1].1),
+        all[1..],
+        "from a journal position"
+    );
+    assert_eq!(names(&reader, all[2].1 + 1), []);
+    assert!(reader.photo_dates(&[dated, plain]).unwrap().is_empty());
+
+    let lsn = engine.next_lsn();
+    let taken = Some("2019-07-04T18:30:05".to_string());
+    engine
+        .put_photo_dates(&[(dated, taken.clone()), (plain, None)])
+        .unwrap();
+    assert_eq!(engine.next_lsn(), lsn, "dates must not reach the journal");
+    assert_eq!(names(&reader, 0), [], "one without a date is not reread");
+    let dates = reader.photo_dates(&[dated, plain]).unwrap();
+    assert_eq!((&dates[&dated], &dates[&plain]), (&taken, &None));
+
+    // The delete test: dates are lost with the index and simply reread.
+    drop((reader, engine));
+    wipe_index(tmp.path());
+    let engine = open(tmp.path());
+    let reader = engine.reader();
+    assert!(reader.photo_dates(&[dated, plain]).unwrap().is_empty());
+    assert_eq!(names(&reader, 0), all);
+}
+
+#[test]
+fn photo_dates_last_as_long_as_any_version_of_the_photo() {
+    let (_tmp, mut engine) = fresh();
+    let hash = engine.put("one.jpg", &big(1)[..]).unwrap().content_hash;
+    engine.put_photo_dates(&[(hash, None)]).unwrap();
+    engine.delete("one.jpg").unwrap();
+    let reader = engine.reader();
+    assert!(
+        reader.dead_photo_dates().unwrap().is_empty(),
+        "in the trash"
+    );
+
+    engine.purge_with_lsn("one.jpg").unwrap();
+    assert_eq!(reader.dead_photo_dates().unwrap(), [hash]);
+    // The photo comes back after the search, before the deletion.
+    engine.put("again.jpg", &big(1)[..]).unwrap();
+    engine.prune_photo_dates(&[hash]).unwrap();
+    assert_eq!(reader.photo_dates(&[hash]).unwrap().len(), 1);
+
+    engine.delete("again.jpg").unwrap();
+    engine.purge_with_lsn("again.jpg").unwrap();
+    engine.prune_photo_dates(&[hash]).unwrap();
+    assert!(reader.photo_dates(&[hash]).unwrap().is_empty());
+}

@@ -2166,6 +2166,26 @@ impl EngineReader {
         self.index_reader()?.unscanned_live_photos(model, limit)
     }
 
+    /// Photos committed at `from_lsn` or later whose date has not been read yet.
+    /// See [`crate::IndexReader::undated_photos`].
+    pub fn undated_photos(&self, from_lsn: Lsn, limit: usize) -> Result<Vec<ObjectVersion>> {
+        self.index_reader()?.undated_photos(from_lsn, limit)
+    }
+
+    /// When each photo was taken, `None` if it has no date. Photos not read yet
+    /// are missing.
+    pub fn photo_dates(
+        &self,
+        hashes: &[Blake3],
+    ) -> Result<std::collections::HashMap<Blake3, Option<String>>> {
+        self.index_reader()?.photo_dates(hashes)
+    }
+
+    /// Photos with a derived date that no object version has any more.
+    pub fn dead_photo_dates(&self) -> Result<Vec<Blake3>> {
+        self.index_reader()?.dead_photo_dates()
+    }
+
     /// Derived face data whose photo is no longer live.
     pub fn dead_faces(&self) -> Result<DeadFaces> {
         self.index_reader()?.dead_faces()
@@ -2814,6 +2834,18 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     pub fn put_faces(&mut self, content_hash: Blake3, model: &str, faces: &[Face]) -> Result<()> {
         self.index
             .put_faces(content_hash, model, faces, now_unix_ms())
+    }
+
+    /// Record when photos were taken in the derived index. Never writes to the
+    /// journal; `None` marks a photo that was read and has no date.
+    pub fn put_photo_dates(&mut self, dates: &[(Blake3, Option<String>)]) -> Result<()> {
+        self.index.put_photo_dates(dates)
+    }
+
+    /// Drop the derived dates of those `photos` that no object version has any
+    /// more. See [`EngineReader::dead_photo_dates`].
+    pub fn prune_photo_dates(&mut self, photos: &[Blake3]) -> Result<()> {
+        self.index.prune_photo_dates(photos)
     }
 
     /// Forget all derived face data for `model` so every photo is rescanned.

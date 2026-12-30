@@ -8,6 +8,7 @@ mod faces;
 mod hardening;
 mod nat_test;
 mod p2p;
+mod photo_dates;
 mod replication;
 mod semantic_search;
 mod tls_test;

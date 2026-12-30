@@ -10,6 +10,7 @@
 //! object. HTTP gives no way to retract a 200 once it is sent, and serving
 //! unverified bytes to avoid that is the one thing this design refuses to do.
 
+use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -903,6 +904,10 @@ struct ListedObject {
     content_hash: String,
     mime_type: &'static str,
     created_at_unix_ms: u64,
+    /// When a photo was taken, by the camera's own clock and without a time
+    /// zone: `YYYY-MM-DDTHH:MM:SS`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    captured_at: Option<String>,
     kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     score: Option<f32>,
@@ -917,6 +922,28 @@ struct ListObjectsResponse {
     next_after: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     search_mode: Option<&'static str>,
+    /// Some listed photo's date has not been read yet, so asking again shortly
+    /// gives a better answer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    dates_pending: bool,
+}
+
+/// Capture dates of the listed objects, and whether any is still to be read.
+fn listed_dates<'a>(
+    reader: &lg_core::EngineReader,
+    active: bool,
+    objects: impl Iterator<Item = &'a lg_core::index::ObjectVersion>,
+) -> lg_core::Result<(HashMap<lg_core::Blake3, Option<String>>, bool)> {
+    if !active {
+        return Ok((HashMap::new(), false));
+    }
+    let hashes: Vec<_> = objects
+        .filter(|object| crate::search::is_embeddable_image(&object.name))
+        .map(|object| object.content_hash)
+        .collect();
+    let dates = reader.photo_dates(&hashes)?;
+    let pending = hashes.iter().any(|hash| !dates.contains_key(hash));
+    Ok((dates, pending))
 }
 
 fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
@@ -979,6 +1006,7 @@ pub async fn list_objects(
     let min_size = query.min_size;
     let max_size = query.max_size;
 
+    let dates_active = state.photo_dates().is_active();
     let embedder_active = state.search().is_active();
     let requested_mode = crate::search::SearchMode::parse(query.mode.as_deref(), embedder_active);
     let wants_semantic = (raw_q.is_some()
@@ -1023,7 +1051,7 @@ pub async fn list_objects(
             .dim()
             .unwrap_or(crate::search::DEFAULT_EMBEDDER_DIM);
         let reader = state.reader();
-        let (ranked, tags) = blocking(move || {
+        let (ranked, tags, (dates, dates_pending)) = blocking(move || {
             use crate::search::{dot_product, RankQuery, Ranking};
             const PAGE: usize = 2000;
             let list = |after: Option<&str>| match &person_filter {
@@ -1087,7 +1115,8 @@ pub async fn list_objects(
             let ranked = ranking.finish();
             let hashes: Vec<_> = ranked.iter().map(|r| r.version.content_hash).collect();
             let tags = reader.tags_for_hashes(&hashes, &model)?;
-            Ok((ranked, tags))
+            let dates = listed_dates(&reader, dates_active, ranked.iter().map(|r| &r.version))?;
+            Ok((ranked, tags, dates))
         })
         .await?;
 
@@ -1103,6 +1132,7 @@ pub async fn list_objects(
                 content_hash: item.version.content_hash.to_hex(),
                 mime_type: content_type_for_name(&item.version.name),
                 created_at_unix_ms: item.version.created_at_unix_ms,
+                captured_at: dates.get(&item.version.content_hash).cloned().flatten(),
                 kind: media_kind(&item.version.name),
                 score: item.score,
                 tags: tags
@@ -1121,6 +1151,7 @@ pub async fn list_objects(
             objects,
             next_after: None,
             search_mode: Some(search_mode_str),
+            dates_pending,
         })
         .into_response());
     }
@@ -1143,7 +1174,7 @@ pub async fn list_objects(
     let tag_model = embedder_active
         .then(|| state.search().model().map(str::to_string))
         .flatten();
-    let (details, next_internal, tags_map) = blocking(move || {
+    let (details, next_internal, tags_map, (dates, dates_pending)) = blocking(move || {
         let mut details = Vec::with_capacity(limit.min(1024));
         let mut next_internal = None;
         // Over-fetch only when filters may reject rows; an unfiltered page is
@@ -1221,7 +1252,8 @@ pub async fn list_objects(
         } else {
             std::collections::HashMap::new()
         };
-        Ok((details, next_internal, tags_map))
+        let dates = listed_dates(&reader, dates_active, details.iter())?;
+        Ok((details, next_internal, tags_map, dates))
     })
     .await?;
 
@@ -1241,6 +1273,7 @@ pub async fn list_objects(
             content_hash: d.content_hash.to_hex(),
             mime_type: content_type_for_name(&d.name),
             created_at_unix_ms: d.created_at_unix_ms,
+            captured_at: dates.get(&d.content_hash).cloned().flatten(),
             kind: media_kind(&d.name),
             score: None,
             tags,
@@ -1254,6 +1287,7 @@ pub async fn list_objects(
         objects,
         next_after,
         search_mode: None,
+        dates_pending,
     })
     .into_response())
 }

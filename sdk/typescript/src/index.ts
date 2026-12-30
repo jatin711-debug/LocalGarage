@@ -36,6 +36,8 @@ export interface ListedObject {
   content_hash: string;
   mime_type: string;
   created_at_unix_ms: number;
+  /** When a photo was taken, by the camera's own clock: YYYY-MM-DDTHH:MM:SS, no time zone. */
+  captured_at?: string;
   kind: MediaKind | string;
 }
 
