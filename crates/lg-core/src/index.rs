@@ -3337,11 +3337,11 @@ impl IndexReader {
         limit: usize,
     ) -> Result<Vec<Listed>> {
         let (page, order) = cursor.sql(prefix);
-        let in_account = prefix
+        let one_owner = prefix
             .strip_prefix("users/")
             .is_some_and(|rest| rest.contains('/'));
-        let (index, account) = match cursor {
-            ListCursor::Newest(_) if in_account => (
+        let (index, owner) = match cursor {
+            ListCursor::Newest(_) if one_owner => (
                 "INDEXED BY idx_names_newest",
                 format!("{} = {} AND", owner_sql("n.name"), owner_sql("?1")),
             ),
@@ -3352,7 +3352,7 @@ impl IndexReader {
             "SELECT v.object_id, v.version, v.name, v.size, v.content_hash,
                     v.created_at, v.lsn, v.deleted_at, v.crypto_scheme, n.sort_at
              FROM (SELECT n.name, n.object_id, n.version, n.sort_at FROM names n {index}
-                   WHERE {account} {page} ORDER BY {order} LIMIT ?4) n
+                   WHERE {owner} {page} ORDER BY {order} LIMIT ?4) n
              CROSS JOIN object_versions v
                      ON v.object_id = n.object_id AND v.version = n.version
              ORDER BY {order}"
