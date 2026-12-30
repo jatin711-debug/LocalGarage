@@ -16,7 +16,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use lg_core::index::{Face, FaceMatch, ObjectVersion, PersonPhotos};
+use lg_core::index::{Face, FaceMatch, ListCursor, Listed, PersonPhotos};
 use lg_core::{Blake3, EngineReader};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -351,16 +351,16 @@ impl PersonFilter {
         .await
     }
 
-    /// One page of the listing, ordered by name.
+    /// One page of the listing.
     pub(crate) fn list(
         &self,
         reader: &EngineReader,
         prefix: &str,
-        after: Option<&str>,
+        cursor: &ListCursor,
         limit: usize,
-    ) -> lg_core::Result<Vec<ObjectVersion>> {
+    ) -> lg_core::Result<Vec<Listed>> {
         let person = (&*self.owner, &*self.model, &*self.person);
-        reader.list_person_details(person, prefix, after, limit)
+        reader.list_person_page(person, prefix, cursor, limit)
     }
 }
 

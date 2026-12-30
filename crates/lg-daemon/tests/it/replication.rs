@@ -101,7 +101,7 @@ async fn replication_stream_and_chunk_pull_between_daemons() {
     let tmp_primary = tempfile::tempdir().unwrap();
     let tmp_follower = tempfile::tempdir().unwrap();
 
-    let (primary_addr, _shutdown_p, _state_p) = spawn_test_server(tmp_primary.path(), None).await;
+    let (primary_addr, _shutdown_p, state_p) = spawn_test_server(tmp_primary.path(), None).await;
     let primary_url = format!("http://{primary_addr}");
 
     let follow_cfg = FollowConfig {
@@ -111,7 +111,7 @@ async fn replication_stream_and_chunk_pull_between_daemons() {
         ca_cert: None,
     };
 
-    let (follower_addr, _shutdown_f, _state_f) =
+    let (follower_addr, _shutdown_f, state_f) =
         spawn_test_server(tmp_follower.path(), Some(follow_cfg)).await;
     let follower_url = format!("http://{follower_addr}");
 
@@ -157,7 +157,7 @@ async fn replication_stream_and_chunk_pull_between_daemons() {
     assert!(res.status().is_success());
 
     // 5. Wait for follower replication loop to process records
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    caught_up(&state_p, &state_f).await;
 
     // 6. Assert follower reflects deleted object as 404
     let res = client
@@ -195,7 +195,7 @@ async fn peer_self_healing_from_primary() {
     let tmp_primary = tempfile::tempdir().unwrap();
     let tmp_follower = tempfile::tempdir().unwrap();
 
-    let (primary_addr, _shutdown_p, _state_p) = spawn_test_server(tmp_primary.path(), None).await;
+    let (primary_addr, _shutdown_p, state_p) = spawn_test_server(tmp_primary.path(), None).await;
     let primary_url = format!("http://{primary_addr}");
 
     let follow_cfg = FollowConfig {
@@ -222,7 +222,7 @@ async fn peer_self_healing_from_primary() {
     assert!(res.status().is_success());
 
     // 2. Wait for follower to replicate
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    caught_up(&state_p, &state_f).await;
 
     // 3. Confirm follower has it
     let res = client
@@ -392,7 +392,7 @@ async fn replication_preserves_exact_lsn_and_rejects_gaps() {
     }
 
     // 2. Wait for follower to catch up
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    caught_up(&state_p, &state_f).await;
 
     // 3. Assert follower next_lsn matches primary next_lsn exactly
     let p_lsn = state_p.engine().lock().next_lsn();
@@ -669,6 +669,12 @@ async fn synchronous_replication_refuses_a_follower_with_different_history() {
             .unwrap();
         assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND, "{name}");
     }
+}
+
+/// Wait until the follower has applied everything the primary has committed.
+async fn caught_up(primary: &AppState, follower: &AppState) {
+    let next_lsn = |state: &AppState| state.engine().lock().next_lsn();
+    eventually(|| next_lsn(follower) == next_lsn(primary)).await;
 }
 
 /// Wait until `check` holds, for at most a few seconds.

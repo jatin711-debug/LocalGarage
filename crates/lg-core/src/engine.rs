@@ -34,7 +34,8 @@ use crate::crypto::CryptoSuite;
 use crate::durability::Durability;
 use crate::hash::Blake3;
 use crate::index::{
-    DeadFaces, Face, FaceMatch, FaceStats, Index, IndexStats, ObjectVersion, PersonPhotos, Session,
+    DeadFaces, Face, FaceMatch, FaceStats, Index, IndexStats, ListCursor, Listed, ObjectVersion,
+    PersonPhotos, Session,
 };
 use crate::journal::{
     Body, Checkpoint, ConfigSet, JournalConfig, JournalWriter, ObjectCommit, ObjectDelete,
@@ -2238,17 +2239,28 @@ impl EngineReader {
         self.index_reader()?.people_photos(owner, model)
     }
 
-    /// Like [`EngineReader::list_details`], with only the photos `person`,
-    /// given as owner, model and person id, is in.
-    pub fn list_person_details(
+    /// One page of the live objects under `prefix`, by name or newest first.
+    /// See [`crate::IndexReader::list_page`].
+    pub fn list_page(
+        &self,
+        prefix: &str,
+        cursor: &ListCursor,
+        limit: usize,
+    ) -> Result<Vec<Listed>> {
+        self.index_reader()?.list_page(prefix, cursor, limit)
+    }
+
+    /// Like [`EngineReader::list_page`], with only the photos `person`, given as
+    /// owner, model and person id, is in.
+    pub fn list_person_page(
         &self,
         person: (&str, &str, &str),
         prefix: &str,
-        after: Option<&str>,
+        cursor: &ListCursor,
         limit: usize,
-    ) -> Result<Vec<ObjectVersion>> {
+    ) -> Result<Vec<Listed>> {
         self.index_reader()?
-            .list_person_details(person, prefix, after, limit)
+            .list_person_page(person, prefix, cursor, limit)
     }
 
     /// Node-wide face indexing progress for `model`.

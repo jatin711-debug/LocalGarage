@@ -761,6 +761,8 @@ function Library(props: { user: User; logout: () => void }) {
   const [trashLoadingMore, setTrashLoadingMore] = useState(false);
   const [trashError, setTrashError] = useState("");
   const [view, setView] = useState<"grid" | "list">("grid");
+  const isSemanticRanked = Boolean(search.trim() && searchStatus?.active && searchMode !== "lexical");
+  const newestFirst = view === "grid" && !isSemanticRanked;
   const [admin, setAdmin] = useState(false);
   const [uploadItems, setUploadItems] = useState<UploadItem[]>([]);
   const [uploadFading, setUploadFading] = useState(false);
@@ -833,6 +835,7 @@ function Library(props: { user: User; logout: () => void }) {
     }
     try {
       const params = new URLSearchParams({ limit: "120" });
+      if (newestFirst) params.set("sort", "newest");
       if (kind !== "all") params.set("kind", kind);
       if (search.trim()) {
         params.set("q", search.trim());
@@ -1074,7 +1077,7 @@ function Library(props: { user: User; logout: () => void }) {
     const delay = search.trim() ? 220 : 0;
     const timer = window.setTimeout(() => void loadPage(1, null), delay);
     return () => window.clearTimeout(timer);
-  }, [kind, search, searchMode, activeTag, personId]);
+  }, [kind, search, searchMode, activeTag, personId, newestFirst]);
 
   useEffect(() => () => {
     loadId.current += 1;
@@ -1150,7 +1153,6 @@ function Library(props: { user: User; logout: () => void }) {
     if (!searchStatus?.active) return [];
     return searchStatus.available_tags.length ? searchStatus.available_tags : searchStatus.smart_tags;
   }, [searchStatus]);
-  const isSemanticRanked = Boolean(search.trim() && semanticReady && searchMode !== "lexical");
 
   return <div
     class="app-shell"

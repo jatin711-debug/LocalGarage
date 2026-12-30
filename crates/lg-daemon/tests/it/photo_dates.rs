@@ -70,6 +70,25 @@ async fn dates(app: &Router, token: &str) -> (Vec<(String, Value)>, bool) {
     (objects.collect(), list["dates_pending"] == true)
 }
 
+/// Names in listing order, following `next_after` to the end. `between` runs
+/// after every page.
+async fn pages(app: &Router, token: &str, query: &str, mut between: impl FnMut()) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut after = String::new();
+    loop {
+        let uri = format!("/v1/objects?{query}{after}");
+        let list = call(app, "GET", &uri, token, vec![]).await;
+        let page = list["names"].as_array().unwrap().iter();
+        names.extend(page.map(|name| name.as_str().unwrap().to_string()));
+        assert!(names.len() < 100, "paging must end");
+        match list["next_after"].as_str() {
+            Some(next) => after = format!("&after={}", next.replace(' ', "%20")),
+            None => return names,
+        }
+        between();
+    }
+}
+
 fn read_all(state: &AppState) -> usize {
     let progress = state.photo_dates().read_pending(state, 100, None).unwrap();
     assert!(!progress.more);
@@ -139,6 +158,86 @@ async fn photo_dates_are_listed_per_owner_and_rebuildable() {
     let (state, app) = open(&root, None);
     assert_eq!(read_all(&state), 4);
     assert_eq!(dates(&app, &alice).await, (expected, false));
+}
+
+#[tokio::test]
+async fn newest_first_covers_the_whole_library() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("vault");
+    let (alice, bob) = members(&root);
+    let (state, app) = open(&root, None);
+    for (name, token, date) in [
+        ("b 2:020.jpg", &alice, Some(b"2020:01:01 00:00:00")),
+        ("a2010.jpg", &alice, Some(b"2010:01:01 00:00:00")),
+        ("c2015.jpg", &alice, Some(b"2015:01:01 00:00:00")),
+        ("z1965.jpg", &alice, Some(b"1965:01:01 00:00:00")),
+        ("theirs.jpg", &bob, Some(b"2016:01:01 00:00:00")),
+    ] {
+        let bytes = photo(name.as_bytes()[0], date);
+        let uri = format!("/v1/objects/{}", name.replace(' ', "%20"));
+        call(&app, "PUT", &uri, token, bytes).await;
+    }
+    call(&app, "PUT", "/v1/objects/m.txt", &alice, b"text".to_vec()).await;
+    assert_eq!(read_all(&state), 5);
+
+    let photos = ["b 2:020.jpg", "c2015.jpg", "a2010.jpg", "z1965.jpg"];
+    let mut all = vec!["m.txt"];
+    all.extend(photos);
+    for limit in [1, 2, 5, 100] {
+        let newest = format!("sort=newest&limit={limit}");
+        assert_eq!(pages(&app, &alice, &newest, || ()).await, all, "{limit}");
+        let filtered = format!("{newest}&kind=photo");
+        assert_eq!(pages(&app, &alice, &filtered, || ()).await, photos);
+        let searched = format!("{newest}&q=20");
+        assert_eq!(pages(&app, &alice, &searched, || ()).await, photos[..3]);
+    }
+    assert_eq!(
+        pages(&app, &bob, "sort=newest", || ()).await,
+        ["theirs.jpg"]
+    );
+
+    // By name unless asked, as before.
+    let by_name = [
+        "a2010.jpg",
+        "b 2:020.jpg",
+        "c2015.jpg",
+        "m.txt",
+        "z1965.jpg",
+    ];
+    for query in ["limit=2", "limit=2&sort=name"] {
+        assert_eq!(pages(&app, &alice, query, || ()).await, by_name);
+    }
+
+    // The place in the list survives the file it was at.
+    let engine = state.engine();
+    let account = engine.lock().index().list("users/", None, 10).unwrap();
+    let account = account
+        .iter()
+        .find(|name| name.ends_with("/m.txt"))
+        .unwrap();
+    let account = account.strip_suffix("m.txt").unwrap();
+    let mut delete = ["m.txt", "b 2:020.jpg", "c2015.jpg", "a2010.jpg"].into_iter();
+    let between = || {
+        if let Some(name) = delete.next() {
+            engine.lock().delete(&format!("{account}{name}")).unwrap();
+        }
+    };
+    let query = "sort=newest&limit=1";
+    assert_eq!(pages(&app, &alice, query, between).await, all);
+
+    for query in [
+        "sort=size",
+        "sort=newest&after=m.txt",
+        "sort=newest&after=1:",
+    ] {
+        let request = Request::builder()
+            .uri(format!("/v1/objects?{query}"))
+            .header("Authorization", format!("Bearer {alice}"))
+            .body(Body::empty())
+            .unwrap();
+        let status = app.clone().oneshot(request).await.unwrap().status();
+        assert_eq!(status, 400, "{query}");
+    }
 }
 
 #[tokio::test]

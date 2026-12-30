@@ -29,7 +29,7 @@ use crate::journal::{
 };
 use crate::{Error, Lsn, NodeId, Result};
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -340,6 +340,19 @@ const LIVE_PHOTOS: &str = "FROM names n
      WHERE (n.name LIKE '%.jpg' OR n.name LIKE '%.jpeg'
             OR n.name LIKE '%.png' OR n.name LIKE '%.webp')";
 
+/// When a version `v` belongs in a newest-first listing: when the photo was
+/// taken, by the camera's own clock, or else when the version was committed.
+const SORT_AT: &str = "COALESCE(
+    (SELECT CAST(strftime('%s', d.captured_at) AS INTEGER) * 1000 FROM photo_dates d
+     WHERE d.content_hash = v.content_hash),
+    v.created_at)";
+
+/// The account folder `users/<id>/` a name is in. For other names it is some
+/// other string, which never equals an account folder.
+fn owner_sql(name: &str) -> String {
+    format!("substr({name}, 1, 6 + instr(substr({name}, 7), '/'))")
+}
+
 /// Restricts [`LIVE_PHOTOS`] to one content, given after an `=`. Joining the
 /// names by name makes that two index lookups instead of a scan of all names.
 const NAMED_AS: &str = "n.name = v.name AND v.content_hash";
@@ -395,7 +408,7 @@ impl Index {
     ///
     /// Use `:memory:` for tests that do not care about persistence.
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
 
         // WAL returns the resulting mode, so it needs a query rather than a
         // plain execute.
@@ -438,7 +451,10 @@ impl Index {
                 [],
             )?;
         }
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version != SCHEMA_VERSION {
+            upgrade(&mut conn)?;
+        }
 
         Ok(Index {
             conn,
@@ -1513,6 +1529,19 @@ impl Index {
                 stmt.execute(params![&hash.as_bytes()[..], captured_at])?;
             }
         }
+        crate::failpoint!("index.during_photo_dates");
+        {
+            // Move the live files with this content to where they belong now.
+            let mut stmt = tx.prepare_cached(&format!(
+                "UPDATE names SET sort_at =
+                     (SELECT {SORT_AT} FROM object_versions v
+                      WHERE v.object_id = names.object_id AND v.version = names.version)
+                 WHERE name IN (SELECT name FROM object_versions WHERE content_hash = ?1)"
+            ))?;
+            for (hash, _) in dates {
+                stmt.execute(params![&hash.as_bytes()[..]])?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1778,6 +1807,71 @@ pub(crate) fn pack_entries_for_pack_in(
         ));
     }
     Ok(entries)
+}
+
+/// The order of a listing, and the object it continues after.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListCursor {
+    Name(Option<String>),
+    /// Newest first by [`Listed::sort_at`], and by name within one instant.
+    Newest(Option<(i64, String)>),
+}
+
+/// One object of a listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub version: ObjectVersion,
+    /// When the photo was taken, by the camera's own clock read as UTC, or else
+    /// when the version was committed. Unix milliseconds.
+    pub sort_at: i64,
+}
+
+impl ListCursor {
+    /// The same order, continuing after `last`.
+    pub fn after(&self, last: &Listed) -> Self {
+        let name = last.version.name.clone();
+        match self {
+            Self::Name(_) => Self::Name(Some(name)),
+            Self::Newest(_) => Self::Newest(Some((last.sort_at, name))),
+        }
+    }
+
+    /// The condition and `ORDER BY` terms on `names n`, for the prefix bound to
+    /// `?1`, [`ListCursor::name`] to `?2` and [`ListCursor::sort_at`] to `?3`.
+    fn sql(&self, prefix: &str) -> (String, &'static str) {
+        let end = "AND n.name < ?1 || X'FF'";
+        match self {
+            Self::Name(after) => (
+                format!("{} {end}", cursor_lower("n.name", prefix, after.as_deref())),
+                "n.name",
+            ),
+            Self::Newest(_) => (
+                format!(
+                    "n.sort_at <= ?3 AND (n.sort_at < ?3 OR n.name > ?2) AND n.name >= ?1 {end}"
+                ),
+                "n.sort_at DESC, n.name",
+            ),
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Name(after) => after.as_deref().unwrap_or_default(),
+            Self::Newest(after) => after.as_ref().map_or("", |(_, name)| name),
+        }
+    }
+
+    fn sort_at(&self) -> i64 {
+        match self {
+            Self::Newest(Some((sort_at, _))) => *sort_at,
+            _ => i64::MAX,
+        }
+    }
+}
+
+fn read_listed(row: &rusqlite::Row) -> rusqlite::Result<Result<Listed>> {
+    let sort_at = row.get(9)?;
+    Ok(read_version(row)?.map(|version| Listed { version, sort_at }))
 }
 
 fn cursor_lower(column: &str, prefix: &str, after: Option<&str>) -> String {
@@ -2206,6 +2300,41 @@ fn release_reference(tx: &Connection, hash: &Blake3, now_ms: u64) -> Result<()> 
     Ok(())
 }
 
+/// Bring an index written by another version up to date, all or nothing.
+///
+/// An older version keeps `names` without filling in `sort_at`, and marks the
+/// index with its own version. So this also repairs an index that went back to
+/// an older version for a while.
+fn upgrade(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    let has_column = tx
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('names') WHERE name = 'sort_at'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !has_column {
+        tx.execute(
+            "ALTER TABLE names ADD COLUMN sort_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    crate::failpoint!("index.during_upgrade");
+    tx.execute_batch(&format!(
+        "DROP INDEX IF EXISTS idx_names_newest;
+         UPDATE names SET sort_at = COALESCE(
+             (SELECT {SORT_AT} FROM object_versions v
+              WHERE v.object_id = names.object_id AND v.version = names.version), 0);
+         CREATE INDEX idx_names_newest ON names({owner}, sort_at DESC, name);",
+        owner = owner_sql("name")
+    ))?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Recompute the live head for a name: its highest live version.
 ///
 /// Derived rather than tracked incrementally, so a commit and a delete cannot
@@ -2218,12 +2347,12 @@ fn refresh_head(tx: &Connection, name: &str) -> Result<()> {
         del.execute(params![name])?;
     }
     {
-        let mut ins = tx.prepare_cached(
-            "INSERT INTO names (name, object_id, version, size)
-             SELECT name, object_id, version, size FROM object_versions
-             WHERE name = ?1 AND deleted_at IS NULL
-             ORDER BY version DESC, lsn DESC LIMIT 1",
-        )?;
+        let mut ins = tx.prepare_cached(&format!(
+            "INSERT INTO names (name, object_id, version, size, sort_at)
+             SELECT v.name, v.object_id, v.version, v.size, {SORT_AT} FROM object_versions v
+             WHERE v.name = ?1 AND v.deleted_at IS NULL
+             ORDER BY v.version DESC, v.lsn DESC LIMIT 1"
+        ))?;
         ins.execute(params![name])?;
     }
     Ok(())
@@ -3197,35 +3326,88 @@ impl IndexReader {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Like [`Index::list_details`], with only the photos `person` is in.
+    /// One page of the live objects under `prefix`, in either order.
+    ///
+    /// Newest first costs the same however many objects there are, as long as
+    /// `prefix` is within an account folder. Otherwise it looks at every name.
+    pub fn list_page(
+        &self,
+        prefix: &str,
+        cursor: &ListCursor,
+        limit: usize,
+    ) -> Result<Vec<Listed>> {
+        let (page, order) = cursor.sql(prefix);
+        let one_owner = prefix
+            .strip_prefix("users/")
+            .is_some_and(|rest| rest.contains('/'));
+        let (index, owner) = match cursor {
+            ListCursor::Newest(_) if one_owner => (
+                "INDEXED BY idx_names_newest",
+                format!("{} = {} AND", owner_sql("n.name"), owner_sql("?1")),
+            ),
+            _ => ("", String::new()),
+        };
+        // The names first, so that only one page of versions is looked up.
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT v.object_id, v.version, v.name, v.size, v.content_hash,
+                    v.created_at, v.lsn, v.deleted_at, v.crypto_scheme, n.sort_at
+             FROM (SELECT n.name, n.object_id, n.version, n.sort_at FROM names n {index}
+                   WHERE {owner} {page} ORDER BY {order} LIMIT ?4) n
+             CROSS JOIN object_versions v
+                     ON v.object_id = n.object_id AND v.version = n.version
+             ORDER BY {order}"
+        ))?;
+        let rows = stmt.query_map(
+            params![
+                prefix,
+                cursor.name(),
+                cursor.sort_at(),
+                i64_of(limit as u64)
+            ],
+            read_listed,
+        )?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .collect()
+    }
+
+    /// Like [`IndexReader::list_page`], with only the photos `person` is in.
     /// `prefix` must lie within `owner`.
-    pub fn list_person_details(
+    pub fn list_person_page(
         &self,
         (owner, model, person): (&str, &str, &str),
         prefix: &str,
-        after: Option<&str>,
+        cursor: &ListCursor,
         limit: usize,
-    ) -> Result<Vec<ObjectVersion>> {
+    ) -> Result<Vec<Listed>> {
+        let (page, order) = cursor.sql(prefix);
         // Starting from the person's photos keeps the cost independent of the
         // size of the library.
         let mut stmt = self.conn.prepare_cached(&format!(
             "WITH photos(hash) AS MATERIALIZED (
                  SELECT DISTINCT m.content_hash FROM face_matches m
-                 WHERE m.owner = ?4 AND m.model = ?5 AND m.person = ?6 AND {BEST_MATCH})
+                 WHERE m.owner = ?5 AND m.model = ?6 AND m.person = ?7 AND {BEST_MATCH})
              SELECT v.object_id, v.version, v.name, v.size, v.content_hash,
-                    v.created_at, v.lsn, v.deleted_at, v.crypto_scheme
+                    v.created_at, v.lsn, v.deleted_at, v.crypto_scheme, n.sort_at
              FROM photos
              CROSS JOIN object_versions v INDEXED BY idx_versions_content
                      ON v.content_hash = photos.hash
              CROSS JOIN names n
                      ON n.name = v.name AND n.object_id = v.object_id AND n.version = v.version
-             WHERE {lower} AND n.name < ?1 || X'FF'
-             ORDER BY n.name LIMIT ?3",
-            lower = cursor_lower("n.name", prefix, after)
+             WHERE {page}
+             ORDER BY {order} LIMIT ?4"
         ))?;
         let rows = stmt.query_map(
-            params![prefix, after, i64_of(limit as u64), owner, model, person],
-            read_version,
+            params![
+                prefix,
+                cursor.name(),
+                cursor.sort_at(),
+                i64_of(limit as u64),
+                owner,
+                model,
+                person
+            ],
+            read_listed,
         )?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()

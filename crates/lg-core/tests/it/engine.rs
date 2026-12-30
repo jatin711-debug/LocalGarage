@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use lg_core::durability::PlatformDurability;
 use lg_core::engine::{init, Engine, EngineConfig, TRASH_RETENTION};
+use lg_core::index::ListCursor;
 use lg_core::journal::{self, INLINE_MAX};
 use lg_core::{Blake3, Error};
 
@@ -2566,4 +2567,118 @@ fn photo_dates_last_as_long_as_any_version_of_the_photo() {
     engine.purge_with_lsn("again.jpg").unwrap();
     engine.prune_photo_dates(&[hash]).unwrap();
     assert!(reader.photo_dates(&[hash]).unwrap().is_empty());
+}
+
+// ---- newest first ----
+
+/// Names under `prefix`, newest first, read `limit` at a time.
+fn newest(reader: &lg_core::EngineReader, prefix: &str, limit: usize) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut cursor = ListCursor::Newest(None);
+    loop {
+        let page = reader.list_page(prefix, &cursor, limit).unwrap();
+        assert!(page.len() <= limit);
+        let Some(last) = page.last() else {
+            return names;
+        };
+        cursor = cursor.after(last);
+        names.extend(page.into_iter().map(|item| item.version.name));
+        assert!(names.len() < 100, "paging must end");
+    }
+}
+
+#[test]
+fn newest_first_follows_dates_uploads_and_removals() {
+    let (tmp, mut engine) = fresh();
+    let mut put = |name: &str, seed: u8, taken: Option<&str>| {
+        let hash = engine.put(name, &big(seed)[..]).unwrap().content_hash;
+        let taken = taken.map(str::to_string);
+        engine.put_photo_dates(&[(hash, taken)]).unwrap();
+        // Uploads are ordered by the millisecond.
+        std::thread::sleep(Duration::from_millis(3));
+    };
+    put("users/a/upload-1.jpg", 1, None);
+    put("users/a/2010.jpg", 2, Some("2010-05-01T12:00:00"));
+    put("users/a/1931.jpg", 3, Some("1931-05-01T12:00:00"));
+    put("users/b/theirs.jpg", 4, Some("2015-05-01T12:00:00"));
+    put("users/a/same-b.jpg", 5, Some("2012-01-01T00:00:00"));
+    put("users/a/same-a.jpg", 6, Some("2012-01-01T00:00:00"));
+    put("users/a/upload-2.jpg", 7, None);
+    put("no-account.jpg", 8, Some("2014-05-01T12:00:00"));
+
+    let own = |names: &[&str]| -> Vec<String> {
+        let names = names.iter();
+        names.map(|name| format!("users/a/{name}.jpg")).collect()
+    };
+    let reader = engine.reader();
+    let expected = own(&["upload-2", "upload-1", "same-a", "same-b", "2010", "1931"]);
+    for limit in [1, 2, 3, 50] {
+        assert_eq!(newest(&reader, "users/a/", limit), expected, "{limit}");
+    }
+    assert_eq!(
+        newest(&reader, "users/a/same", 1),
+        own(&["same-a", "same-b"])
+    );
+    assert_eq!(newest(&reader, "users/b/", 1), ["users/b/theirs.jpg"]);
+    // Without an account, everything on the node.
+    let all = newest(&reader, "", 3);
+    assert_eq!(all.len(), 8);
+    assert_eq!(all[2..4], ["users/b/theirs.jpg", "no-account.jpg"]);
+    // By name, the pages are the ones of `list_details`.
+    let by_name = reader
+        .list_page("users/a/", &ListCursor::Name(None), 50)
+        .unwrap();
+    let by_name: Vec<_> = by_name.into_iter().map(|item| item.version).collect();
+    assert_eq!(by_name, reader.list_details("users/a/", None, 50).unwrap());
+
+    // An overwrite counts from its own content; a restore returns to its place.
+    engine.put("users/a/2010.jpg", &big(9)[..]).unwrap();
+    engine.delete("users/a/same-a.jpg").unwrap();
+    let changed = own(&["2010", "upload-2", "upload-1", "same-b", "1931"]);
+    assert_eq!(newest(&reader, "users/a/", 2), changed);
+    engine.restore_with_lsn("users/a/same-a.jpg").unwrap();
+    let restored = own(&["2010", "upload-2", "upload-1", "same-a", "same-b", "1931"]);
+    assert_eq!(newest(&reader, "users/a/", 2), restored);
+
+    // The delete test: upload dates until the photos are read again.
+    drop((reader, engine));
+    wipe_index(tmp.path());
+    let mut engine = open(tmp.path());
+    let reader = engine.reader();
+    let uploads = own(&["2010", "upload-2", "same-a", "same-b", "1931", "upload-1"]);
+    assert_eq!(newest(&reader, "users/a/", 2), uploads);
+    let taken = |seed: u8, date: &str| (Blake3::of(&big(seed)), Some(date.to_string()));
+    engine
+        .put_photo_dates(&[
+            taken(3, "1931-05-01T12:00:00"),
+            taken(5, "2012-01-01T00:00:00"),
+            taken(6, "2012-01-01T00:00:00"),
+        ])
+        .unwrap();
+    assert_eq!(newest(&reader, "users/a/", 2), restored);
+}
+
+#[test]
+fn an_index_from_an_older_version_is_put_in_date_order() {
+    let (tmp, mut engine) = fresh();
+    let old = engine.put("users/a/old.jpg", &big(1)[..]).unwrap();
+    engine.put("users/a/new.jpg", &big(2)[..]).unwrap();
+    let date = Some("2010-05-01T12:00:00".to_string());
+    engine.put_photo_dates(&[(old.content_hash, date)]).unwrap();
+    drop(engine);
+    let expected = ["users/a/new.jpg", "users/a/old.jpg"];
+
+    let missing = "DROP INDEX idx_names_newest; ALTER TABLE names DROP COLUMN sort_at;";
+    // Going back to an older version leaves the column, but nothing fills it in.
+    let stale = "UPDATE names SET sort_at = 0;";
+    for older in [missing, stale] {
+        let index = rusqlite::Connection::open(tmp.path().join("index.db")).unwrap();
+        index.execute_batch(older).unwrap();
+        index.pragma_update(None, "user_version", 3).unwrap();
+        drop(index);
+        for _ in 0..2 {
+            let engine = open(tmp.path());
+            assert_eq!(newest(&engine.reader(), "users/a/", 1), expected, "{older}");
+        }
+    }
 }

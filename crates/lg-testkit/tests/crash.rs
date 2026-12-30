@@ -768,6 +768,46 @@ fn a_kill_around_the_journal_sync_never_produces_a_torn_object() {
     });
 }
 
+/// Dates and the order they give are stored together, or not at all.
+#[test]
+fn a_kill_while_storing_photo_dates_keeps_the_date_order_right() {
+    run_cases(
+        &specs(&["index.during_photo_dates"], &[1, 2, 7, 13]),
+        |spec| {
+            let case = run_workload(spec);
+            assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
+            check(&case, spec);
+        },
+    );
+}
+
+/// Upgrading an older index is all or nothing, so the next start finishes it.
+#[test]
+fn a_kill_during_the_index_upgrade_is_finished_on_the_next_start() {
+    let case = run_workload("");
+    assert!(case.child_exited_cleanly);
+    let old = rusqlite::Connection::open(case.root.join("index.db")).unwrap();
+    old.execute_batch(
+        "DROP INDEX idx_names_newest;
+         ALTER TABLE names DROP COLUMN sort_at;
+         PRAGMA user_version = 3;",
+    )
+    .unwrap();
+    drop(old);
+
+    for _ in 0..2 {
+        let status = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+            .arg(&case.root)
+            .arg(case.root.with_extension("unused"))
+            .arg("1")
+            .env("LG_FAILPOINTS", "index.during_upgrade=abort:1")
+            .status()
+            .expect("the victim binary should spawn");
+        assert!(!status.success(), "the upgrade must be reached every time");
+    }
+    check(&case, "killed during the upgrade");
+}
+
 /// Recovery is not one-shot: a store crashed, recovered, and crashed again must
 /// still hold. This is where a recovery path that only half-repairs shows up.
 #[test]
@@ -872,6 +912,8 @@ fn the_harness_declares_a_failpoint_for_every_durability_boundary() {
         "engine.before_session_cleanup",
         "index.before_apply",
         "index.after_apply",
+        "index.during_photo_dates",
+        "index.during_upgrade",
         "group.before_sync",
         "group.after_sync",
         "group.after_index_commit",

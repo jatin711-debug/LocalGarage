@@ -467,6 +467,26 @@ async fn people_are_named_corrected_isolated_and_survive_an_index_rebuild() {
     for query in ["", "&limit=1", "&limit=2", "&kind=photo"] {
         assert_eq!(photos_of(&app, &alice, &mum_id, query).await, both);
     }
+    let taken = |angles: (u8, u8), year: u32| {
+        let hash = lg_core::Blake3::of(&portrait(angles.0, angles.1));
+        (hash, Some(format!("{year}-01-01T00:00:00")))
+    };
+    let dates = [
+        taken((10, 0), 2003),
+        taken((30, 0), 2001),
+        taken((20, 110), 2002),
+    ];
+    state.engine().lock().put_photo_dates(&dates).unwrap();
+    for query in [
+        "&sort=newest",
+        "&sort=newest&limit=1",
+        "&sort=newest&limit=2",
+    ] {
+        assert_eq!(
+            photos_of(&app, &alice, &mum_id, query).await,
+            ["mum.png", "both.png", "beach.png"]
+        );
+    }
     assert_eq!(
         photos_of(&app, &alice, &mum_id, "&q=BE").await,
         ["beach.png"]
