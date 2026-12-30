@@ -23,6 +23,7 @@ use axum::Json;
 use bytes::BytesMut;
 use http_body_util::BodyExt;
 use lg_core::engine::Committed;
+use lg_core::index::ListCursor;
 use lg_core::journal::{Body as JournalBody, Record};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -73,7 +74,10 @@ impl From<Committed> for ObjectResponse {
 pub struct ListQuery {
     #[serde(default)]
     pub prefix: String,
+    /// `next_after` of the page before, with the same `sort`.
     pub after: Option<String>,
+    /// `name`, the default, or `newest`.
+    pub sort: Option<String>,
     pub limit: Option<usize>,
     pub kind: Option<String>,
     pub mime: Option<String>,
@@ -946,6 +950,41 @@ fn listed_dates<'a>(
     Ok((dates, pending))
 }
 
+/// Read `sort` and `after`. Newest first continues after a date and a name,
+/// written as `<date>:<name>`: the name alone would lose its place if that file
+/// were deleted or its date became known in between.
+fn list_cursor(principal: &Principal, query: &ListQuery) -> ApiResult<ListCursor> {
+    let after = query.after.as_deref();
+    match query.sort.as_deref() {
+        None | Some("name") => {
+            let name = after.map(|name| scoped_name(principal, name)).transpose()?;
+            Ok(ListCursor::Name(name))
+        }
+        Some("newest") => {
+            let after = after.map(|after| {
+                let (sort_at, name) = after
+                    .split_once(':')
+                    .and_then(|(sort_at, name)| Some((sort_at.parse().ok()?, name)))
+                    .ok_or_else(|| ApiError::bad_request("after does not belong to this sort"))?;
+                Ok::<_, ApiError>((sort_at, scoped_name(principal, name)?))
+            });
+            Ok(ListCursor::Newest(after.transpose()?))
+        }
+        Some(_) => Err(ApiError::bad_request("sort must be name or newest")),
+    }
+}
+
+/// The `next_after` that [`list_cursor`] reads back.
+fn next_after(principal: &Principal, cursor: ListCursor) -> Option<String> {
+    match cursor {
+        ListCursor::Name(name) => Some(visible_name(principal, &name?)),
+        ListCursor::Newest(after) => {
+            let (sort_at, name) = after?;
+            Some(format!("{sort_at}:{}", visible_name(principal, &name)))
+        }
+    }
+}
+
 fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
     let needle = needle_lower.as_bytes();
     if needle.is_empty() {
@@ -973,11 +1012,7 @@ pub async fn list_objects(
 
     let limit = query.limit.unwrap_or(1000).clamp(1, 10_000);
     let internal_prefix = scoped_prefix(&principal, &query.prefix)?;
-    let mut internal_after = query
-        .after
-        .as_deref()
-        .map(|value| scoped_name(&principal, value))
-        .transpose()?;
+    let mut cursor = list_cursor(&principal, &query)?;
     let kind_filter = query.kind.clone();
     let mime_filter = query.mime.as_ref().map(|value| value.to_ascii_lowercase());
     let raw_q = query
@@ -1052,11 +1087,18 @@ pub async fn list_objects(
             .unwrap_or(crate::search::DEFAULT_EMBEDDER_DIM);
         let reader = state.reader();
         let (ranked, tags, (dates, dates_pending)) = blocking(move || {
-            use crate::search::{dot_product, RankQuery, Ranking};
+            use crate::search::{dot_product, RankQuery, Ranking, SearchMode};
             const PAGE: usize = 2000;
-            let list = |after: Option<&str>| match &person_filter {
-                Some(person) => person.list(&reader, &internal_prefix, after, PAGE),
-                None => reader.list_details(&internal_prefix, after, PAGE),
+            // The best results are ranked by score. The order matters only
+            // when there is nothing to score, and then the first ones win.
+            let scored = search_filter.is_some() && effective_mode != SearchMode::Lexical;
+            let mut cursor = match cursor {
+                ListCursor::Newest(_) if !scored => ListCursor::Newest(None),
+                _ => ListCursor::Name(None),
+            };
+            let list = |cursor: &ListCursor| match &person_filter {
+                Some(person) => person.list(&reader, &internal_prefix, cursor, PAGE),
+                None => reader.list_page(&internal_prefix, cursor, PAGE),
             };
             let matches = |detail: &lg_core::index::ObjectVersion| {
                 let created = detail.created_at_unix_ms;
@@ -1072,13 +1114,13 @@ pub async fn list_objects(
                     && max_size.is_none_or(|value| detail.size <= value)
             };
 
-            let mut page = list(None)?;
+            let mut page = list(&cursor)?;
             let mut scores = std::collections::HashMap::new();
             match &query_vec {
                 // Few objects: look up their own vectors, so a small account's
                 // searches do not slow down as the other accounts grow.
                 Some(query) if page.len() < PAGE => {
-                    let hashes: Vec<_> = page.iter().map(|d| d.content_hash).collect();
+                    let hashes: Vec<_> = page.iter().map(|d| d.version.content_hash).collect();
                     for (hash, vec) in reader.embeddings_for_hashes(&hashes, &model, dim)? {
                         scores.insert(hash, dot_product(query, &vec));
                     }
@@ -1101,14 +1143,19 @@ pub async fn list_objects(
             };
             let mut ranking = Ranking::new(query, limit);
             loop {
-                let next = (page.len() == PAGE)
-                    .then(|| page.last().map(|detail| detail.name.clone()))
-                    .flatten();
+                let next = page
+                    .last()
+                    .filter(|_| page.len() == PAGE)
+                    .map(|last| cursor.after(last));
                 page.into_iter()
+                    .map(|listed| listed.version)
                     .filter(&matches)
                     .for_each(|detail| ranking.offer(detail));
                 match next {
-                    Some(after) if !ranking.is_complete() => page = list(Some(&after))?,
+                    Some(after) if !ranking.is_complete() => {
+                        cursor = after;
+                        page = list(&cursor)?;
+                    }
                     _ => break,
                 }
             }
@@ -1192,18 +1239,18 @@ pub async fn list_objects(
             limit
         };
         loop {
-            let after = internal_after.as_deref();
             let batch = match &person_filter {
-                Some(person) => person.list(&reader, &internal_prefix, after, fetch_limit)?,
-                None => reader.list_details(&internal_prefix, after, fetch_limit)?,
+                Some(person) => person.list(&reader, &internal_prefix, &cursor, fetch_limit)?,
+                None => reader.list_page(&internal_prefix, &cursor, fetch_limit)?,
             };
-            if batch.is_empty() {
+            let Some(last) = batch.last() else {
                 break;
-            }
+            };
             let batch_len = batch.len();
-            internal_after = batch.last().map(|value| value.name.clone());
+            cursor = cursor.after(last);
             let mut last_returned = None;
-            for detail in batch {
+            for listed in batch {
+                let detail = &listed.version;
                 let kind_matches = kind_filter
                     .as_deref()
                     .map(|expected| media_kind(&detail.name) == expected)
@@ -1229,8 +1276,8 @@ pub async fn list_objects(
                 let size_matches = min_size.map(|value| detail.size >= value).unwrap_or(true)
                     && max_size.map(|value| detail.size <= value).unwrap_or(true);
                 if kind_matches && mime_matches && search_matches && date_matches && size_matches {
-                    last_returned = Some(detail.name.clone());
-                    details.push(detail);
+                    last_returned = Some(cursor.after(&listed));
+                    details.push(listed.version);
                     if details.len() == limit {
                         break;
                     }
@@ -1280,7 +1327,7 @@ pub async fn list_objects(
         });
     }
 
-    let next_after = next_internal.map(|value| visible_name(&principal, &value));
+    let next_after = next_internal.and_then(|cursor| next_after(&principal, cursor));
 
     Ok(Json(ListObjectsResponse {
         names,

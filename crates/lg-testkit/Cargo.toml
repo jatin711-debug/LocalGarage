@@ -13,6 +13,8 @@ lg-core = { path = "../lg-core", features = ["failpoints"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+# To turn an index back into one that an older version wrote. lg-core has it.
+rusqlite = { version = "0.40.2", features = ["bundled"] }
 
 # Neither has unit tests, and an empty test program still costs seconds.
 [lib]

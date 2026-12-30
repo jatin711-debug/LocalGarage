@@ -38,6 +38,10 @@ pub const ALL: &[&str] = &[
     // Index materialization.
     "index.before_apply",
     "index.after_apply",
+    // Derived sort dates: moving files after reading photo dates, and filling
+    // in an index from an older version.
+    "index.during_photo_dates",
+    "index.during_upgrade",
     // Physical orphan discovery and reclamation, with an index claim held.
     "gc.after_orphan_discovery",
     "gc.before_unlink",

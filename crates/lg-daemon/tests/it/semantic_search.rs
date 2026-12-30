@@ -380,6 +380,17 @@ async fn a_large_library_is_searched_to_the_end() {
         assert_eq!(found["names"], json!(["zz-last.txt"]), "{query}");
         assert_eq!(found["objects"][0]["tags"], json!(["pets"]), "{query}");
     }
+
+    // A smart tag alone gives nothing to rank by, so the order asked for counts.
+    let status = put_bytes(&app, "zzz-later.txt", &token, b"her dog".to_vec()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let body = Some(json!({"sync_batch": 2}));
+    send_json(&app, "POST", "/v1/search/reindex", &token, body).await;
+    for (query, first) in [("", "zz-last.txt"), ("&sort=newest", "zzz-later.txt")] {
+        let uri = format!("/v1/objects?tag=pets&limit=1{query}");
+        let (_, found) = send_json(&app, "GET", &uri, &token, None).await;
+        assert_eq!(found["names"], json!([first]), "{query}");
+    }
 }
 
 /// The background indexer continues at once only when a batch ended early, and

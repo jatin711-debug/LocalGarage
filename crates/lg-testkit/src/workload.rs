@@ -67,6 +67,20 @@ pub fn content(i: u32) -> Vec<u8> {
         .collect()
 }
 
+/// A capture date for content `i`, in the order of `i % 20`, and the same
+/// instant in Unix milliseconds.
+pub fn photo_date(i: u32) -> (String, i64) {
+    let second = i % 20;
+    // A billion seconds after 1970 it was 01:46:40 on this day.
+    let text = format!("2001-09-09T01:46:{}", 40 + second);
+    (text, (1_000_000_000 + i64::from(second)) * 1000)
+}
+
+/// Store a capture date the way the daemon does after reading a photo.
+fn date_photo(engine: &mut HarnessEngine, i: u32, data: &[u8]) -> Result<()> {
+    engine.put_photo_dates(&[(lg_core::Blake3::of(data), Some(photo_date(i).0))])
+}
+
 /// Run the workload, bracketing every operation in the ack log.
 ///
 /// Returns normally only if no failpoint fired. The interesting runs end with
@@ -89,6 +103,11 @@ pub fn run(root: &Path, ack_path: &Path, objects: u32) -> Result<()> {
         let id = log.begin(&op).map_err(io_err)?;
         engine.put(&name, &data[..])?;
         log.end(id).map_err(io_err)?;
+
+        // Give every third a capture date, which moves it in date order.
+        if i % 3 == 2 {
+            date_photo(&mut engine, i, &data)?;
+        }
 
         // Every fifth object, overwrite an earlier one: a second version sharing
         // an object identity, and chunk references released from under it.
@@ -382,6 +401,7 @@ pub fn run_group_commit(root: &Path, ack_path: &Path) -> Result<()> {
         for id in in_flight {
             log.end(id).map_err(io)?;
         }
+        date_photo(&mut engine, group, &content(group * 3 + 1))?;
     }
     Ok(())
 }

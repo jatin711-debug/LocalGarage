@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use lg_core::index::ListCursor;
 use lg_core::{Blake3, Result};
 
 use crate::oracle::{AckLog, Op};
@@ -216,7 +217,19 @@ pub fn verify(root: &Path, ack_path: &Path) -> Result<Verdict> {
         verdict.account_usage.insert(id, actual);
     }
 
-    // 3. Nothing on disk is quietly damaged.
+    // 3. The newest-first listing holds the same objects, in the right order.
+    let mut prefixes = vec![String::new()];
+    prefixes.extend(
+        verdict
+            .account_usage
+            .keys()
+            .map(|id| format!("users/{id}/")),
+    );
+    for prefix in prefixes {
+        check_newest_first(&engine.reader(), &prefix, &mut verdict)?;
+    }
+
+    // 4. Nothing on disk is quietly damaged.
     let scrub = engine.scrub()?;
     for hash in &scrub.corrupt {
         verdict
@@ -240,6 +253,47 @@ pub fn verify(root: &Path, ack_path: &Path) -> Result<Verdict> {
     }
 
     Ok(verdict)
+}
+
+fn check_newest_first(
+    reader: &lg_core::EngineReader,
+    prefix: &str,
+    verdict: &mut Verdict,
+) -> Result<()> {
+    let live = reader.list_details(prefix, None, usize::MAX)?;
+    let hashes: Vec<_> = live.iter().map(|object| object.content_hash).collect();
+    let dates = reader.photo_dates(&hashes)?;
+    let known: BTreeMap<String, i64> = (0..20).map(workload::photo_date).collect();
+    let mut expected: Vec<(i64, String)> = live
+        .into_iter()
+        .map(|object| {
+            let taken = dates.get(&object.content_hash).cloned().flatten();
+            let sort_at = taken.map_or(object.created_at_unix_ms as i64, |date| known[&date]);
+            (sort_at, object.name)
+        })
+        .collect();
+    expected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut listed = Vec::new();
+    let mut cursor = ListCursor::Newest(None);
+    loop {
+        let page = reader.list_page(prefix, &cursor, 7)?;
+        let Some(last) = page.last() else { break };
+        cursor = cursor.after(last);
+        listed.extend(
+            page.into_iter()
+                .map(|item| (item.sort_at, item.version.name)),
+        );
+        if listed.len() > expected.len() {
+            break;
+        }
+    }
+    if listed != expected {
+        verdict.violations.push(format!(
+            "{prefix:?}: newest first is {listed:?}, but should be {expected:?}"
+        ));
+    }
+    Ok(())
 }
 
 /// Verify, then prove the store is still usable rather than merely readable.

@@ -891,6 +891,8 @@ function Library({
   const [error, setError] = useState("");
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [view, setView] = useState<"grid" | "list">("grid");
+  const ranked = Boolean(search.trim() && searchStatus?.active && searchMode !== "lexical");
+  const timeline = view === "grid" && !ranked;
   const [selected, setSelected] = useState<LibraryObject | null>(null);
   const [trashOpen, setTrashOpen] = useState(false);
   const [trashRows, setTrashRows] = useState<TrashObject[]>([]);
@@ -968,6 +970,7 @@ function Library({
     }
     try {
       const params = new URLSearchParams({ limit: "120" });
+      if (timeline) params.set("sort", "newest");
       if (section !== "all") params.set("kind", section);
       if (search.trim()) {
         params.set("q", search.trim());
@@ -1134,7 +1137,7 @@ function Library({
     const hasTypingFilter = search.trim() || prefix.trim() || minSize.trim() || maxSize.trim();
     const timer = window.setTimeout(() => void loadPage(1, null), hasTypingFilter ? 220 : 0);
     return () => window.clearTimeout(timer);
-  }, [section, search, searchMode, activeTag, personId, prefix, minSize, maxSize]);
+  }, [section, search, searchMode, activeTag, personId, prefix, minSize, maxSize, timeline]);
 
   useEffect(() => () => {
     loadId.current += 1;
@@ -1232,8 +1235,6 @@ function Library({
     if (files.length) void uploadFiles(files);
   }
 
-  const ranked = Boolean(search.trim() && searchStatus?.active && searchMode !== "lexical");
-  const timeline = view === "grid" && !ranked;
   const buckets = useMemo(() => (timeline ? groupObjectsByTimeline(rows).map(mediaFirst) : []), [rows, timeline]);
   // The viewer steps through files in the order they are shown.
   const visibleRows = useMemo(() => (timeline ? buckets.flatMap((bucket) => bucket.rows) : rows), [buckets, rows, timeline]);
