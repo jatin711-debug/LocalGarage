@@ -1136,6 +1136,18 @@ Status: **steps 1 (face detection and storage), 2 (naming and corrections) and 3
 - **Filtering**: `GET /v1/objects?person=<id>` narrows the listing, with the same keyset pagination and together with every other filter. It starts from the person's matches and finds their names through `idx_versions_content`, an index on `object_versions(content_hash)`, so its cost follows the number of photos of that person and not the size of the library: about 10 ms instead of 1.7 s in a synthetic index of a million photos. Every write maintains that index, and the first start after an upgrade builds it. Someone else's person id is answered like one that does not exist.
 - **Dashboards**: Both show the feature only when `GET /v1/people` reports `active`. A person's `cover` is a face from a photo the user confirmed if there is one, cropped by the browser from the ordinary thumbnail. Thumbnails therefore have to be upright like the boxes, so they apply the EXIF orientation too. They are JPEG, or lossless WebP for an image that is really transparent, because the built-in WebP encoder is lossless only and makes a photo about five times larger.
 
+### 10. Photo dates
+
+The library timeline shows a photo under the day it was taken, not the day it was uploaded. Status: **implemented**.
+
+- **Derived State Only (Delete Test Preserved)**: Dates live in `photo_dates` in `index.db`, one row per distinct content, and are never journaled or replicated. A row without a date means "read, and there is none", so nothing is read twice. After an index rebuild, and once after upgrading, every photo is read again.
+- **Always On, Never in the Write Path**: This needs no external server, so there is no flag. A background task works in journal order and remembers its position in memory, so after an upload it lists only what was committed since, whatever the size of the library. It starts from the beginning at startup and once an hour, which costs one pass over the index and skips photos already read. A pass lasts at most 2 seconds, with a 1 second pause in between. Uploads are acknowledged exactly as before; the engine is locked only to store up to 64 dates at once.
+- **What Is Read**: `DateTimeOriginal`, else `DateTimeDigitized`, from the EXIF data of JPEG, PNG and WebP files. The plain `DateTime` tag is ignored, because editing a photo changes it. The first 1 MiB is enough for JPEG and PNG; WebP keeps its EXIF data at the end, so it is read whole, up to 20 MiB. Bytes are verified like any other read, and a photo with a damaged chunk is skipped and tried again every hour. HEIC and videos are not read and keep their upload date.
+- **No Time Zone**: `GET /v1/objects` returns `captured_at` as `YYYY-MM-DDTHH:MM:SS` by the camera's own clock. A photo taken at 11 pm belongs to that day wherever it is looked at, and most cameras do not record a zone. `dates_pending: true` says that a listed photo is still to be read; the dashboards then reload the page quietly, at most five times. The `from_unix_ms` and `to_unix_ms` filters still compare the upload time.
+- **Encrypted Vault Boundary**: A date is content and `index.db` is not encrypted, so nothing is read on an encrypted vault and photos keep their upload date.
+- **Lifetime**: Dates of permanently purged photos are deleted on the garbage collection interval. Photos in Trash keep theirs.
+- **Known Limit**: Listings are paged by name, and the dashboards sort one page at a time, so in a library of more than one page the timeline is chronological within each page only.
+
 ---
 
 ## Prior art worth studying

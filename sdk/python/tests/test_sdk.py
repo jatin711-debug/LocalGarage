@@ -4,6 +4,7 @@ import time
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 # Add sdk/python to path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -154,6 +155,23 @@ class TestLocalGaragePythonSDK(unittest.TestCase):
         with self.assertRaises(LocalGarageError) as context:
             self.client.get("missing-object.bin")
         self.assertEqual(context.exception.kind, "not_found")
+
+    def test_06b_listing_accepts_photo_dates_and_unknown_fields(self):
+        listed = {
+            "name": "a.jpg",
+            "size": 1,
+            "version": 1,
+            "content_hash": "00",
+            "mime_type": "image/jpeg",
+            "created_at_unix_ms": 2,
+            "kind": "photo",
+        }
+        dated = {**listed, "captured_at": "2019-07-04T18:30:05", "tags": ["pets"]}
+        answer = {"names": ["a.jpg", "a.jpg"], "objects": [listed, dated]}
+        with mock.patch.object(self.client, "_json", return_value=answer):
+            plain, photo = self.client.list_objects().objects
+        self.assertIsNone(plain.captured_at)
+        self.assertEqual(photo.captured_at, "2019-07-04T18:30:05")
 
     def test_07_resumable_helper_and_session_status(self):
         data = b"resumable-python" * 1000

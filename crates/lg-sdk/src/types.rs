@@ -26,6 +26,10 @@ pub struct ListedObject {
     pub content_hash: String,
     #[serde(default)]
     pub created_at_unix_ms: u64,
+    /// When a photo was taken, by the camera's own clock and without a time
+    /// zone: `YYYY-MM-DDTHH:MM:SS`.
+    #[serde(default)]
+    pub captured_at: Option<String>,
     #[serde(default)]
     pub kind: String,
     #[serde(default)]

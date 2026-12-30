@@ -729,32 +729,39 @@ pub(crate) async fn read_verified_prefix(
     object: &ObjectVersion,
     max_bytes: u64,
 ) -> Result<Option<Vec<u8>>, String> {
+    let reader = state.reader();
+    let object = object.clone();
+    tokio::task::spawn_blocking(move || read_verified_prefix_blocking(&reader, &object, max_bytes))
+        .await
+        .map_err(|e| format!("verified read join failed: {e}"))?
+}
+
+/// [`read_verified_prefix`] for code that already runs on a blocking thread.
+/// `None` means the name no longer refers to this content.
+pub(crate) fn read_verified_prefix_blocking(
+    reader: &lg_core::EngineReader,
+    object: &ObjectVersion,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, String> {
     if object.size == 0 {
         return Ok(Some(Vec::new()));
     }
-    let reader = state.reader();
-    let name = object.name.clone();
-    let expected_hash = object.content_hash;
     let end = object.size.min(max_bytes).saturating_sub(1);
-    tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, String> {
-        let Some(plan) = reader
-            .read_plan(&name)
-            .map_err(|e| format!("failed to build read plan: {e}"))?
-        else {
-            return Ok(None);
-        };
-        if plan.head.content_hash != expected_hash {
-            return Ok(None);
-        }
-        let blob_reader = reader.blob_reader();
-        let mut out = Vec::with_capacity((end as usize).saturating_add(1).min(64 * 1024));
-        blob_reader
-            .stream_range(&plan, 0, end, &mut out)
-            .map_err(|e| format!("verified prefix read failed: {e}"))?;
-        Ok(Some(out))
-    })
-    .await
-    .map_err(|e| format!("verified read join failed: {e}"))?
+    let Some(plan) = reader
+        .read_plan(&object.name)
+        .map_err(|e| format!("failed to build read plan: {e}"))?
+    else {
+        return Ok(None);
+    };
+    if plan.head.content_hash != object.content_hash {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity((end as usize).saturating_add(1).min(64 * 1024));
+    reader
+        .blob_reader()
+        .stream_range(&plan, 0, end, &mut out)
+        .map_err(|e| format!("verified prefix read failed: {e}"))?;
+    Ok(Some(out))
 }
 
 /// Decode a photo, and say how to turn it upright. Resize before applying the
@@ -810,7 +817,7 @@ fn strip_user_prefix(internal_name: &str) -> &str {
     internal_name
 }
 
-fn is_embeddable_image(name: &str) -> bool {
+pub(crate) fn is_embeddable_image(name: &str) -> bool {
     let Some((_, ext)) = name.rsplit_once('.') else {
         return false;
     };

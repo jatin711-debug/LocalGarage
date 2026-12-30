@@ -14,7 +14,7 @@ import type {
   TrashObject,
   TrashResponse,
 } from "../src/shared/types";
-import { groupObjectsByTimeline, timelineTimestamp } from "../src/shared/timeline";
+import { DATE_RETRIES, DATE_RETRY_MS, groupObjectsByTimeline, timelineTimestamp } from "../src/shared/timeline";
 import type { TimelineBucket } from "../src/shared/timeline";
 import { objectApiUrl, runPool, SMART_TAG_META, thumbnailApiUrl, uploadSingleFile } from "../src/shared/helpers";
 import { appendTrashPage, bulkTrashDescription, bulkTrashTitle, nextTrashCursor, trashCountLabel, trashPageUrl } from "../src/shared/trash";
@@ -956,13 +956,16 @@ function Library({
     return () => window.clearTimeout(timer);
   }, [searchStatus]);
 
-  async function loadPage(targetPage: number, after: string | null) {
+  /** `retry` counts quiet reloads that only pick up photo dates still being read. */
+  async function loadPage(targetPage: number, after: string | null, retry = 0) {
     const id = ++loadId.current;
     loadAbort.current?.abort();
     const controller = new AbortController();
     loadAbort.current = controller;
-    setLoading(true);
-    setError("");
+    if (!retry) {
+      setLoading(true);
+      setError("");
+    }
     try {
       const params = new URLSearchParams({ limit: "120" });
       if (section !== "all") params.set("kind", section);
@@ -988,8 +991,12 @@ function Library({
           return updated;
         });
       }
+      if (result.dates_pending && retry < DATE_RETRIES)
+        window.setTimeout(() => {
+          if (id === loadId.current) void loadPage(targetPage, after, retry + 1);
+        }, DATE_RETRY_MS);
     } catch (cause) {
-      if (!isAbortError(cause) && id === loadId.current)
+      if (!retry && !isAbortError(cause) && id === loadId.current)
         setError(errMsg(cause, "Could not load library"));
     } finally {
       if (loadAbort.current === controller) loadAbort.current = null;
@@ -1130,6 +1137,7 @@ function Library({
   }, [section, search, searchMode, activeTag, personId, prefix, minSize, maxSize]);
 
   useEffect(() => () => {
+    loadId.current += 1;
     loadAbort.current?.abort();
     trashAbort.current?.abort();
   }, []);

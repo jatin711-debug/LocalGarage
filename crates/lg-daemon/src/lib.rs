@@ -32,6 +32,7 @@ pub mod metrics;
 pub mod nat;
 pub mod p2p;
 pub mod people;
+pub mod photo_dates;
 pub mod rate_limit;
 pub mod replication;
 pub mod retry;
@@ -167,6 +168,7 @@ pub struct AppState {
     upload_permits: Arc<tokio::sync::Semaphore>,
     search: Arc<search::SearchService>,
     faces: Arc<faces::FaceService>,
+    photo_dates: Arc<photo_dates::PhotoDates>,
 }
 
 impl AppState {
@@ -242,6 +244,7 @@ impl AppState {
             upload_permits: Arc::new(tokio::sync::Semaphore::new(64)),
             search,
             faces,
+            photo_dates: Arc::new(photo_dates::PhotoDates::new(vault_encrypted)),
         }
     }
 
@@ -253,10 +256,15 @@ impl AppState {
         &self.faces
     }
 
+    pub fn photo_dates(&self) -> &Arc<photo_dates::PhotoDates> {
+        &self.photo_dates
+    }
+
     /// Wake every derived-data indexer after an object commit.
     pub fn notify_indexers(&self) {
         self.search.notify_work();
         self.faces.notify_work();
+        self.photo_dates.notify_work();
     }
 
     pub fn engine(&self) -> Arc<Mutex<DaemonEngine>> {
@@ -1009,6 +1017,45 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
         });
     }
 
+    // Background photo date reader (derived index only; never blocks writes)
+    if state.photo_dates().is_active() {
+        let state_worker = state.clone();
+        let mut shutdown_rx_dates = shutdown_tx.subscribe();
+        let notify = state.photo_dates().notifier();
+        tokio::spawn(async move {
+            let mut poll = tokio::time::interval(photo_dates::POLL);
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut recheck = tokio::time::interval(photo_dates::RECHECK);
+            recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = notify.notified() => {}
+                    _ = poll.tick() => {}
+                    _ = recheck.tick() => state_worker.photo_dates().recheck_all(),
+                    _ = shutdown_rx_dates.recv() => break,
+                }
+                let state = state_worker.clone();
+                let pass = tokio::task::spawn_blocking(move || {
+                    state.photo_dates().read_pending(
+                        &state,
+                        photo_dates::PASS_LIMIT,
+                        Some(photo_dates::PASS_TIME),
+                    )
+                });
+                match pass.await {
+                    Ok(Ok(progress)) if progress.more => state_worker.photo_dates().notify_work(),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => tracing::debug!(%error, "photo date reader deferred batch"),
+                    Err(error) => tracing::warn!(%error, "photo date task failed"),
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(photo_dates::PASS_PAUSE) => {}
+                    _ = shutdown_rx_dates.recv() => break,
+                }
+            }
+        });
+    }
+
     // Face vectors must not outlive their photo. This runs on replicas too, and
     // when no face server is configured, because old rows may still exist.
     if let Some(interval) = state.config.gc_interval {
@@ -1028,6 +1075,12 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                     Ok(Ok(photos)) => tracing::info!(photos, "pruned faces of removed photos"),
                     Ok(Err(error)) => tracing::warn!(%error, "face pruning failed"),
                     Err(error) => tracing::warn!(%error, "face pruning task failed"),
+                }
+                let state = state_worker.clone();
+                match tokio::task::spawn_blocking(move || photo_dates::prune(&state)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::warn!(%error, "photo date pruning failed"),
+                    Err(error) => tracing::warn!(%error, "photo date pruning task failed"),
                 }
             }
         });

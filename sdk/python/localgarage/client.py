@@ -98,6 +98,9 @@ class ListedObject:
     mime_type: str
     created_at_unix_ms: int
     kind: str
+    #: When a photo was taken, by the camera's own clock:
+    #: ``YYYY-MM-DDTHH:MM:SS`` without a time zone.
+    captured_at: Optional[str] = None
 
 
 @dataclass
@@ -813,7 +816,12 @@ class LocalGarageClient:
             {key: value for key, value in values.items() if value is not None and value != ""}
         )
         value = self._json("GET", f"/v1/objects{'?' + query if query else ''}")
-        objects = [ListedObject(**item) for item in value.get("objects", [])]
+        # The server may send fields this version does not know yet.
+        known = ListedObject.__dataclass_fields__
+        objects = [
+            ListedObject(**{key: item[key] for key in item if key in known})
+            for item in value.get("objects", [])
+        ]
         return ListResponse(value.get("names", []), objects, value.get("next_after"))
 
     def list(

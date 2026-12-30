@@ -20,7 +20,8 @@ export type LibraryObject = {
   created_at_unix_ms: number;
   kind: string;
   mime_type?: string;
-  capture_time_unix_ms?: number;
+  /** When a photo was taken, by the camera's own clock: YYYY-MM-DDTHH:MM:SS, no time zone. */
+  captured_at?: string;
   width?: number;
   height?: number;
   duration_ms?: number;
@@ -71,6 +72,8 @@ export type LibraryResponse = {
   next_after?: string | null;
   facets?: Record<string, number>;
   search_mode?: SearchMode;
+  /** Some photo dates are still being read, so ask again shortly. */
+  dates_pending?: boolean;
 };
 
 export type TrashObject = LibraryObject & {
