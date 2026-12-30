@@ -80,8 +80,9 @@ fn members(root: &Path) -> (String, String) {
     init(root).unwrap();
     let (mut engine, _) = Engine::open(root, PlatformDurability, EngineConfig::default()).unwrap();
     let mut member = |name: &str| {
-        let account =
-            create_account(&mut engine, name, "a-long-password-123", "member", None).unwrap();
+        // Never used: the tests sign in with tokens.
+        let password = format!("{:016x}", getrandom::u64().unwrap());
+        let account = create_account(&mut engine, name, &password, "member", None).unwrap();
         let scopes = vec!["objects:read".to_string(), "objects:write".to_string()];
         let token = mint_user_token(&mut engine, &account, "t", scopes).unwrap();
         token.secret
