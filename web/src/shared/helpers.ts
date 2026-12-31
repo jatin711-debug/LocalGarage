@@ -17,8 +17,8 @@ export const SMART_TAG_META: Record<string, [string, string]> = {
 };
 
 export const SEARCH_MODE_LABELS: Record<SearchMode, string> = {
-  hybrid: "✦ AI Hybrid",
-  semantic: "✦ Semantic",
+  hybrid: "AI Hybrid",
+  semantic: "Semantic",
   lexical: "Name",
 };
 

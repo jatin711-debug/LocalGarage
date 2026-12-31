@@ -1,6 +1,8 @@
 import { render } from "preact";
+import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { AlertDialog, Badge, Button, Card, Input } from "./components/ui";
+import { AlertDialog, Badge, Button, Icon, Input, Logo } from "./components/ui";
+import type { IconName } from "./components/ui";
 import type { AdminUser, LibraryObject, SearchMode, SearchStatus, SessionUser, TrashObject } from "./shared/types";
 import { DATE_RETRIES, DATE_RETRY_MS, groupObjectsByTimeline, timelineTimestamp } from "./shared/timeline";
 import { nextSearchMode, objectApiUrl, runPool, SEARCH_MODE_LABELS, SMART_TAG_META, thumbnailApiUrl, uploadSingleFile } from "./shared/helpers";
@@ -47,6 +49,15 @@ type DeleteProgressState = {
   failed: number;
   bytes: number;
   totalBytes: number;
+};
+
+type StorageState = {
+  usage: number;
+  quota: number | null | undefined;
+  nodeCapacity?: number | null;
+  nodeUsed?: number | null;
+  nodeAvailable?: number | null;
+  nodeLogicalUsage?: number | null;
 };
 
 let csrfToken = "";
@@ -106,19 +117,14 @@ function formatDate(timestamp: number): string {
   return dateFormatter.format(new Date(timestamp));
 }
 
-function kindIcon(kind: string): string {
-  return ({
-    photo: "◉",
-    video: "▶",
-    audio: "◌",
-    document: "▤",
-    archive: "▧",
-    code: "⌘",
-  } as Record<string, string>)[kind] || "◇";
+function kindIcon(kind: string): IconName {
+  return ["photo", "video", "audio", "document", "archive", "code"].includes(kind) ? kind as IconName : "other";
 }
 
+const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`;
+
 function MobileNav(props: {
-  sections: Array<[Kind, string, string]>;
+  sections: Array<[Kind, string, IconName]>;
   active: Kind;
   onNavigate: (kind: Kind) => void;
   trashOpen: boolean;
@@ -128,6 +134,7 @@ function MobileNav(props: {
   onAdmin: () => void;
   peopleActive: boolean;
   onPeople?: () => void;
+  storage: ComponentChildren;
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const primary = props.sections.slice(0, 4);
@@ -138,24 +145,23 @@ function MobileNav(props: {
   return <>
     <nav class="mobile-nav" aria-label="Mobile library navigation">
       {primary.map(([key, label, icon]) => <button type="button" class={`mobile-nav-item ${props.active === key && !props.peopleActive ? "active" : ""}`} aria-current={props.active === key && !props.peopleActive ? "page" : undefined} onClick={() => { closeMore(); props.onNavigate(key); }} key={key}>
-        <span aria-hidden="true">{icon}</span><small>{label === "Library" ? "Home" : label}</small>
+        <Icon name={icon} /><small>{label === "Library" ? "Home" : label}</small>
       </button>)}
       <button type="button" class={`mobile-nav-item ${moreActive ? "active" : ""}`} aria-expanded={moreOpen} onClick={() => setMoreOpen((current) => !current)}>
-        <span aria-hidden="true">•••</span><small>More</small>
+        <Icon name="more" /><small>More</small>
       </button>
     </nav>
     {moreOpen && <>
       <button type="button" class="mobile-nav-backdrop" aria-label="Close navigation menu" onClick={closeMore} />
       <div class="mobile-nav-menu" role="dialog" aria-label="More navigation">
-        <div class="mobile-nav-menu-heading"><strong>More</strong><button type="button" onClick={closeMore} aria-label="Close navigation menu">×</button></div>
-        <div class="mobile-nav-menu-grid">
-          {props.onPeople && <button type="button" class={`mobile-nav-menu-item ${props.peopleActive ? "active" : ""}`} onClick={() => { closeMore(); props.onPeople?.(); }}><span aria-hidden="true">☺</span>People</button>}
-          {secondary.map(([key, label, icon]) => <button type="button" class={`mobile-nav-menu-item ${props.active === key ? "active" : ""}`} onClick={() => { closeMore(); props.onNavigate(key); }} key={key}>
-            <span aria-hidden="true">{icon}</span>{label}
+        <div class="mobile-nav-menu-heading"><h2>More</h2><Button class="icon-button" type="button" variant="ghost" onClick={closeMore} aria-label="Close navigation menu"><Icon name="close" /></Button></div>
+          {props.onPeople && <button type="button" class={`nav-item ${props.peopleActive ? "active" : ""}`} onClick={() => { closeMore(); props.onPeople?.(); }}><Icon name="people" />People</button>}
+          {secondary.map(([key, label, icon]) => <button type="button" class={`nav-item ${props.active === key ? "active" : ""}`} onClick={() => { closeMore(); props.onNavigate(key); }} key={key}>
+            <Icon name={icon} />{label}
           </button>)}
-          <button type="button" class={`mobile-nav-menu-item ${props.trashOpen ? "active" : ""}`} onClick={() => { closeMore(); props.onTrash(); }}><span aria-hidden="true">♢</span>Trash</button>
-          {props.isAdmin && <button type="button" class={`mobile-nav-menu-item ${props.adminOpen ? "active" : ""}`} onClick={() => { closeMore(); props.onAdmin(); }}><span aria-hidden="true">⚙</span>Admin</button>}
-        </div>
+          <button type="button" class={`nav-item ${props.trashOpen ? "active" : ""}`} onClick={() => { closeMore(); props.onTrash(); }}><Icon name="trash" />Trash</button>
+          {props.isAdmin && <button type="button" class={`nav-item ${props.adminOpen ? "active" : ""}`} onClick={() => { closeMore(); props.onAdmin(); }}><Icon name="admin" />Admin</button>}
+        {props.storage}
       </div>
     </>}
   </>;
@@ -163,41 +169,29 @@ function MobileNav(props: {
 
 function ScreenLoader(props: { label: string }) {
   return <div class="screen-loader" role="status" aria-live="polite">
-    <div class="screen-loader-card">
-      <div class="screen-loader-spinner" aria-hidden="true" />
-      <strong>{props.label}</strong>
-      <span class="shimmer">Preparing your library…</span>
-    </div>
+    <div class="screen-loader-card"><div class="spinner" aria-hidden="true" /><strong>{props.label}</strong></div>
   </div>;
-}
-
-function TrashCanIcon() {
-  return <svg class="trash-can-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d="M4 7h16" /><path d="M9 7V4h6v3" /><path d="M6 7l1 13h10l1-13" /><path d="M10 11v5M14 11v5" />
-  </svg>;
 }
 
 function DeleteProgress(props: { progress: DeleteProgressState }) {
   const { total, completed, failed, bytes: cleanedBytes, totalBytes } = props.progress;
   const percent = total ? Math.min(100, ((completed + failed) / total) * 100) : 0;
-  return <div class="delete-progress-backdrop" role="status" aria-live="polite">
-    <section class="delete-progress-card">
-      <div class="delete-progress-ring" style={{ background: `conic-gradient(#f87171 ${percent}%, #27272a 0)` }}>
-        <div class="delete-progress-inner"><TrashCanIcon /><strong>{Math.round(percent)}%</strong></div>
-      </div>
-      <p class="eyebrow">CLEANING UP</p>
+  return <div class="alert-dialog-backdrop" role="status" aria-live="polite">
+    <section class="alert-dialog">
       <h2>Moving files to Trash</h2>
-      <p class="muted">{completed + failed} of {total} processed · {bytes(cleanedBytes)} of {bytes(totalBytes)}</p>
-      {failed > 0 && <small class="delete-progress-warning">{failed} item{failed === 1 ? "" : "s"} could not be moved.</small>}
+      <div class="storage-progress"><span style={{ width: `${percent}%` }} /></div>
+      <p>{completed + failed} of {plural(total, "file")}, {bytes(cleanedBytes)} of {bytes(totalBytes)}</p>
+      {failed > 0 && <p class="error">{plural(failed, "file")} could not be moved.</p>}
     </section>
   </div>;
 }
 
 function CleanupToast(props: { result: CleanupResult; onClose: () => void }) {
+  const { moved, failed, bytes: size } = props.result;
   return <div class="cleanup-toast" role="status" aria-live="polite">
-    <div class="cleanup-toast-icon">✦</div>
-    <div class="cleanup-toast-copy"><strong>{props.result.failed ? "Cleanup partially complete" : "Cleanup complete"}</strong><span>{props.result.moved} file{props.result.moved === 1 ? "" : "s"} moved to Trash · {bytes(props.result.bytes)} logical space released</span>{props.result.failed > 0 && <small>{props.result.failed} item{props.result.failed === 1 ? "" : "s"} failed. You can retry them.</small>}</div>
-    <Button size="sm" variant="ghost" onClick={props.onClose} aria-label="Dismiss cleanup summary">×</Button>
+    <Icon name={failed ? "trash" : "check"} />
+    <div class="cleanup-toast-copy"><strong>{failed ? "Some files were not moved" : "Moved to Trash"}</strong><span>{plural(moved, "file")}, {bytes(size)}</span>{failed > 0 && <small>{plural(failed, "file")} failed. You can try again.</small>}</div>
+    <Button class="icon-button" size="sm" variant="ghost" onClick={props.onClose} aria-label="Dismiss cleanup summary"><Icon name="close" /></Button>
   </div>;
 }
 
@@ -205,7 +199,7 @@ function CommandPalette(props: {
   kind: Kind;
   search: string;
   view: "grid" | "list";
-  sections: Array<[Kind, string, string]>;
+  sections: Array<[Kind, string, IconName]>;
   onSearch: (value: string) => void;
   onKind: (value: Kind) => void;
   onToggleView: () => void;
@@ -221,7 +215,7 @@ function CommandPalette(props: {
       id: "search",
       label: `Search for “${query.trim()}”`,
       detail: "Apply server-side library search",
-      icon: "⌕",
+      icon: "search" as IconName,
       run: () => { props.onSearch(query.trim()); props.onClose(); },
     }] : []),
     ...props.sections.map(([key, label, icon]) => ({
@@ -235,7 +229,7 @@ function CommandPalette(props: {
       id: "view",
       label: props.view === "grid" ? "Switch to list view" : "Switch to grid view",
       detail: "Change how your library is arranged",
-      icon: props.view === "grid" ? "☷" : "▦",
+      icon: (props.view === "grid" ? "list" : "grid") as IconName,
       run: () => { props.onToggleView(); props.onClose(); },
     },
   ];
@@ -252,43 +246,38 @@ function CommandPalette(props: {
 
   return <div class="command-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) props.onClose(); }}>
     <section class="command-palette" role="dialog" aria-modal="true" aria-label="Library command palette" onMouseDown={(event) => event.stopPropagation()}>
-      <div class="command-input-row"><span aria-hidden="true">⌕</span><input ref={inputRef} value={query} onInput={(event) => setQuery((event.target as HTMLInputElement).value)} onKeyDown={onKeyDown} placeholder="Search files, views, and actions…" aria-label="Search commands" /><kbd>ESC</kbd></div>
+      <div class="command-input-row"><Icon name="search" /><input ref={inputRef} value={query} onInput={(event) => setQuery((event.target as HTMLInputElement).value)} onKeyDown={onKeyDown} placeholder="Search files, views, and actions…" aria-label="Search commands" /></div>
       <div class="command-list scroll-fade-y" role="listbox" aria-label="Commands">
-        {filtered.length ? filtered.map((command, index) => <button class={`command-item ${index === activeIndex ? "active" : ""}`} type="button" role="option" aria-selected={index === activeIndex} onMouseEnter={() => setActiveIndex(index)} onClick={command.run} key={command.id}><span class="command-item-icon">{command.icon}</span><span class="command-item-copy"><strong>{command.label}</strong><small>{command.detail}</small></span><span class="command-item-arrow">↵</span></button>) : <div class="command-empty">No matching actions.</div>}
+        {filtered.length ? filtered.map((command, index) => <button class={`command-item ${index === activeIndex ? "active" : ""}`} type="button" role="option" aria-selected={index === activeIndex} onMouseEnter={() => setActiveIndex(index)} onClick={command.run} key={command.id}><Icon name={command.icon} /><strong>{command.label}</strong><small>{command.detail}</small></button>) : <div class="command-empty">No matching actions.</div>}
       </div>
-      <footer class="command-footer"><span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span><span><kbd>↵</kbd> Select</span><span><kbd>ESC</kbd> Close</span></footer>
     </section>
   </div>;
 }
 
-function StorageSummary(props: {
-  usage: number;
-  quota: number | null | undefined;
-  nodeCapacity?: number;
-  nodeUsed?: number;
-  nodeAvailable?: number;
-  nodeLogicalUsage?: number;
-  showNodeOverall?: boolean;
-  compact?: boolean;
-  class?: string;
-}) {
-  const hasQuota = props.quota !== null && props.quota !== undefined;
-  const hasNodeStats = props.nodeCapacity !== undefined;
-  if (!hasQuota && !hasNodeStats) {
-    return <Card class={`storage-summary ${props.compact ? "storage-summary-compact" : ""} ${props.class || ""}`.trim()}>
-      <div class="storage-summary-heading"><span>Storage</span><strong>Unlimited</strong></div>
-      <div class="storage-summary-meta"><span>{bytes(props.usage)} used</span><span>No quota limit</span></div>
-    </Card>;
-  }
-  const total = hasQuota ? props.quota! : props.nodeCapacity!;
-  const used = hasQuota ? props.usage : props.nodeUsed ?? props.usage;
-  const remaining = hasQuota ? remainingBytes(props.usage, props.quota) : props.nodeAvailable ?? 0;
-  return <Card class={`storage-summary ${props.compact ? "storage-summary-compact" : ""} ${props.class || ""}`.trim()}>
-    <div class="storage-summary-heading"><span>{hasQuota ? "Your quota" : "Device storage"}</span><strong>{hasQuota ? `${bytes(total)} allocated` : `${bytes(total)} total`}</strong></div>
-    <div class="storage-progress"><span style={{ width: `${usagePercent(used, total)}%` }} /></div>
-    <div class="storage-summary-meta"><span>{bytes(used)} {hasQuota ? "used by you" : "used on device"}</span><span>{bytes(remaining ?? 0)} {hasQuota ? "remaining" : "free"}</span></div>
-    {props.showNodeOverall && <div class="storage-summary-overall"><span>All-user logical usage</span><strong>{bytes(props.nodeLogicalUsage ?? 0)}</strong></div>}
-  </Card>;
+function StorageSummary(props: { storage: StorageState; showNodeOverall: boolean }) {
+  const { usage, quota, nodeCapacity, nodeUsed, nodeAvailable, nodeLogicalUsage } = props.storage;
+  const hasQuota = quota !== null && quota !== undefined;
+  const total = hasQuota ? quota : nodeCapacity;
+  const used = hasQuota ? usage : nodeUsed ?? usage;
+  const free = hasQuota ? remainingBytes(usage, quota) : nodeAvailable;
+  return <div class="storage-summary">
+    {total == null ? <p>{bytes(usage)} used, no limit</p> : <>
+      <strong>{bytes(free ?? 0)} free</strong>
+      <div class="storage-progress"><span style={{ width: `${usagePercent(used, total)}%` }} /></div>
+      <p>{bytes(used)} of {bytes(total)} used {hasQuota ? "by you" : "on this device"}</p>
+      {props.showNodeOverall && <p>{bytes(nodeLogicalUsage ?? 0)} stored by everyone</p>}
+    </>}
+  </div>;
+}
+
+function LoginFrame(props: { children: ComponentChildren }) {
+  return <main class="login-shell">
+    <section class="login-door">
+      <h1>Your files, on your own machine.</h1>
+      <p>Photos, documents and backups stay on hardware you control.</p>
+    </section>
+    <section class="login-side"><div class="login-card"><Logo />{props.children}</div></section>
+  </main>;
 }
 
 function Login(props: { onLogin: (user: User) => void }) {
@@ -327,20 +316,15 @@ function Login(props: { onLogin: (user: User) => void }) {
     }
   }
   return (
-    <main class="login-shell">
-      <Card class="login-card">
-        <div class="brand-mark">LG</div>
-        <p class="eyebrow">PRIVATE STORAGE</p>
-        <h1>Your library, your machine.</h1>
-        <p class="muted">Sign in to browse your files, photos, and videos.</p>
+    <LoginFrame>
+        <h2>Sign in to LocalGarage</h2>
         <form onSubmit={submit}>
           <label>Username<Input value={username} onInput={(e) => setUsername((e.target as HTMLInputElement).value)} required /></label>
           <label>Password<Input type="password" value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} required /></label>
           {error && <p class="error">{error}</p>}
           <Button disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
         </form>
-      </Card>
-    </main>
+    </LoginFrame>
   );
 }
 
@@ -369,11 +353,8 @@ function PasswordReset(props: { user: User; onComplete: (user: User) => void; lo
     }
   }
   return (
-    <main class="login-shell">
-      <Card class="login-card reset-card">
-        <Badge>FIRST LOGIN</Badge>
-        <p class="eyebrow">SECURE YOUR ACCOUNT</p>
-        <h1>Choose a new password.</h1>
+    <LoginFrame>
+        <h2>Choose a new password</h2>
         <p class="muted">The administrator’s temporary password can only be used once. Set a permanent password for {props.user.username}.</p>
         <form onSubmit={submit}>
           <label>New password<Input type="password" minLength={12} value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} required autoFocus /></label>
@@ -382,8 +363,7 @@ function PasswordReset(props: { user: User; onComplete: (user: User) => void; lo
           <Button disabled={busy}>{busy ? "Saving…" : "Set password"}</Button>
           <Button type="button" variant="ghost" onClick={() => void request("/v1/auth/logout", { method: "POST" }).finally(props.logout)}>Sign out</Button>
         </form>
-      </Card>
-    </main>
+    </LoginFrame>
   );
 }
 
@@ -410,11 +390,11 @@ function TrashScreen(props: {
   };
   return <div class="modal-backdrop" onClick={props.close}>
     <section class="trash-modal" onClick={(event) => event.stopPropagation()}>
-      <Button class="close-button" variant="ghost" onClick={props.close} aria-label="Close trash">×</Button>
-      <div class="section-heading"><div><p class="eyebrow">RECOVERABLE STORAGE</p><h2>Trash</h2><p class="muted">Deleted files stay recoverable for 30 days, then are permanently purged.</p></div><Badge>{trashCountLabel(props.rows.length, props.hasMore)}</Badge></div>
+      <Button class="close-button" variant="ghost" onClick={props.close} aria-label="Close trash"><Icon name="close" /></Button>
+      <div class="section-heading"><div><h2>Trash</h2><p class="muted">Files are deleted for good after 30 days.</p></div><Badge>{trashCountLabel(props.rows.length, props.hasMore)}</Badge></div>
       <div class="trash-actions"><Button size="sm" variant="outline" disabled={!props.rows.length || props.loading} onClick={() => setConfirmation("restore-all")}>Restore all in Trash</Button><Button size="sm" variant="destructive" disabled={!props.rows.length || props.loading} onClick={() => setConfirmation("purge-all")}>Delete all in Trash forever</Button></div>
       {props.error && <div class="error-banner">{props.error}</div>}
-      {props.loading ? <div class="trash-loading"><div class="spinner" />Loading deleted files…</div> : props.rows.length ? <div class="trash-list">{props.rows.map((row) => <div class="trash-row" key={`${row.name}-${row.version}`}><div class={`trash-icon kind-${row.kind}`}>{kindIcon(row.kind)}</div><div class="trash-copy"><strong title={row.name}>{row.name}</strong><small>{row.kind} · {bytes(row.size)} · deleted {formatDate(row.deleted_at_unix_ms)}</small><small class="trash-expiry">Auto-purges {formatDate(row.expires_at_unix_ms)}</small></div><div class="trash-row-actions"><Button size="sm" variant="outline" onClick={() => props.restore(row)}>Restore</Button><Button size="sm" variant="ghost" onClick={() => setConfirmation(row)}>Delete forever</Button></div></div>)}{props.hasMore && <div class="trash-more"><Button size="sm" variant="outline" disabled={props.loadingMore} onClick={props.loadMore}>{props.loadingMore ? "Loading…" : "Load more"}</Button></div>}</div> : <div class="empty-state trash-empty"><div class="empty-icon">♢</div><h3>Trash is empty</h3><p>Deleted files will appear here for 30 days.</p></div>}
+      {props.loading ? <div class="trash-loading"><div class="spinner" />Loading deleted files…</div> : props.rows.length ? <div class="trash-list">{props.rows.map((row) => <div class="trash-row" key={`${row.name}-${row.version}`}><Icon name={kindIcon(row.kind)} /><div class="trash-copy"><strong title={row.name}>{row.name}</strong><small>{bytes(row.size)}, deleted {formatDate(row.deleted_at_unix_ms)}, kept until {formatDate(row.expires_at_unix_ms)}</small></div><div class="trash-row-actions"><Button size="sm" variant="outline" onClick={() => props.restore(row)}>Restore</Button><Button size="sm" variant="ghost" onClick={() => setConfirmation(row)}>Delete forever</Button></div></div>)}{props.hasMore && <div class="trash-more"><Button size="sm" variant="outline" disabled={props.loadingMore} onClick={props.loadMore}>{props.loadingMore ? "Loading…" : "Load more"}</Button></div>}</div> : <div class="empty-state"><Icon name="trash" /><h3>Trash is empty</h3><p>Deleted files will appear here for 30 days.</p></div>}
       <AlertDialog
         open={confirmation !== null}
         title={confirmation === "restore-all" || confirmation === "purge-all" ? bulkTrashTitle(confirmation) : "Delete forever?"}
@@ -470,24 +450,22 @@ function Preview(props: {
   }
   return (
     <div class="modal-backdrop" onClick={props.close}>
-      <section class="preview-modal" onClick={(e) => e.stopPropagation()}>
-        <Button class="close-button" variant="ghost" onClick={props.close} aria-label="Close preview">×</Button>
+      <section class="preview-modal" onClick={(e) => { if (e.target !== e.currentTarget) e.stopPropagation(); }}>
+        <Button class="close-button" variant="ghost" onClick={props.close} aria-label="Close preview"><Icon name="close" /></Button>
         {props.total > 1 && <>
-          <button type="button" class="lightbox-nav lightbox-prev" onClick={props.onPrev} aria-label="Previous file">‹</button>
-          <button type="button" class="lightbox-nav lightbox-next" onClick={props.onNext} aria-label="Next file">›</button>
+          <button type="button" class="lightbox-nav lightbox-prev" onClick={props.onPrev} aria-label="Previous file"><Icon name="left" /></button>
+          <button type="button" class="lightbox-nav lightbox-next" onClick={props.onNext} aria-label="Next file"><Icon name="right" /></button>
         </>}
         {props.row.kind === "photo" && props.people?.active && <PhotoWithFaces key={props.row.name} photo={props.row.name} src={url} people={props.people.people} request={request} onChanged={props.peopleChanged} />}
         {props.row.kind === "photo" && !props.people?.active && <img class="preview-image" src={url} decoding="async" alt={props.row.name} />}
         {props.row.kind === "video" && <video class="preview-video" src={url} controls autoPlay playsInline preload="metadata" />}
-        {props.row.kind !== "photo" && props.row.kind !== "video" && <div class="file-preview"><div class="empty-icon">{kindIcon(props.row.kind)}</div><h2>{props.row.name}</h2><p>{bytes(props.row.size)} · {props.row.kind}</p></div>}
+        {props.row.kind !== "photo" && props.row.kind !== "video" && <div class="file-preview"><Icon name={kindIcon(props.row.kind)} /><h2>{props.row.name}</h2><p>This file has no preview. Download it to open it.</p></div>}
         {error && <div class="error-banner">{error}</div>}
         <footer class="preview-footer">
           <div class="preview-meta">
             <strong>{props.row.name}</strong>
             <small>
-              {props.total > 1 ? `${props.index + 1} / ${props.total} · ` : ""}
-              {bytes(props.row.size)} · {formatDate(timelineTimestamp(props.row))}
-              {props.row.tags?.length ? ` · ${props.row.tags.join(", ")}` : ""}
+              {[props.total > 1 && `${props.index + 1} of ${props.total}`, bytes(props.row.size), formatDate(timelineTimestamp(props.row)), ...props.row.tags ?? []].filter(Boolean).join(", ")}
             </small>
           </div>
           <div class="preview-actions"><a class="ui-button ui-button-default ui-button-sm" href={url} download>Download</a><Button size="sm" variant="destructive" disabled={busy} onClick={() => setConfirmOpen(true)}>{busy ? "Moving…" : "Delete"}</Button></div>
@@ -622,38 +600,36 @@ function Admin(props: { close: () => void; currentUser: User; onSearchRefresh?: 
   return (
     <div class="modal-backdrop" onClick={props.close}>
       <section class="admin-modal" onClick={(e) => e.stopPropagation()}>
-        <Button class="close-button" variant="ghost" onClick={props.close} aria-label="Close administration">×</Button>
-        <p class="eyebrow">ADMINISTRATION</p>
-        <h2>Accounts & storage</h2>
-        <p class="muted">Provision private accounts and edit logical plaintext quotas. Physical deduplication stays shared across the node.</p>
+        <Button class="close-button" variant="ghost" onClick={props.close} aria-label="Close administration"><Icon name="close" /></Button>
+        <div><h1>Administration</h1><p class="muted">Accounts, storage limits and the health of this device.</p></div>
         <div class="storage-summary-grid">
-          <Card class="admin-stat"><span>Total users</span><strong>{users.length}</strong><small>{unlimitedUsers} unlimited</small></Card>
-          <Card class="admin-stat"><span>Device capacity</span><strong>{bytes(nodeStorage.capacity)}</strong><small>{bytes(nodeStorage.available)} free · {bytes(nodeStorage.used)} used</small></Card>
-          <Card class="admin-stat"><span>Allocated quotas</span><strong>{bytes(totalAllocated)}</strong><small>{bytes(allocatedRemaining)} allocated remaining</small></Card>
-          <Card class="admin-stat"><span>All-user logical usage</span><strong>{bytes(nodeStorage.logicalUsage)}</strong><small>Across every library</small></Card>
+          <div class="stat"><span>Total users</span><strong>{users.length}</strong><small>{unlimitedUsers} unlimited</small></div>
+          <div class="stat"><span>Device capacity</span><strong>{bytes(nodeStorage.capacity)}</strong><small>{bytes(nodeStorage.available)} free, {bytes(nodeStorage.used)} used</small></div>
+          <div class="stat"><span>Allocated quotas</span><strong>{bytes(totalAllocated)}</strong><small>{bytes(allocatedRemaining)} allocated remaining</small></div>
+          <div class="stat"><span>All-user logical usage</span><strong>{bytes(nodeStorage.logicalUsage)}</strong><small>Across every library</small></div>
         </div>
-        <Card class="provision-card">
-          <div class="section-heading"><div><h3>Create member</h3><p class="muted">A random one-time password is shown once after creation.</p></div><Badge>OWNER SCOPED</Badge></div>
+        <section class="admin-section">
+          <div class="section-heading"><div><h3>Create member</h3><p class="muted">A random one-time password is shown once after creation.</p></div></div>
           <form class="admin-form" onSubmit={create}>
             <label>Username<Input value={username} onInput={(e) => setUsername((e.target as HTMLInputElement).value)} placeholder="alice" required /></label>
             <label>Quota (GB)<Input type="number" min="0" step="0.01" value={quota} onInput={(e) => setQuota((e.target as HTMLInputElement).value)} placeholder="Optional" /></label>
             <Button disabled={busy}>{busy ? "Creating…" : "Create user"}</Button>
           </form>
           {temporaryPassword && <div class="secret-callout"><div><strong>Temporary password</strong><p>Copy this now. It will not be displayed again.</p><code>{temporaryPassword}</code></div><Button size="sm" variant="outline" onClick={() => void navigator.clipboard?.writeText(temporaryPassword)}>Copy</Button></div>}
-        </Card>
-        {searchStatus && <Card class="diagnostics-card">
-          <div class="section-heading"><div><h3>Semantic search (Embedder)</h3><p class="muted">{searchStatus.active ? `${searchStatus.model} · ${searchStatus.dim}d · ${searchStatus.indexed_count}/${searchStatus.total_count} indexed` : searchStatus.encrypted_blocked ? "Paused on encrypted vault (pass --embedder-allow-encrypted)" : "Optional HTTP embedder not configured (--embedder-url)"}</p></div>{searchStatus.active && <Button size="sm" variant="outline" disabled={reindexing} onClick={() => void triggerReindex()}>{reindexing ? "Indexing…" : "Reindex now"}</Button>}</div>
+        </section>
+        {searchStatus && <section class="admin-section">
+          <div class="section-heading"><div><h3>Semantic search (Embedder)</h3><p class="muted">{searchStatus.active ? `${searchStatus.model}, ${searchStatus.indexed_count} of ${searchStatus.total_count} files indexed` : searchStatus.encrypted_blocked ? "Paused on encrypted vault (pass --embedder-allow-encrypted)" : "Optional HTTP embedder not configured (--embedder-url)"}</p></div>{searchStatus.active && <Button size="sm" variant="outline" disabled={reindexing} onClick={() => void triggerReindex()}>{reindexing ? "Indexing…" : "Reindex now"}</Button>}</div>
           {searchStatus.last_error && <p class="error">{searchStatus.last_error}</p>}
-        </Card>}
-        <Card class="diagnostics-card">
+        </section>}
+        <section class="admin-section">
           <div class="section-heading"><div><h3>Node diagnostics</h3><p class="muted">Authoritative health and capacity from the daemon.</p></div><Button size="sm" variant="outline" onClick={() => void inspectDiagnostics()}>Refresh</Button></div>
-          {diagnostic && <div class="diagnostics-grid"><span>Health<strong>{diagnostic.status}</strong></span><span>Journal<strong>LSN {diagnostic.next_lsn}</strong><small>{diagnostic.journal_segments} segments · {bytes(diagnostic.journal_bytes)} · recovery {diagnostic.recovery_state}</small></span><span>Capacity<strong>{bytes(diagnostic.physical_used_bytes)} used</strong><small>{bytes(diagnostic.physical_available_bytes)} free / {bytes(diagnostic.physical_capacity_bytes)} total</small></span><span>Integrity<strong>{diagnostic.corrupt_payloads ? diagnostic.corrupt_payloads + " corrupt" : "clean"}</strong><small>{diagnostic.stray_payloads} stray · {diagnostic.missing_payloads} missing · {diagnostic.durability}</small></span></div>}
-        </Card>
+          {diagnostic && <div class="diagnostics-grid"><div class="stat">Health<strong>{diagnostic.status}</strong></div><div class="stat">Journal<strong>LSN {diagnostic.next_lsn}</strong><small>{diagnostic.journal_segments} segments, {bytes(diagnostic.journal_bytes)}, recovery {diagnostic.recovery_state}</small></div><div class="stat">Capacity<strong>{bytes(diagnostic.physical_used_bytes)} used</strong><small>{bytes(diagnostic.physical_available_bytes)} free / {bytes(diagnostic.physical_capacity_bytes)} total</small></div><div class="stat">Integrity<strong>{diagnostic.corrupt_payloads ? diagnostic.corrupt_payloads + " corrupt" : "clean"}</strong><small>{diagnostic.stray_payloads} stray, {diagnostic.missing_payloads} missing, {diagnostic.durability}</small></div></div>}
+        </section>
         {error && <div class="error-banner">{error}</div>}
         <div class="user-table">
           <div class="user-row user-heading"><span>User</span><span>Usage / remaining</span><span>Quota</span><span>State</span><span /></div>
           {users.map((user) => <div class="user-row" key={user.id}>
-            <div><strong>{user.username}</strong><small>{user.role}{user.must_change_password ? " · password reset pending" : ""}{user.username === props.currentUser.username ? " · current account" : ""}</small></div>
+            <div><strong>{user.username}</strong><small>{user.role}{user.must_change_password ? ", password reset pending" : ""}{user.username === props.currentUser.username ? ", current account" : ""}</small></div>
             <div class="usage-cell"><strong>{bytes(user.usage_bytes)}</strong><small>{user.quota_bytes === null ? "Unlimited" : `${bytes(remainingBytes(user.usage_bytes, user.quota_bytes) ?? 0)} remaining`}</small><div class="storage-progress"><span style={{ width: `${usagePercent(user.usage_bytes, user.quota_bytes)}%` }} /></div></div>
             <Input class="quota-input" type="number" min="0" step="0.01" value={quotaInputs[user.username] ?? ""} placeholder="Unlimited" onInput={(e) => setQuotaInputs({ ...quotaInputs, [user.username]: (e.target as HTMLInputElement).value })} />
             <Button size="sm" disabled={user.username === props.currentUser.username} title={user.username === props.currentUser.username ? "You cannot disable the account you are using" : undefined} variant={user.enabled ? "outline" : "default"} onClick={() => void toggle(user)}>{user.username === props.currentUser.username ? "Current" : user.enabled ? "Disable" : "Enable"}</Button>
@@ -673,24 +649,21 @@ function LibraryItem(props: LibraryItemProps) {
   const scorePct = props.row.score !== undefined ? `${Math.round(Math.max(0, Math.min(1, props.row.score)) * 100)}%` : null;
   if (props.view === "list") {
     return <button class={`library-row${state}`} aria-pressed={props.selecting ? props.selected : undefined} aria-label={props.selecting ? `${props.selected ? "Deselect" : "Select"} ${props.row.name}` : `Open ${props.row.name}`} onClick={activate}>
-      {props.selecting && <span class="selection-check" aria-hidden="true">{props.selected ? "✓" : ""}</span>}
-      <span class={`library-row-icon kind-${props.row.kind}`}>{kindIcon(props.row.kind)}</span>
-      <span class="library-row-name"><strong title={props.row.name}>{props.row.name}</strong><small>{props.row.kind} · {formatDate(timelineTimestamp(props.row))}{props.row.tags?.length ? ` · ${props.row.tags.join(", ")}` : ""}{scorePct ? ` · ${scorePct} match` : ""}</small></span>
-      <span class="library-row-size">{bytes(props.row.size)}</span>
-      <span class="library-row-date">{formatDate(timelineTimestamp(props.row))}</span>
-      <span class="library-row-arrow">→</span>
+      {props.selecting ? <span class="selection-check" aria-hidden="true"><Icon name="check" /></span> : <Icon name={kindIcon(props.row.kind)} />}
+      <strong title={props.row.name}>{props.row.name}</strong>
+      <span class="library-row-kind muted">{[scorePct && `${scorePct} match`, props.row.kind, ...props.row.tags ?? []].filter(Boolean).join(", ")}</span>
+      <span class="library-row-size muted">{bytes(props.row.size)}</span>
+      <span class="library-row-date muted">{formatDate(timelineTimestamp(props.row))}</span>
     </button>;
   }
   return <button class={`library-card${state}`} aria-pressed={props.selecting ? props.selected : undefined} aria-label={props.selecting ? `${props.selected ? "Deselect" : "Select"} ${props.row.name}` : `Open ${props.row.name}`} onClick={activate}>
-    {props.selecting && <span class="selection-check selection-check-card" aria-hidden="true">{props.selected ? "✓" : ""}</span>}
+    {props.selecting && <span class="selection-check selection-check-card" aria-hidden="true"><Icon name="check" /></span>}
     {scorePct && <span class="score-pill">{scorePct}</span>}
     {props.row.kind === "photo" ? <img src={thumbnailApiUrl(props.row.name)} loading="lazy" decoding="async" draggable={false} alt={props.row.name} /> :
-      props.row.kind === "video" ? <div class="library-card-media video-placeholder" aria-hidden="true"><span class="play-mark">▶</span></div> :
-      <div class={`library-card-file kind-${props.row.kind}`}><span>{kindIcon(props.row.kind)}</span><small>{props.row.kind}</small></div>}
+      <span class="library-card-file"><Icon name={props.row.kind === "video" ? "play" : kindIcon(props.row.kind)} /></span>}
     <span class="library-card-footer">
       <strong title={props.row.name}>{props.row.name}</strong>
-      <small>{bytes(props.row.size)} · {formatDate(timelineTimestamp(props.row))}</small>
-      {props.row.tags && props.row.tags.length > 0 && <span class="tag-pills">{props.row.tags.map((tag) => <span class="tag-pill" key={tag}>{tag}</span>)}</span>}
+      <small>{[bytes(props.row.size), ...props.row.tags ?? []].join(", ")}</small>
     </span>
   </button>;
 }
@@ -700,13 +673,12 @@ function TimelineGrid(props: { rows: Row[]; refreshing: boolean; open: (row: Row
   return <div class={`timeline-library ${props.refreshing ? "is-refreshing" : ""}`} aria-busy={props.refreshing}>
     {buckets.map((bucket, index) => {
       const previous = buckets[index - 1];
-      const showYear = !previous || previous.yearKey !== bucket.yearKey;
-      const showMonth = showYear || previous.monthKey !== bucket.monthKey;
       return <section class="timeline-day" key={bucket.dayKey}>
-        {showYear && <h2 class="timeline-year">{bucket.yearLabel}</h2>}
-        {showMonth && <h3 class="timeline-month">{bucket.monthLabel}</h3>}
-        <div class="timeline-day-heading"><strong>{bucket.dayLabel}</strong><small>{bucket.rows.length} item{bucket.rows.length === 1 ? "" : "s"}</small></div>
-        <div class="library-grid timeline-grid">{bucket.rows.map((row) => <LibraryItem key={`${row.name}-${row.version}`} row={row} view="grid" selecting={props.selecting} selected={props.selectedNames.has(row.name)} onSelect={props.onSelect} open={() => props.open(row)} />)}</div>
+        {previous?.monthKey !== bucket.monthKey && <h2 class="timeline-month">{bucket.yearLabel === bucket.monthLabel ? bucket.monthLabel : `${bucket.monthLabel} ${bucket.yearLabel}`}</h2>}
+        <div class="timeline-row">
+        <div class="timeline-day-heading"><strong>{bucket.dayLabel}</strong><small>{plural(bucket.rows.length, "file")}</small></div>
+        <div class="library-grid">{bucket.rows.map((row) => <LibraryItem key={`${row.name}-${row.version}`} row={row} view="grid" selecting={props.selecting} selected={props.selectedNames.has(row.name)} onSelect={props.onSelect} open={() => props.open(row)} />)}</div>
+        </div>
       </section>;
     })}
   </div>;
@@ -727,13 +699,12 @@ function UploadStatusBar(props: { items: UploadItem[]; fading: boolean; onDismis
   const detail = current?.name || (failed ? "Review the upload error above" : `${completed} file${completed === 1 ? "" : "s"} saved`);
   return <div class={`upload-status-bar ${failed ? "has-error" : ""} ${props.fading ? "is-fading" : ""}`} role="status" aria-live="polite">
     <div class="upload-status-heading">
-      <span class={`upload-status-dot ${failed ? "danger" : active ? "active" : "complete"}`} aria-hidden="true" />
       <strong>{label}</strong>
       <span class="upload-status-detail" title={detail}>{detail}</span>
       <span class="upload-status-percent">{Math.round(progress)}%</span>
-      {!active && <button class="upload-status-dismiss" type="button" onClick={props.onDismiss} aria-label="Dismiss upload status">×</button>}
+      {!active && <button class="search-clear" type="button" onClick={props.onDismiss} aria-label="Dismiss upload status"><Icon name="close" /></button>}
     </div>
-    <div class="upload-status-track" aria-hidden="true"><span style={{ width: `${progress}%` }} /></div>
+    <div class="storage-progress" aria-hidden="true"><span style={{ width: `${progress}%` }} /></div>
   </div>;
 }
 
@@ -773,7 +744,7 @@ function Library(props: { user: User; logout: () => void }) {
   const [deleteProgress, setDeleteProgress] = useState<DeleteProgressState | null>(null);
   const [cleanupResult, setCleanupResult] = useState<CleanupResult | null>(null);
   const [dragging, setDragging] = useState(false);
-  const [storage, setStorage] = useState({
+  const [storage, setStorage] = useState<StorageState>({
     usage: props.user.usage_bytes ?? 0,
     quota: props.user.quota_bytes,
     nodeCapacity: props.user.node_capacity_bytes,
@@ -786,9 +757,9 @@ function Library(props: { user: User; logout: () => void }) {
   const trashAbort = useRef<AbortController | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const dragDepth = useRef(0);
-  const sections: Array<[Kind, string, string]> = [
-    ["all", "Library", "⌂"], ["photo", "Photos", "◉"], ["video", "Videos", "▶"],
-    ["document", "Documents", "▤"], ["audio", "Audio", "◌"], ["archive", "Archives", "▧"],
+  const sections: Array<[Kind, string, IconName]> = [
+    ["all", "Library", "all"], ["photo", "Photos", "photo"], ["video", "Videos", "video"],
+    ["document", "Documents", "document"], ["audio", "Audio", "audio"], ["archive", "Archives", "archive"],
   ];
 
   async function refreshSearchStatus() {
@@ -1154,6 +1125,8 @@ function Library(props: { user: User; logout: () => void }) {
     return searchStatus.available_tags.length ? searchStatus.available_tags : searchStatus.smart_tags;
   }, [searchStatus]);
 
+  const storageSummary = <StorageSummary storage={storage} showNodeOverall={props.user.role === "admin"} />;
+
   return <div
     class="app-shell"
     onDragEnter={(e: DragEvent) => { e.preventDefault(); dragDepth.current += 1; if (dragDepth.current === 1) setDragging(true); }}
@@ -1162,50 +1135,54 @@ function Library(props: { user: User; logout: () => void }) {
     onDrop={(e: DragEvent) => { e.preventDefault(); dragDepth.current = 0; setDragging(false); const files = Array.from(e.dataTransfer?.files || []); if (files.length) void uploadFiles(files); }}
   >
     <aside class="sidebar">
-      <div class="brand"><span class="brand-mark small">LG</span><span>LocalGarage</span></div>
-      <nav>{sections.map((section) => <button class={kind === section[0] && !peopleActive ? "nav-item active" : "nav-item"} onClick={() => navigate(section[0])} key={section[0]}><span>{section[2]}</span>{section[1]}</button>)}{people?.active && <button class={peopleActive ? "nav-item active" : "nav-item"} onClick={openPeople}><span>☺</span>People</button>}</nav>
-      <button class={`nav-item trash-link ${trashOpen ? "active" : ""}`} onClick={() => setTrashOpen(true)}><span>♢</span>Trash</button>
-      {props.user.role === "admin" && <button class="nav-item admin-link" onClick={() => setAdmin(true)}><span>⚙</span>Admin</button>}
-      <StorageSummary class="sidebar-storage" usage={storage.usage} quota={storage.quota} nodeCapacity={storage.nodeCapacity} nodeUsed={storage.nodeUsed} nodeAvailable={storage.nodeAvailable} nodeLogicalUsage={storage.nodeLogicalUsage} showNodeOverall={props.user.role === "admin"} compact />
-      <div class="sidebar-footer"><span class="avatar">{props.user.username.slice(0, 1).toUpperCase()}</span><span class="user-name">{props.user.username}</span><Button class="icon-button" variant="ghost" onClick={() => void request("/v1/auth/logout", { method: "POST" }).finally(props.logout)}>↪</Button></div>
+      <div class="brand"><Logo /><span>LocalGarage</span></div>
+      <nav>{sections.map((section) => <button class={kind === section[0] && !peopleActive ? "nav-item active" : "nav-item"} onClick={() => navigate(section[0])} key={section[0]}><Icon name={section[2]} />{section[1]}</button>)}{people?.active && <button class={peopleActive ? "nav-item active" : "nav-item"} onClick={openPeople}><Icon name="people" />People</button>}</nav>
+      <button class={`nav-item trash-link ${trashOpen ? "active" : ""}`} onClick={() => setTrashOpen(true)}><Icon name="trash" />Trash</button>
+      {props.user.role === "admin" && <button class="nav-item admin-link" onClick={() => setAdmin(true)}><Icon name="admin" />Admin</button>}
+      {storageSummary}
+      <div class="sidebar-footer"><span class="user-name"><strong>{props.user.username}</strong><small>{props.user.role === "admin" ? "Administrator" : "Member"}</small></span><Button class="icon-button" variant="ghost" title="Sign out" aria-label="Sign out" onClick={() => void request("/v1/auth/logout", { method: "POST" }).finally(props.logout)}><Icon name="signout" /></Button></div>
     </aside>
     <main class="content">
-      <header class="topbar"><div><p class="eyebrow">PRIVATE LIBRARY</p><h1>{title}</h1></div><div class="topbar-actions"><StorageSummary class="header-storage" usage={storage.usage} quota={storage.quota} nodeCapacity={storage.nodeCapacity} nodeUsed={storage.nodeUsed} nodeAvailable={storage.nodeAvailable} nodeLogicalUsage={storage.nodeLogicalUsage} showNodeOverall={props.user.role === "admin"} compact /><label class="upload-button">＋ Upload<input type="file" multiple onChange={upload} /></label></div></header>
+      <header class="topbar">
+        {!peopleOpen && <div class="search-box">
+          <Icon name="search" />
+          <input ref={searchInputRef} value={search} onInput={(e) => setSearch((e.target as HTMLInputElement).value)} placeholder={semanticReady ? "Search by meaning or name (dog, receipts, invoice…)" : "Search your library"} />
+          {search && <button type="button" class="search-clear" onClick={() => setSearch("")} aria-label="Clear search"><Icon name="close" /></button>}
+          {semanticReady && <button type="button" class={`mode-pill ${searchMode !== "lexical" ? "is-ai" : ""}`} onClick={() => setSearchMode((m) => nextSearchMode(m))} title="Switch search mode">{SEARCH_MODE_LABELS[searchMode]}</button>}
+          <kbd role="button" tabIndex={0} onClick={() => setCommandOpen(true)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") setCommandOpen(true); }}>Ctrl K</kbd>
+        </div>}
+        <label class="ui-button upload-button"><Icon name="upload" /><span>Upload</span><input type="file" multiple onChange={upload} /></label>
+      </header>
+      <div class="page-head">
+        <div class="page-title"><h1>{title}</h1>{!peopleOpen && <span class="muted">{plural(rows.length, "file")}{(page > 1 || nextAfter) && " on this page"}</span>}</div>
+        {!peopleOpen && <div class="page-tools">
+          <Button size="sm" variant="outline" onClick={() => { setSelectMode((current) => !current); setSelectedNames([]); }}>{selectMode ? "Cancel selection" : "Delete multiple"}</Button>
+          <div class="view-toggle" role="group" aria-label="Library view"><Button size="sm" variant="ghost" aria-pressed={view === "grid"} onClick={() => setView("grid")} title="Grid view"><Icon name="grid" /></Button><Button size="sm" variant="ghost" aria-pressed={view === "list"} onClick={() => setView("list")} title="List view"><Icon name="list" /></Button></div>
+        </div>}
+      </div>
       {peopleOpen ? <PeopleScreen people={people?.people ?? []} onOpen={(item) => showPerson(item.id)} /> : <>
       {person && <PersonBar key={person.id} person={person} request={request} onChanged={() => void refreshPeople()} onClose={() => showPerson(null)} />}
-      <section class="toolbar">
-        <div class={`search-box ${semanticReady ? "has-ai" : ""}`}>
-          <span aria-hidden="true">⌕</span>
-          <input ref={searchInputRef} class="ui-input" value={search} onInput={(e) => setSearch((e.target as HTMLInputElement).value)} placeholder={semanticReady ? "Search by meaning or name (dog, receipts, invoice…)" : "Search your library"} />
-          {search && <button type="button" class="search-clear" onClick={() => setSearch("")} aria-label="Clear search">×</button>}
-          {semanticReady && <button type="button" class={`mode-pill ${searchMode !== "lexical" ? "is-ai" : ""}`} onClick={() => setSearchMode((m) => nextSearchMode(m))} title="Switch search mode">{SEARCH_MODE_LABELS[searchMode]}</button>}
-          <kbd role="button" tabIndex={0} onClick={() => setCommandOpen(true)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") setCommandOpen(true); }}>⌘ K</kbd>
-        </div>
-        <span class="toolbar-meta">{rows.length} loaded</span>
-        <Button size="sm" variant={selectMode ? "default" : "outline"} onClick={() => { setSelectMode((current) => !current); setSelectedNames([]); }}>{selectMode ? "Cancel selection" : "Delete multiple"}</Button>
-        <div class="view-toggle" role="group" aria-label="Library view"><Button size="sm" variant={view === "grid" ? "default" : "ghost"} aria-pressed={view === "grid"} onClick={() => setView("grid")} title="Grid view">▦</Button><Button size="sm" variant={view === "list" ? "default" : "ghost"} aria-pressed={view === "list"} onClick={() => setView("list")} title="List view">☷</Button></div>
-      </section>
       {semanticReady && smartChips.length > 0 && <div class="smart-chips scroll-fade-x" role="toolbar" aria-label="Smart filters">
         <button type="button" class={`smart-chip ${activeTag === "" ? "active" : ""}`} onClick={() => setActiveTag("")}>All</button>
         {smartChips.map((tag) => {
-          const [label, icon] = SMART_TAG_META[tag] || [tag, "✦"];
-          return <button type="button" key={tag} class={`smart-chip ${activeTag === tag ? "active" : ""}`} onClick={() => setActiveTag((cur) => cur === tag ? "" : tag)}><span aria-hidden="true">{icon}</span>{label}</button>;
+          const label = SMART_TAG_META[tag]?.[0] || tag;
+          return <button type="button" key={tag} class={`smart-chip ${activeTag === tag ? "active" : ""}`} onClick={() => setActiveTag((cur) => cur === tag ? "" : tag)}>{label}</button>;
         })}
-        <span class="ai-status-pill" title={searchStatus?.model || undefined}>{searchStatus?.pending_count ? `✦ Indexing ${searchStatus.indexed_count}/${searchStatus.total_count}` : `✦ AI Ready (${searchStatus?.indexed_count || 0})`}</span>
+        <span class="ai-status-pill" title={searchStatus?.model || undefined}>{searchStatus?.pending_count ? `Indexing ${searchStatus.indexed_count} of ${searchStatus.total_count}` : `AI ready, ${plural(searchStatus?.indexed_count || 0, "file")}`}</span>
       </div>}
-      {selectMode && <div class="selection-toolbar"><span><strong>{selectedNames.length}</strong> selected{selectedNames.length > 0 && ` · ${bytes(selectedSize)}`}</span><div><Button size="sm" variant="ghost" onClick={() => setSelectedNames([])} disabled={!selectedNames.length}>Clear</Button><Button size="sm" variant="destructive" onClick={() => setDeleteDialogOpen(true)} disabled={!selectedNames.length}>Delete selected</Button></div></div>}
-      {loading && rows.length > 0 && <div class="refresh-strip" role="status"><span class="mini-spinner" />Refreshing {title.toLowerCase()}…</div>}
+      {selectMode && <div class="selection-toolbar"><span><strong>{selectedNames.length}</strong> selected{selectedNames.length > 0 && `, ${bytes(selectedSize)}`}</span><div><Button size="sm" variant="ghost" onClick={() => setSelectedNames([])} disabled={!selectedNames.length}>Clear</Button><Button size="sm" variant="destructive" onClick={() => setDeleteDialogOpen(true)} disabled={!selectedNames.length}>Delete selected</Button></div></div>}
+      {loading && rows.length > 0 && <div class="refresh-strip" role="status"><span class="spinner" />Refreshing {title.toLowerCase()}…</div>}
       {error && <div class="error-banner">{error}</div>}
-      {loading && rows.length === 0 ? <div class="loading-grid">{Array.from({ length: 8 }, (_, index) => <div class="skeleton" key={index} />)}</div> : rows.length === 0 ? <div class="empty-state"><div class="empty-icon">⌁</div><h2>{search || activeTag || personId ? "No matching files" : "Nothing here yet"}</h2><p>{search || activeTag || personId ? "Try another query, switch search mode, or clear active filters." : "Drop files anywhere or upload to start building your private library."}</p>{(search || activeTag || personId) && <Button size="sm" variant="outline" onClick={() => showPerson(null)}>Clear filters</Button>}</div> : view === "grid" ?
+      {loading && rows.length === 0 ? <div class="loading-grid">{Array.from({ length: 8 }, (_, index) => <div class="skeleton" key={index} />)}</div> : rows.length === 0 ? <div class="empty-state"><Icon name={kind === "all" ? "upload" : kindIcon(kind)} /><h2>{search || activeTag || personId ? "No matching files" : "Nothing here yet"}</h2><p>{search || activeTag || personId ? "Try another query, switch search mode, or clear active filters." : "Drop files anywhere or upload to start building your private library."}</p>{(search || activeTag || personId) && <Button size="sm" variant="outline" onClick={() => showPerson(null)}>Clear filters</Button>}</div> : view === "grid" ?
         (isSemanticRanked
           ? <div class={`library-grid ${loading ? "is-refreshing" : ""}`} aria-busy={loading}>{rows.map((row) => <LibraryItem key={`${row.name}-${row.version}`} row={row} view="grid" selecting={selectMode} selected={selectedNameSet.has(row.name)} onSelect={toggleSelection} open={() => setSelected(row)} />)}</div>
           : <TimelineGrid rows={rows} refreshing={loading} open={setSelected} selecting={selectMode} selectedNames={selectedNameSet} onSelect={toggleSelection} />) :
         <div class={`library-list ${loading ? "is-refreshing" : ""}`} aria-busy={loading}>{rows.map((row) => <LibraryItem key={`${row.name}-${row.version}`} row={row} view={view} selecting={selectMode} selected={selectedNameSet.has(row.name)} onSelect={toggleSelection} open={() => setSelected(row)} />)}</div>}
-      {rows.length > 0 && <Pagination page={page} pageSize={120} hasPrevious={page > 1} hasNext={Boolean(nextAfter)} loading={loading} onPrevious={goPrevious} onNext={goNext} />}
+      {rows.length > 0 && <Pagination page={page} hasPrevious={page > 1} hasNext={Boolean(nextAfter)} loading={loading} onPrevious={goPrevious} onNext={goNext} />}
       </>}
     </main>
-    {dragging && <div class="drop-overlay" aria-hidden="true"><div class="drop-overlay-card"><span>⬆</span><strong>Drop files to upload</strong><small>Stored directly in your private LocalGarage library</small></div></div>}
-    <MobileNav sections={sections} active={kind} onNavigate={navigate} trashOpen={trashOpen} onTrash={() => setTrashOpen(true)} adminOpen={admin} isAdmin={props.user.role === "admin"} onAdmin={() => setAdmin(true)} peopleActive={peopleActive} onPeople={people?.active ? openPeople : undefined} />
+    {dragging && <div class="drop-overlay" aria-hidden="true"><Icon name="upload" /><h2>Drop files to upload</h2></div>}
+    <MobileNav sections={sections} active={kind} onNavigate={navigate} trashOpen={trashOpen} onTrash={() => setTrashOpen(true)} adminOpen={admin} isAdmin={props.user.role === "admin"} onAdmin={() => setAdmin(true)} peopleActive={peopleActive} onPeople={people?.active ? openPeople : undefined} storage={storageSummary} />
     {selected && <Preview row={selected} index={Math.max(0, selectedIndex)} total={rows.length} onPrev={() => setSelected(rows[(selectedIndex - 1 + rows.length) % rows.length] || null)} onNext={() => setSelected(rows[(selectedIndex + 1) % rows.length] || null)} close={() => setSelected(null)} people={people} peopleChanged={() => { void refreshPeople(); if (personId) void loadPage(page, pageCursors[page - 1] ?? null); }} deleted={(result) => { setSelected(null); void refreshPeople(); setCleanupResult(result); setPage(1); setPageCursors([null]); void loadPage(1, null); void refreshStorage(); if (trashOpen) void loadTrash(); }} />}
     {trashOpen && <TrashScreen rows={trashRows} loading={trashLoading} hasMore={trashNextAfter !== null} loadingMore={trashLoadingMore} loadMore={() => void loadMoreTrash()} error={trashError} close={() => setTrashOpen(false)} restore={restoreTrash} purge={(row) => void purgeTrash(row)} restoreAll={() => void restoreAllTrash()} purgeAll={() => void purgeTrash()} />}
     {admin && <Admin close={() => setAdmin(false)} currentUser={props.user} onSearchRefresh={() => void refreshSearchStatus()} />}
@@ -1218,11 +1195,11 @@ function Library(props: { user: User; logout: () => void }) {
   </div>;
 }
 
-function Pagination(props: { page: number; pageSize: number; hasPrevious: boolean; hasNext: boolean; loading: boolean; onPrevious: () => void; onNext: () => void }) {
+function Pagination(props: { page: number; hasPrevious: boolean; hasNext: boolean; loading: boolean; onPrevious: () => void; onNext: () => void }) {
   return <nav class="pagination" aria-label="Library pagination">
-    <Button size="sm" variant="outline" disabled={!props.hasPrevious || props.loading} onClick={props.onPrevious}>← Previous</Button>
-    <span class="pagination-status" aria-live="polite"><strong>Page {props.page}</strong><small>{props.pageSize} per page</small></span>
-    <Button size="sm" variant="outline" disabled={!props.hasNext || props.loading} onClick={props.onNext}>{props.loading ? "Loading…" : "Next →"}</Button>
+    <Button size="sm" variant="outline" disabled={!props.hasPrevious || props.loading} onClick={props.onPrevious}><Icon name="left" />Previous</Button>
+    <span aria-live="polite">Page {props.page}</span>
+    <Button size="sm" variant="outline" disabled={!props.hasNext || props.loading} onClick={props.onNext}>Next<Icon name="right" /></Button>
   </nav>;
 }
 
@@ -1235,7 +1212,7 @@ function Root() {
       setUser(result);
     }).catch(() => setUser(null)).finally(() => setLoading(false));
   }, []);
-  if (loading) return <div class="empty-state"><div class="spinner" />Connecting…</div>;
+  if (loading) return <div class="boot"><Logo />Connecting…</div>;
   if (!user) return <Login onLogin={setUser} />;
   if (user.must_change_password) return <PasswordReset user={user} onComplete={setUser} logout={() => { csrfToken = ""; setUser(null); }} />;
   return <Library user={user} logout={() => { csrfToken = ""; setUser(null); }} />;
