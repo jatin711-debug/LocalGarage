@@ -246,7 +246,7 @@ POST   /v1/people/{id}/reject        # {"photo", "box"}: this is not them
 
 LocalGarage ships two dashboards sharing the exact same REST API and security boundaries:
 
-1. **Embedded Preact Dashboard (`/app`)** — Compiled into the Rust binary (~75 KiB JS / ~35 KiB CSS). Runs anywhere (Termux, Raspberry Pi, mobile browsers, air-gapped LANs) with zero JavaScript runtime required.
+1. **Embedded Preact Dashboard (`/app`)** — Compiled into the Rust binary (~73 KiB JS / ~25 KiB CSS), with the same look as the desktop dashboard. Runs anywhere (Termux, Raspberry Pi, mobile browsers, air-gapped LANs) with zero JavaScript runtime required.
 2. **React Desktop Dashboard (`web/desktop`)** — Enhanced desktop experience built with Vite and served by Bun (`bun run desktop:serve`) or Deno (`web/desktop-server.deno.ts`).
 
 Key UX highlights in both clients:

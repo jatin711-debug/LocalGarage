@@ -748,7 +748,7 @@ server is for local development, not a production tunnel origin.
 
 Both UIs provide:
 
-- responsive dark dashboard and accessible loading/error/empty states;
+- responsive light and dark dashboard and accessible loading/error/empty states;
 - Photos and Videos gallery views over the common library query;
 - Files and recent-upload list views;
 - debounced filters, cursor pagination, lazy thumbnails, and windowing for

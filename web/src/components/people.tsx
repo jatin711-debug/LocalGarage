@@ -1,6 +1,6 @@
 import type { JSX } from "preact";
 import { useEffect, useId, useState } from "preact/hooks";
-import { AlertDialog, Button, Input } from "./ui";
+import { AlertDialog, Button, Icon, Input } from "./ui";
 import { thumbnailApiUrl } from "../shared/helpers";
 import type { RequestFn } from "../shared/helpers";
 import {
@@ -39,8 +39,8 @@ export function PeopleScreen({ people, onOpen }: { people: Person[]; onOpen: (pe
   if (!people.length)
     return (
       <div class="empty-state">
-        <div class="empty-icon">☺</div>
-        <h2>No people yet.</h2>
+        <Icon name="people" />
+        <h2>No people yet</h2>
         <p>Open a photo, choose a face under it, and type a name. That person's other photos are then found for you.</p>
       </div>
     );

@@ -36,8 +36,9 @@ The application uses authenticated account cookies, echoes the login CSRF token
 on browser mutations, and uploads through the same bounded 4 MiB resumable
 session protocol as other clients.
 
-The dark dashboard includes Photos, Videos, and file-library views plus an
-administrator account panel. Admins can create member accounts with an
+The dashboard follows the system light or dark theme. It includes Photos,
+Videos, and file-library views plus an administrator account panel. Admins can
+create member accounts with an
 optional logical plaintext quota; the response contains a generated one-time
 password that must be handed to the user securely. The first login renders a
 mandatory password-change screen, and the user cannot access library routes
