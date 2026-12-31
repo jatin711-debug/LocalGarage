@@ -17,6 +17,9 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # About 10 minutes is normal. Without this, a hung test holds a runner for
+    # the default 6 hours.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
