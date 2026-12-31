@@ -1339,16 +1339,21 @@ pub async fn list_objects(
     .into_response())
 }
 
-/// GET /v1/search/status — derived semantic search configuration and indexing progress.
+/// GET /v1/search/status — derived semantic search configuration and indexing
+/// progress. Admins see the whole node, everyone else only their own files.
 pub async fn search_status(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    authenticate_scoped(&state, &headers, "objects:read")?;
+    let principal = authenticate_scoped(&state, &headers, "objects:read")?;
     state.metrics().requests.fetch_add(1, RELAXED);
+    let owner = principal
+        .owner_prefix()
+        .filter(|_| !principal.is_admin())
+        .map(|prefix| format!("{prefix}/"));
     let search = state.search().clone();
     let reader = state.reader();
-    let status = tokio::task::spawn_blocking(move || search.status(&reader))
+    let status = tokio::task::spawn_blocking(move || search.status(&reader, owner.as_deref()))
         .await
         .map_err(|_| ApiError::engine_unusable())?;
     Ok(Json(status).into_response())
@@ -1407,7 +1412,7 @@ pub async fn search_reindex(
 
     let search = state.search().clone();
     let reader = state.reader();
-    let status = tokio::task::spawn_blocking(move || search.status(&reader))
+    let status = tokio::task::spawn_blocking(move || search.status(&reader, None))
         .await
         .map_err(|_| ApiError::engine_unusable())?;
 

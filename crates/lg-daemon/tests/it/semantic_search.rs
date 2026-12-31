@@ -340,6 +340,27 @@ async fn semantic_search_multimodal_tags_owner_isolation_and_delete_test() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(post_rebuild_search["names"], json!(["scans/file_99.txt"]));
+
+    // 6. The status covers the whole node for admins, but only their own files
+    // for members, who also do not get the error: it can quote any file.
+    let status = put_bytes(&rebuilt_app, "bad.txt", &alice_token, b"poison".to_vec()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let body = Some(json!({"sync_batch": 16}));
+    let uri = "/v1/search/reindex";
+    let (status, _) = send_json(&rebuilt_app, "POST", uri, &admin_token, body).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let all_tags = json!(["documents", "pets", "receipts"]);
+    for (who, token, counts, tags, sees_error) in [
+        ("admin", &admin_token, [2, 3, 1], all_tags.clone(), true),
+        ("alice", &alice_token, [2, 3, 1], all_tags, false),
+        ("bob", &bob_token, [1, 1, 0], json!(["pets"]), false),
+    ] {
+        let (_, status) = send_json(&rebuilt_app, "GET", "/v1/search/status", token, None).await;
+        let seen = ["indexed_count", "total_count", "pending_count"].map(|key| &status[key]);
+        assert_eq!(json!(seen), json!(counts), "{who}: {status}");
+        assert_eq!(status["available_tags"], tags, "{who}");
+        assert_eq!(status["last_error"].is_string(), sees_error, "{who}");
+    }
 }
 
 /// Search once stopped after 20,000 files, so anything later in the alphabet

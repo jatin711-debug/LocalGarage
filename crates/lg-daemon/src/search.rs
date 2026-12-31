@@ -319,7 +319,11 @@ impl SearchService {
     }
 
     /// Build a live status snapshot from the derived SQLite index.
-    pub fn status(&self, reader: &lg_core::EngineReader) -> SearchStatus {
+    ///
+    /// With an `owner` prefix the counts and tags cover only that account, and
+    /// the last error is left out, because it can quote someone else's file.
+    /// `None` covers the whole node.
+    pub fn status(&self, reader: &lg_core::EngineReader, owner: Option<&str>) -> SearchStatus {
         let smart_tags: Vec<&'static str> = SMART_TAG_ANCHORS.iter().map(|(k, _)| *k).collect();
         let Some(cfg) = &self.config else {
             return SearchStatus {
@@ -340,7 +344,7 @@ impl SearchService {
         let dim = cfg.normalized_dim();
         let (indexed_count, total_count, available_tags) = if self.is_active() {
             reader
-                .embedding_stats(&cfg.model, dim)
+                .embedding_stats(owner.unwrap_or_default(), &cfg.model, dim)
                 .unwrap_or((0, 0, Vec::new()))
         } else {
             (0, 0, Vec::new())
@@ -357,7 +361,7 @@ impl SearchService {
             indexing: self.is_indexing(),
             available_tags,
             smart_tags,
-            last_error: self.last_error(),
+            last_error: self.last_error().filter(|_| owner.is_none()),
         }
     }
 

@@ -2158,8 +2158,14 @@ impl EngineReader {
             .unindexed_live_objects(model, dim, limit)
     }
 
-    pub fn embedding_stats(&self, model: &str, dim: u32) -> Result<(u64, u64, Vec<String>)> {
-        self.index_reader()?.embedding_stats(model, dim)
+    /// `(indexed, total, tags)` of the distinct live contents under `prefix`.
+    pub fn embedding_stats(
+        &self,
+        prefix: &str,
+        model: &str,
+        dim: u32,
+    ) -> Result<(u64, u64, Vec<String>)> {
+        self.index_reader()?.embedding_stats(prefix, model, dim)
     }
 
     /// Distinct live photos not yet scanned for faces by `model`, newest first.

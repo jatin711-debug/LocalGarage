@@ -357,7 +357,7 @@ fn owner_sql(name: &str) -> String {
 /// names by name makes that two index lookups instead of a scan of all names.
 const NAMED_AS: &str = "n.name = v.name AND v.content_hash";
 
-/// Restricts [`LIVE_PHOTOS`] to names under the owner prefix bound to `?1`.
+/// Restricts live names `n` to those under the owner prefix bound to `?1`.
 const OWNED_NAMES: &str = "n.name >= ?1 AND n.name < ?1 || X'FF'";
 
 /// Keeps only the match `m` that decides who a face is shown as. Without the
@@ -3437,33 +3437,46 @@ impl IndexReader {
     }
 
     /// Return `(indexed_live_distinct, total_live_distinct, available_tags)` for
-    /// live objects under `(model, dim)`.
-    pub fn embedding_stats(&self, model: &str, dim: u32) -> Result<(u64, u64, Vec<String>)> {
+    /// live objects whose name starts with `prefix`, under `(model, dim)`.
+    pub fn embedding_stats(
+        &self,
+        prefix: &str,
+        model: &str,
+        dim: u32,
+    ) -> Result<(u64, u64, Vec<String>)> {
         let total_live: i64 = self.conn.query_row(
-            "SELECT COUNT(DISTINCT v.content_hash)
-             FROM names n
-             JOIN object_versions v ON v.object_id = n.object_id AND v.version = n.version",
-            [],
+            &format!(
+                "SELECT COUNT(DISTINCT v.content_hash)
+                 FROM names n
+                 JOIN object_versions v ON v.object_id = n.object_id AND v.version = n.version
+                 WHERE {OWNED_NAMES}"
+            ),
+            params![prefix],
             |row| row.get(0),
         )?;
         let indexed_live: i64 = self.conn.query_row(
-            "SELECT COUNT(DISTINCT v.content_hash)
-             FROM names n
-             JOIN object_versions v ON v.object_id = n.object_id AND v.version = n.version
-             JOIN object_embeddings e
-               ON e.content_hash = v.content_hash AND e.model = ?1 AND e.dim = ?2",
-            params![model, i64::from(dim)],
+            &format!(
+                "SELECT COUNT(DISTINCT v.content_hash)
+                 FROM names n
+                 JOIN object_versions v ON v.object_id = n.object_id AND v.version = n.version
+                 JOIN object_embeddings e
+                   ON e.content_hash = v.content_hash AND e.model = ?2 AND e.dim = ?3
+                 WHERE {OWNED_NAMES}"
+            ),
+            params![prefix, model, i64::from(dim)],
             |row| row.get(0),
         )?;
-        let mut stmt = self.conn.prepare_cached(
+        // CROSS JOIN makes SQLite start from the names. Left to choose, it
+        // reads every name again for each tag.
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT DISTINCT t.tag
-             FROM object_tags t
-             JOIN object_versions v ON v.content_hash = t.content_hash
-             JOIN names n ON n.object_id = v.object_id AND n.version = v.version
-             WHERE t.model = ?1
-             ORDER BY t.tag ASC",
-        )?;
-        let rows = stmt.query_map(params![model], |row| row.get::<_, String>(0))?;
+             FROM names n
+             CROSS JOIN object_versions v ON v.object_id = n.object_id AND v.version = n.version
+             CROSS JOIN object_tags t ON t.content_hash = v.content_hash AND t.model = ?2
+             WHERE {OWNED_NAMES}
+             ORDER BY t.tag ASC"
+        ))?;
+        let rows = stmt.query_map(params![prefix, model], |row| row.get::<_, String>(0))?;
         let mut tags = Vec::new();
         for row in rows {
             tags.push(row?);
