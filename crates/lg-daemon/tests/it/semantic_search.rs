@@ -10,7 +10,9 @@ use axum::{Json, Router};
 use lg_core::crypto::MasterKey;
 use lg_core::durability::PlatformDurability;
 use lg_core::engine::{init, Engine, EngineConfig};
-use lg_daemon::auth::{create_account, mint, mint_user_token, TokenStore};
+use lg_daemon::auth::{
+    create_account, generate_temporary_password, mint, mint_user_token, TokenStore,
+};
 use lg_daemon::search::EmbedderConfig;
 use lg_daemon::{router, AppState, DaemonConfig};
 use serde_json::{json, Value};
@@ -353,7 +355,8 @@ async fn the_status_tells_members_only_about_their_own_files() {
     let (mut engine, _) = Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
     let admin = mint(&mut engine, "admin").unwrap().secret;
     let mut member = |name: &str| {
-        let account = create_account(&mut engine, name, "password-123456", "member", None).unwrap();
+        let password = generate_temporary_password().unwrap();
+        let account = create_account(&mut engine, name, &password, "member", None).unwrap();
         let scopes = vec!["objects:read".to_string(), "objects:write".to_string()];
         mint_user_token(&mut engine, &account, name, scopes)
             .unwrap()
