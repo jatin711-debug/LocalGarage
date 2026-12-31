@@ -342,6 +342,63 @@ async fn semantic_search_multimodal_tags_owner_isolation_and_delete_test() {
     assert_eq!(post_rebuild_search["names"], json!(["scans/file_99.txt"]));
 }
 
+/// The status once counted every account's files for everyone, and listed the
+/// smart tags and the last error of files the caller cannot open.
+#[tokio::test]
+async fn the_status_tells_members_only_about_their_own_files() {
+    let (embedder_url, _server) = spawn_mock_embedder(Arc::new(AtomicBool::new(false))).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("vault");
+    init(&root).unwrap();
+    let (mut engine, _) = Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
+    let admin = mint(&mut engine, "admin").unwrap().secret;
+    let mut member = |name: &str| {
+        let account = create_account(&mut engine, name, "password-123456", "member", None).unwrap();
+        let scopes = vec!["objects:read".to_string(), "objects:write".to_string()];
+        mint_user_token(&mut engine, &account, name, scopes)
+            .unwrap()
+            .secret
+    };
+    let (alice, bob, carol) = (member("alice"), member("bob"), member("carol"));
+    let tokens = TokenStore::load(&engine).unwrap();
+    let config = DaemonConfig {
+        embedder: Some(EmbedderConfig::new(embedder_url)),
+        ..DaemonConfig::default()
+    };
+    let app = router(AppState::new(engine, tokens, config));
+
+    for (token, name, text) in [
+        (&alice, "a.txt", "tax invoice"),
+        (&alice, "b.txt", "my dog"),
+        (&bob, "c.txt", "my dog"),
+    ] {
+        let status = put_bytes(&app, name, token, text.as_bytes().to_vec()).await;
+        assert_eq!(status, StatusCode::CREATED, "{name}");
+    }
+    let reindex = || Some(json!({"sync_batch": 16}));
+    let (status, _) = send_json(&app, "POST", "/v1/search/reindex", &admin, reindex()).await;
+    assert_eq!(status, StatusCode::OK);
+    // Alice's next file is one the embedder rejects, so it stays pending.
+    let status = put_bytes(&app, "d.txt", &alice, b"poison".to_vec()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = send_json(&app, "POST", "/v1/search/reindex", &admin, reindex()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+    let everything = json!(["documents", "pets", "receipts"]);
+    for (who, token, counts, tags, sees_error) in [
+        ("admin", &admin, [2, 3, 1], everything.clone(), true),
+        ("alice", &alice, [2, 3, 1], everything, false),
+        ("bob", &bob, [1, 1, 0], json!(["pets"]), false),
+        ("carol", &carol, [0, 0, 0], json!([]), false),
+    ] {
+        let (_, status) = send_json(&app, "GET", "/v1/search/status", token, None).await;
+        let seen = ["indexed_count", "total_count", "pending_count"].map(|key| &status[key]);
+        assert_eq!(json!(seen), json!(counts), "{who}: {status}");
+        assert_eq!(status["available_tags"], tags, "{who}");
+        assert_eq!(status["last_error"].is_string(), sees_error, "{who}");
+    }
+}
+
 /// Search once stopped after 20,000 files, so anything later in the alphabet
 /// could not be found, not even by its exact name.
 #[tokio::test]

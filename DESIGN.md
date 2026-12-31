@@ -1109,7 +1109,7 @@ heterogeneous links this project targets.
 - **One Failure per Batch**: An embedder error ends the batch, so an offline server is not hammered, and moves that file behind all other pending ones, so a file that always fails cannot block them. The face scanner does the same.
 - **API & Graceful Degradation**:
   - `GET /v1/objects` accepts `mode=hybrid|semantic|lexical`, `tag=<smart_tag>`, and `min_score=<float>`. When the embedder is disabled or unreachable, `hybrid` seamlessly falls back to lexical matching without failing library browsing.
-  - `GET /v1/search/status` reports embedder availability, active model/dim, indexed/pending counts, and available smart tags.
+  - `GET /v1/search/status` reports embedder availability, active model/dim, indexed/pending counts, and available smart tags. Counts and tags cover the whole node for admins and only the caller's own files for everyone else; only admins get `last_error`, because it can quote a file.
   - `POST /v1/search/reindex` (admin-only) triggers an asynchronous re-scan of live objects (with optional `clear: true`).
 
 ### 9. People: Faces in Photos
