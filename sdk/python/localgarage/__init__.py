@@ -35,4 +35,4 @@ __all__ = [
     "SessionStatus",
     "SESSION_CHUNK_MAX",
 ]
-__version__ = "0.11.0"
+__version__ = "0.11.1"
