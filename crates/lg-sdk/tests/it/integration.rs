@@ -80,8 +80,62 @@ async fn sdk_put_get_head_delete_round_trip() {
     assert!(head_after.is_none());
 }
 
-#[tokio::test]
-async fn sdk_multipart_upload_session_workflow() {
+/// Longest one step of a watched test may take before it counts as stuck.
+const STEP_LIMIT: Duration = Duration::from_secs(60);
+
+/// Ends the test run, naming the step, when a test stops making progress.
+///
+/// This runs on its own thread and exits the process because a stuck runtime
+/// can neither fire a timer nor be dropped, so a panic might never be reported.
+struct Watchdog(std::sync::mpsc::Sender<&'static str>);
+
+impl Watchdog {
+    fn start(test: &'static str) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            use std::sync::mpsc::RecvTimeoutError;
+
+            let mut step = "starting";
+            loop {
+                match rx.recv_timeout(STEP_LIMIT) {
+                    Ok(next) => step = next,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => {
+                        // Written directly: the test harness holds back
+                        // `eprintln!` until a test ends, and this one will not.
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "\n{test} is stuck: \"{step}\" took over {STEP_LIMIT:?}"
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+        });
+        Watchdog(tx)
+    }
+
+    fn step(&self, name: &'static str) {
+        self.0.send(name).unwrap();
+    }
+}
+
+/// Not a `#[tokio::test]`, so that the watchdog also covers shutting down.
+#[test]
+fn sdk_multipart_upload_session_workflow() {
+    let watchdog = Watchdog::start("sdk_multipart_upload_session_workflow");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(multipart_upload_session_workflow(&watchdog));
+    watchdog.step("shut down");
+    drop(runtime);
+}
+
+async fn multipart_upload_session_workflow(watchdog: &Watchdog) {
+    watchdog.step("start the server");
     let (_tmp, addr, token) = spawn_test_server().await;
     let endpoint = format!("http://{addr}");
     let client = Client::with_token(&endpoint, &token).unwrap();
@@ -90,12 +144,14 @@ async fn sdk_multipart_upload_session_workflow() {
     let chunk1 = vec![66u8; 150_000]; // 150KB of 'B'
 
     // 1. Create session
+    watchdog.step("create the session");
     let session_id = client
         .create_upload_session("multipart_sdk.bin")
         .await
         .unwrap();
 
     // 2. Stage chunks
+    watchdog.step("stage chunk 0");
     let c0 = client
         .stage_chunk(&session_id, 0, chunk0.clone())
         .await
@@ -103,6 +159,7 @@ async fn sdk_multipart_upload_session_workflow() {
     assert_eq!(c0.seq, 0);
     assert_eq!(c0.len, 100_000);
 
+    watchdog.step("stage chunk 1");
     let c1 = client
         .stage_chunk(&session_id, 1, chunk1.clone())
         .await
@@ -111,22 +168,26 @@ async fn sdk_multipart_upload_session_workflow() {
     assert_eq!(c1.len, 150_000);
 
     // 3. Status check
+    watchdog.step("read the session");
     let stat = client.get_session(&session_id).await.unwrap();
     assert_eq!(stat.bytes, 250_000);
     assert_eq!(stat.chunk_count, 2);
 
     // 4. Commit session
+    watchdog.step("commit the session");
     let meta = client.commit_upload_session(&session_id).await.unwrap();
     assert_eq!(meta.name, "multipart_sdk.bin");
     assert_eq!(meta.size, 250_000);
 
     // 5. Download and verify
+    watchdog.step("download the object");
     let mut expected = chunk0;
     expected.extend_from_slice(&chunk1);
     let downloaded = client.get("multipart_sdk.bin").await.unwrap();
     assert_eq!(downloaded, expected);
 
     // 6. Range read via SDK
+    watchdog.step("download a range");
     let partial = client
         .get_range("multipart_sdk.bin", 99_995, Some(100_004))
         .await
