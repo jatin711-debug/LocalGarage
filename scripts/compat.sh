@@ -10,8 +10,12 @@ newer=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 work=$(mktemp -d)
 daemon=
 finish() {
-  if [ -n "$daemon" ]; then kill "$daemon" 2>/dev/null || true; fi
-  rm -rf "$work"
+  if [ -n "$daemon" ]; then
+    kill "$daemon" 2>/dev/null || true
+    wait "$daemon" 2>/dev/null || true # Windows removes no open files
+  fi
+  cd /
+  rm -rf "$work" || true
 }
 trap finish EXIT
 cd "$work"

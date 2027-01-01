@@ -2252,14 +2252,32 @@ fn a_running_scrub_holds_nothing_up_and_raises_no_false_alarm() {
         engine.put(&format!("old{i}"), &big(i)[..]).unwrap();
     }
 
+    let round = |engine: &mut TestEngine, n: u32| {
+        let doomed = format!("old{}", n % 80);
+        if engine.delete(&doomed).unwrap() {
+            engine.purge_with_lsn(&doomed).unwrap();
+        }
+        engine
+            .put(&format!("new{n}"), &big(n as u8 ^ 0x55)[..])
+            .unwrap();
+        engine.pack_small_blobs(u64::MAX).unwrap();
+        engine.collect_garbage(u64::MAX).unwrap();
+        engine.roll_journal().unwrap();
+        engine.compact(0).unwrap();
+    };
+    let started = std::time::Instant::now();
+    round(&mut engine, 0);
+    // Long enough for several rounds, however slow this disk is.
+    let scrub_time = (started.elapsed() * 10).max(Duration::from_millis(500));
+
     let scrubber = engine.scrubber();
     let engine = std::sync::Mutex::new(engine);
     let surveyed = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let scrub = scope.spawn(|| {
-            // About half a second for what is stored now.
-            let bytes = 80 * big(0).len() as u64;
-            let pace = Pace::new(Some(bytes * 2), Default::default());
+            let bytes = 80.0 * big(0).len() as f64;
+            let rate = (bytes / scrub_time.as_secs_f64()) as u64;
+            let pace = Pace::new(Some(rate), Default::default());
             scrubber.run(pace, || {
                 surveyed.store(true, Ordering::SeqCst);
                 engine.lock().unwrap().hold_maintenance()
@@ -2267,20 +2285,9 @@ fn a_running_scrub_holds_nothing_up_and_raises_no_false_alarm() {
         });
         let mut rounds = 0u32;
         while !surveyed.load(Ordering::SeqCst) {
-            let mut engine = engine.lock().unwrap();
-            let doomed = format!("old{}", rounds % 80);
-            if engine.delete(&doomed).unwrap() {
-                engine.purge_with_lsn(&doomed).unwrap();
-            }
-            engine
-                .put(&format!("new{rounds}"), &big(rounds as u8 ^ 0x55)[..])
-                .unwrap();
             // Nothing holds maintenance off until the survey is over, and
             // that cannot happen while this thread has the engine.
-            engine.pack_small_blobs(u64::MAX).unwrap();
-            engine.collect_garbage(u64::MAX).unwrap();
-            engine.roll_journal().unwrap();
-            engine.compact(0).unwrap();
+            round(&mut engine.lock().unwrap(), rounds + 1);
             rounds += 1;
         }
         assert!(rounds > 3, "only {rounds} rounds ran beside the scrub");

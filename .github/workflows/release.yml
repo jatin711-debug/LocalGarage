@@ -43,9 +43,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # In Debian 12, because a program needs at least the C library it was
-          # built with. This one is in Debian 12, Raspberry Pi OS 12, Ubuntu
-          # 24.04, Fedora 37 and everything newer.
+          # In Debian 12, because what is built with the C library of the runner
+          # does not start on systems with an older one. These need glibc 2.34.
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
             container: rust:1-bookworm
