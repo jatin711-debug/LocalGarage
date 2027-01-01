@@ -6,7 +6,7 @@ What changes for people who run LocalGarage or use its API. Versions before
 
 How to update, and what to expect from it: [docs/UPGRADING.md](docs/UPGRADING.md).
 
-## [0.12.0] - unreleased
+## [0.12.0] - 2027-01-01
 
 This release is about not losing files and staying up. It fixes several ways in
 which acknowledged files could be lost or a node could be made unusable, so

@@ -1,8 +1,8 @@
-# LocalGarage (`lg`) — v0.11.2
+# LocalGarage (`lg`) — v0.12.0
 
 [![Rust](https://img.shields.io/badge/rust-stable-brightgreen.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.11.2-blue.svg)](https://github.com/jatin711-debug/LocalGarage/releases)
+[![Release](https://img.shields.io/badge/version-v0.12.0-blue.svg)](https://github.com/jatin711-debug/LocalGarage/releases)
 
 > **A durable, content-addressed storage engine and private cloud in a single binary.**  
 > Turn any ordinary machine — Linux box, Windows PC, macOS, NAS, Raspberry Pi, or Android phone (Termux) — into a bitrot-proof, verifiable, searchable storage node for your LAN and personal devices.

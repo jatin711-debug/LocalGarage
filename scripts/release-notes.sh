@@ -1,5 +1,6 @@
 #!/bin/sh
-# Prints the section of one version from CHANGELOG.md:
+# Prints the section of one version from CHANGELOG.md, with links that also work
+# on the page of the release:
 #   sh scripts/release-notes.sh v0.12.0
 set -eu
 
@@ -13,4 +14,5 @@ if [ -z "$notes" ]; then
   echo "CHANGELOG.md has no section for $version" >&2
   exit 1
 fi
-printf '%s\n' "$notes"
+files=https://github.com/jatin711-debug/LocalGarage/blob/v$version
+printf '%s\n' "$notes" | sed "s|](docs/|]($files/docs/|g"
