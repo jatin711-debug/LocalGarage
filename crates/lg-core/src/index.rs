@@ -485,6 +485,32 @@ impl Index {
         Ok(self.last_applied_lsn()?.map_or(0, |lsn| lsn + 1))
     }
 
+    /// The LSN replay would resume from according to the index file at `path`,
+    /// read without creating, upgrading or otherwise changing it. `None` when
+    /// there is no readable index of this node there.
+    pub fn peek_resume_from(path: &Path, node_id: NodeId) -> Option<Lsn> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let meta = |key: &str| {
+            conn.query_row(
+                "SELECT CAST(value AS TEXT) FROM meta WHERE key = ?1",
+                [key],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+        };
+        if meta("node_id")? != node_id.to_string() {
+            return None;
+        }
+        meta("last_applied_lsn")?
+            .parse::<Lsn>()
+            .ok()?
+            .checked_add(1)
+    }
+
     /// Force every committed index transaction to stable storage and return
     /// the cursor they reach.
     ///

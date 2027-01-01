@@ -684,9 +684,10 @@ for each segment with last_lsn >= last_applied_lsn:
     verify header, node_id, format_version
     for each frame:
         len implausible, or short read, or crc mismatch
-            in the tail segment
-                → truncate segment at last good offset, stop replay entirely
-            in any closed segment
+            in the tail segment, at or after last_applied_lsn + 1
+                → keep a copy of the cut bytes, truncate the segment at the
+                  last good offset, stop replay entirely
+            in the tail segment below that, or in any closed segment
                 → refuse to open; change nothing on disk
         lsn <= last_applied_lsn → skip
         unknown optional kind → advance last_applied_lsn only
@@ -714,33 +715,41 @@ Rules that matter more than they look:
    Keeping the valid prefix anyway is an explicit operator decision:
    `lg rebuild-index --salvage-journal`, which sets later segments aside as
    `*.orphan` rather than deleting them.
-5. **An index ahead of the journal is missing history.** The index only
-   applies records after their journal sync, so a cursor beyond the recovered
-   journal means synced records vanished. Opening anyway would reuse those
-   LSNs. The engine refuses; `rebuild-index` is the explicit way to accept the
-   shorter journal.
-6. **A writer that saw an I/O error stops.** After a failed append, roll, or
+5. **The index is the witness to what was acknowledged.** It only applies
+   records after their journal sync, so:
+   - damage in the *tail* segment below the index cursor is rot, not a torn
+     append. Replay refuses before it cuts anything;
+   - a cursor beyond the recovered journal means synced records vanished.
+     Opening anyway would reuse those LSNs, so the engine refuses;
+   - `rebuild-index` checks the journal against the old index before removing
+     it, and refuses on either. `--salvage-journal` is the explicit way to go
+     on without the missing history.
+6. **Recovery keeps every byte it cuts.** A torn tail is copied beside the
+   journal as `*.torn` (the newest 8 are kept) before the segment is cut. If
+   an intact record is found in the cut bytes, or whole segments are set
+   aside, they may be acknowledged history and are kept as `*.orphan`.
+7. **A writer that saw an I/O error stops.** After a failed append, roll, or
    fsync the on-disk tail is unknown, and after a failed fsync the kernel may
    report a later one as successful for pages it dropped. Every later append
    and sync is refused (`journal_unusable`) until reopen, where replay repairs
    the tail.
-7. **The cursor moves one record at a time.** The index applies only the
+8. **The cursor moves one record at a time.** The index applies only the
    record right after its cursor; a later one is refused (`IndexGap`), because
    moving the cursor past an unmaterialized record would hide it from every
    later replay. Only an index that has applied nothing starts wherever the
    retained journal starts.
-8. **A failed apply is caught up, not waited out.** An index apply can fail
+9. **A failed apply is caught up, not waited out.** An index apply can fail
    after the journal fsync: the record is history and the cursor stays behind
    it. Before the next write, admission, or maintenance step, the engine
    replays the records the index lacks from the journal, the same way opening
    does. Nothing is appended behind a stale index; if the catch-up fails too,
    the operation is refused (`index_stale`) and nothing is committed.
-9. **An index older than the journal is rebuilt.** If the index cursor is
-   older than the first record the journal still holds, the records it lacks
-   were compacted away and replay cannot catch it up. Opening rebuilds the
-   index from the journal and reports it. Checkpoints (below) make this
-   unreachable unless the device ignored a flush or an old `index.db` was put
-   back by hand.
+10. **An index older than the journal is rebuilt.** If the index cursor is
+    older than the first record the journal still holds, the records it lacks
+    were compacted away and replay cannot catch it up. Opening rebuilds the
+    index from the journal and reports it. Checkpoints (below) make this
+    unreachable unless the device ignored a flush or an old `index.db` was put
+    back by hand.
 
 `rebuild-index` is the same code path with `last_applied_lsn = 0`. It is allowed
 to drop in-flight sessions and then sweep their staging directories — nothing was

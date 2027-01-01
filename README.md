@@ -333,7 +333,7 @@ Shortcuts: `1`–`5` or `Tab` to switch views, `j/k` to move, `/` to filter, `R`
 - `lg scrub <PATH>` — Cryptographic BLAKE3 + CRC32C check across all loose, packed, and inline payloads.
 - `lg gc <PATH> [--apply]` — Preview (default) or reclaim unreferenced chunks past the 30-day grace period.
 - `lg compact <PATH> [--older-than-secs <SECS>]` — Copy live journal records forward and drop old segments.
-- `lg rebuild-index <PATH>` — Rebuild `index.db` from LSN 0 by replaying the journal.
+- `lg rebuild-index <PATH>` — Rebuild `index.db` from LSN 0 by replaying the journal. Refuses if acknowledged history is damaged or missing; `--salvage-journal` accepts that loss and keeps the cut history as `*.orphan`.
 - `lg backup start|status|verify` and `lg restore <BUNDLE_DIR> <EMPTY_TARGET_DIR>` — Verified online backups and full-scrub restores onto a clean target.
 
 ### Accounts, Tokens, Data, WebDAV & P2P

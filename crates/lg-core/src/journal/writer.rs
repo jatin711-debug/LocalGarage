@@ -68,9 +68,15 @@ impl<D: Durability> JournalWriter<D> {
         durability: D,
         config: JournalConfig,
     ) -> Result<(Self, ReplayOutcome)> {
-        Self::open_with(dir, node_id, durability, config, Lsn::MAX, |_, _, _, _| {
-            Ok(())
-        })
+        Self::recover(
+            dir,
+            node_id,
+            durability,
+            config,
+            Lsn::MAX,
+            None,
+            |_, _, _, _| Ok(()),
+        )
     }
 
     /// Recover the journal, handing every record at or above `from_lsn` to
@@ -78,6 +84,12 @@ impl<D: Durability> JournalWriter<D> {
     ///
     /// Recovery and materialization are one pass on purpose: the index cursor
     /// and the writer position come from the same scan, so they cannot drift.
+    ///
+    /// `from_lsn` also says what is known to be durable: the index applies a
+    /// record only after its sync, so every record below `from_lsn` was
+    /// acknowledged. A tail damaged below it is refused with
+    /// [`JournalIntegrity::DamagedTail`] and left untouched, unless the policy
+    /// is an explicit salvage.
     pub fn open_with<F>(
         dir: &Path,
         node_id: NodeId,
@@ -89,11 +101,38 @@ impl<D: Durability> JournalWriter<D> {
     where
         F: FnMut(Lsn, u8, u8, &[u8]) -> Result<()>,
     {
+        Self::recover(
+            dir,
+            node_id,
+            durability,
+            config,
+            from_lsn,
+            Some(from_lsn),
+            visit,
+        )
+    }
+
+    fn recover<F>(
+        dir: &Path,
+        node_id: NodeId,
+        durability: D,
+        config: JournalConfig,
+        from_lsn: Lsn,
+        index_next: Option<Lsn>,
+        visit: F,
+    ) -> Result<(Self, ReplayOutcome)>
+    where
+        F: FnMut(Lsn, u8, u8, &[u8]) -> Result<()>,
+    {
         std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
 
-        let outcome = replay::replay_with(dir, node_id, from_lsn, config.replay_policy, visit)?;
+        let mut outcome = replay::replay_with(dir, node_id, from_lsn, config.replay_policy, visit)?;
         if let Some(truncation) = &outcome.truncation {
-            replay::apply_truncation(dir, truncation, &outcome.superseded, &durability)?;
+            if let (ReplayPolicy::Strict, Some(index_next)) = (config.replay_policy, index_next) {
+                truncation.refuse_below(index_next)?;
+            }
+            outcome.set_aside =
+                replay::apply_truncation(dir, truncation, &outcome.superseded, &durability)?;
         }
 
         // Re-list after truncation: a segment whose header never landed has been

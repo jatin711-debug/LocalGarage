@@ -164,7 +164,7 @@ pub enum Error {
     #[error("the index has applied up to lsn {cursor} but was given lsn {lsn}; the records in between were never materialized")]
     IndexGap { cursor: u64, lsn: u64 },
 
-    #[error("the index has applied history up to lsn {index_next} but the journal ends at {journal_next}; durable history is missing from the journal. Restore it from a backup or replica, or run rebuild-index to accept the shorter journal")]
+    #[error("the index has applied history up to lsn {index_next} but the journal ends at {journal_next}; durable history is missing from the journal. Nothing was changed. Restore the journal from a backup, or accept the shorter journal with `rebuild-index --salvage-journal`")]
     IndexAhead { index_next: u64, journal_next: u64 },
 
     #[error("the journal writer stopped after an I/O failure ({detail}); nothing further can be committed until the data directory is reopened")]
@@ -224,13 +224,27 @@ pub enum JournalIntegrity {
     },
 
     #[error(
-        "{path} is damaged at byte {offset} ({reason}) and {later_segments} later segment(s) hold acknowledged history; refusing to truncate. Restore the journal from a backup or replica, or salvage the valid prefix explicitly"
+        "{path} is damaged at byte {offset} ({reason}) and {later_segments} later segment(s) hold acknowledged history; refusing to truncate. Restore the journal from a backup, or keep only the history before the damage with `rebuild-index --salvage-journal`"
     )]
     DamagedHistory {
         path: PathBuf,
         offset: u64,
         reason: &'static str,
         later_segments: usize,
+    },
+
+    /// The newest segment is damaged at a record the index has already
+    /// applied. The index only applies synced records, so this is not a torn
+    /// append: acknowledged history has rotted. Nothing on disk was changed.
+    #[error(
+        "{path} is damaged at byte {offset} ({reason}): lsn {lsn} can no longer be read, but the index applied history up to {index_next}, so acknowledged writes would be lost. Nothing was changed. Restore the journal from a backup, or keep only the history before the damage with `rebuild-index --salvage-journal`"
+    )]
+    DamagedTail {
+        path: PathBuf,
+        offset: u64,
+        reason: &'static str,
+        lsn: u64,
+        index_next: u64,
     },
 
     #[error("{path} is named for lsn {name_lsn} but its header says {header_lsn}")]

@@ -1495,9 +1495,10 @@ fn compaction_does_not_leak_chunk_refcounts() {
 /// The index only applies records after their journal sync. If the journal on
 /// disk ends before the index cursor, acknowledged history has vanished: the
 /// engine must refuse to open rather than hand those LSNs to new records.
-/// Rebuilding the index is the explicit way to accept the shorter journal.
+/// A plain rebuild refuses too, because it would throw away the only evidence;
+/// a salvage is the explicit way to accept the shorter journal.
 #[test]
-fn an_index_ahead_of_the_journal_refuses_to_open_until_rebuilt() {
+fn an_index_ahead_of_the_journal_refuses_to_open_until_salvaged() {
     let tmp = tempfile::tempdir().unwrap();
     init(tmp.path()).unwrap();
     let first_len;
@@ -1539,15 +1540,122 @@ fn an_index_ahead_of_the_journal_refuses_to_open_until_rebuilt() {
         Ok(_) => panic!("an index ahead of the journal must not open"),
     }
 
-    let (engine, _) = Engine::<PlatformDurability, lg_core::chunk::FixedChunker>::rebuild_index(
+    let refused = Engine::<PlatformDurability, lg_core::chunk::FixedChunker>::rebuild_index(
         tmp.path(),
         PlatformDurability,
         config(),
+    );
+    assert!(matches!(refused, Err(Error::IndexAhead { .. })));
+    assert!(tmp.path().join("index.db").exists(), "the evidence is kept");
+
+    let (engine, _) = Engine::<PlatformDurability, lg_core::chunk::FixedChunker>::rebuild_index(
+        tmp.path(),
+        PlatformDurability,
+        salvage_config(),
     )
     .unwrap();
     assert_eq!(read(&engine, "kept").as_deref(), Some(&b"first"[..]));
     assert_eq!(read(&engine, "lost"), None);
     assert_eq!(engine.next_lsn(), 1);
+}
+
+fn salvage_config() -> EngineConfig {
+    let mut config = config();
+    config.journal.replay_policy = journal::ReplayPolicy::SalvagePrefix;
+    config
+}
+
+/// One flipped bit in the newest segment used to cut every acknowledged write
+/// after it out of the journal before the engine noticed the index had already
+/// applied them. Neither opening nor rebuilding may touch the journal now.
+#[test]
+fn rot_in_the_tail_segment_never_costs_acknowledged_history_silently() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    {
+        let mut engine = open(tmp.path());
+        for i in 0..50 {
+            engine
+                .put(&format!("doc{i}"), format!("body {i}").as_bytes())
+                .unwrap();
+        }
+    }
+    let segment = journal::list_segments(&tmp.path().join("journal"))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .path;
+    let good = std::fs::read(&segment).unwrap();
+    let mut rotten = good.clone();
+    let in_first_record = journal::SEGMENT_HEADER_LEN + journal::frame::FRAME_HEADER_LEN + 3;
+    rotten[in_first_record] ^= 0x04;
+    std::fs::write(&segment, &rotten).unwrap();
+
+    for rebuild in [false, true] {
+        let result = if rebuild {
+            Engine::rebuild_index(tmp.path(), PlatformDurability, config()).map(|_| ())
+        } else {
+            Engine::open(tmp.path(), PlatformDurability, config()).map(|_| ())
+        };
+        assert!(
+            matches!(
+                result,
+                Err(Error::Journal(
+                    lg_core::error::JournalIntegrity::DamagedTail { lsn: 0, .. }
+                ))
+            ),
+            "rebuild: {rebuild}, got {result:?}"
+        );
+        assert_eq!(std::fs::read(&segment).unwrap(), rotten);
+    }
+
+    // With the journal restored, every object is there: nothing was lost.
+    std::fs::write(&segment, &good).unwrap();
+    {
+        let engine = open(tmp.path());
+        assert_eq!(engine.list("", None, 1_000).unwrap().len(), 50);
+    }
+
+    // Accepting the loss keeps the cut history beside the journal.
+    std::fs::write(&segment, &rotten).unwrap();
+    let (engine, recovery) =
+        Engine::rebuild_index(tmp.path(), PlatformDurability, salvage_config()).unwrap();
+    assert!(engine.list("", None, 1_000).unwrap().is_empty());
+    let kept = journal::list_orphans(&tmp.path().join("journal")).unwrap();
+    assert_eq!(kept, recovery.journal.set_aside);
+    assert_eq!(
+        std::fs::read(&kept[0]).unwrap(),
+        &rotten[journal::SEGMENT_HEADER_LEN..]
+    );
+}
+
+/// A rebuild that is going to refuse must do so before it removes the index.
+#[test]
+fn a_refused_rebuild_keeps_the_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    {
+        let mut engine = open(tmp.path());
+        engine.put("a", &b"one"[..]).unwrap();
+        engine.roll_journal().unwrap();
+        engine.put("b", &b"two"[..]).unwrap();
+    }
+    let first = journal::list_segments(&tmp.path().join("journal")).unwrap()[0]
+        .path
+        .clone();
+    let mut bytes = std::fs::read(&first).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&first, &bytes).unwrap();
+
+    let result = Engine::rebuild_index(tmp.path(), PlatformDurability, config()).map(|_| ());
+    assert!(matches!(
+        result,
+        Err(Error::Journal(
+            lg_core::error::JournalIntegrity::DamagedHistory { .. }
+        ))
+    ));
+    assert!(tmp.path().join("index.db").exists());
 }
 
 /// Rebuilding must take the data directory lock before it removes anything:

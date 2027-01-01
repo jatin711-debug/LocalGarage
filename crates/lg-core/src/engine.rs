@@ -316,6 +316,14 @@ impl<D: Durability + Clone> Engine<D, FixedChunker> {
 
     /// Rebuild the materialized index from scratch by removing `index.db` and
     /// replaying all historical journal segments from LSN 0.
+    ///
+    /// The old index is the only witness to how much history was acknowledged,
+    /// so the journal is checked against it before it is removed. If the
+    /// journal is damaged below, or ends before, what the index applied, this
+    /// fails with both untouched; [`ReplayPolicy::SalvagePrefix`] is the
+    /// explicit way to go on without the missing history.
+    ///
+    /// [`ReplayPolicy::SalvagePrefix`]: crate::journal::ReplayPolicy::SalvagePrefix
     pub fn rebuild_index(
         root: &Path,
         durability: D,
@@ -658,6 +666,14 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
 
     /// Rebuild the materialized index from scratch by removing `index.db` and
     /// replaying all historical journal segments from LSN 0.
+    ///
+    /// The old index is the only witness to how much history was acknowledged,
+    /// so the journal is checked against it before it is removed. If the
+    /// journal is damaged below, or ends before, what the index applied, this
+    /// fails with both untouched; [`ReplayPolicy::SalvagePrefix`] is the
+    /// explicit way to go on without the missing history.
+    ///
+    /// [`ReplayPolicy::SalvagePrefix`]: crate::journal::ReplayPolicy::SalvagePrefix
     pub fn rebuild_index_with_chunker(
         root: &Path,
         durability: D,
@@ -667,6 +683,9 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         // Take the lock first: a running node must never have its index
         // removed underneath it.
         let (layout, lock) = Self::lock_data_dir(root, &durability)?;
+        if config.journal.replay_policy == crate::journal::ReplayPolicy::Strict {
+            check_journal_reaches_index(&layout)?;
+        }
         remove_index_files(&layout)?;
         Self::open_locked(layout, lock, durability, chunks, config)
     }
@@ -4272,6 +4291,26 @@ fn index_predates_journal(index: &Index, journal_dir: &Path) -> Result<bool> {
     Ok(segments
         .first()
         .is_some_and(|first| first.first_lsn > cursor.saturating_add(1)))
+}
+
+/// Require the journal to hold, undamaged, everything the index has applied.
+/// Changes nothing on disk. An index that is absent, unreadable or another
+/// node's says nothing, and passes.
+fn check_journal_reaches_index(layout: &Layout) -> Result<()> {
+    let node_id = read_node_id(&layout.node_file())?;
+    let index_next = Index::peek_resume_from(&layout.index(), node_id).unwrap_or(0);
+    let outcome =
+        crate::journal::replay(&layout.journal(), node_id, Lsn::MAX, |_, _, _, _| Ok(()))?;
+    if let Some(truncation) = &outcome.truncation {
+        truncation.refuse_below(index_next)?;
+    }
+    if index_next > outcome.next_lsn {
+        return Err(Error::IndexAhead {
+            index_next,
+            journal_next: outcome.next_lsn,
+        });
+    }
+    Ok(())
 }
 
 /// Remove `index.db` and its WAL files. Only ever called under the data

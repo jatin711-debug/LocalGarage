@@ -18,9 +18,15 @@
 //! history from every later segment, so strict replay refuses instead and
 //! leaves the evidence untouched. Salvaging the valid prefix is an explicit
 //! operator decision ([`ReplayPolicy::SalvagePrefix`]).
+//!
+//! A damaged record in the tail segment looks the same whether its append was
+//! torn or the medium rotted after it was acknowledged. The index settles it:
+//! it only applies records after their sync, so damage below its cursor is
+//! acknowledged history, and the writer refuses that too instead of cutting it
+//! ([`JournalIntegrity::DamagedTail`]).
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::durability::Durability;
@@ -29,8 +35,18 @@ use crate::journal::frame::{self, FrameOutcome};
 use crate::journal::segment::{self, SegmentHeader, SEGMENT_HEADER_LEN};
 use crate::{Error, Lsn, NodeId, Result};
 
-/// Segments set aside for forensics are renamed, never deleted.
+/// Journal bytes that may hold acknowledged history and were set aside: whole
+/// segments beyond a salvage point, and cut tails with an intact record in
+/// them. They are renamed or copied, never deleted, and while one exists
+/// garbage collection keeps every payload it may still name.
 pub const ORPHAN_EXT: &str = "orphan";
+
+/// The cut tail of an append that never finished. Kept for forensics only: no
+/// intact record is in it. The newest [`TORN_TAILS_KEPT`] are kept.
+pub const TORN_EXT: &str = "torn";
+
+/// How many `*.torn` files recovery leaves behind.
+pub const TORN_TAILS_KEPT: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentInfo {
@@ -45,7 +61,27 @@ pub struct Truncation {
     /// Byte offset of the first untrustworthy byte. An offset below the segment
     /// header length means the segment itself never finished being created.
     pub offset: u64,
+    /// LSN of the first record that can no longer be read.
+    pub lsn: Lsn,
     pub reason: &'static str,
+}
+
+impl Truncation {
+    /// Refuse this repair if it would cut a record below `index_next`, the
+    /// first LSN the index has not applied.
+    pub fn refuse_below(&self, index_next: Lsn) -> Result<()> {
+        if self.lsn >= index_next {
+            return Ok(());
+        }
+        Err(JournalIntegrity::DamagedTail {
+            path: self.path.clone(),
+            offset: self.offset,
+            reason: self.reason,
+            lsn: self.lsn,
+            index_next,
+        }
+        .into())
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -58,6 +94,8 @@ pub struct ReplayOutcome {
     /// Segments sitting beyond a truncation point. Their contents were never
     /// validly reachable, so they are set aside rather than replayed.
     pub superseded: Vec<PathBuf>,
+    /// Where the bytes a repair removed from the journal were kept.
+    pub set_aside: Vec<PathBuf>,
 }
 
 /// What replay may do when it finds damage before the tail segment.
@@ -143,15 +181,19 @@ where
         let file = File::open(&info.path).map_err(|e| Error::io(&info.path, e))?;
         let file_len = file.metadata().map_err(|e| Error::io(&info.path, e))?.len();
 
+        // A segment without a readable header holds nothing that can be
+        // placed in the LSN sequence, so the journal ends before it.
+        let headerless = |reason: &'static str| Truncation {
+            path: info.path.clone(),
+            offset: 0,
+            lsn: expected_first_lsn.unwrap_or(info.first_lsn),
+            reason,
+        };
+
         if file_len < SEGMENT_HEADER_LEN as u64 {
-            outcome.truncation = Some(damaged(
-                index,
-                Truncation {
-                    path: info.path.clone(),
-                    offset: 0,
-                    reason: "segment header never finished being written",
-                },
-            )?);
+            let truncation = headerless("segment header never finished being written");
+            outcome.next_lsn = truncation.lsn;
+            outcome.truncation = Some(damaged(index, truncation)?);
             continue;
         }
 
@@ -160,7 +202,29 @@ where
         reader
             .read_exact(&mut header_bytes)
             .map_err(|e| Error::io(&info.path, e))?;
-        let header = SegmentHeader::decode(&header_bytes, &info.path)?;
+        let header = match SegmentHeader::decode(&header_bytes, &info.path) {
+            Ok(header) => header,
+            Err(error @ (Error::BadMagic { .. } | Error::CorruptSegmentHeader { .. })) => {
+                // The header is synced before the first append, so a tail that
+                // is exactly a header long and unreadable (a filesystem may
+                // extend a file before its data lands, leaving zeros) is a
+                // roll the power cut short. With anything after the header
+                // this is damage, and only a salvage may step over it.
+                let unfinished = index == tail_index && file_len == SEGMENT_HEADER_LEN as u64;
+                if !unfinished && policy != ReplayPolicy::SalvagePrefix {
+                    return Err(error);
+                }
+                let truncation = headerless(if unfinished {
+                    "segment header never finished being written"
+                } else {
+                    "segment header is unreadable"
+                });
+                outcome.next_lsn = truncation.lsn;
+                outcome.truncation = Some(truncation);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
 
         if expect_node != NodeId::ZERO && header.node_id != expect_node {
             return Err(Error::ForeignSegment {
@@ -214,6 +278,7 @@ where
                             Truncation {
                                 path: info.path.clone(),
                                 offset,
+                                lsn,
                                 reason: "torn record at segment tail",
                             },
                         )?);
@@ -226,6 +291,7 @@ where
                         Truncation {
                             path: info.path.clone(),
                             offset,
+                            lsn,
                             reason,
                         },
                     )?);
@@ -241,20 +307,52 @@ where
     Ok(outcome)
 }
 
-/// Make a replay outcome true on disk.
+/// Make a replay outcome true on disk, and report where the removed bytes went.
 ///
-/// Truncates the damaged segment and sets aside anything beyond it. Segments are
-/// renamed rather than deleted: their contents were never acknowledged to a
-/// client, but they are still evidence about what went wrong.
+/// Truncates the damaged segment and sets aside anything beyond it. No byte is
+/// destroyed without a durable copy beside the journal first: what replay could
+/// not read is normally an append nobody was told about, but it is also what a
+/// damaged acknowledged record looks like.
+///
+/// The one exception is a torn tail with no intact record in it when the copy
+/// cannot be made, on a full disk for example. Refusing to start over a few
+/// unreadable bytes would be worse than losing them.
 pub fn apply_truncation<D: Durability>(
     dir: &Path,
     truncation: &Truncation,
     superseded: &[PathBuf],
     durability: &D,
-) -> Result<()> {
+) -> Result<Vec<PathBuf>> {
+    let mut kept = Vec::new();
+    // Newest first, and before the cut: a crash part-way leaves a shorter run
+    // of segments ending in the same damage, which the next attempt repairs.
+    // Cutting first would leave a gap in front of segments still in place.
+    for path in superseded.iter().rev() {
+        kept.push(set_aside(path, ORPHAN_EXT)?);
+    }
+    if !superseded.is_empty() {
+        durability.sync_dir(dir).map_err(|e| Error::io(dir, e))?;
+    }
     if truncation.offset < SEGMENT_HEADER_LEN as u64 {
-        set_aside(&truncation.path)?;
+        let len = std::fs::metadata(&truncation.path)
+            .map_err(|e| Error::io(&truncation.path, e))?
+            .len();
+        let ext = if len <= SEGMENT_HEADER_LEN as u64 {
+            TORN_EXT
+        } else {
+            ORPHAN_EXT
+        };
+        kept.push(set_aside(&truncation.path, ext)?);
     } else {
+        let cut = read_from(&truncation.path, truncation.offset)?;
+        let holds_records = contains_record(&cut);
+        let ext = if holds_records { ORPHAN_EXT } else { TORN_EXT };
+        match keep_cut_tail(dir, truncation, &cut, ext, durability) {
+            Ok(path) => kept.push(path),
+            Err(error) if holds_records => return Err(error),
+            Err(_) => {}
+        }
+        crate::failpoint!("journal.after_tail_kept");
         let file = OpenOptions::new()
             .write(true)
             .open(&truncation.path)
@@ -266,20 +364,128 @@ pub fn apply_truncation<D: Durability>(
             .map_err(|e| Error::io(&truncation.path, e))?;
     }
 
-    for path in superseded {
-        set_aside(path)?;
-    }
+    prune_torn_tails(dir)?;
 
     durability.sync_dir(dir).map_err(|e| Error::io(dir, e))?;
+    Ok(kept)
+}
+
+/// Journal files set aside that may still hold acknowledged history.
+///
+/// Until the operator moves them away, the payloads they name must survive:
+/// they are what a later recovery would need.
+pub fn list_orphans(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = list_by_extension(dir, |ext| ext.starts_with(ORPHAN_EXT))?;
+    // Older versions also renamed a segment whose header never landed. It is
+    // at most a header long and names nothing.
+    out.retain(|path| {
+        std::fs::metadata(path).map_or(true, |meta| meta.len() > SEGMENT_HEADER_LEN as u64)
+            || path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.contains(CUT_MARK))
+    });
+    Ok(out)
+}
+
+/// Separates the segment name from the byte offset in a cut tail's file name.
+const CUT_MARK: &str = "-at-";
+
+fn list_by_extension(dir: &Path, wanted: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| Error::io(dir, e))? {
+        let path = entry.map_err(|e| Error::io(dir, e))?.path();
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(&wanted)
+        {
+            out.push(path);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn read_from(path: &Path, offset: u64) -> Result<Vec<u8>> {
+    let mut file = File::open(path).map_err(|e| Error::io(path, e))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| Error::io(path, e))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| Error::io(path, e))?;
+    Ok(bytes)
+}
+
+/// Whether any whole, checksummed record starts anywhere in `bytes`.
+///
+/// This never decides what is replayed, only how carefully the bytes are kept.
+fn contains_record(bytes: &[u8]) -> bool {
+    (0..bytes.len().saturating_sub(frame::FRAME_HEADER_LEN - 1)).any(|start| {
+        frame::looks_like_record(&bytes[start..])
+            && matches!(
+                frame::read_frame(&mut &bytes[start..], &mut Vec::new()),
+                Ok(FrameOutcome::Record { .. })
+            )
+    })
+}
+
+/// Write `cut` to its own file in `dir` and make it durable.
+fn keep_cut_tail<D: Durability>(
+    dir: &Path,
+    truncation: &Truncation,
+    cut: &[u8],
+    ext: &str,
+    durability: &D,
+) -> Result<PathBuf> {
+    let stem = truncation
+        .path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let target = unused_name(
+        &dir.join(format!("{stem}{CUT_MARK}{}", truncation.offset)),
+        ext,
+    );
+    let write = || -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)?;
+        file.write_all(cut)?;
+        durability.sync_file(&file)?;
+        durability.sync_dir(dir)
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&target);
+        return Err(Error::io(&target, e));
+    }
+    Ok(target)
+}
+
+/// Keep only the newest torn tails. File names sort in LSN order.
+fn prune_torn_tails(dir: &Path) -> Result<()> {
+    let torn = list_by_extension(dir, |ext| ext.starts_with(TORN_EXT))?;
+    let excess = torn.len().saturating_sub(TORN_TAILS_KEPT);
+    for path in &torn[..excess] {
+        std::fs::remove_file(path).map_err(|e| Error::io(path, e))?;
+    }
     Ok(())
 }
 
-fn set_aside(path: &Path) -> Result<()> {
-    let mut target = path.with_extension(ORPHAN_EXT);
+fn set_aside(path: &Path, ext: &str) -> Result<PathBuf> {
+    let target = unused_name(&path.with_extension(""), ext);
+    std::fs::rename(path, &target).map_err(|e| Error::io(path, e))?;
+    Ok(target)
+}
+
+/// `base.ext`, or `base.ext1`, `base.ext2`... if that is taken.
+fn unused_name(base: &Path, ext: &str) -> PathBuf {
+    let mut target = base.with_extension(ext);
     let mut n = 0u32;
     while target.exists() {
         n += 1;
-        target = path.with_extension(format!("{ORPHAN_EXT}{n}"));
+        target = base.with_extension(format!("{ext}{n}"));
     }
-    std::fs::rename(path, &target).map_err(|e| Error::io(path, e))
+    target
 }

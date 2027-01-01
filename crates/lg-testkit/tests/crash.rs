@@ -180,6 +180,9 @@ const GC_FAILPOINTS: &[&str] = &[
     "gc.after_unlink",
 ];
 
+/// Reached only when opening a journal with a damaged tail.
+const TAIL_REPAIR_FAILPOINTS: &[&str] = &["journal.after_tail_kept"];
+
 /// Reached only by the compaction workload; the main workload never compacts.
 const COMPACTION_FAILPOINTS: &[&str] = &[
     "compact.after_journal_sync",
@@ -548,7 +551,8 @@ fn every_failpoint_survives_being_killed() {
             || BACKUP_FAILPOINTS.contains(point)
             || GC_FAILPOINTS.contains(point)
             || COMPACTION_FAILPOINTS.contains(point)
-            || GROUP_FAILPOINTS.contains(point))
+            || GROUP_FAILPOINTS.contains(point)
+            || TAIL_REPAIR_FAILPOINTS.contains(point))
     });
     let deaths = run_cases(&specs(&points, &[1, 4, 17]), |spec| {
         let case = run_workload(spec);
@@ -847,6 +851,76 @@ fn repeated_crashes_on_the_same_data_directory_stay_consistent() {
     }
 }
 
+/// Start the ordinary workload on an existing store and report whether it ran
+/// to completion.
+fn restart(case: &Case, failpoints: &str) -> bool {
+    Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+        .arg(&case.root)
+        .arg(case.ack.with_extension("restart"))
+        .arg("3")
+        .env("LG_FAILPOINTS", failpoints)
+        .status()
+        .expect("the victim binary should spawn")
+        .success()
+}
+
+fn tail_segment(case: &Case) -> PathBuf {
+    lg_core::journal::list_segments(&case.root.join("journal"))
+        .unwrap()
+        .pop()
+        .expect("the workload leaves a journal")
+        .path
+}
+
+/// A node that crashed mid-append and then crashes again while repairing the
+/// tail must still recover everything it acknowledged.
+#[test]
+fn a_crash_while_repairing_a_torn_tail_loses_nothing() {
+    for spec in TAIL_REPAIR_FAILPOINTS.iter().map(|p| format!("{p}=abort")) {
+        let case = run_workload("engine.after_commit_point=abort:30");
+        assert!(!case.child_exited_cleanly);
+        let segment = tail_segment(&case);
+        let mut bytes = std::fs::read(&segment).unwrap();
+        bytes.extend_from_slice(&[0x40, 0, 0, 0, 9, 9, 9, 9, 1, 0, 7, 7]);
+        std::fs::write(&segment, &bytes).unwrap();
+
+        assert!(!restart(&case, &spec), "{spec}: failpoint must fire");
+        assert_eq!(
+            std::fs::read(&segment).unwrap(),
+            bytes,
+            "{spec}: the copy is made before the segment is cut"
+        );
+        check(&case, &spec);
+    }
+}
+
+/// A flipped bit in acknowledged history of the tail segment, met by a
+/// restarting process: it must refuse to start and change nothing, so that
+/// repairing the medium brings every acknowledged object back.
+#[test]
+fn rotten_acknowledged_history_survives_a_restart() {
+    let case = run_workload("");
+    assert!(case.child_exited_cleanly);
+    check(&case, "baseline must be clean first");
+
+    let segment = tail_segment(&case);
+    let good = std::fs::read(&segment).unwrap();
+    let records = lg_core::journal::SEGMENT_HEADER_LEN..good.len();
+    for at in records.step_by(good.len() / 23) {
+        let mut rotten = good.clone();
+        rotten[at] ^= 0x20;
+        std::fs::write(&segment, &rotten).unwrap();
+        assert!(!restart(&case, ""), "byte {at}: rot must stop the start");
+        assert_eq!(
+            std::fs::read(&segment).unwrap(),
+            rotten,
+            "byte {at}: a refused start changed the journal"
+        );
+    }
+    std::fs::write(&segment, &good).unwrap();
+    check(&case, "after the medium was repaired");
+}
+
 /// Longer deterministic restart coverage for nightly and release validation.
 /// The normal PR suite keeps its bounded matrix; this case deliberately
 /// reuses the same vault across many failpoint/rebuild cycles.
@@ -905,6 +979,7 @@ fn the_harness_declares_a_failpoint_for_every_durability_boundary() {
         "journal.after_append",
         "journal.after_sync",
         "journal.after_roll",
+        "journal.after_tail_kept",
         "blob.after_stage_write",
         "blob.after_seal",
         "blob.after_link",

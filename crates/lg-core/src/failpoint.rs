@@ -24,6 +24,8 @@ pub const ALL: &[&str] = &[
     "journal.after_append",
     "journal.after_sync",
     "journal.after_roll",
+    // Repairing the tail: the cut bytes are kept, the segment not yet cut.
+    "journal.after_tail_kept",
     // Blob store: bytes durable but not yet addressable, then addressable.
     "blob.after_stage_write",
     "blob.after_seal",

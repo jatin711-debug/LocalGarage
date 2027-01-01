@@ -203,10 +203,11 @@ enum Commands {
     RebuildIndex {
         /// Path to the data directory.
         path: PathBuf,
-        /// If an older, closed journal segment is damaged, keep only the
-        /// history before the damage and set every later segment aside.
-        /// This discards acknowledged writes; use it only when no backup or
-        /// replica can restore the journal.
+        /// If acknowledged history in the journal is damaged or missing, keep
+        /// only the history before the damage and set the rest aside as
+        /// `*.orphan`. This discards acknowledged writes; use it only when no
+        /// backup can restore the journal. Without it, a rebuild that would
+        /// lose acknowledged writes is refused.
         #[arg(long)]
         salvage_journal: bool,
     },
@@ -1561,8 +1562,8 @@ Start-Service -Name "LocalGarage""#,
             let mut config = EngineConfig::default();
             if salvage_journal {
                 println!(
-                    "WARNING: salvaging the journal. History after any damaged segment is set aside \
-                     (renamed *.orphan) and acknowledged writes in it will be lost."
+                    "WARNING: salvaging the journal. History after any damage is set aside \
+                     (kept as *.orphan) and acknowledged writes in it will be lost."
                 );
                 config.journal.replay_policy = lg_core::journal::ReplayPolicy::SalvagePrefix;
             }
@@ -1574,7 +1575,7 @@ Start-Service -Name "LocalGarage""#,
                     truncation.offset,
                     truncation.reason
                 );
-                for path in &recovery.journal.superseded {
+                for path in &recovery.journal.set_aside {
                     println!("Set aside:           {}", path.display());
                 }
             }

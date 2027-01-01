@@ -356,6 +356,195 @@ fn salvage_sets_segments_beyond_the_damage_aside_not_deleted() {
         later_count,
         "unreachable segments are renamed, not destroyed"
     );
+    // The damaged record itself was the last of its segment, so its bytes hold
+    // no intact record, but they are still kept.
+    assert_eq!(outcome.set_aside.len(), later_count + 1);
+    for path in &outcome.set_aside {
+        assert!(path.exists(), "{} was not kept", path.display());
+    }
+}
+
+fn open_from(
+    dir: &Path,
+    from_lsn: Lsn,
+    policy: journal::ReplayPolicy,
+) -> lg_core::Result<(JournalWriter<PlatformDurability>, journal::ReplayOutcome)> {
+    let config = JournalConfig {
+        replay_policy: policy,
+        ..JournalConfig::default()
+    };
+    JournalWriter::open_with(
+        dir,
+        NODE,
+        PlatformDurability,
+        config,
+        from_lsn,
+        |_, _, _, _| Ok(()),
+    )
+}
+
+/// One flipped bit in a record the index already applied is rot, not a torn
+/// append. Cutting there would destroy that record and everything after it.
+#[test]
+fn damage_below_the_index_cursor_is_refused_and_left_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    {
+        let (mut w, _, _) = open(dir, JournalConfig::default());
+        for i in 0..20u32 {
+            w.append(1, 0, &i.to_le_bytes()).unwrap();
+        }
+        w.sync().unwrap();
+    }
+    let seg = tail_segment(dir);
+    let mut bytes = std::fs::read(&seg).unwrap();
+    let in_second_record = SEGMENT_HEADER_LEN + frame::frame_len(4) + frame::FRAME_HEADER_LEN;
+    bytes[in_second_record] ^= 0x01;
+    std::fs::write(&seg, &bytes).unwrap();
+
+    match open_from(dir, 20, journal::ReplayPolicy::Strict) {
+        Err(Error::Journal(lg_core::error::JournalIntegrity::DamagedTail {
+            path,
+            lsn,
+            index_next,
+            ..
+        })) => {
+            assert_eq!(path, seg);
+            assert_eq!(lsn, 1);
+            assert_eq!(index_next, 20);
+        }
+        Err(other) => panic!("expected DamagedTail, got {other}"),
+        Ok(_) => panic!("rotten acknowledged history must not be cut"),
+    }
+    assert_eq!(std::fs::read(&seg).unwrap(), bytes, "nothing was changed");
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+
+    // The explicit salvage cuts, and keeps the cut bytes as possible history:
+    // eighteen intact records sit behind the damaged one.
+    let (w, outcome) = open_from(dir, 0, journal::ReplayPolicy::SalvagePrefix).unwrap();
+    assert_eq!(w.next_lsn(), 1);
+    let cut = SEGMENT_HEADER_LEN + frame::frame_len(4);
+    assert_eq!(journal::list_orphans(dir).unwrap(), outcome.set_aside);
+    assert_eq!(outcome.set_aside.len(), 1);
+    assert_eq!(std::fs::read(&outcome.set_aside[0]).unwrap(), &bytes[cut..]);
+}
+
+/// Without an index to compare with, a damaged tail is still repaired, but
+/// bytes that hold whole records are kept as possible history.
+#[test]
+fn a_cut_tail_is_kept_as_history_only_if_a_record_is_in_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    {
+        let (mut w, _, _) = open(dir, JournalConfig::default());
+        w.append(1, 0, b"alpha").unwrap();
+        w.sync().unwrap();
+    }
+    let seg = tail_segment(dir);
+    append_raw(&seg, &[0xff, 0x00, 0x00]);
+    let (w, _, outcome) = open(dir, JournalConfig::default());
+    drop(w);
+    assert!(journal::list_orphans(dir).unwrap().is_empty());
+    assert_eq!(std::fs::read(&outcome.set_aside[0]).unwrap(), [0xff, 0, 0]);
+
+    append_raw(&seg, &[0xff; 7]);
+    let mut valid = Vec::new();
+    frame::encode_into(&mut valid, 1, 0, b"whole").unwrap();
+    append_raw(&seg, &valid);
+    let (_w, seen, _) = open(dir, JournalConfig::default());
+    assert_eq!(seen.len(), 1, "nothing past the damage is replayed");
+    assert_eq!(journal::list_orphans(dir).unwrap().len(), 1);
+}
+
+/// Routine torn tails must not pile up forever on a machine that loses power
+/// often.
+#[test]
+fn only_the_newest_torn_tails_are_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for round in 0..12u8 {
+        let (mut w, _, _) = open(dir, JournalConfig::default());
+        w.append(1, 0, &[round]).unwrap();
+        w.sync().unwrap();
+        drop(w);
+        append_raw(&tail_segment(dir), &[round; 5]);
+    }
+    let (w, _, outcome) = open(dir, JournalConfig::default());
+    assert_eq!(w.next_lsn(), 12);
+    assert_eq!(std::fs::read(&outcome.set_aside[0]).unwrap(), [11u8; 5]);
+    let torn = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok()?.path().extension()?.to_str().map(str::to_owned))
+        .filter(|ext| ext.starts_with(journal::TORN_EXT))
+        .count();
+    assert_eq!(torn, 8);
+}
+
+/// Power lost while rolling can leave the new segment a full header long but
+/// all zeros. No record was ever in it, so it must not stop recovery.
+#[test]
+fn a_zero_filled_tail_header_is_an_unfinished_roll() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    {
+        let (mut w, _, _) = open(dir, JournalConfig::default());
+        w.append(1, 0, b"alpha").unwrap();
+        w.append(1, 0, b"beta").unwrap();
+        w.sync().unwrap();
+    }
+    let unfinished = dir.join("0000000000000002.jrn");
+    std::fs::write(&unfinished, [0u8; SEGMENT_HEADER_LEN]).unwrap();
+
+    let (mut w, seen, outcome) = open(dir, JournalConfig::default());
+    assert_eq!(seen.len(), 2);
+    assert!(outcome.truncation.is_some());
+    assert_eq!(w.next_lsn(), 2);
+    assert!(journal::list_orphans(dir).unwrap().is_empty());
+    w.append(1, 0, b"gamma").unwrap();
+    w.sync().unwrap();
+    drop(w);
+    let (_w, seen, outcome) = open(dir, JournalConfig::default());
+    assert_eq!(seen.len(), 3);
+    assert!(outcome.truncation.is_none());
+}
+
+/// A header that became unreadable with records behind it is damage. Strict
+/// recovery refuses; an explicit salvage sets the segment aside.
+#[test]
+fn an_unreadable_header_with_records_behind_it_needs_a_salvage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = JournalConfig {
+        max_segment_bytes: SEGMENT_HEADER_LEN as u64 + 40,
+        ..JournalConfig::default()
+    };
+    {
+        let (mut w, _, _) = open(dir, config);
+        for i in 0..6u32 {
+            w.append(1, 0, &i.to_le_bytes()).unwrap();
+        }
+        w.sync().unwrap();
+    }
+    let seg = tail_segment(dir);
+    let first_lsn = journal::list_segments(dir)
+        .unwrap()
+        .last()
+        .unwrap()
+        .first_lsn;
+    let mut bytes = std::fs::read(&seg).unwrap();
+    bytes[20] ^= 0x10;
+    std::fs::write(&seg, &bytes).unwrap();
+
+    assert!(matches!(
+        open_from(dir, 0, journal::ReplayPolicy::Strict),
+        Err(Error::CorruptSegmentHeader { .. })
+    ));
+    assert_eq!(std::fs::read(&seg).unwrap(), bytes);
+
+    let (w, outcome) = open_from(dir, 0, journal::ReplayPolicy::SalvagePrefix).unwrap();
+    assert_eq!(w.next_lsn(), first_lsn);
+    assert_eq!(journal::list_orphans(dir).unwrap(), outcome.set_aside);
+    assert_eq!(std::fs::read(&outcome.set_aside[0]).unwrap(), bytes);
 }
 
 /// A torn tail in the newest segment is still repaired automatically even
