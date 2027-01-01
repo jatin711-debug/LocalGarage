@@ -720,11 +720,21 @@ impl Client {
 
     /// Start an administrator-authorized asynchronous backup job.
     pub async fn start_backup(&self, name: &str) -> Result<serde_json::Value> {
+        self.start_backup_with(name, false).await
+    }
+
+    /// [`Self::start_backup`], choosing whether to go on without payloads the
+    /// node has already lost. Their names are in the job's `damage` field.
+    pub async fn start_backup_with(
+        &self,
+        name: &str,
+        allow_damaged: bool,
+    ) -> Result<serde_json::Value> {
         let res = self
             .http
             .post(self.url("/v1/system/backups"))
             .headers(self.auth_headers())
-            .json(&json!({ "name": name }))
+            .json(&json!({ "name": name, "allow_damaged": allow_damaged }))
             .send()
             .await?;
         if !res.status().is_success() {

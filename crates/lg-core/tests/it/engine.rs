@@ -1629,6 +1629,49 @@ fn rot_in_the_tail_segment_never_costs_acknowledged_history_silently() {
     );
 }
 
+/// A salvage leaves the payloads of the history it set aside unreferenced.
+/// Collecting them would finish off exactly what the set-aside files are kept
+/// to recover, so garbage collection waits until the operator moves them.
+#[test]
+fn garbage_collection_waits_while_journal_history_is_set_aside() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    {
+        let mut engine = open(tmp.path());
+        engine.put("first", &big(1)[..]).unwrap();
+        engine.roll_journal().unwrap();
+        engine.put("second", &big(2)[..]).unwrap();
+    }
+    let journal_dir = tmp.path().join("journal");
+    let segments = journal::list_segments(&journal_dir).unwrap();
+    let mut bytes = std::fs::read(&segments[0].path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&segments[0].path, &bytes).unwrap();
+
+    let (mut engine, _) =
+        Engine::rebuild_index(tmp.path(), PlatformDurability, salvage_config()).unwrap();
+    assert!(engine.head("second").unwrap().is_none());
+    let blobs = engine.scrub().unwrap().blobs_checked;
+    assert!(blobs > 0);
+    for apply in [false, true] {
+        let result = if apply {
+            engine.collect_garbage(u64::MAX)
+        } else {
+            engine.preview_garbage(u64::MAX)
+        };
+        assert!(
+            matches!(result, Err(Error::JournalSetAside { ref files, .. }) if !files.is_empty())
+        );
+    }
+    assert_eq!(engine.scrub().unwrap().blobs_checked, blobs);
+
+    for file in engine.journal_set_aside().unwrap() {
+        std::fs::rename(&file, tmp.path().join(file.file_name().unwrap())).unwrap();
+    }
+    assert!(engine.collect_garbage(u64::MAX).unwrap().blobs_removed > 0);
+}
+
 /// A rebuild that is going to refuse must do so before it removes the index.
 #[test]
 fn a_refused_rebuild_keeps_the_index() {

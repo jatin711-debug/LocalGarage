@@ -187,7 +187,14 @@ enum Commands {
     /// Verify a completed backup bundle without opening a vault.
     VerifyBackup { bundle: PathBuf },
     /// Restore a verified backup into a new or empty directory.
-    Restore { bundle: PathBuf, target: PathBuf },
+    Restore {
+        bundle: PathBuf,
+        target: PathBuf,
+        /// Restore even if the bundle lacks payloads some files need. Those
+        /// files are named, and fail to read until they are uploaded again.
+        #[arg(long)]
+        allow_damaged: bool,
+    },
     /// Inspect local data directory status, LSN, and health.
     Status {
         /// Path to the data directory.
@@ -443,6 +450,10 @@ enum BackupCommands {
     Start {
         endpoint: String,
         name: String,
+        /// Back up even if some files can no longer be read in full. Without
+        /// this the job fails and names them.
+        #[arg(long)]
+        allow_damaged: bool,
         #[arg(long)]
         token: String,
         #[arg(long)]
@@ -766,6 +777,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     truncated = recovery.journal.truncation.is_some(),
                     index_rebuilt = recovery.index_rebuilt,
                     "recovered from an unclean shutdown"
+                );
+            }
+            let set_aside = engine.journal_set_aside()?;
+            if !set_aside.is_empty() {
+                tracing::warn!(
+                    files = ?set_aside,
+                    "journal history was set aside and may hold acknowledged writes; garbage collection is off until these files are moved out of the data directory"
                 );
             }
             // An existing data directory keeps working wherever it is, but
@@ -1435,12 +1453,13 @@ Start-Service -Name "LocalGarage""#,
             BackupCommands::Start {
                 endpoint,
                 name,
+                allow_damaged,
                 token,
                 insecure,
                 ca_cert,
             } => {
                 let client = create_client(&endpoint, Some(token), insecure, ca_cert.as_ref())?;
-                let job = client.start_backup(&name).await?;
+                let job = client.start_backup_with(&name, allow_damaged).await?;
                 println!(
                     "Backup job started: {}",
                     job["job_id"].as_str().unwrap_or("unknown")
@@ -1470,11 +1489,26 @@ Start-Service -Name "LocalGarage""#,
             println!("Encrypted:  {}", manifest.encrypted);
             Ok(())
         }
-        Commands::Restore { bundle, target } => {
-            let manifest = lg_core::backup::restore(&bundle, &target, PlatformDurability)?;
+        Commands::Restore {
+            bundle,
+            target,
+            allow_damaged,
+        } => {
+            let on_damage = if allow_damaged {
+                lg_core::backup::OnDamage::Accept
+            } else {
+                lg_core::backup::OnDamage::Refuse
+            };
+            let (manifest, damage) =
+                lg_core::backup::restore_with(&bundle, &target, PlatformDurability, on_damage)?;
             let (mut engine, _) =
                 Engine::open(&target, PlatformDurability, EngineConfig::default())?;
-            let scrub = engine.scrub()?;
+            let mut scrub = engine.scrub()?;
+            // Losses named and accepted above are not news.
+            scrub.missing.retain(|hash| {
+                let hash = hash.to_hex();
+                !damage.missing.contains(&hash) && !damage.damaged.contains(&hash)
+            });
             if !scrub.is_clean() {
                 if let Ok(event) = lg_daemon::auth::security_event(
                     None,
@@ -1496,6 +1530,12 @@ Start-Service -Name "LocalGarage""#,
             )?;
             engine.commit_security_event(event)?;
             println!("Restore verified into {}", target.display());
+            if !damage.is_empty() {
+                println!("WARNING: restored without {damage}");
+                for name in &damage.objects {
+                    println!("  unreadable: {name}");
+                }
+            }
             println!("Source node: {}", manifest.source_node_id);
             println!("Cutoff LSN: {}", manifest.cutoff_lsn);
             Ok(())

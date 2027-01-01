@@ -99,6 +99,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "recovered from an unclean shutdown"
                 );
             }
+            let set_aside = engine.journal_set_aside()?;
+            if !set_aside.is_empty() {
+                tracing::warn!(
+                    files = ?set_aside,
+                    "journal history was set aside and may hold acknowledged writes; garbage collection is off until these files are moved out of the data directory"
+                );
+            }
             // An existing data directory keeps working wherever it is, but
             // its limitations are said on every start.
             for warning in probe_filesystem(&root).warnings() {

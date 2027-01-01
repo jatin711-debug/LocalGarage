@@ -187,3 +187,145 @@ fn backup_verify_restore_rebuild_and_scrub_reproduce_the_store() {
     restored.get("after/restore.txt", &mut body).unwrap();
     assert_eq!(body, bytes(64, 9));
 }
+
+/// Where a loose blob of `name`'s first chunk sits.
+fn first_blob(engine: &DrillEngine, root: &Path, name: &str) -> PathBuf {
+    let head = engine.head(name).unwrap().unwrap();
+    let body = engine.index().body(&head.object_id, head.version).unwrap();
+    let Some(lg_core::journal::Body::Chunked(chunks)) = body else {
+        panic!("{name} is not chunked");
+    };
+    let hex = chunks[0].hash.to_hex();
+    root.join("blobs")
+        .join(&hex[0..2])
+        .join(&hex[2..4])
+        .join(&hex)
+}
+
+fn rot(path: &Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// A backup used to be called verified although it held a rotten chunk and
+/// lacked another: nothing compared payloads with the objects that need them.
+#[test]
+fn a_backup_never_hides_payloads_the_source_has_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    init(&source).unwrap();
+    let mut engine = open(&source);
+    for (name, seed) in [("good.bin", 1), ("rotten.bin", 2), ("gone.bin", 3)] {
+        engine
+            .put(name, Cursor::new(bytes(2 * CHUNK, seed)))
+            .unwrap();
+    }
+    engine
+        .put("trash.bin", Cursor::new(bytes(CHUNK, 4)))
+        .unwrap();
+    engine
+        .put("junk.bin", Cursor::new(bytes(CHUNK, 5)))
+        .unwrap();
+    let junk = first_blob(&engine, &source, "junk.bin");
+    engine.delete("junk.bin").unwrap();
+    engine.purge_with_lsn("junk.bin").unwrap().unwrap();
+
+    // Rot in a payload nothing needs any more is no reason to refuse, but the
+    // rotten bytes are not worth carrying along.
+    rot(&junk);
+    let backups = dir.path().join("backups");
+    let (clean, manifest) = backup::create(&mut engine, &backups, "clean").unwrap();
+    let junk_name = junk.file_name().unwrap().to_str().unwrap();
+    assert!(!manifest.files.iter().any(|f| f.path.ends_with(junk_name)));
+    backup::verify_bundle(&clean).unwrap();
+
+    rot(&first_blob(&engine, &source, "rotten.bin"));
+    std::fs::remove_file(first_blob(&engine, &source, "gone.bin")).unwrap();
+    let trashed = first_blob(&engine, &source, "trash.bin");
+    engine.delete("trash.bin").unwrap();
+    std::fs::remove_file(trashed).unwrap();
+    assert!(!engine.scrub().unwrap().is_clean());
+
+    let Err(lg_core::Error::BackupDamaged { damage }) =
+        backup::create(&mut engine, &backups, "refused")
+    else {
+        panic!("a backup without every payload must not be published");
+    };
+    assert_eq!(damage.objects, ["gone.bin", "rotten.bin", "trash.bin"]);
+    assert_eq!((damage.damaged.len(), damage.missing.len()), (1, 2));
+    let left: Vec<_> = std::fs::read_dir(&backups)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["clean"], "the refused copy is cleaned up");
+
+    // Everything still intact can be saved by accepting the loss.
+    let snapshot = backup::capture(&mut engine).unwrap();
+    let (bundle, _, accepted) =
+        backup::create_snapshot_with(snapshot, &backups, "accepted", backup::OnDamage::Accept)
+            .unwrap();
+    assert_eq!(accepted, *damage);
+    assert!(matches!(
+        backup::verify_bundle(&bundle),
+        Err(lg_core::Error::BackupDamaged { .. })
+    ));
+    let target = dir.path().join("restored");
+    assert!(matches!(
+        backup::restore(&bundle, &target, PlatformDurability),
+        Err(lg_core::Error::BackupDamaged { .. })
+    ));
+    assert!(!target.exists(), "a refused restore writes nothing");
+    backup::restore_with(
+        &bundle,
+        &target,
+        PlatformDurability,
+        backup::OnDamage::Accept,
+    )
+    .unwrap();
+
+    let mut restored = open(&target);
+    let mut body = Vec::new();
+    restored.get("good.bin", &mut body).unwrap();
+    assert_eq!(body, bytes(2 * CHUNK, 1));
+    assert!(restored.get("rotten.bin", &mut Vec::new()).is_err());
+    // Uploading the file again heals it.
+    restored
+        .put("rotten.bin", Cursor::new(bytes(2 * CHUNK, 2)))
+        .unwrap();
+    body.clear();
+    restored.get("rotten.bin", &mut body).unwrap();
+    assert_eq!(body, bytes(2 * CHUNK, 2));
+}
+
+/// Payload that rots inside a pack is found too, and so is a bundle whose
+/// own payload was swapped along with its manifest entry by an older version.
+#[test]
+fn a_rotten_packed_payload_fails_the_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    init(&source).unwrap();
+    let mut engine = open(&source);
+    engine.put("a.bin", Cursor::new(bytes(700, 1))).unwrap();
+    engine.put("b.bin", Cursor::new(bytes(900, 2))).unwrap();
+    assert!(engine.pack_small_blobs(4096).unwrap().blobs_packed >= 2);
+    let backups = dir.path().join("backups");
+    backup::create(&mut engine, &backups, "clean").unwrap();
+
+    let pack = std::fs::read_dir(source.join("blobs").join("packs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut content = std::fs::read(&pack).unwrap();
+    let last_payload_byte = content.len() - 5;
+    content[last_payload_byte] ^= 1;
+    std::fs::write(&pack, content).unwrap();
+    let Err(lg_core::Error::BackupDamaged { damage }) =
+        backup::create(&mut engine, &backups, "refused")
+    else {
+        panic!("rot inside a pack must be found");
+    };
+    assert_eq!(damage.objects.len(), 1);
+}

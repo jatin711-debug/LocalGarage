@@ -4,7 +4,7 @@
 //! index and staging sessions are intentionally excluded because both are
 //! derived/transient and are recreated when the target is opened.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::durability::Durability;
 use crate::engine::{Engine, MaintenanceHold};
-use crate::hash::Blake3Hasher;
+use crate::hash::{Blake3, Blake3Hasher};
+use crate::journal::record::{Body, ObjectId, Record};
 use crate::journal::replay::{list_segments, replay_with, ReplayPolicy};
 use crate::{Error, NodeId, Result};
 
@@ -37,6 +38,64 @@ pub struct BackupManifest {
     pub complete: bool,
     pub total_bytes: u64,
     pub files: Vec<BackupFile>,
+}
+
+/// Payloads a backup should hold but cannot, because the source lost them.
+///
+/// Every chunk is compared with the hash it is filed under, so a file the
+/// disk has silently damaged is found here rather than after a restore.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PayloadDamage {
+    /// Chunks some object needs whose bytes no longer match their hash.
+    pub damaged: Vec<String>,
+    /// Chunks some object needs that are not there at all.
+    pub missing: Vec<String>,
+    /// Names of the objects that need them, in any retained version.
+    pub objects: Vec<String>,
+}
+
+impl PayloadDamage {
+    pub fn is_empty(&self) -> bool {
+        self.damaged.is_empty() && self.missing.is_empty()
+    }
+
+    fn refuse(&self) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        Err(Error::BackupDamaged {
+            damage: Box::new(self.clone()),
+        })
+    }
+}
+
+impl std::fmt::Display for PayloadDamage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const SHOWN: usize = 5;
+        write!(
+            f,
+            "{} damaged and {} missing chunk(s), affecting {} object(s): {}",
+            self.damaged.len(),
+            self.missing.len(),
+            self.objects.len(),
+            self.objects[..self.objects.len().min(SHOWN)].join(", ")
+        )?;
+        match self.objects.len().saturating_sub(SHOWN) {
+            0 => Ok(()),
+            more => write!(f, " and {more} more"),
+        }
+    }
+}
+
+/// What to do about objects whose payload the source has already lost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OnDamage {
+    /// Fail with [`Error::BackupDamaged`], naming the objects.
+    #[default]
+    Refuse,
+    /// Go on without the lost payloads and report them. Everything else is
+    /// verified as usual; the affected objects fail to read after a restore.
+    Accept,
 }
 
 pub struct BackupSnapshot<D: Durability + Clone> {
@@ -107,6 +166,8 @@ where
     create_snapshot(snapshot, backup_root, name)
 }
 
+/// Create and atomically publish a backup from a snapshot, refusing if the
+/// source has lost a payload any object needs.
 pub fn create_snapshot<D>(
     snapshot: BackupSnapshot<D>,
     backup_root: &Path,
@@ -115,9 +176,26 @@ pub fn create_snapshot<D>(
 where
     D: Durability + Clone,
 {
+    let (path, manifest, _) = create_snapshot_with(snapshot, backup_root, name, OnDamage::Refuse)?;
+    Ok((path, manifest))
+}
+
+/// [`create_snapshot`] with a choice about payloads the source has lost.
+///
+/// Durability contract: the bundle appears under its final name only once
+/// every file in it, its manifest, and their directories are on stable
+/// storage. Nothing is published on an error, and the partial copy is removed.
+pub fn create_snapshot_with<D>(
+    snapshot: BackupSnapshot<D>,
+    backup_root: &Path,
+    name: &str,
+    on_damage: OnDamage,
+) -> Result<(PathBuf, BackupManifest, PayloadDamage)>
+where
+    D: Durability + Clone,
+{
     validate_backup_name(name)?;
     fs::create_dir_all(backup_root).map_err(|e| Error::io(backup_root, e))?;
-    let durability = snapshot.durability.clone();
 
     let final_path = backup_root.join(name);
     if final_path.exists() {
@@ -136,7 +214,27 @@ where
     );
     let temp_path = backup_root.join(temp_name);
     fs::create_dir_all(&temp_path).map_err(|e| Error::io(&temp_path, e))?;
+    let result = fill_and_publish(snapshot, backup_root, &temp_path, &final_path, on_damage);
+    if result.is_err() {
+        // A full-size copy that will never be published only eats the space
+        // the next attempt needs.
+        let _ = fs::remove_dir_all(&temp_path);
+    }
+    let (manifest, damage) = result?;
+    Ok((final_path, manifest, damage))
+}
 
+fn fill_and_publish<D>(
+    snapshot: BackupSnapshot<D>,
+    backup_root: &Path,
+    temp_path: &Path,
+    final_path: &Path,
+    on_damage: OnDamage,
+) -> Result<(BackupManifest, PayloadDamage)>
+where
+    D: Durability + Clone,
+{
+    let durability = snapshot.durability.clone();
     let mut files = Vec::new();
     let mut copy_buf = vec![0u8; 1024 * 1024];
     let mut dirty_dirs: BTreeSet<PathBuf> = BTreeSet::new();
@@ -165,6 +263,13 @@ where
             &mut created_dirs,
             &mut dirty_dirs,
         )?;
+        if loose_blob_hash(&relative).is_some_and(|hash| hash.to_hex() != entry.1) {
+            // Its bytes are useless to everyone, and in a restored vault they
+            // would only stand where a fresh copy belongs. If an object needs
+            // it, the payload check below says so.
+            fs::remove_file(&destination).map_err(|e| Error::io(&destination, e))?;
+            continue;
+        }
         files.push(BackupFile {
             path: relative,
             bytes: entry.0,
@@ -199,11 +304,17 @@ where
             }
         }
     }
-    verify_journal_coverage(
+    let references = verify_journal_coverage(
         &temp_path.join("journal"),
         snapshot.node_id,
         snapshot.cutoff_lsn,
     )?;
+    let damage = payload_damage(temp_path, &files, &references, |hash| {
+        snapshot.layout.blobs().join(loose_blob_path(hash)).exists()
+    })?;
+    if on_damage == OnDamage::Refuse {
+        damage.refuse()?;
+    }
 
     let total_bytes = files.iter().map(|file| file.bytes).sum();
     let manifest = BackupManifest {
@@ -226,23 +337,35 @@ where
         .sync_file(&manifest_file)
         .map_err(|e| Error::io(&manifest_path, e))?;
     durability
-        .sync_dir(&temp_path)
-        .map_err(|e| Error::io(&temp_path, e))?;
+        .sync_dir(temp_path)
+        .map_err(|e| Error::io(temp_path, e))?;
     drop(manifest_file);
     crate::failpoint!("backup.after_manifest_sync");
     crate::failpoint!("backup.before_publish");
     durability
-        .atomic_replace(&temp_path, &final_path)
-        .map_err(|e| Error::io(&final_path, e))?;
+        .atomic_replace(temp_path, final_path)
+        .map_err(|e| Error::io(final_path, e))?;
     durability
         .sync_dir(backup_root)
         .map_err(|e| Error::io(backup_root, e))?;
-    Ok((final_path, manifest))
+    Ok((manifest, damage))
 }
 
-/// Read and verify every file named by a completed backup manifest, and that
-/// its journal replays without damage or gaps through the manifest's cutoff.
+/// Verify a completed bundle in full:
+///
+/// - every file its manifest names is present and unchanged,
+/// - its journal replays without damage or gaps through the cutoff,
+/// - every chunk any object in that journal needs is present, and its bytes
+///   match the hash it is filed under.
 pub fn verify_bundle(bundle: &Path) -> Result<BackupManifest> {
+    let (manifest, damage) = inspect_bundle(bundle)?;
+    damage.refuse()?;
+    Ok(manifest)
+}
+
+/// [`verify_bundle`], reporting lost payloads instead of failing on them.
+/// Damage to the bundle itself is still an error.
+pub fn inspect_bundle(bundle: &Path) -> Result<(BackupManifest, PayloadDamage)> {
     let manifest = read_manifest(bundle)?;
     verify_manifest_files(bundle, &manifest)?;
     if !manifest.files.iter().any(|file| file.path == "node_id") {
@@ -256,19 +379,97 @@ pub fn verify_bundle(bundle: &Path) -> Result<BackupManifest> {
             "backup node identity does not match its manifest".to_string(),
         ));
     }
-    verify_journal_coverage(&bundle.join("journal"), node_id, manifest.cutoff_lsn)?;
-    Ok(manifest)
+    let references =
+        verify_journal_coverage(&bundle.join("journal"), node_id, manifest.cutoff_lsn)?;
+    // Older versions copied damaged blobs along, so one may be in the bundle.
+    let rotten: HashSet<Blake3> = manifest
+        .files
+        .iter()
+        .filter_map(|file| loose_blob_hash(&file.path).filter(|hash| hash.to_hex() != file.blake3))
+        .collect();
+    let damage = payload_damage(bundle, &manifest.files, &references, |hash| {
+        rotten.contains(hash)
+    })?;
+    Ok((manifest, damage))
+}
+
+/// The name and chunks of every retained object version in a journal.
+type References = HashMap<(ObjectId, u64), (String, Vec<Blake3>)>;
+
+/// The hash a path inside a bundle promises, if it is a loose blob's.
+fn loose_blob_hash(relative: &str) -> Option<Blake3> {
+    let name = relative.strip_prefix("blobs/")?.rsplit('/').next()?;
+    Blake3::from_hex(name)
+}
+
+fn loose_blob_path(hash: &Blake3) -> PathBuf {
+    let hex = hash.to_hex();
+    Path::new(&hex[0..2]).join(&hex[2..4]).join(&hex)
+}
+
+/// Every chunk `references` needs that `files`, as copied to `root`, cannot
+/// supply. `damaged` tells a payload that is there but wrong from one that is
+/// gone.
+fn payload_damage(
+    root: &Path,
+    files: &[BackupFile],
+    references: &References,
+    damaged: impl Fn(&Blake3) -> bool,
+) -> Result<PayloadDamage> {
+    let mut present: HashSet<Blake3> = files
+        .iter()
+        .filter_map(|file| loose_blob_hash(&file.path).filter(|hash| hash.to_hex() == file.blake3))
+        .collect();
+    // Scanning a pack verifies every entry against its own hash.
+    let packs = crate::pack::scan_pack_dir_report(&root.join("blobs").join("packs"), &|_| false)?;
+    present.extend(packs.entries.into_iter().map(|(hash, ..)| hash));
+
+    let mut lost = BTreeSet::new();
+    let mut objects = BTreeSet::new();
+    for (name, chunks) in references.values() {
+        for hash in chunks.iter().filter(|hash| !present.contains(hash)) {
+            lost.insert(hash.to_hex());
+            objects.insert(name.clone());
+        }
+    }
+    let (damaged, missing) = lost
+        .into_iter()
+        .partition(|hex| Blake3::from_hex(hex).is_some_and(|hash| damaged(&hash)));
+    Ok(PayloadDamage {
+        damaged,
+        missing,
+        objects: objects.into_iter().collect(),
+    })
 }
 
 /// Replay a copied journal read-only and require it to end exactly at
-/// `cutoff_lsn`, with no damaged frame anywhere, including the tail.
-fn verify_journal_coverage(journal: &Path, node_id: NodeId, cutoff_lsn: u64) -> Result<()> {
+/// `cutoff_lsn`, with no damaged frame anywhere, including the tail. Returns
+/// the chunks its retained object versions need.
+fn verify_journal_coverage(journal: &Path, node_id: NodeId, cutoff_lsn: u64) -> Result<References> {
+    let mut references = References::new();
     let outcome = replay_with(
         journal,
         node_id,
-        crate::Lsn::MAX,
+        0,
         ReplayPolicy::Strict,
-        |_, _, _, _| Ok(()),
+        |lsn, kind, _, payload| {
+            match Record::decode(kind, payload, lsn)? {
+                Some(Record::ObjectCommit(commit)) => {
+                    if let Body::Chunked(chunks) = commit.body {
+                        let hashes = chunks.into_iter().map(|chunk| chunk.hash).collect();
+                        references
+                            .insert((commit.object_id, commit.version), (commit.name, hashes));
+                    }
+                }
+                // A deleted version stays restorable, so it still needs its
+                // chunks; only a purge lets go of them.
+                Some(Record::ObjectPurge(purge)) => {
+                    references.remove(&(purge.object_id, purge.version));
+                }
+                _ => {}
+            }
+            Ok(())
+        },
     )?;
     if let Some(truncation) = &outcome.truncation {
         return Err(Error::Encode(format!(
@@ -293,7 +494,7 @@ fn verify_journal_coverage(journal: &Path, node_id: NodeId, cutoff_lsn: u64) -> 
             outcome.next_lsn
         )));
     }
-    Ok(())
+    Ok(references)
 }
 
 /// Restore a verified bundle into a new or empty directory.
@@ -301,7 +502,25 @@ pub fn restore<D>(bundle: &Path, target: &Path, durability: D) -> Result<BackupM
 where
     D: Durability + Clone,
 {
-    let manifest = verify_bundle(bundle)?;
+    let (manifest, _) = restore_with(bundle, target, durability, OnDamage::Refuse)?;
+    Ok(manifest)
+}
+
+/// [`restore`] with a choice about payloads the bundle does not hold. Nothing
+/// is written to `target` if the bundle is refused.
+pub fn restore_with<D>(
+    bundle: &Path,
+    target: &Path,
+    durability: D,
+    on_damage: OnDamage,
+) -> Result<(BackupManifest, PayloadDamage)>
+where
+    D: Durability + Clone,
+{
+    let (manifest, damage) = inspect_bundle(bundle)?;
+    if on_damage == OnDamage::Refuse {
+        damage.refuse()?;
+    }
     if target.exists() {
         let mut entries = fs::read_dir(target).map_err(|e| Error::io(target, e))?;
         if entries
@@ -323,6 +542,10 @@ where
     let mut created_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut dirty_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for file in &manifest.files {
+        if loose_blob_hash(&file.path).is_some_and(|hash| hash.to_hex() != file.blake3) {
+            // A rotten payload must not stand where a fresh copy belongs.
+            continue;
+        }
         let source = safe_join(bundle, &file.path)?;
         let destination = safe_join(target, &file.path)?;
         let (bytes, hash) = copy_file_limited_buffered(
@@ -358,7 +581,7 @@ where
     durability
         .sync_dir(target)
         .map_err(|e| Error::io(target, e))?;
-    Ok(manifest)
+    Ok((manifest, damage))
 }
 
 fn read_manifest(bundle: &Path) -> Result<BackupManifest> {

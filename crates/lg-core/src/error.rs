@@ -186,6 +186,12 @@ pub enum Error {
     #[error("{operation} is deferred while a backup or scrub reads the data directory")]
     MaintenanceHeld { operation: &'static str },
 
+    /// Journal history was set aside by a salvage or a repair. The payloads it
+    /// names are unreferenced by what is left, so a collection would delete
+    /// the only copies a later recovery could use.
+    #[error("garbage collection is off while {} journal file(s) that may hold acknowledged history are set aside in {}: collecting now would delete payloads they name. Recover from them, then move the *.orphan files out of the data directory", .files.len(), .dir.display())]
+    JournalSetAside { dir: PathBuf, files: Vec<PathBuf> },
+
     #[error("{operation} cannot run inside a group commit")]
     InsideGroup { operation: &'static str },
 
@@ -197,6 +203,13 @@ pub enum Error {
 
     #[error("upload session {session_id} has invalid chunk sequence: {detail}")]
     InvalidSessionSequence { session_id: String, detail: String },
+
+    /// A backup lacks payloads that objects in it need, because the source had
+    /// already lost them. Nothing was published or restored.
+    #[error("the backup would not hold every file intact: {damage}. Scrub the vault and upload those files again, or accept the loss explicitly")]
+    BackupDamaged {
+        damage: Box<crate::backup::PayloadDamage>,
+    },
 
     #[error(transparent)]
     Journal(#[from] JournalIntegrity),

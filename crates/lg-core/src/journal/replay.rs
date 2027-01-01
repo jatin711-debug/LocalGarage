@@ -329,6 +329,7 @@ pub fn apply_truncation<D: Durability>(
     // Cutting first would leave a gap in front of segments still in place.
     for path in superseded.iter().rev() {
         kept.push(set_aside(path, ORPHAN_EXT)?);
+        crate::failpoint!("journal.after_segment_set_aside");
     }
     if !superseded.is_empty() {
         durability.sync_dir(dir).map_err(|e| Error::io(dir, e))?;

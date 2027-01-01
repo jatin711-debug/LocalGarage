@@ -26,6 +26,8 @@ pub const ALL: &[&str] = &[
     "journal.after_roll",
     // Repairing the tail: the cut bytes are kept, the segment not yet cut.
     "journal.after_tail_kept",
+    // Salvage: a segment beyond the damage renamed, the damage not yet cut.
+    "journal.after_segment_set_aside",
     // Blob store: bytes durable but not yet addressable, then addressable.
     "blob.after_stage_write",
     "blob.after_seal",

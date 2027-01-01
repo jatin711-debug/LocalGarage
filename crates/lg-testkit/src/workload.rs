@@ -512,3 +512,15 @@ pub fn run_vault(root: &Path, ack_path: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+/// Salvage a store with a damaged journal, then collect everything a
+/// collection is willing to.
+pub fn run_salvage(root: &Path) -> Result<()> {
+    let mut config = EngineConfig::default();
+    config.journal.replay_policy = lg_core::journal::ReplayPolicy::SalvagePrefix;
+    let (mut engine, _) = Engine::rebuild_index(root, PlatformDurability, config)?;
+    match engine.collect_garbage(u64::MAX) {
+        Ok(_) | Err(lg_core::Error::JournalSetAside { .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
+}

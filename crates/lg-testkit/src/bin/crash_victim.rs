@@ -17,6 +17,14 @@ fn main() -> ExitCode {
                 ExitCode::from(70)
             }
         }
+    } else if args.len() == 3 && args[1] == "--salvage" {
+        match lg_testkit::workload::run_salvage(Path::new(&args[2])) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("salvage victim failed: {e}");
+                ExitCode::from(70)
+            }
+        }
     } else if args.len() == 4 && args[1] == "--replica" {
         match lg_testkit::workload::run_replication(Path::new(&args[2]), Path::new(&args[3])) {
             Ok(_) => ExitCode::SUCCESS,

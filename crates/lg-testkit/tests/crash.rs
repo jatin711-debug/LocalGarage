@@ -183,6 +183,9 @@ const GC_FAILPOINTS: &[&str] = &[
 /// Reached only when opening a journal with a damaged tail.
 const TAIL_REPAIR_FAILPOINTS: &[&str] = &["journal.after_tail_kept"];
 
+/// Reached only when salvaging a journal damaged before its tail.
+const SALVAGE_FAILPOINTS: &[&str] = &["journal.after_segment_set_aside"];
+
 /// Reached only by the compaction workload; the main workload never compacts.
 const COMPACTION_FAILPOINTS: &[&str] = &[
     "compact.after_journal_sync",
@@ -552,7 +555,8 @@ fn every_failpoint_survives_being_killed() {
             || GC_FAILPOINTS.contains(point)
             || COMPACTION_FAILPOINTS.contains(point)
             || GROUP_FAILPOINTS.contains(point)
-            || TAIL_REPAIR_FAILPOINTS.contains(point))
+            || TAIL_REPAIR_FAILPOINTS.contains(point)
+            || SALVAGE_FAILPOINTS.contains(point))
     });
     let deaths = run_cases(&specs(&points, &[1, 4, 17]), |spec| {
         let case = run_workload(spec);
@@ -921,6 +925,78 @@ fn rotten_acknowledged_history_survives_a_restart() {
     check(&case, "after the medium was repaired");
 }
 
+/// Salvaging a damaged journal and collecting garbage right after, killed at
+/// every boundary and then started again, must never delete a payload that the
+/// history set aside still names.
+#[test]
+fn salvage_and_collection_keep_every_payload_of_history_set_aside() {
+    fn blobs(root: &Path) -> std::collections::BTreeSet<PathBuf> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut dirs = vec![root.join("blobs")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    out.insert(path);
+                }
+            }
+        }
+        out
+    }
+    let salvage = |root: &Path, failpoints: &str| {
+        Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+            .arg("--salvage")
+            .arg(root)
+            .env("LG_FAILPOINTS", failpoints)
+            .status()
+            .expect("the salvage victim should spawn")
+            .success()
+    };
+    let run = |spec: &&str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        init(&root).unwrap();
+        {
+            let mut engine = lg_testkit::workload::open(&root).unwrap();
+            for n in 0..5u8 {
+                engine
+                    .put(&format!("file{n}"), &vec![n; 20_000][..])
+                    .unwrap();
+                engine.roll_journal().unwrap();
+            }
+        }
+        let segments = lg_core::journal::list_segments(&root.join("journal")).unwrap();
+        let damaged = &segments[1].path;
+        let mut bytes = std::fs::read(damaged).unwrap();
+        bytes[lg_core::journal::SEGMENT_HEADER_LEN + 12] ^= 1;
+        std::fs::write(damaged, &bytes).unwrap();
+        let before = blobs(&root);
+
+        let completed = salvage(&root, spec);
+        assert_eq!(completed, spec.is_empty(), "{spec}: unexpected exit");
+        assert_eq!(blobs(&root), before, "{spec}: first attempt");
+        assert!(salvage(&root, ""), "{spec}: the retry must finish");
+        assert_eq!(blobs(&root), before, "{spec}: retry");
+        assert!(
+            !lg_core::journal::list_orphans(&root.join("journal"))
+                .unwrap()
+                .is_empty(),
+            "{spec}: the damaged history is kept"
+        );
+    };
+    run_cases(
+        &[
+            "",
+            "journal.after_segment_set_aside=abort",
+            "journal.after_segment_set_aside=abort:2",
+            "journal.after_tail_kept=abort",
+        ],
+        run,
+    );
+}
+
 /// A kill at any point while a vault is first encrypted must leave it bound to
 /// its key from the first encrypted object on: never readable under no key,
 /// never writable under another one.
@@ -1061,6 +1137,7 @@ fn the_harness_declares_a_failpoint_for_every_durability_boundary() {
         "journal.after_sync",
         "journal.after_roll",
         "journal.after_tail_kept",
+        "journal.after_segment_set_aside",
         "blob.after_stage_write",
         "blob.after_seal",
         "blob.after_link",

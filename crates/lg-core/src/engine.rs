@@ -3386,8 +3386,21 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         self.garbage_pass(now_ms, false)
     }
 
+    /// Journal files a salvage or repair set aside that may hold acknowledged
+    /// history. Garbage collection refuses to run while any exist.
+    pub fn journal_set_aside(&self) -> Result<Vec<PathBuf>> {
+        crate::journal::list_orphans(&self.layout.journal())
+    }
+
     fn garbage_pass(&mut self, now_ms: u64, apply: bool) -> Result<GcStats> {
         self.ensure_maintenance_allowed("garbage collection")?;
+        let set_aside = self.journal_set_aside()?;
+        if !set_aside.is_empty() {
+            return Err(Error::JournalSetAside {
+                dir: self.layout.journal(),
+                files: set_aside,
+            });
+        }
         self.ensure_index_current()?;
         let grace_ms = self.config.gc_grace.as_millis().min(u128::from(u64::MAX)) as u64;
         let cutoff = now_ms.saturating_sub(grace_ms);

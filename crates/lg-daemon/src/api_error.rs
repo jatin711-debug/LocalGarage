@@ -133,6 +133,7 @@ impl From<&Error> for ApiError {
             // Nothing was committed; an immediate retry is expected to work.
             Error::StagedChunkVanished { .. } => (S::SERVICE_UNAVAILABLE, "upload_raced"),
             Error::MaintenanceHeld { .. } => (S::CONFLICT, "maintenance_deferred"),
+            Error::JournalSetAside { .. } => (S::CONFLICT, "journal_set_aside"),
 
             // Damage the caller cannot do anything about, but must not be told
             // is merely "not found".

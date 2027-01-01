@@ -4013,6 +4013,10 @@ pub async fn diagnostics(
 #[derive(Debug, Deserialize)]
 pub struct BackupStartRequest {
     pub name: String,
+    /// Back up even if some files can no longer be read in full. Without it
+    /// such a backup fails and names them.
+    #[serde(default)]
+    pub allow_damaged: bool,
 }
 
 pub async fn start_backup(
@@ -4022,9 +4026,19 @@ pub async fn start_backup(
 ) -> ApiResult<Response> {
     let principal = require_admin_mutating(&state, &headers)?;
     check_writable(&state)?;
+    let on_damage = if req.allow_damaged {
+        lg_core::backup::OnDamage::Accept
+    } else {
+        lg_core::backup::OnDamage::Refuse
+    };
     let job_id = state
         .backups()
-        .start(state.engine(), req.name, principal.account_id.clone())
+        .start(
+            state.engine(),
+            req.name,
+            on_damage,
+            principal.account_id.clone(),
+        )
         .map_err(|message| ApiError::new(StatusCode::CONFLICT, "backup_busy", message))?;
     Ok((
         StatusCode::ACCEPTED,
