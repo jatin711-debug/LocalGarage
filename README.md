@@ -332,7 +332,8 @@ Shortcuts: `1`–`5` or `Tab` to switch views, `j/k` to move, `/` to filter, `R`
 ### Maintenance, Backup & Recovery
 - `lg pack <PATH> [--max-size <BYTES>]` — Pack small loose blobs (default ≤256 KiB) into `.pack` containers.
 - `lg scrub <PATH>` — Cryptographic BLAKE3 + CRC32C check across all loose, packed, and inline payloads, and the closed journal segments.
-- `lg gc <PATH> [--apply]` — Preview (default) or reclaim unreferenced chunks past the 30-day grace period.
+- `lg versions list|restore|purge <URL> <NAME> [NUMBER]` — See what a file contained before it was overwritten, and bring it back. `lg get --object-version <NUMBER>` downloads one.
+- `lg gc <PATH> [--apply]` — Preview (default) or purge Trash and earlier versions past 30 days, then reclaim unreferenced chunks past the 30-day grace period.
 - `lg compact <PATH> [--older-than-secs <SECS>]` — Copy live journal records forward and drop old segments.
 - `lg rebuild-index <PATH>` — Rebuild `index.db` from LSN 0 by replaying the journal. Refuses if acknowledged history is damaged or missing; `--salvage-journal` accepts that loss and keeps the cut history as `*.orphan`.
 - `lg backup start|status`, `lg verify-backup <BUNDLE_DIR>` and `lg restore <BUNDLE_DIR> <EMPTY_TARGET_DIR>` — Verified online backups and full-scrub restores onto a clean target.
@@ -394,6 +395,7 @@ Authenticate via `Authorization: Bearer <TOKEN>` or browser session cookie (`POS
 - **Face Detection**: `GET /v1/faces/objects/{*name}` (boxes only, never vectors), `GET /v1/faces/status` and `POST /v1/faces/rescan` (both admin only).
 - **People**: `GET|POST /v1/people`, `PATCH|DELETE /v1/people/{id}`, `POST /v1/people/{id}/confirm`, `POST /v1/people/{id}/reject`.
 - **Resumable Uploads**: `POST /v1/uploads/sessions`, `PUT /v1/uploads/sessions/{id}/chunks/{seq}`, `GET /v1/uploads/sessions/{id}`, `POST /v1/uploads/sessions/{id}/commit`, `DELETE /v1/uploads/sessions/{id}`.
+- **Earlier versions**: `GET /v1/versions?name=&before=&limit=`, `GET /v1/objects/{*name}?version=N`, `POST /v1/versions/restore`, `POST /v1/versions/purge`, `DELETE /v1/versions` (all of the account's). Overwritten files are kept for 30 days; with a quota, the oldest go sooner when the room is needed.
 - **Trash**: `GET /v1/trash`, `POST /v1/trash/restore`, `POST /v1/trash/restore-all`, `POST /v1/trash/purge`, `DELETE /v1/trash`.
 - **System & Admin**: `GET /v1/health`, `GET /v1/metrics` (Prometheus format, admin only), `GET /v1/system/diagnostics`, `POST /v1/system/{pack,scrub,gc,compact,backups}`, `GET /v1/admin/{users,audit}`, `GET|POST /v1/admin/tokens`, `DELETE /v1/admin/tokens/{id}`, `DELETE /v1/drop-tokens/{id}`.
 

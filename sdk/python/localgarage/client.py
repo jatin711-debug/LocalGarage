@@ -785,6 +785,66 @@ class LocalGarageClient:
                 return False
             raise
 
+    def list_versions(
+        self, name: str, *, before: Optional[int] = None, limit: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """List an object's current version and the ones it replaced.
+
+        ``versions`` is newest first. Pass the page's ``next_before`` as
+        ``before`` for the next page; it is ``None`` on the last one.
+        """
+        query: Dict[str, Any] = {"name": name}
+        if before is not None:
+            query["before"] = before
+        if limit is not None:
+            query["limit"] = limit
+        return self._json("GET", f"/v1/versions?{urllib.parse.urlencode(query)}")
+
+    def get_version(self, name: str, version: int) -> bytes:
+        """Download and length-check one version of an object."""
+        path = f"/v1/objects/{self._object_path(name)}?version={int(version)}"
+        with self._open(self._request("GET", path)) as response:
+            body = response.read()
+            expected = response.headers.get("Content-Length")
+        if expected is not None and len(body) != int(expected):
+            raise LocalGarageError(
+                f"truncated download: expected {expected} bytes, got {len(body)}",
+                kind="truncated_download",
+            )
+        return body
+
+    def restore_version(self, name: str, version: int) -> Dict[str, Any]:
+        """Make an older version current again.
+
+        It becomes a new version, so the one it replaces can be brought back
+        the same way.
+        """
+        return self._json(
+            "POST",
+            "/v1/versions/restore",
+            {"name": name, "version": version},
+            mutating=True,
+        )
+
+    def purge_versions(self, name: str, version: Optional[int] = None) -> bool:
+        """Remove one older version for good, or all of them.
+
+        The current version stays. Returns ``False`` if there was none to
+        remove.
+        """
+        try:
+            self._json(
+                "POST",
+                "/v1/versions/purge",
+                {"name": name, "version": version},
+                mutating=True,
+            )
+            return True
+        except LocalGarageError as error:
+            if error.status == 404:
+                return False
+            raise
+
     def list_objects(
         self,
         *,
@@ -1102,9 +1162,7 @@ class LocalGarageClient:
     def scrub(self) -> Dict[str, Any]:
         return self._json("POST", "/v1/system/scrub", mutating=True)
 
-    def gc(
-        self, now_unix_ms: Optional[int] = None, apply: bool = False
-    ) -> Dict[str, Any]:
+    def gc(self, *, apply: bool = False) -> Dict[str, Any]:
         """Preview garbage collection, or collect with ``apply=True``.
 
         A preview (``dry_run`` in the result) reports what a collection would
@@ -1113,7 +1171,7 @@ class LocalGarageClient:
         return self._json(
             "POST",
             "/v1/system/gc",
-            {"now_unix_ms": now_unix_ms, "apply": apply},
+            {"apply": apply},
             mutating=True,
         )
 

@@ -246,6 +246,9 @@ label { display: grid; gap: 6px; font-size: 14px; font-weight: 600; }
 .preview-meta strong, .preview-meta small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .preview-meta small { color: var(--quiet); }
 .preview-actions { display: flex; flex: none; gap: var(--s2); }
+.versions { display: grid; width: 100%; max-width: 640px; gap: var(--s3); padding: var(--s4); }
+.version-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: var(--s2); border-top: 1px solid var(--line); padding-top: var(--s3); font-size: 14px; }
+.version-row small { display: block; color: var(--quiet); }
 .preview-image, .preview-video { display: block; max-width: min(100%, calc(100vw - 144px)); max-height: calc(100vh - 84px); }
 .photo-stage { position: relative; width: fit-content; max-width: 100%; }
 .photo-stage .preview-image { max-height: calc(100vh - 230px); }

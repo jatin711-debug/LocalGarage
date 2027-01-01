@@ -348,6 +348,77 @@ pub fn run_compaction(root: &Path, ack_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Overwrite, make an older version current again, let old versions give way,
+/// and let the rest expire, be collected and be compacted away. The versions
+/// share chunks with each other, so a reference dropped once too often shows
+/// as a damaged current file.
+pub fn run_versions(root: &Path, ack_path: &Path) -> Result<()> {
+    const NAMES: u32 = 3;
+    /// 31 days: everything replaced until now is past its retention.
+    const LATER_MS: u64 = 31 * 24 * 60 * 60 * 1000;
+
+    /// Two chunks: one that every second version has too, and one of its own.
+    fn body(name: u32, version: u32) -> Vec<u8> {
+        let mut body = vec![(version % 2) as u8; CHUNK_SIZE];
+        body.extend([name as u8, version as u8].repeat(CHUNK_SIZE / 4));
+        body
+    }
+    let io = |e| lg_core::Error::io(ack_path, e);
+    let mut engine = open(root)?;
+    let mut log = AckLog::create(ack_path).map_err(io)?;
+    let mut change = |name: u32, data: &[u8], act: &mut dyn FnMut() -> Result<()>| {
+        let id = log
+            .begin(&Op::Put {
+                name: object_name(name),
+                size: data.len() as u64,
+                hash: lg_core::Blake3::of(data),
+            })
+            .map_err(io)?;
+        act()?;
+        log.end(id).map_err(io)
+    };
+
+    for round in 0..3u32 {
+        for name in 0..NAMES {
+            for version in 1..=3u32 {
+                let data = body(name, round * 3 + version);
+                change(name, &data, &mut || {
+                    engine.put(&object_name(name), &data[..]).map(drop)
+                })?;
+            }
+        }
+        // Each name has a previous version to go back to.
+        let data = body(0, round * 3 + 2);
+        let wanted = engine.reader().old_versions(&object_name(0), None, 1)?[0]
+            .version
+            .version;
+        change(0, &data, &mut || {
+            engine.restore_version(&object_name(0), wanted).map(drop)
+        })?;
+        // Trash and back, old versions included.
+        let data = body(1, round * 3 + 3);
+        let deleted = object_name(1);
+        change(1, &data, &mut || {
+            engine.delete(&deleted)?;
+            engine.restore_with_lsn(&deleted).map(drop)
+        })?;
+
+        let old = engine.reader().old_version_usage("")?;
+        engine.trim_old_versions("", old / 2)?;
+        engine.roll_journal()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if round > 0 {
+            while engine.purge_expired_with_lsn(now + LATER_MS)?.is_some() {}
+        }
+        engine.collect_garbage(now + LATER_MS)?;
+        engine.compact(0)?;
+    }
+    Ok(())
+}
+
 /// Commit in groups that share one journal sync, the way the daemon batches
 /// concurrent requests.
 ///

@@ -41,6 +41,7 @@ pub mod scrub;
 pub mod search;
 pub mod tls;
 pub mod tokens;
+pub mod versions;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -642,6 +643,12 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/v1/trash/restore", post(routes::restore_trash))
         .route("/v1/trash/restore-all", post(routes::restore_all_trash))
         .route("/v1/trash/purge", post(routes::purge_trash))
+        .route(
+            "/v1/versions",
+            get(versions::list).delete(versions::purge_all),
+        )
+        .route("/v1/versions/restore", post(versions::restore))
+        .route("/v1/versions/purge", post(versions::purge))
         .route("/v1/thumbnails/{*name}", get(routes::thumbnail))
         .route(
             "/v1/objects/{*name}",
@@ -712,6 +719,30 @@ fn insert_header_if_absent(headers: &mut HeaderMap, name: &'static str, value: &
     if !headers.contains_key(name) {
         headers.insert(name, HeaderValue::from_static(value));
     }
+}
+
+pub(crate) fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Purge everything past its retention, letting others have the engine between
+/// two batches. Returns the last LSN committed, if any.
+pub(crate) fn purge_expired(
+    engine: &Mutex<DaemonEngine>,
+    now_ms: u64,
+) -> lg_core::Result<Option<lg_core::Lsn>> {
+    let mut last = None;
+    while let Some(lsn) = {
+        let mut guard = engine.lock();
+        guard.ensure_index_current()?;
+        guard.purge_expired_with_lsn(now_ms)?
+    } {
+        last = Some(lsn);
+    }
+    Ok(last)
 }
 
 /// Wait before collection or compaction tries again when a backup or scrub
@@ -804,15 +835,11 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                         }
                         let engine = state_worker.engine();
                         let res = tokio::task::spawn_blocking(move || {
-                            let mut guard = engine.lock();
-                            let now = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as u64;
-                            let purge_lsn = guard.purge_expired_with_lsn(now).map_err(|e| e.to_string())?;
+                            let now = now_unix_ms();
+                            let purge_lsn = purge_expired(&engine, now).map_err(|e| e.to_string())?;
                             // A backup, or a scrub confirming what it found,
                             // holds collection off for a while.
-                            let stats = match guard.collect_garbage(now) {
+                            let stats = match engine.lock().collect_garbage(now) {
                                 Ok(stats) => Some(stats),
                                 Err(lg_core::Error::MaintenanceHeld { .. }) => None,
                                 Err(e) => return Err(e.to_string()),

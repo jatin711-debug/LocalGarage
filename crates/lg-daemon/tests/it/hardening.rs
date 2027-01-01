@@ -865,3 +865,217 @@ async fn diagnostics_report_the_last_scrub_and_never_start_one() {
         after.last_scrub_unix_ms
     );
 }
+
+// ---- overwritten versions ----
+
+async fn call(
+    h: &Harness,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let body = match body {
+        Value::Null => Body::empty(),
+        body => Body::from(body.to_string()),
+    };
+    send(&h.app, request(token, method, path, body, None, None)).await
+}
+
+async fn get_bytes(h: &Harness, token: &str, path: &str) -> (StatusCode, Vec<u8>) {
+    let request = request(token, "GET", path, Body::empty(), None, None);
+    let response = h.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, bytes.to_vec())
+}
+
+async fn put_bytes(h: &Harness, token: &str, name: &str, bytes: &[u8]) {
+    let path = format!("/v1/objects/{name}");
+    let length = Some(bytes.len() as u64);
+    let body = Body::from(bytes.to_vec());
+    let (code, body) = send(&h.app, request(token, "PUT", &path, body, length, None)).await;
+    assert_eq!(code, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn an_account_gets_an_overwritten_file_back() {
+    for encrypted in [false, true] {
+        let h = harness(None, 1_000_000, encrypted);
+        for text in ["first draft", "second draft", "ruined"] {
+            put_bytes(&h, &h.alice, "essay.txt", text.as_bytes()).await;
+        }
+        let list = "/v1/versions?name=essay.txt";
+        let (code, listing) = call(&h, &h.alice, "GET", list, Value::Null).await;
+        assert_eq!(code, StatusCode::OK, "{listing}");
+        let versions = listing["versions"].as_array().unwrap();
+        let numbers: Vec<_> = versions.iter().map(|v| v["version"].as_u64()).collect();
+        assert_eq!(numbers, [Some(3), Some(2), Some(1)]);
+        assert_eq!(versions[0]["current"], true);
+        assert!(versions[0]["expires_at_unix_ms"].is_null());
+        assert_eq!(
+            versions[1]["expires_at_unix_ms"].as_u64().unwrap()
+                - versions[1]["superseded_at_unix_ms"].as_u64().unwrap(),
+            30 * 24 * 60 * 60 * 1000
+        );
+        let (_, page) = call(
+            &h,
+            &h.alice,
+            "GET",
+            "/v1/versions?name=essay.txt&limit=1",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(page["next_before"], 2);
+        let (_, page) = call(
+            &h,
+            &h.alice,
+            "GET",
+            "/v1/versions?name=essay.txt&before=2",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(page["versions"][0]["version"], 1);
+        assert_eq!(page["versions"].as_array().unwrap().len(), 1);
+
+        let old = "/v1/objects/essay.txt?version=2";
+        assert_eq!(
+            get_bytes(&h, &h.alice, old).await,
+            (StatusCode::OK, b"second draft".to_vec())
+        );
+        let missing = "/v1/objects/essay.txt?version=9";
+        assert_eq!(
+            get_bytes(&h, &h.alice, missing).await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        // Nobody else can see or touch them.
+        put_bytes(&h, &h.bob, "essay.txt", b"mine").await;
+        let (_, bobs) = call(&h, &h.bob, "GET", list, Value::Null).await;
+        assert_eq!(bobs["versions"].as_array().unwrap().len(), 1);
+        let wanted = json!({ "name": "essay.txt", "version": 2 });
+        for (route, token, expected) in [
+            ("/v1/versions/restore", &h.bob, StatusCode::NOT_FOUND),
+            ("/v1/versions/purge", &h.bob, StatusCode::NOT_FOUND),
+            ("/v1/versions/restore", &h.alice, StatusCode::CREATED),
+        ] {
+            let (code, body) = call(&h, token, "POST", route, wanted.clone()).await;
+            assert_eq!(code, expected, "{route}: {body}");
+        }
+        assert_eq!(
+            get_bytes(&h, &h.alice, "/v1/objects/essay.txt").await.1,
+            b"second draft"
+        );
+        let (_, listing) = call(&h, &h.alice, "GET", list, Value::Null).await;
+        assert_eq!(listing["versions"][0]["version"], 4);
+        assert_eq!(
+            listing["versions"][1]["version"], 3,
+            "the undo can be undone"
+        );
+
+        let one = json!({ "name": "essay.txt", "version": 1 });
+        assert_eq!(
+            call(&h, &h.alice, "POST", "/v1/versions/purge", one)
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let (_, me) = call(&h, &h.alice, "GET", "/v1/auth/me", Value::Null).await;
+        assert!(me["old_version_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(
+            call(&h, &h.alice, "DELETE", "/v1/versions", Value::Null)
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let (_, me) = call(&h, &h.alice, "GET", "/v1/auth/me", Value::Null).await;
+        assert_eq!(me["old_version_bytes"], 0);
+        assert_eq!(
+            get_bytes(&h, &h.alice, "/v1/objects/essay.txt").await.1,
+            b"second draft"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_old_version_does_not_replace_a_good_file() {
+    let h = harness(None, 1_000_000, false);
+    put_bytes(&h, &h.alice, "photo.raw", &[1; 9000]).await;
+    put_bytes(&h, &h.alice, "photo.raw", &[2; 9000]).await;
+    let hash = lg_core::Blake3::of(&[1u8; 9000]).to_hex();
+    let blob = h
+        ._tmp
+        .path()
+        .join(format!("blobs/{}/{}/{hash}", &hash[..2], &hash[2..4]));
+    std::fs::write(&blob, [3u8; 9000]).unwrap();
+    let wanted = json!({ "name": "photo.raw", "version": 1 });
+    let (code, body) = call(&h, &h.alice, "POST", "/v1/versions/restore", wanted).await;
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body["kind"], "data_corrupt", "{body}");
+    assert_eq!(
+        get_bytes(&h, &h.alice, "/v1/objects/photo.raw").await.1,
+        [2u8; 9000]
+    );
+}
+
+/// Overwriting a file over and over used to grow the disk without the quota or
+/// the owner noticing. What is kept now fits the quota, and never costs anyone
+/// an upload.
+#[tokio::test]
+async fn old_versions_stay_within_the_quota_and_never_refuse_an_upload() {
+    let h = harness(Some(50_000), 1_000_000, false);
+    let old_bytes = || async {
+        let (_, me) = call(&h, &h.alice, "GET", "/v1/auth/me", Value::Null).await;
+        me["old_version_bytes"].as_u64().unwrap()
+    };
+    for round in 0..12u8 {
+        put_bytes(&h, &h.alice, "log", &vec![round; 10_000]).await;
+        assert!(old_bytes().await + usage(&h) <= 50_000, "round {round}");
+    }
+    assert_eq!(old_bytes().await, 40_000, "as many as fit are kept");
+    // A new file needs the room, through any way of uploading it.
+    put_bytes(&h, &h.alice, "movie", &vec![99; 35_000]).await;
+    assert_eq!(usage(&h), 45_000);
+    assert!(old_bytes().await <= 5_000);
+    let (_, listing) = call(&h, &h.alice, "GET", "/v1/versions?name=log", Value::Null).await;
+    assert_eq!(listing["versions"].as_array().unwrap().len(), 1);
+}
+
+/// What an account has staged in open upload sessions is on the disk already.
+#[tokio::test]
+async fn open_upload_sessions_count_toward_the_quota_together() {
+    let h = harness(Some(20_000), 1_000_000, false);
+    let mut codes = Vec::new();
+    let mut sessions = Vec::new();
+    for name in ["a", "b", "c"] {
+        let (code, body) = call(
+            &h,
+            &h.alice,
+            "POST",
+            "/v1/uploads/sessions",
+            json!({ "name": name }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{body}");
+        let id = body["session_id"].as_str().unwrap().to_string();
+        let path = format!("/v1/uploads/sessions/{id}/chunks/0");
+        let chunk = Body::from(vec![name.as_bytes()[0]; 9_000]);
+        let request = request(&h.alice, "PUT", &path, chunk, Some(9_000), None);
+        codes.push(send(&h.app, request).await.0);
+        sessions.push(id);
+    }
+    assert_eq!(
+        codes,
+        [
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::PAYLOAD_TOO_LARGE
+        ]
+    );
+    for id in &sessions[..2] {
+        let path = format!("/v1/uploads/sessions/{id}/commit");
+        let (code, body) = call(&h, &h.alice, "POST", &path, Value::Null).await;
+        assert_eq!(code, StatusCode::CREATED, "{body}");
+    }
+    assert_eq!(usage(&h), 18_000);
+}

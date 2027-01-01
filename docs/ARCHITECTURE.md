@@ -553,7 +553,9 @@ discover another user’s object.
 
 Quota is counted in logical plaintext bytes per owner. Physical usage is a
 node-wide metric after deduplication. Identical content uploaded by two users
-can share physical chunks while consuming quota for both users.
+can share physical chunks while consuming quota for both users. Overwritten
+versions, kept for 30 days, share the quota with live files but give way to
+them, oldest first. Files in Trash do not count.
 
 ```mermaid
 flowchart LR

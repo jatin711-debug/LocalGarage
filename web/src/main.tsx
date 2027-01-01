@@ -6,6 +6,8 @@ import type { IconName } from "./components/ui";
 import type { AdminUser, LibraryObject, SearchMode, SearchStatus, SessionUser, TrashObject } from "./shared/types";
 import { DATE_RETRIES, DATE_RETRY_MS, groupObjectsByTimeline, timelineTimestamp } from "./shared/timeline";
 import { nextSearchMode, objectApiUrl, runPool, SEARCH_MODE_LABELS, SMART_TAG_META, thumbnailApiUrl, uploadSingleFile } from "./shared/helpers";
+import { restoreVersionInit, VERSIONS_NOTE, versionTime, versionsUrl } from "./shared/versions";
+import type { FileVersion, VersionsResponse } from "./shared/versions";
 import { appendTrashPage, bulkTrashDescription, bulkTrashTitle, nextTrashCursor, trashCountLabel, trashPageUrl } from "./shared/trash";
 import type { PeopleResponse } from "./shared/people";
 import { PeopleScreen, PersonBar, PhotoWithFaces } from "./components/people";
@@ -413,6 +415,46 @@ function TrashScreen(props: {
   </div>;
 }
 
+/** What the file contained before it was overwritten. */
+function Versions(props: { name: string; restored: () => void }) {
+  const [rows, setRows] = useState<FileVersion[] | null>(null);
+  const [next, setNext] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function run(action: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    try {
+      await action();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load earlier versions");
+    }
+    setBusy(false);
+  }
+  const load = (before: number | null) => run(async () => {
+    const page: VersionsResponse = await request(versionsUrl(props.name, before));
+    setRows((shown) => [...(before === null ? [] : shown ?? []), ...page.versions.filter((row) => !row.current)]);
+    setNext(page.next_before);
+  });
+  useEffect(() => { void load(null); }, [props.name]);
+
+  return <section class="versions" aria-label="Earlier versions">
+    <p class="muted">{VERSIONS_NOTE}</p>
+    {error && <div class="error-banner">{error}</div>}
+    {rows === null ? !error && <p class="muted">Loading…</p> : !rows.length && <p class="muted">There are no earlier versions.</p>}
+    {rows?.map((row) => <div class="version-row" key={row.version}>
+      <span>{versionTime(row.created_at_unix_ms)}<small>{bytes(row.size)}, kept until {formatDate(row.expires_at_unix_ms ?? 0)}</small></span>
+      <a class="ui-button ui-button-outline ui-button-sm" href={`${objectApiUrl(props.name)}?version=${row.version}`} download>Download</a>
+      <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(async () => {
+        await request("/v1/versions/restore", restoreVersionInit(props.name, row.version));
+        props.restored();
+      })}>Restore</Button>
+    </div>)}
+    {next !== null && <Button size="sm" variant="outline" disabled={busy} onClick={() => void load(next)}>Show more</Button>}
+  </section>;
+}
+
 function Preview(props: {
   row: Row;
   index: number;
@@ -421,9 +463,11 @@ function Preview(props: {
   onNext: () => void;
   close: () => void;
   deleted: (result: CleanupResult) => void;
+  restored: () => void;
   people: PeopleResponse | null;
   peopleChanged: () => void;
 }) {
+  const [versionsOpen, setVersionsOpen] = useState(false);
   const url = objectApiUrl(props.row.name);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -472,8 +516,9 @@ function Preview(props: {
               {[props.total > 1 && `${props.index + 1} of ${props.total}`, bytes(props.row.size), formatDate(timelineTimestamp(props.row)), ...props.row.tags ?? []].filter(Boolean).join(", ")}
             </small>
           </div>
-          <div class="preview-actions"><a class="ui-button ui-button-default ui-button-sm" href={url} download>Download</a><Button size="sm" variant="destructive" disabled={busy} onClick={() => setConfirmOpen(true)}>{busy ? "Moving…" : "Delete"}</Button></div>
+          <div class="preview-actions">{props.row.version > 1 && <Button size="sm" variant="outline" aria-expanded={versionsOpen} onClick={() => setVersionsOpen(!versionsOpen)}>Earlier versions</Button>}<a class="ui-button ui-button-default ui-button-sm" href={url} download>Download</a><Button size="sm" variant="destructive" disabled={busy} onClick={() => setConfirmOpen(true)}>{busy ? "Moving…" : "Delete"}</Button></div>
         </footer>
+        {versionsOpen && <Versions key={props.row.name} name={props.row.name} restored={props.restored} />}
       </section>
       <AlertDialog open={confirmOpen} title="Move file to Trash?" description={`“${props.row.name}” will be recoverable for 30 days before automatic purge.`} confirmLabel="Move to Trash" busy={busy} onConfirm={() => void deleteObject()} onCancel={() => setConfirmOpen(false)} />
     </div>
@@ -1187,7 +1232,7 @@ function Library(props: { user: User; logout: () => void }) {
     </main>
     {dragging && <div class="drop-overlay" aria-hidden="true"><Icon name="upload" /><h2>Drop files to upload</h2></div>}
     <MobileNav sections={sections} active={kind} onNavigate={navigate} trashOpen={trashOpen} onTrash={() => setTrashOpen(true)} adminOpen={admin} isAdmin={props.user.role === "admin"} onAdmin={() => setAdmin(true)} peopleActive={peopleActive} onPeople={people?.active ? openPeople : undefined} storage={storageSummary} />
-    {selected && <Preview row={selected} index={Math.max(0, selectedIndex)} total={rows.length} onPrev={() => setSelected(rows[(selectedIndex - 1 + rows.length) % rows.length] || null)} onNext={() => setSelected(rows[(selectedIndex + 1) % rows.length] || null)} close={() => setSelected(null)} people={people} peopleChanged={() => { void refreshPeople(); if (personId) void loadPage(page, pageCursors[page - 1] ?? null); }} deleted={(result) => { setSelected(null); void refreshPeople(); setCleanupResult(result); setPage(1); setPageCursors([null]); void loadPage(1, null); void refreshStorage(); if (trashOpen) void loadTrash(); }} />}
+    {selected && <Preview row={selected} index={Math.max(0, selectedIndex)} total={rows.length} onPrev={() => setSelected(rows[(selectedIndex - 1 + rows.length) % rows.length] || null)} onNext={() => setSelected(rows[(selectedIndex + 1) % rows.length] || null)} close={() => setSelected(null)} people={people} peopleChanged={() => { void refreshPeople(); if (personId) void loadPage(page, pageCursors[page - 1] ?? null); }} restored={() => { setSelected(null); void loadPage(page, pageCursors[page - 1] ?? null); void refreshStorage(); }} deleted={(result) => { setSelected(null); void refreshPeople(); setCleanupResult(result); setPage(1); setPageCursors([null]); void loadPage(1, null); void refreshStorage(); if (trashOpen) void loadTrash(); }} />}
     {trashOpen && <TrashScreen rows={trashRows} loading={trashLoading} hasMore={trashNextAfter !== null} loadingMore={trashLoadingMore} loadMore={() => void loadMoreTrash()} error={trashError} close={() => setTrashOpen(false)} restore={restoreTrash} purge={(row) => void purgeTrash(row)} restoreAll={() => void restoreAllTrash()} purgeAll={() => void purgeTrash()} />}
     {admin && <Admin close={() => setAdmin(false)} currentUser={props.user} onSearchRefresh={() => void refreshSearchStatus()} />}
     <AlertDialog open={deleteDialogOpen} title={`Move ${selectedNames.length} file${selectedNames.length === 1 ? "" : "s"} to Trash?`} description={<span>These files will be recoverable for 30 days. <strong>{bytes(selectedSize)}</strong> of logical quota will be released.</span>} confirmLabel="Move to Trash" onConfirm={() => void deleteSelected()} onCancel={() => setDeleteDialogOpen(false)} />

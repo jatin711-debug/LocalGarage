@@ -29,7 +29,7 @@ use crate::journal::{
 };
 use crate::{Error, Lsn, NodeId, Result};
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -78,6 +78,21 @@ CREATE TABLE IF NOT EXISTS names (
     version   INTEGER NOT NULL,
     size      INTEGER NOT NULL DEFAULT 0
 );
+
+-- Versions that were overwritten: not deleted, but not the head either. Derived
+-- from object_versions; `names` and this table together hold every version that
+-- is not deleted.
+CREATE TABLE IF NOT EXISTS old_versions (
+    name          TEXT    NOT NULL,
+    version       INTEGER NOT NULL,
+    object_id     BLOB    NOT NULL,
+    -- When the next version replaced it.
+    superseded_at INTEGER NOT NULL,
+    -- Its size, or 0 if the next version has the same content.
+    extra_bytes   INTEGER NOT NULL,
+    PRIMARY KEY (name, version)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_old_versions_age ON old_versions(superseded_at, name, version);
 
 CREATE TABLE IF NOT EXISTS chunk_refs (
     hash          BLOB PRIMARY KEY,
@@ -240,6 +255,13 @@ CREATE TABLE IF NOT EXISTS photo_dates (
     captured_at  TEXT
 ) WITHOUT ROWID;
 "#;
+
+/// A version that was overwritten and can still be read and restored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OldVersion {
+    pub version: ObjectVersion,
+    pub superseded_at_unix_ms: u64,
+}
 
 /// One object version as the index holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -833,6 +855,71 @@ impl Index {
         rows.collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
             .collect()
+    }
+
+    /// Overwritten versions replaced at or before `cutoff_ms`, oldest first.
+    pub fn expired_old_versions(&self, cutoff_ms: u64, limit: usize) -> Result<Vec<OldVersion>> {
+        old_versions_in(
+            &self.conn,
+            "o.superseded_at <= ?1 ORDER BY o.superseded_at, o.name, o.version LIMIT ?2",
+            params![i64_of(cutoff_ms), i64_of(limit as u64)],
+        )
+    }
+
+    /// The overwritten versions under `prefix`, longest replaced first.
+    pub fn oldest_old_versions(&self, prefix: &str, limit: usize) -> Result<Vec<OldVersion>> {
+        old_versions_in(
+            &self.conn,
+            "o.name >= ?1 AND o.name < ?1 || X'FF'
+             ORDER BY o.superseded_at, o.name, o.version LIMIT ?2",
+            params![prefix, i64_of(limit as u64)],
+        )
+    }
+
+    /// One overwritten version of `name`, or all of them, oldest first.
+    pub fn old_versions_of(&self, name: &str, version: Option<u64>) -> Result<Vec<OldVersion>> {
+        match version {
+            Some(version) => old_versions_in(
+                &self.conn,
+                "o.name = ?1 AND o.version = ?2",
+                params![name, i64_of(version)],
+            ),
+            None => old_versions_in(&self.conn, "o.name = ?1 ORDER BY o.version", params![name]),
+        }
+    }
+
+    /// Bytes staged by open upload sessions under `prefix`, other than `except`.
+    pub fn session_usage(&self, prefix: &str, except: &str) -> Result<u64> {
+        let bytes: i64 = self
+            .conn
+            .prepare_cached(
+                "SELECT COALESCE(SUM(bytes), 0) FROM upload_sessions
+                 WHERE name >= ?1 AND name < ?1 || X'FF' AND session_id != ?2",
+            )?
+            .query_row(params![prefix, except], |row| row.get(0))?;
+        Ok(bytes.max(0) as u64)
+    }
+
+    /// Plaintext bytes that overwritten versions under `prefix` hold beyond
+    /// what the version after each of them holds.
+    pub fn old_version_usage(&self, prefix: &str) -> Result<u64> {
+        old_version_usage_in(&self.conn, prefix)
+    }
+
+    /// The metadata a version was committed with.
+    pub(crate) fn user_meta(
+        &self,
+        object_id: &ObjectId,
+        version: u64,
+    ) -> Result<Vec<(String, String)>> {
+        let encoded: Vec<u8> = self.conn.query_row(
+            "SELECT user_meta FROM object_versions WHERE object_id = ?1 AND version = ?2",
+            params![&object_id.0[..], i64_of(version)],
+            |row| row.get(0),
+        )?;
+        postcard::from_bytes(&encoded).map_err(|error| Error::IndexCorrupt {
+            detail: format!("unreadable object metadata: {error}"),
+        })
     }
 
     /// Latest deleted version for a visible name, used by restore-by-name.
@@ -1780,6 +1867,40 @@ pub(crate) fn referenced_chunks_in(
     Ok(())
 }
 
+fn old_versions_in(
+    conn: &Connection,
+    filter: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<OldVersion>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT v.object_id, v.version, v.name, v.size, v.content_hash,
+                v.created_at, v.lsn, v.deleted_at, v.crypto_scheme, o.superseded_at
+         FROM old_versions o
+         JOIN object_versions v ON v.object_id = o.object_id AND v.version = o.version
+         WHERE {filter}"
+    ))?;
+    let rows = stmt.query_map(params, |row| {
+        Ok((read_version(row)?, row.get::<_, i64>(9)?))
+    })?;
+    rows.map(|row| {
+        let (version, superseded_at) = row?;
+        Ok(OldVersion {
+            version: version?,
+            superseded_at_unix_ms: superseded_at.max(0) as u64,
+        })
+    })
+    .collect()
+}
+
+fn old_version_usage_in(conn: &Connection, prefix: &str) -> Result<u64> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT COALESCE(SUM(extra_bytes), 0) FROM old_versions
+         WHERE name >= ?1 AND name < ?1 || X'FF'",
+    )?;
+    let bytes: i64 = stmt.query_row(params![prefix], |row| row.get(0))?;
+    Ok(bytes.max(0) as u64)
+}
+
 /// Whether any retained manifest, live or in Trash, names this chunk.
 pub(crate) fn is_referenced_in(conn: &Connection, hash: &Blake3) -> Result<bool> {
     let mut stmt =
@@ -2190,6 +2311,7 @@ fn apply_commit(tx: &Connection, lsn: Lsn, commit: &ObjectCommit) -> Result<()> 
         ])?;
     }
 
+    link_version(tx, &commit.name, i64_of(commit.version))?;
     refresh_head(tx, &commit.name)?;
     Ok(())
 }
@@ -2253,6 +2375,10 @@ fn apply_delete(tx: &Connection, delete: &ObjectDelete) -> Result<()> {
         }
     }
 
+    match delete.version {
+        Some(version) => link_version(tx, &delete.name, i64_of(version))?,
+        None => link_all_versions(tx, Some(&delete.name))?,
+    }
     refresh_head(tx, &delete.name)?;
     Ok(())
 }
@@ -2282,6 +2408,7 @@ fn apply_restore(tx: &Connection, restore: &ObjectRestore) -> Result<()> {
     for hash in hashes {
         take_reference(tx, &Blake3::from_bytes(bytes32(&hash)?))?;
     }
+    link_version(tx, &restore.name, i64_of(restore.version))?;
     refresh_head(tx, &restore.name)?;
     Ok(())
 }
@@ -2357,8 +2484,8 @@ fn release_reference(tx: &Connection, hash: &Blake3, now_ms: u64) -> Result<()> 
 
 /// Bring an index written by another version up to date, all or nothing.
 ///
-/// An older version keeps `names` without filling in `sort_at`, and marks the
-/// index with its own version. So this also repairs an index that went back to
+/// An older version keeps `names` without filling in `sort_at`, does not know
+/// `old_versions`, and marks the index with its own version. So this also repairs an index that went back to
 /// an older version for a while.
 fn upgrade(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction()?;
@@ -2385,8 +2512,90 @@ fn upgrade(conn: &mut Connection) -> Result<()> {
          CREATE INDEX idx_names_newest ON names({owner}, sort_at DESC, name);",
         owner = owner_sql("name")
     ))?;
+    link_all_versions(&tx, None)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Update `old_versions` after one version of a name was added, deleted or
+/// restored. Call it before [`refresh_head`]: until then `names` and
+/// `old_versions` still describe every other live version, which is what makes
+/// this a few index lookups however many versions the name has.
+fn link_version(tx: &Connection, name: &str, version: i64) -> Result<()> {
+    let live: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM object_versions
+             WHERE name = ?1 AND version = ?2 AND deleted_at IS NULL)",
+        )?
+        .query_row(params![name, version], |row| row.get(0))?;
+    let below: Option<i64> = tx
+        .prepare_cached(
+            "SELECT MAX(version) FROM (
+                 SELECT MAX(version) AS version FROM old_versions
+                 WHERE name = ?1 AND version < ?2
+                 UNION ALL
+                 SELECT version FROM names WHERE name = ?1 AND version < ?2)",
+        )?
+        .query_row(params![name, version], |row| row.get(0))?;
+    let above: Option<i64> = tx
+        .prepare_cached(
+            "SELECT MIN(version) FROM (
+                 SELECT MIN(version) AS version FROM old_versions
+                 WHERE name = ?1 AND version > ?2
+                 UNION ALL
+                 SELECT version FROM names WHERE name = ?1 AND version > ?2)",
+        )?
+        .query_row(params![name, version], |row| row.get(0))?;
+
+    let set_next = |version: i64, next: Option<i64>| -> Result<()> {
+        let Some(next) = next else {
+            tx.prepare_cached("DELETE FROM old_versions WHERE name = ?1 AND version = ?2")?
+                .execute(params![name, version])?;
+            return Ok(());
+        };
+        tx.prepare_cached(
+            "INSERT OR REPLACE INTO old_versions
+                 (name, version, object_id, superseded_at, extra_bytes)
+             SELECT v.name, v.version, v.object_id, MAX(v.created_at, n.created_at),
+                    CASE WHEN v.content_hash = n.content_hash THEN 0 ELSE v.size END
+             FROM object_versions v
+             JOIN object_versions n ON n.name = v.name AND n.version = ?3
+             WHERE v.name = ?1 AND v.version = ?2",
+        )?
+        .execute(params![name, version, next])?;
+        Ok(())
+    };
+    set_next(version, above.filter(|_| live))?;
+    if let Some(below) = below {
+        set_next(below, if live { Some(version) } else { above })?;
+    }
+    Ok(())
+}
+
+/// Recompute `old_versions` from scratch, for one name or for all of them.
+fn link_all_versions(tx: &Connection, name: Option<&str>) -> Result<()> {
+    let only = if name.is_some() {
+        "name = ?1"
+    } else {
+        "?1 IS NULL"
+    };
+    tx.prepare_cached(&format!("DELETE FROM old_versions WHERE {only}"))?
+        .execute(params![name])?;
+    tx.prepare_cached(&format!(
+        "INSERT OR REPLACE INTO old_versions
+             (name, version, object_id, superseded_at, extra_bytes)
+         SELECT name, version, object_id, MAX(created_at, next_created_at),
+                CASE WHEN content_hash = next_hash THEN 0 ELSE size END
+         FROM (SELECT name, version, object_id, size, content_hash, created_at,
+                      LEAD(created_at) OVER following AS next_created_at,
+                      LEAD(content_hash) OVER following AS next_hash
+               FROM object_versions
+               WHERE deleted_at IS NULL AND {only}
+               WINDOW following AS (PARTITION BY name ORDER BY version))
+         WHERE next_created_at IS NOT NULL"
+    ))?
+    .execute(params![name])?;
     Ok(())
 }
 
@@ -2737,6 +2946,39 @@ impl IndexReader {
         rows.collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
             .collect()
+    }
+
+    /// A version of `name` that is not deleted: the head or an older one.
+    pub fn live_version(&self, name: &str, version: u64) -> Result<Option<ObjectVersion>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT object_id, version, name, size, content_hash,
+                    created_at, lsn, deleted_at, crypto_scheme
+             FROM object_versions
+             WHERE name = ?1 AND version = ?2 AND deleted_at IS NULL
+             ORDER BY lsn DESC LIMIT 1",
+        )?;
+        stmt.query_row(params![name, i64_of(version)], read_version)
+            .optional()?
+            .transpose()
+    }
+
+    /// Overwritten versions of `name`, newest first, below `before` if given.
+    pub fn old_versions(
+        &self,
+        name: &str,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<OldVersion>> {
+        old_versions_in(
+            &self.conn,
+            "o.name = ?1 AND o.version < ?2 ORDER BY o.version DESC LIMIT ?3",
+            params![name, before.map_or(i64::MAX, i64_of), i64_of(limit as u64)],
+        )
+    }
+
+    /// See [`Index::old_version_usage`].
+    pub fn old_version_usage(&self, prefix: &str) -> Result<u64> {
+        old_version_usage_in(&self.conn, prefix)
     }
 
     pub fn logical_usage(&self, prefix: &str) -> Result<u64> {

@@ -15,6 +15,7 @@ use lg_daemon::{serve, AppState, DaemonConfig};
 use lg_sdk::Client;
 
 mod tokens;
+mod versions;
 
 use tokens::TokenCommands;
 
@@ -300,6 +301,9 @@ enum Commands {
         name: String,
         /// Destination local file path.
         out: PathBuf,
+        /// Download this older version, as numbered by `lg versions list`.
+        #[arg(long = "object-version", value_name = "NUMBER")]
+        object_version: Option<u64>,
         /// Bearer authentication token.
         #[arg(long)]
         token: Option<String>,
@@ -309,6 +313,11 @@ enum Commands {
         /// Path to custom CA certificate PEM file.
         #[arg(long)]
         ca_cert: Option<PathBuf>,
+    },
+    /// List, restore or remove earlier versions of an overwritten object.
+    Versions {
+        #[command(subcommand)]
+        cmd: versions::VersionCommands,
     },
     /// Delete an object from a LocalGarage node.
     Delete {
@@ -1696,6 +1705,8 @@ Start-Service -Name "LocalGarage""#,
                 .unwrap_or_default()
                 .as_millis() as u64;
             if apply {
+                // What is past its 30 days goes first, as in the daemon.
+                while engine.purge_expired_with_lsn(now)?.is_some() {}
                 let stats = engine.collect_garbage(now)?;
                 println!("Garbage collection completed.");
                 println!("Chunks claimed:        {}", stats.chunks_claimed);
@@ -1914,12 +1925,16 @@ Start-Service -Name "LocalGarage""#,
             endpoint,
             name,
             out,
+            object_version,
             token,
             insecure,
             ca_cert,
         } => {
             let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
-            let mut download = client.get_object_stream(&name).await?;
+            let mut download = match object_version {
+                Some(version) => client.get_version_stream(&name, version).await?,
+                None => client.get_object_stream(&name).await?,
+            };
             let pb = match download.content_length() {
                 Some(len) => byte_progress_bar(len),
                 None => {
@@ -1946,6 +1961,7 @@ Start-Service -Name "LocalGarage""#,
                 }
             }
         }
+        Commands::Versions { cmd } => versions::run(cmd).await,
         Commands::Delete {
             endpoint,
             name,

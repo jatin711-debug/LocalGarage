@@ -6,7 +6,7 @@
 //! without it the next pass simply starts sooner.
 
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use lg_core::durability::Durability as _;
 use lg_core::engine::{Pace, ScrubReport};
@@ -34,13 +34,6 @@ const RETRY_DELAY: Duration = Duration::from_secs(60 * 60);
 pub struct CompletedScrub {
     pub finished_at_unix_ms: u64,
     pub report: ScrubReport,
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 fn record_path(state: &AppState) -> PathBuf {
@@ -72,7 +65,7 @@ pub fn run(state: &AppState, bytes_per_second: Option<u64>) -> lg_core::Result<S
             + report.journal_damage.len()) as u64,
     );
     let completed = CompletedScrub {
-        finished_at_unix_ms: now_ms(),
+        finished_at_unix_ms: crate::now_unix_ms(),
         report: report.clone(),
     };
     if let Err(error) = persist(state, &completed) {
@@ -107,8 +100,12 @@ pub(crate) async fn worker(
     interval: Duration,
     mut shutdown: tokio::sync::broadcast::Receiver<()>,
 ) {
-    let mut wait = due_in(state.cache().last_scrub().as_ref(), interval, now_ms())
-        .max(STARTUP_DELAY.min(interval));
+    let mut wait = due_in(
+        state.cache().last_scrub().as_ref(),
+        interval,
+        crate::now_unix_ms(),
+    )
+    .max(STARTUP_DELAY.min(interval));
     loop {
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}

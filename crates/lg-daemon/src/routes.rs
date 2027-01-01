@@ -13,7 +13,6 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
@@ -189,7 +188,11 @@ pub struct LoginResponse {
     pub expires_at_unix_ms: u64,
     pub must_change_password: bool,
     pub quota_bytes: Option<u64>,
+    /// Bytes of the account's current files.
     pub usage_bytes: u64,
+    /// Bytes of versions those files replaced. They use what the quota has
+    /// left and give way when new files need it.
+    pub old_version_bytes: u64,
     pub node_capacity_bytes: Option<u64>,
     pub node_used_bytes: Option<u64>,
     pub node_available_bytes: Option<u64>,
@@ -313,6 +316,7 @@ pub async fn login(
             must_change_password: principal.must_change_password,
             quota_bytes: storage.quota_bytes,
             usage_bytes: storage.usage_bytes,
+            old_version_bytes: storage.old_version_bytes,
             node_capacity_bytes: is_admin.then_some(storage.node_capacity_bytes),
             node_used_bytes: is_admin.then_some(storage.node_used_bytes),
             node_available_bytes: is_admin.then_some(storage.node_available_bytes),
@@ -357,6 +361,7 @@ pub async fn current_user(
         "must_change_password": principal.must_change_password,
         "quota_bytes": storage.quota_bytes,
         "usage_bytes": storage.usage_bytes,
+        "old_version_bytes": storage.old_version_bytes,
         "node_capacity_bytes": node_capacity_bytes,
         "node_used_bytes": node_used_bytes,
         "node_available_bytes": node_available_bytes,
@@ -840,6 +845,7 @@ pub async fn reset_password(
         "must_change_password": account.must_change_password,
         "quota_bytes": storage.quota_bytes,
         "usage_bytes": storage.usage_bytes,
+        "old_version_bytes": storage.old_version_bytes,
         "node_capacity_bytes": is_admin.then_some(storage.node_capacity_bytes),
         "node_used_bytes": is_admin.then_some(storage.node_used_bytes),
         "node_available_bytes": is_admin.then_some(storage.node_available_bytes),
@@ -1604,12 +1610,17 @@ pub async fn restore_trash(
     check_backup_idle(&state)?;
     let name = scoped_name(&principal, &req.name)?;
     let engine = state.engine();
+    let reader = state.reader();
     let last_lsn = blocking(move || {
+        reader.verify_trash(std::slice::from_ref(&name))?;
         let mut guard = engine_lock(&engine)?;
         enforce_restore_quota(&guard, &principal, std::slice::from_ref(&name))?;
-        guard
-            .restore_with_lsn(&name)?
-            .ok_or_else(|| ApiError::not_found("no recoverable object by that name"))
+        let lsn = guard
+            .restore_verified_with_lsn(&name)?
+            .ok_or_else(|| ApiError::not_found("no recoverable object by that name"))?;
+        let quota = account_quota(&guard, &principal).unwrap_or_default();
+        fit_old_versions(&mut guard, quota);
+        Ok(lsn)
     })
     .await?;
     push_sync_replication(&state, last_lsn).await?;
@@ -1626,18 +1637,21 @@ pub async fn restore_all_trash(
     check_backup_idle(&state)?;
     let prefix = scoped_prefix(&principal, "")?;
     let engine = state.engine();
+    let reader = state.reader();
     let last_lsn = blocking(move || {
+        let names = |trash: Vec<lg_core::index::ObjectVersion>| -> Vec<String> {
+            trash.into_iter().map(|version| version.name).collect()
+        };
+        reader.verify_trash(&names(reader.list_trash(&prefix, None, usize::MAX)?))?;
         let mut guard = engine_lock(&engine)?;
-        let names = guard
-            .index()
-            .list_trash(&prefix, None, usize::MAX)?
-            .into_iter()
-            .map(|version| version.name)
-            .collect::<Vec<_>>();
-        enforce_restore_quota(&guard, &principal, &names)?;
-        guard
-            .restore_all_with_lsn(&prefix)?
-            .ok_or_else(|| ApiError::not_found("trash is empty"))
+        let trash = names(guard.index().list_trash(&prefix, None, usize::MAX)?);
+        enforce_restore_quota(&guard, &principal, &trash)?;
+        let lsn = guard
+            .restore_all_verified_with_lsn(&prefix)?
+            .ok_or_else(|| ApiError::not_found("trash is empty"))?;
+        let quota = account_quota(&guard, &principal).unwrap_or_default();
+        fit_old_versions(&mut guard, quota);
+        Ok(lsn)
     })
     .await?;
     push_sync_replication(&state, last_lsn).await?;
@@ -1714,7 +1728,7 @@ fn check_receiver(state: &AppState) -> ApiResult<()> {
     ))
 }
 
-fn check_backup_idle(state: &AppState) -> ApiResult<()> {
+pub(crate) fn check_backup_idle(state: &AppState) -> ApiResult<()> {
     if state.backups().is_active() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -1797,7 +1811,10 @@ pub async fn put_object(
                 engine.abandon_upload(staged.session_id());
                 return Err(e);
             }
-            Ok(engine.commit_put(staged, Vec::new(), token.as_deref(), None, None)?)
+            let committed = engine.commit_put(staged, Vec::new(), token.as_deref(), None, None)?;
+            let quota = account_quota(engine, &principal).unwrap_or_default();
+            fit_old_versions(engine, quota);
+            Ok(committed)
         })
     });
 
@@ -1816,9 +1833,16 @@ pub async fn put_object(
     Ok((StatusCode::CREATED, Json(response)).into_response())
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ObjectQuery {
+    /// An older version of the object instead of the current one.
+    pub version: Option<u64>,
+}
+
 pub async fn get_object(
     State(state): State<AppState>,
     Path(name): Path<String>,
+    Query(query): Query<ObjectQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let principal = authenticate_scoped(&state, &headers, "objects:read")?;
@@ -1828,7 +1852,10 @@ pub async fn get_object(
     let task_name = scoped_name(&principal, &name)?;
 
     let (plan, blob_reader) = blocking(move || {
-        let plan = reader.read_plan(&task_name)?;
+        let plan = match query.version {
+            Some(version) => reader.read_plan_of(&task_name, version)?,
+            None => reader.read_plan(&task_name)?,
+        };
         let blob_reader = reader.blob_reader();
         Ok((plan, blob_reader))
     })
@@ -1971,13 +1998,22 @@ pub async fn get_object(
 pub async fn head_object(
     State(state): State<AppState>,
     Path(name): Path<String>,
+    Query(query): Query<ObjectQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let principal = authenticate_scoped(&state, &headers, "objects:read")?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let internal_name = scoped_name(&principal, &name)?;
-    let Some(head) = head_of(&state, &internal_name).await? else {
+    let reader = state.reader();
+    let head = blocking(move || {
+        Ok(match query.version {
+            Some(version) => reader.live_version(&internal_name, version)?,
+            None => reader.head(&internal_name)?,
+        })
+    })
+    .await?;
+    let Some(head) = head else {
         return Err(ApiError::not_found(format!("no live object named {name}")));
     };
 
@@ -2319,7 +2355,15 @@ pub async fn stage_chunk(
                 .session(&id)?
                 .ok_or_else(|| ApiError::not_found("upload session not found"))?;
             ensure_session_name_owned(&session.name, &principal)?;
-            object_write_budget(guard, &principal, &session.name, max_object_bytes)
+            let budget = object_write_budget(guard, &principal, &session.name, max_object_bytes)?;
+            // What other open uploads have staged is spoken for. At commit
+            // each of them is held to the quota alone, so the first ones to
+            // finish win.
+            let staged_elsewhere = match account_quota(guard, &principal)? {
+                Some((prefix, _)) => guard.index().session_usage(&prefix, &id)?,
+                None => 0,
+            };
+            Ok(budget.saturating_sub(staged_elsewhere))
         };
         // Admission under the engine; the chunk body is read without it.
         let stager = {
@@ -2419,7 +2463,10 @@ pub async fn commit_session(
             let budget =
                 object_write_budget(engine, &task_principal, &session.name, max_object_bytes)?;
             check_upload_budget(engine.upload_session_size(&id)?, budget)?;
-            Ok(engine.finish_commit_upload_session(prepared, Vec::new())?)
+            let committed = engine.finish_commit_upload_session(prepared, Vec::new())?;
+            let quota = account_quota(engine, &task_principal).unwrap_or_default();
+            fit_old_versions(engine, quota);
+            Ok(committed)
         })
     })
     .await?;
@@ -2471,6 +2518,7 @@ const RELAXED: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxe
 struct AccountStorage {
     quota_bytes: Option<u64>,
     usage_bytes: u64,
+    old_version_bytes: u64,
     node_capacity_bytes: u64,
     node_used_bytes: u64,
     node_available_bytes: u64,
@@ -2494,15 +2542,19 @@ async fn account_storage(state: &AppState, account_id: Option<&str>) -> ApiResul
     blocking(move || {
         let index = reader.index_reader()?;
         let index_stats = index.stats()?;
-        let usage_bytes = match prefix {
-            Some(prefix) => index.logical_usage(&prefix)?,
-            None => 0,
+        let (usage_bytes, old_version_bytes) = match prefix {
+            Some(prefix) => (
+                index.logical_usage(&prefix)?,
+                index.old_version_usage(&prefix)?,
+            ),
+            None => (0, 0),
         };
         drop(index);
         let volume = reader.volume_stats()?;
         Ok(AccountStorage {
             quota_bytes,
             usage_bytes,
+            old_version_bytes,
             node_capacity_bytes: volume.capacity_bytes,
             node_used_bytes: volume.used_bytes,
             node_available_bytes: volume.available_bytes,
@@ -2613,7 +2665,7 @@ pub(crate) fn scoped_name(principal: &Principal, name: &str) -> ApiResult<String
     })
 }
 
-fn scoped_prefix(principal: &Principal, prefix: &str) -> ApiResult<String> {
+pub(crate) fn scoped_prefix(principal: &Principal, prefix: &str) -> ApiResult<String> {
     if prefix.is_empty() {
         return Ok(principal
             .owner_prefix()
@@ -2623,7 +2675,7 @@ fn scoped_prefix(principal: &Principal, prefix: &str) -> ApiResult<String> {
     scoped_name(principal, prefix)
 }
 
-fn visible_name(principal: &Principal, name: &str) -> String {
+pub(crate) fn visible_name(principal: &Principal, name: &str) -> String {
     let Some(prefix) = principal.owner_prefix() else {
         return name.to_string();
     };
@@ -2691,7 +2743,10 @@ fn stored_account(
         .map_err(|_| ApiError::engine_unusable())
 }
 
-fn account_quota(engine: &DaemonEngine, principal: &Principal) -> ApiResult<Option<(String, u64)>> {
+pub(crate) fn account_quota(
+    engine: &DaemonEngine,
+    principal: &Principal,
+) -> ApiResult<Option<(String, u64)>> {
     let Some(account_id) = &principal.account_id else {
         return Ok(None);
     };
@@ -2736,8 +2791,25 @@ fn quota_budget(
     Ok(maximum.min(quota.saturating_sub(current.saturating_sub(replaced))))
 }
 
+/// Let the longest replaced versions go until what is left fits beside the
+/// account's current files. Called with a write that has just committed, so
+/// the write never fails for it; the next one tries again.
+pub(crate) fn fit_old_versions(engine: &mut DaemonEngine, quota: Option<(String, u64)>) {
+    let Some((prefix, quota)) = quota else {
+        return;
+    };
+    let fitted = (|| -> lg_core::Result<()> {
+        let keep = quota.saturating_sub(engine.index().logical_usage(&prefix)?);
+        while engine.trim_old_versions(&prefix, keep)?.is_some() {}
+        Ok(())
+    })();
+    if let Err(error) = fitted {
+        tracing::warn!(%error, "could not remove old versions beyond the account's quota");
+    }
+}
+
 // Call only with the writer lock held, and retain it through the commit.
-fn object_write_budget(
+pub(crate) fn object_write_budget(
     engine: &DaemonEngine,
     principal: &Principal,
     name: &str,
@@ -2760,7 +2832,7 @@ fn drop_target_account(prefix: &str) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-fn check_upload_budget(size: u64, maximum: u64) -> ApiResult<()> {
+pub(crate) fn check_upload_budget(size: u64, maximum: u64) -> ApiResult<()> {
     if size > maximum {
         return Err(lg_core::Error::ObjectTooLarge { size, max: maximum }.into());
     }
@@ -3910,7 +3982,6 @@ pub async fn scrub(State(state): State<AppState>, headers: HeaderMap) -> ApiResu
 
 #[derive(Debug, Deserialize, Default)]
 pub struct GcRequest {
-    pub now_unix_ms: Option<u64>,
     /// Collect. Without it the request is a preview: the same selection is
     /// made and reported, and nothing is removed.
     #[serde(default)]
@@ -3941,27 +4012,21 @@ pub async fn gc(
     check_backup_idle(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
-    let now_ms = req
-        .as_ref()
-        .and_then(|Json(body)| body.now_unix_ms)
-        .or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
-        })
-        .unwrap_or(0);
+    let now_ms = crate::now_unix_ms();
     let apply = req.as_ref().is_some_and(|Json(body)| body.apply);
     let engine = state.engine();
-    let stats = blocking(move || {
-        let mut guard = engine_lock(&engine)?;
+    let (purged, stats) = blocking(move || {
         if apply {
-            Ok(guard.collect_garbage(now_ms)?)
+            let purged = crate::purge_expired(&engine, now_ms)?;
+            Ok((purged, engine_lock(&engine)?.collect_garbage(now_ms)?))
         } else {
-            Ok(guard.preview_garbage(now_ms)?)
+            Ok((None, engine_lock(&engine)?.preview_garbage(now_ms)?))
         }
     })
     .await?;
+    if let Some(lsn) = purged {
+        push_sync_replication(&state, lsn).await?;
+    }
     if apply {
         Metrics::incr(&state.metrics().gc_outcomes, 1);
     }
@@ -4306,6 +4371,10 @@ pub async fn drop_upload(
             }
             let committed =
                 engine.commit_put(staged, Vec::new(), None, Some(&quota_scope), quota_max)?;
+            if let Some(account) = target_account.as_deref() {
+                let quota = drop_account_quota(engine, account).unwrap_or_default();
+                fit_old_versions(engine, quota);
+            }
             let durable_bytes = engine.quota_usage(&quota_scope)?;
             Ok((committed, durable_bytes))
         })

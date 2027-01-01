@@ -35,7 +35,7 @@ use crate::durability::Durability;
 use crate::hash::Blake3;
 use crate::index::{
     DeadFaces, Face, FaceMatch, FaceStats, Index, IndexStats, ListCursor, Listed, ObjectVersion,
-    PersonPhotos, Session,
+    OldVersion, PersonPhotos, Session,
 };
 use crate::journal::{
     Body, Checkpoint, ConfigSet, JournalConfig, JournalWriter, ObjectCommit, ObjectDelete,
@@ -114,6 +114,14 @@ impl Layout {
 /// Deleted objects remain recoverable for this long. GC and automatic purge
 /// must not use a shorter window.
 pub const TRASH_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// How long a version stays restorable after another one replaced it. The same
+/// as for Trash: overwriting a file by mistake is no rarer than deleting it.
+pub const OLD_VERSION_RETENTION: Duration = TRASH_RETENTION;
+
+/// Most versions one purge commits. What is left is for the next call, so a
+/// large backlog does not keep everyone else waiting for the engine.
+const PURGE_BATCH: usize = 2048;
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -1477,26 +1485,42 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// are verified before the journal commit, so a corrupt or missing blob
     /// leaves the trash entry untouched.
     pub fn restore_with_lsn(&mut self, name: &str) -> Result<Option<Lsn>> {
-        let records = self.restore_records_for_name(name)?;
-        if records.is_empty() {
-            return Ok(None);
-        }
-        let lsns = self.commit_batch(&records)?;
-        Ok(lsns.last().copied())
+        self.restore_names(&[name.to_string()], true)
+    }
+
+    /// [`Self::restore_with_lsn`] for a caller that has just verified the
+    /// payloads with [`EngineReader::verify_trash`]. Reading them again here
+    /// would keep every other writer waiting.
+    pub fn restore_verified_with_lsn(&mut self, name: &str) -> Result<Option<Lsn>> {
+        self.restore_names(&[name.to_string()], false)
     }
 
     /// Restore every recoverable object below an owner-scoped prefix in one
     /// journal sync. A failed verification aborts the complete operation.
     pub fn restore_all_with_lsn(&mut self, prefix: &str) -> Result<Option<Lsn>> {
-        let names = self
+        let names = self.trash_names(prefix)?;
+        self.restore_names(&names, true)
+    }
+
+    /// [`Self::restore_all_with_lsn`] after [`EngineReader::verify_trash`].
+    pub fn restore_all_verified_with_lsn(&mut self, prefix: &str) -> Result<Option<Lsn>> {
+        let names = self.trash_names(prefix)?;
+        self.restore_names(&names, false)
+    }
+
+    fn trash_names(&self, prefix: &str) -> Result<Vec<String>> {
+        Ok(self
             .index
             .list_trash(prefix, None, usize::MAX)?
             .into_iter()
             .map(|version| version.name)
-            .collect::<Vec<_>>();
+            .collect())
+    }
+
+    fn restore_names(&mut self, names: &[String], verify: bool) -> Result<Option<Lsn>> {
         let mut records = Vec::new();
         for name in names {
-            records.extend(self.restore_records_for_name(&name)?);
+            records.extend(self.restore_records_for_name(name, verify)?);
         }
         if records.is_empty() {
             return Ok(None);
@@ -1536,38 +1560,136 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         Ok(lsns.last().copied())
     }
 
-    /// Journal permanent purge records for all trash entries older than the
-    /// retention deadline. This is called by the GC worker before collection.
+    /// Journal permanent purge records for Trash entries and overwritten
+    /// versions past their retention. This is called by the GC worker before
+    /// collection. At most a few thousand are purged by one call; call again
+    /// until it returns `None`.
     pub fn purge_expired_with_lsn(&mut self, now_ms: u64) -> Result<Option<Lsn>> {
-        let cutoff = now_ms.saturating_sub(TRASH_RETENTION.as_millis() as u64);
-        let versions = self.index.expired_trash(cutoff, usize::MAX)?;
-        let records = versions
+        let cutoff = |retention: Duration| now_ms.saturating_sub(retention.as_millis() as u64);
+        let mut records = self
+            .index
+            .expired_trash(cutoff(TRASH_RETENTION), PURGE_BATCH)?
             .into_iter()
-            .filter_map(|version| {
-                version.deleted_at_unix_ms.map(|_| {
-                    Record::ObjectPurge(ObjectPurge {
-                        object_id: version.object_id,
-                        name: version.name,
-                        version: version.version,
-                        purged_at_unix_ms: now_ms,
-                    })
+            .map(|version| {
+                Record::ObjectPurge(ObjectPurge {
+                    object_id: version.object_id,
+                    name: version.name,
+                    version: version.version,
+                    purged_at_unix_ms: now_ms,
                 })
             })
             .collect::<Vec<_>>();
+        let old = self
+            .index
+            .expired_old_versions(cutoff(OLD_VERSION_RETENTION), PURGE_BATCH)?;
+        records.extend(purge_old_version_records(old, now_ms));
+        self.commit_purge(&records)
+    }
+
+    /// Permanently remove overwritten versions of a live name: one of them, or
+    /// all. The head is never touched. `None` if there was nothing to remove.
+    pub fn purge_old_versions(&mut self, name: &str, version: Option<u64>) -> Result<Option<Lsn>> {
+        let old = self.index.old_versions_of(name, version)?;
+        let records = purge_old_version_records(old, now_unix_ms());
+        self.commit_purge(&records)
+    }
+
+    /// Permanently remove the overwritten versions below an owner-scoped
+    /// prefix. At most a few thousand are removed by one call; call again
+    /// until it returns `None`.
+    pub fn purge_all_old_versions(&mut self, prefix: &str) -> Result<Option<Lsn>> {
+        let old = self.index.oldest_old_versions(prefix, PURGE_BATCH)?;
+        let records = purge_old_version_records(old, now_unix_ms());
+        self.commit_purge(&records)
+    }
+
+    /// Permanently remove the longest replaced versions below an owner-scoped
+    /// prefix until they hold at most `keep_bytes` in total. At most a few
+    /// thousand are removed by one call; call again until it returns `None`.
+    pub fn trim_old_versions(&mut self, prefix: &str, keep_bytes: u64) -> Result<Option<Lsn>> {
+        let mut held = self.index.old_version_usage(prefix)?;
+        if held <= keep_bytes {
+            return Ok(None);
+        }
+        let mut old = self.index.oldest_old_versions(prefix, PURGE_BATCH)?;
+        let enough = old.iter().position(|old| {
+            let done = held <= keep_bytes;
+            // At least what removing it frees: a version with the content of
+            // the next one frees nothing, and the next call sees to that.
+            held = held.saturating_sub(old.version.size);
+            done
+        });
+        old.truncate(enough.unwrap_or(old.len()));
+        let records = purge_old_version_records(old, now_unix_ms());
+        self.commit_purge(&records)
+    }
+
+    fn commit_purge(&mut self, records: &[Record]) -> Result<Option<Lsn>> {
         if records.is_empty() {
             return Ok(None);
         }
-        let lsns = self.commit_batch(&records)?;
+        let lsns = self.commit_batch(records)?;
         Ok(lsns.last().copied())
     }
 
-    fn restore_records_for_name(&self, name: &str) -> Result<Vec<Record>> {
+    /// Make an overwritten version current again, by committing its content as
+    /// a new version. Nothing is lost by it: what was current until now becomes
+    /// an overwritten version itself.
+    ///
+    /// No bytes move, so the call is quick. It checks that every chunk is
+    /// present but not that it is intact; read the version first
+    /// ([`EngineReader::read_plan_of`]) where that matters.
+    ///
+    /// `None` if `name` is not live or has no such older version.
+    pub fn restore_version(&mut self, name: &str, version: u64) -> Result<Option<Committed>> {
+        let Some(old) = self.index.old_versions_of(name, Some(version))?.pop() else {
+            return Ok(None);
+        };
+        let old = old.version;
+        let Some(body) = self.index.body(&old.object_id, old.version)? else {
+            return Err(Error::IndexCorrupt {
+                detail: format!("version {version} of {name:?} has no manifest"),
+            });
+        };
+        self.ensure_staged_resident(&body)?;
+        let mut user_meta = self.index.user_meta(&old.object_id, old.version)?;
+        // The key names the upload that wrote the old version, not this.
+        user_meta.retain(|(key, _)| key != IDEMPOTENCY_META_KEY);
+        let (object_id, next) = self.next_identity(name)?;
+        let record = Record::ObjectCommit(ObjectCommit {
+            object_id,
+            name: name.to_string(),
+            version: next,
+            size: old.size,
+            content_hash: old.content_hash,
+            body,
+            user_meta,
+            created_at_unix_ms: now_unix_ms(),
+            crypto_scheme: old.crypto_scheme,
+        });
+        let lsn = self.commit_record(&record, None)?;
+        Ok(Some(Committed {
+            object_id,
+            name: name.to_string(),
+            version: next,
+            size: old.size,
+            content_hash: old.content_hash,
+            lsn,
+            deduplicated: true,
+        }))
+    }
+
+    fn restore_records_for_name(&self, name: &str, verify: bool) -> Result<Vec<Record>> {
         let mut records = Vec::new();
         for version in self.index.versions_of(name)? {
             if version.deleted_at_unix_ms.is_none() {
                 continue;
             }
-            self.verify_version_payload(&version.object_id, version.version)?;
+            if verify {
+                self.verify_version_payload(&version.object_id, version.version)?;
+            } else if let Some(body) = self.index.body(&version.object_id, version.version)? {
+                self.ensure_staged_resident(&body)?;
+            }
             records.push(Record::ObjectRestore(ObjectRestore {
                 object_id: version.object_id,
                 name: version.name,
@@ -2149,6 +2271,63 @@ impl EngineReader {
             head,
             body: read_body,
         }))
+    }
+
+    /// Like [`Self::read_plan`] for one version of a live object: its head or
+    /// an overwritten one. `None` for a version that is gone or in Trash.
+    pub fn read_plan_of(&self, name: &str, version: u64) -> Result<Option<ReadPlan>> {
+        let index = self.index_reader()?;
+        let Some(head) = index.live_version(name, version)? else {
+            return Ok(None);
+        };
+        let Some(body) = index.planned_body(&head.object_id, head.version)? else {
+            return Ok(None);
+        };
+        Ok(Some(ReadPlan {
+            head,
+            body: body.into(),
+        }))
+    }
+
+    /// Read everything Trash holds under `names` in full and fail on the first
+    /// payload that is damaged or missing.
+    pub fn verify_trash(&self, names: &[String]) -> Result<()> {
+        let blobs = self.blob_reader();
+        for name in names {
+            let versions = self.index_reader()?.versions_of(name)?;
+            for head in versions {
+                if head.deleted_at_unix_ms.is_none() {
+                    continue;
+                }
+                let body = self
+                    .index_reader()?
+                    .planned_body(&head.object_id, head.version)?;
+                // Gone if it was purged since.
+                if let Some(body) = body {
+                    let body = body.into();
+                    blobs.stream_owned_chunks(&ReadPlan { head, body }, |_| Ok(()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn live_version(&self, name: &str, version: u64) -> Result<Option<ObjectVersion>> {
+        self.index_reader()?.live_version(name, version)
+    }
+
+    /// Overwritten versions of `name`, newest first, below `before` if given.
+    pub fn old_versions(
+        &self,
+        name: &str,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<OldVersion>> {
+        self.index_reader()?.old_versions(name, before, limit)
+    }
+
+    pub fn old_version_usage(&self, prefix: &str) -> Result<u64> {
+        self.index_reader()?.old_version_usage(prefix)
     }
 
     pub fn head(&self, name: &str) -> Result<Option<ObjectVersion>> {
@@ -3984,6 +4163,37 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         let _ = self.blobs.drop_session_staging(session_id);
         let _ = self.index.drop_session(session_id);
     }
+}
+
+/// Records that drop overwritten versions for good.
+///
+/// A purge only acts on a deleted version, so each one is deleted first, as of
+/// the moment it was replaced. That starts its chunks' grace period when they
+/// stopped being current, the way deleting a file does. Dying between the two
+/// records leaves a deleted version that expires like any other in Trash.
+fn purge_old_version_records(old: Vec<OldVersion>, now_ms: u64) -> Vec<Record> {
+    old.into_iter()
+        .flat_map(|old| {
+            let OldVersion {
+                version,
+                superseded_at_unix_ms,
+            } = old;
+            [
+                Record::ObjectDelete(ObjectDelete {
+                    object_id: version.object_id,
+                    name: version.name.clone(),
+                    version: Some(version.version),
+                    deleted_at_unix_ms: superseded_at_unix_ms,
+                }),
+                Record::ObjectPurge(ObjectPurge {
+                    object_id: version.object_id,
+                    name: version.name,
+                    version: version.version,
+                    purged_at_unix_ms: now_ms,
+                }),
+            ]
+        })
+        .collect()
 }
 
 /// A chunk's planned location no longer exists (as opposed to existing and

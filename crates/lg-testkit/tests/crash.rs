@@ -132,6 +132,10 @@ fn check(case: &Case, context: &str) -> Verdict {
         verdict.account_usage, rebuilt.account_usage,
         "{context}: account usage changed on rebuild"
     );
+    assert_eq!(
+        verdict.old_versions, rebuilt.old_versions,
+        "{context}: overwritten versions changed on rebuild"
+    );
     assert!(
         rebuilt.is_clean(),
         "{context}: rebuilt index has {} violation(s)\n  {}",
@@ -262,17 +266,21 @@ fn group_commit_failpoints_never_acknowledge_before_the_shared_fsync() {
 }
 
 fn run_compaction_workload(failpoints: &str) -> Case {
+    run_mode("--compaction", failpoints)
+}
+
+fn run_mode(mode: &str, failpoints: &str) -> Case {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("data");
     let ack = tmp.path().join("acks.log");
     init(&root).unwrap();
     let status = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
-        .arg("--compaction")
+        .arg(mode)
         .arg(&root)
         .arg(&ack)
         .env("LG_FAILPOINTS", failpoints)
         .status()
-        .expect("the compaction victim should spawn");
+        .expect("the victim should spawn");
     Case {
         _tmp: tmp,
         root,
@@ -316,6 +324,46 @@ fn compaction_failpoints_survive_being_killed_and_rebuilt() {
         assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
         check(&case, spec);
     });
+}
+
+/// Old versions are removed by two records each, and their chunks are shared
+/// with versions that stay. A kill anywhere in overwriting, going back,
+/// trimming, expiring, collecting or compacting must leave every current file
+/// whole, and every old version either readable or gone.
+#[test]
+fn old_versions_survive_a_kill_or_are_gone_for_good() {
+    let clean = run_mode("--versions", "");
+    assert!(clean.child_exited_cleanly, "the workload must succeed");
+    check(&clean, "versions clean run");
+
+    let mut cases = Vec::new();
+    // Every append and every index transaction of the second round, which is
+    // the first to have everything in it, and a spread over the rest.
+    for hit in (1..30).step_by(7).chain(30..76) {
+        cases.push(format!("journal.after_append=abort:{hit}"));
+    }
+    for hit in (1..44).step_by(2) {
+        cases.push(format!("journal.after_sync=abort:{hit}"));
+        cases.push(format!("index.before_apply=abort:{hit}"));
+    }
+    cases.extend(specs(COMPACTION_FAILPOINTS, &[1, 2, 3]));
+    cases.extend(specs(
+        &[
+            "gc.after_orphan_discovery",
+            "gc.before_unlink",
+            "gc.after_unlink",
+        ],
+        &[1, 2, 3],
+    ));
+    let silent: Vec<_> = run_cases(&cases, |spec| {
+        let case = run_mode("--versions", spec);
+        check(&case, spec);
+        case.child_exited_cleanly.then(|| spec.clone())
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(silent.is_empty(), "never reached: {silent:?}");
 }
 
 /// People's names and corrections are config records. A kill at any journal,

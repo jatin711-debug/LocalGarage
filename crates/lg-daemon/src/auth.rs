@@ -14,7 +14,6 @@ use lg_core::journal::SecurityEvent;
 use lg_core::{Blake3, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Config key prefix under which token hashes are stored.
 pub const TOKEN_PREFIX: &str = "auth.token.";
@@ -165,7 +164,7 @@ fn make_security_event(
         target_token_id: target_token_id.map(str::to_string),
         action: action.to_string(),
         result: "success".to_string(),
-        created_at_unix_ms: now_ms(),
+        created_at_unix_ms: crate::now_unix_ms(),
         correlation_id: format!("op_{}", &random_secret()?[..16]),
         detail: detail.to_string(),
     })
@@ -655,7 +654,7 @@ impl TokenStore {
             .ok_or_else(|| lg_core::Error::Encode("sessions require an account".to_string()))?;
         let session_secret = random_secret()?;
         let csrf = random_secret()?;
-        let now = now_ms();
+        let now = crate::now_unix_ms();
         let expires_at_unix_ms = now.saturating_add(SESSION_TTL_MS);
         // Expired sessions are refused on lookup; they are dropped here, in
         // amortized batches, rather than on every request.
@@ -690,7 +689,7 @@ impl TokenStore {
     pub fn session_principal(&self, session_secret: &str) -> Option<(Principal, String)> {
         let hash = Blake3::of(session_secret.as_bytes());
         let session = self.sessions.get(&hash)?;
-        if session.expires_at_unix_ms <= now_ms() {
+        if session.expires_at_unix_ms <= crate::now_unix_ms() {
             return None;
         }
         let account = self.account_by_id(&session.account_id)?;
@@ -790,7 +789,7 @@ impl TokenStore {
         let Some(token) = self.get_drop_token(id) else {
             return Err("drop token not found");
         };
-        let now = now_ms();
+        let now = crate::now_unix_ms();
         if token.is_expired(now) {
             return Err("drop token has expired");
         }
@@ -1798,13 +1797,6 @@ fn hex_bytes(value: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
 /// Normalise an administrator-chosen Drop prefix.
 ///
 /// Surrounding slashes and whitespace are dropped; inside, the prefix follows
@@ -1866,7 +1858,7 @@ where
     }
     let rand = random_secret()?;
     let id = format!("drp_{}", &rand[..16]);
-    let now_ms = now_ms();
+    let now_ms = crate::now_unix_ms();
     let expires_at_unix_ms = expires_in_secs
         .checked_mul(1000)
         .and_then(|lifetime| now_ms.checked_add(lifetime))

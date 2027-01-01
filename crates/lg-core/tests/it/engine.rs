@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use lg_core::durability::PlatformDurability;
-use lg_core::engine::{init, Engine, EngineConfig, TRASH_RETENTION};
+use lg_core::engine::{init, Engine, EngineConfig, OLD_VERSION_RETENTION, TRASH_RETENTION};
 use lg_core::index::ListCursor;
 use lg_core::journal::{self, INLINE_MAX};
 use lg_core::{Blake3, Error};
@@ -2944,4 +2944,253 @@ fn an_index_from_an_older_version_is_put_in_date_order() {
             assert_eq!(newest(&engine.reader(), "users/a/", 1), expected, "{older}");
         }
     }
+}
+
+// ---- overwritten versions ----
+
+/// `(version, superseded at, bytes beyond the next version)`, as stored.
+type OldRow = (String, i64, i64, i64);
+
+fn old_rows(root: &Path) -> Vec<OldRow> {
+    rusqlite::Connection::open(root.join("index.db"))
+        .unwrap()
+        .prepare(
+            "SELECT name, version, superseded_at, extra_bytes FROM old_versions
+             ORDER BY name, version",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn read_version(engine: &TestEngine, name: &str, version: u64) -> Option<Vec<u8>> {
+    let plan = engine.reader().read_plan_of(name, version).unwrap()?;
+    let mut out = Vec::new();
+    engine.blob_reader().stream(&plan, &mut out).unwrap();
+    Some(out)
+}
+
+#[test]
+fn an_overwritten_version_can_be_read_and_made_current_again() {
+    let (tmp, mut engine) = fresh();
+    for seed in [1, 2, 2, 3] {
+        engine.put("doc", &big(seed)[..]).unwrap();
+    }
+    engine.put("other", &big(9)[..]).unwrap();
+
+    let old = engine.reader().old_versions("doc", None, 10).unwrap();
+    let versions: Vec<u64> = old.iter().map(|old| old.version.version).collect();
+    assert_eq!(versions, [3, 2, 1]);
+    for old in &old {
+        assert!(old.superseded_at_unix_ms >= old.version.created_at_unix_ms);
+    }
+    assert_eq!(read_version(&engine, "doc", 1).unwrap(), big(1));
+    assert_eq!(read_version(&engine, "doc", 4).unwrap(), big(3), "the head");
+    assert_eq!(read_version(&engine, "doc", 5), None);
+    // Saving the same content again adds nothing, so only one of the two
+    // versions holding it counts.
+    let size = big(1).len() as u64;
+    assert_eq!(engine.reader().old_version_usage("").unwrap(), 2 * size);
+    assert_eq!(engine.index().logical_usage("").unwrap(), 2 * size);
+
+    let restored = engine.restore_version("doc", 1).unwrap().unwrap();
+    assert_eq!(restored.version, 5);
+    assert_eq!(read(&engine, "doc").unwrap(), big(1));
+    assert_eq!(read_version(&engine, "doc", 4).unwrap(), big(3), "undoable");
+    assert!(engine.restore_version("doc", 5).unwrap().is_none());
+    assert!(engine.restore_version("doc", 9).unwrap().is_none());
+    assert!(engine.restore_version("nothing", 1).unwrap().is_none());
+
+    // The retry key belongs to the upload that used it, not to a restore.
+    engine.put_idempotent("keyed", "key", &big(5)[..]).unwrap();
+    engine.put("keyed", &big(6)[..]).unwrap();
+    engine.restore_version("keyed", 1).unwrap().unwrap();
+    let again = engine.idempotent_commit("keyed", "key").unwrap().unwrap();
+    assert_eq!(again.version, 1);
+
+    let rows = old_rows(tmp.path());
+    drop(engine);
+    wipe_index(tmp.path());
+    let engine = open(tmp.path());
+    assert_eq!(old_rows(tmp.path()), rows);
+    assert_eq!(read_version(&engine, "doc", 2).unwrap(), big(2));
+}
+
+/// The disk a replaced version used comes back 30 days after it was replaced,
+/// and nothing anybody can still reach goes with it.
+#[test]
+fn overwritten_versions_expire_and_their_space_is_reclaimed() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    let with_grace = || EngineConfig {
+        gc_grace: EngineConfig::default().gc_grace,
+        ..config()
+    };
+    let (mut engine, _) = Engine::open(tmp.path(), PlatformDurability, with_grace()).unwrap();
+    engine.put("doc", &big(1)[..]).unwrap();
+    engine.put("doc", &big(2)[..]).unwrap();
+    engine.put("doc", &big(3)[..]).unwrap();
+    engine.put("copy", &big(2)[..]).unwrap(); // the same bytes as version 2
+    engine.put("trashed", &big(1)[..]).unwrap(); // the same bytes as version 1
+    let replaced = engine.reader().old_versions("doc", None, 1).unwrap()[0].superseded_at_unix_ms;
+    let expiry = replaced + OLD_VERSION_RETENTION.as_millis() as u64;
+    let first = engine.reader().old_versions("doc", Some(2), 1).unwrap()[0].superseded_at_unix_ms;
+
+    assert_eq!(engine.purge_expired_with_lsn(first).unwrap(), None);
+    std::thread::sleep(Duration::from_millis(5));
+    engine.delete("trashed").unwrap();
+    engine.purge_expired_with_lsn(expiry).unwrap().unwrap();
+    assert_eq!(engine.purge_expired_with_lsn(expiry).unwrap(), None);
+    assert!(engine
+        .reader()
+        .old_versions("doc", None, 9)
+        .unwrap()
+        .is_empty());
+
+    assert_eq!(
+        engine.collect_garbage(expiry).unwrap().blobs_removed,
+        0,
+        "every chunk is still reachable, one of them only through Trash"
+    );
+    engine.restore_with_lsn("trashed").unwrap().unwrap();
+    engine.delete("trashed").unwrap();
+    engine.purge_with_lsn("trashed").unwrap().unwrap();
+    engine.delete("copy").unwrap();
+    let later = expiry + 2 * TRASH_RETENTION.as_millis() as u64;
+    engine.purge_expired_with_lsn(later).unwrap();
+    assert_eq!(engine.collect_garbage(later).unwrap().blobs_removed, 2);
+    assert_eq!(read(&engine, "doc").unwrap(), big(3));
+
+    // Nothing else holds these, so the grace period that ran while they were
+    // kept is all there is to wait for.
+    engine.put("lone", &big(7)[..]).unwrap();
+    engine.put("lone", &big(8)[..]).unwrap();
+    let replaced = engine.reader().old_versions("lone", None, 1).unwrap()[0].superseded_at_unix_ms;
+    let expiry = replaced + OLD_VERSION_RETENTION.as_millis() as u64;
+    engine.purge_expired_with_lsn(expiry).unwrap().unwrap();
+    assert_eq!(engine.collect_garbage(expiry).unwrap().blobs_removed, 1);
+
+    drop(engine);
+    wipe_index(tmp.path());
+    let engine = open(tmp.path());
+    assert_eq!(read(&engine, "doc").unwrap(), big(3));
+    assert_eq!(read(&engine, "lone").unwrap(), big(8));
+    assert!(old_rows(tmp.path()).is_empty());
+    assert!(engine.scrub().unwrap().is_clean());
+}
+
+#[test]
+fn old_versions_give_way_longest_replaced_first() {
+    let (_tmp, mut engine) = fresh();
+    let size = big(0).len() as u64;
+    for round in 0..3u8 {
+        for name in ["u/a", "u/b", "v/a"] {
+            engine
+                .put(name, &big(round * 16 + name.as_bytes()[2])[..])
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let left = |engine: &TestEngine, name: &str| -> Vec<u64> {
+        let old = engine.reader().old_versions(name, None, 9).unwrap();
+        old.iter().map(|old| old.version.version).collect()
+    };
+    assert_eq!(engine.trim_old_versions("u/", 4 * size).unwrap(), None);
+    while engine.trim_old_versions("u/", 2 * size).unwrap().is_some() {}
+    assert_eq!(left(&engine, "u/a"), [2]);
+    assert_eq!(left(&engine, "u/b"), [2]);
+    assert_eq!(
+        left(&engine, "v/a"),
+        [2, 1],
+        "another owner's are untouched"
+    );
+    while engine.trim_old_versions("u/", 0).unwrap().is_some() {}
+    assert!(left(&engine, "u/a").is_empty() && left(&engine, "u/b").is_empty());
+    assert!(read(&engine, "u/a").is_some(), "the current version stays");
+
+    assert!(engine.purge_old_versions("v/a", Some(3)).unwrap().is_none());
+    assert!(engine.purge_old_versions("v/a", Some(1)).unwrap().is_some());
+    assert_eq!(left(&engine, "v/a"), [2]);
+    assert!(engine.purge_old_versions("v/a", None).unwrap().is_some());
+    assert!(left(&engine, "v/a").is_empty());
+}
+
+/// The table is kept up to date a version at a time. Whatever order things
+/// happen in, it must say what computing it from nothing would.
+#[test]
+fn old_versions_are_the_same_after_any_history_and_a_rebuild() {
+    let (tmp, mut engine) = fresh();
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    for step in 0..400 {
+        let name = format!("n{}", random(4));
+        match random(12) {
+            0..=5 => {
+                engine.put(&name, &big(random(5) as u8)[..]).unwrap();
+            }
+            6 => {
+                engine.delete(&name).unwrap();
+            }
+            7 => {
+                engine.restore_with_lsn(&name).unwrap();
+            }
+            8 => {
+                let version = random(9) + 1;
+                engine.restore_version(&name, version).unwrap();
+            }
+            9 => {
+                let version = random(9) + 1;
+                engine.purge_old_versions(&name, Some(version)).unwrap();
+            }
+            10 => {
+                engine.purge_with_lsn(&name).unwrap();
+            }
+            _ => {
+                engine.roll_journal().unwrap();
+                engine.compact(0).unwrap();
+            }
+        }
+        if step % 20 == 19 {
+            let rows = old_rows(tmp.path());
+            let heads = engine.index().list_details("", None, 99).unwrap().len();
+            drop(engine);
+            wipe_index(tmp.path());
+            engine = open(tmp.path());
+            assert_eq!(old_rows(tmp.path()), rows, "step {step}");
+            assert_eq!(
+                engine.index().list_details("", None, 99).unwrap().len(),
+                heads
+            );
+        }
+    }
+    engine.collect_garbage(u64::MAX).unwrap();
+    assert!(engine.scrub().unwrap().is_clean());
+}
+
+/// An index from before this table existed, or one an older version wrote to
+/// for a while, is brought up to date when it is opened.
+#[test]
+fn an_older_index_learns_its_overwritten_versions() {
+    let (tmp, mut engine) = fresh();
+    for seed in [1, 2, 3] {
+        engine.put("doc", &big(seed)[..]).unwrap();
+    }
+    let rows = old_rows(tmp.path());
+    assert_eq!(rows.len(), 2);
+    drop(engine);
+    let conn = rusqlite::Connection::open(tmp.path().join("index.db")).unwrap();
+    conn.execute_batch("DROP TABLE old_versions; PRAGMA user_version = 4;")
+        .unwrap();
+    drop(conn);
+    drop(open(tmp.path()));
+    assert_eq!(old_rows(tmp.path()), rows);
 }

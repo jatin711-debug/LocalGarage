@@ -324,6 +324,25 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 
 type JsonRecord = Record<string, unknown>;
 
+export interface ObjectVersionInfo {
+  version: number;
+  size: number;
+  content_hash: string;
+  created_at_unix_ms: number;
+  current: boolean;
+  /** When the next version replaced this one; null for the current one. */
+  superseded_at_unix_ms: number | null;
+  /** When it is removed, unless the account's quota needs the room before. */
+  expires_at_unix_ms: number | null;
+}
+
+export interface VersionsPage {
+  name: string;
+  versions: ObjectVersionInfo[];
+  /** Pass as `before` for the next page; null on the last one. */
+  next_before: number | null;
+}
+
 export class LocalGarageClient {
   private readonly endpoint: string;
   private token?: string;
@@ -618,6 +637,38 @@ export class LocalGarageClient {
     return bytes;
   }
 
+  /** The current version of an object and the ones it replaced, newest first. */
+  async listVersions(name: string, options: { before?: number; limit?: number } = {}): Promise<VersionsPage> {
+    const query = new URLSearchParams({ name });
+    if (options.before !== undefined) query.set("before", String(options.before));
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    return this.json<VersionsPage>(`/v1/versions?${query}`);
+  }
+
+  /** Download one version of an object. */
+  async getVersion(name: string, version: number): Promise<Uint8Array> {
+    const response = await this.request(`/v1/objects/${this.objectPath(name)}?version=${version}`);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const expected = response.headers.get("Content-Length");
+    if (expected !== null && bytes.byteLength !== Number(expected)) {
+      throw new LocalGarageError("truncated download", response.status, "truncated_download");
+    }
+    return bytes;
+  }
+
+  /**
+   * Make an older version current again. It becomes a new version, so the one
+   * it replaces can be brought back the same way.
+   */
+  async restoreVersion(name: string, version: number): Promise<ObjectMeta> {
+    return this.json<ObjectMeta>("/v1/versions/restore", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, version }) }, true);
+  }
+
+  /** Remove one older version for good, or all of them. The current one stays. */
+  async purgeVersions(name: string, version?: number): Promise<void> {
+    await this.request("/v1/versions/purge", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, version }) }, true);
+  }
+
   async getRange(name: string, start: number, end?: number): Promise<Uint8Array> {
     const response = await this.getResponse(name, { start, end });
     if (response.status !== 206) {
@@ -890,8 +941,8 @@ export class LocalGarageClient {
    * Preview garbage collection, or collect with `apply`. A preview (`dry_run`
    * in the result) reports what a collection would remove and changes nothing.
    */
-  async gc(nowUnixMs?: number, apply = false): Promise<JsonRecord> {
-    return this.json<JsonRecord>("/v1/system/gc", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ now_unix_ms: nowUnixMs, apply }) }, true);
+  async gc({ apply = false }: { apply?: boolean } = {}): Promise<JsonRecord> {
+    return this.json<JsonRecord>("/v1/system/gc", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ apply }) }, true);
   }
 
   async promote(): Promise<JsonRecord> {

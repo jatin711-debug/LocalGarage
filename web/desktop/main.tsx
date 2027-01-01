@@ -17,6 +17,8 @@ import type {
 import { DATE_RETRIES, DATE_RETRY_MS, groupObjectsByTimeline, timelineTimestamp } from "../src/shared/timeline";
 import type { TimelineBucket } from "../src/shared/timeline";
 import { objectApiUrl, runPool, SMART_TAG_META, thumbnailApiUrl, uploadSingleFile } from "../src/shared/helpers";
+import { restoreVersionInit, VERSIONS_NOTE, versionTime, versionsUrl } from "../src/shared/versions";
+import type { FileVersion, VersionsResponse } from "../src/shared/versions";
 import { appendTrashPage, bulkTrashDescription, bulkTrashTitle, nextTrashCursor, trashCountLabel, trashPageUrl } from "../src/shared/trash";
 import type { PeopleResponse } from "../src/shared/people";
 import { PeopleScreen, PersonBar, PhotoWithFaces } from "./people";
@@ -447,6 +449,51 @@ function UploadTray({
   );
 }
 
+/** What the file contained before it was overwritten. */
+function Versions({ name, onRestored }: { name: string; onRestored: () => void }) {
+  const [rows, setRows] = useState<FileVersion[] | null>(null);
+  const [next, setNext] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function run(action: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    try {
+      await action();
+    } catch (cause) {
+      setError(errMsg(cause, "Could not load earlier versions"));
+    }
+    setBusy(false);
+  }
+  const load = (before: number | null) => run(async () => {
+    const page = await request<VersionsResponse>(versionsUrl(name, before));
+    setRows((shown) => [...(before === null ? [] : shown ?? []), ...page.versions.filter((row) => !row.current)]);
+    setNext(page.next_before);
+  });
+  useEffect(() => { void load(null); }, [name]);
+
+  return (
+    <section className="versions">
+      <h3>Earlier versions</h3>
+      <p className="quiet">{VERSIONS_NOTE}</p>
+      {error && <p className="form-error" role="alert">{error}</p>}
+      {rows === null ? !error && <p className="quiet">Loading…</p> : !rows.length && <p className="quiet">There are no earlier versions.</p>}
+      {rows?.map((row) => (
+        <div className="version-row" key={row.version}>
+          <span>{versionTime(row.created_at_unix_ms)}<small>{formatBytes(row.size)}, kept until {formatDate(row.expires_at_unix_ms ?? 0)}</small></span>
+          <a className="button button-outline button-sm" href={`${objectUrl(name)}?version=${row.version}`} download>Download</a>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(async () => {
+            await request("/v1/versions/restore", restoreVersionInit(name, row.version));
+            onRestored();
+          })}>Restore</Button>
+        </div>
+      ))}
+      {next !== null && <Button size="sm" variant="outline" disabled={busy} onClick={() => void load(next)}>Show more</Button>}
+    </section>
+  );
+}
+
 function Preview({
   row,
   index,
@@ -455,6 +502,7 @@ function Preview({
   onNext,
   onClose,
   onDeleted,
+  onRestored,
   people,
   onPeopleChanged,
 }: {
@@ -465,6 +513,7 @@ function Preview({
   onNext: () => void;
   onClose: () => void;
   onDeleted: (result: CleanupResult) => void;
+  onRestored: () => void;
   people: PeopleResponse | null;
   onPeopleChanged: () => void;
 }) {
@@ -501,6 +550,7 @@ function Preview({
     </>
   );
   const details = (
+    <>
     <section>
       <h3>Details</h3>
       <dl className="facts">
@@ -513,6 +563,8 @@ function Preview({
       </dl>
       {error && <p className="form-error" role="alert">{error}</p>}
     </section>
+    {row.version > 1 && <Versions key={row.name} name={row.name} onRestored={onRestored} />}
+    </>
   );
   return (
     <Modal label={row.name} className="viewer" onClose={onClose}>
@@ -1541,6 +1593,11 @@ function Library({
           onPeopleChanged={() => {
             void refreshPeople();
             if (personId) void loadPage(page, pageCursors[page - 1] ?? null);
+          }}
+          onRestored={() => {
+            setSelected(null);
+            void loadPage(page, pageCursors[page - 1] ?? null);
+            void onUserRefresh();
           }}
           onDeleted={(result) => {
             setSelected(null);

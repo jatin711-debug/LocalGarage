@@ -419,6 +419,80 @@ impl Client {
         handle_error(res.status(), name, res).await
     }
 
+    /// The current version of an object and the ones it replaced, newest
+    /// first. Pass the page's `next_before` as `before` for the next page.
+    pub async fn list_versions(
+        &self,
+        name: &str,
+        before: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<VersionsResponse> {
+        let mut req = self
+            .http
+            .get(self.url("/v1/versions"))
+            .headers(self.auth_headers())
+            .query(&[("name", name)]);
+        if let Some(before) = before {
+            req = req.query(&[("before", before)]);
+        }
+        if let Some(limit) = limit {
+            req = req.query(&[("limit", limit)]);
+        }
+        let res = req.send().await?;
+        if !res.status().is_success() {
+            return Err(api_error(res, "error").await);
+        }
+        Ok(res.json().await?)
+    }
+
+    /// [`Client::get_object_stream`] for one version of an object.
+    pub async fn get_version_stream(&self, name: &str, version: u64) -> Result<ObjectDownload> {
+        let res = self
+            .http
+            .get(self.object_url(name)?)
+            .query(&[("version", version)])
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(api_error(res, "error").await);
+        }
+        Ok(ObjectDownload::new(res))
+    }
+
+    /// Make an older version current again. It is committed as a new version,
+    /// so the one it replaces can be brought back the same way.
+    pub async fn restore_version(&self, name: &str, version: u64) -> Result<ObjectMeta> {
+        let res = self
+            .http
+            .post(self.url("/v1/versions/restore"))
+            .headers(self.auth_headers())
+            .json(&json!({ "name": name, "version": version }))
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(api_error(res, "error").await);
+        }
+        Ok(res.json().await?)
+    }
+
+    /// Permanently remove one older version of an object, or all of them. The
+    /// current version stays. `false` if there was nothing to remove.
+    pub async fn purge_versions(&self, name: &str, version: Option<u64>) -> Result<bool> {
+        let res = self
+            .http
+            .post(self.url("/v1/versions/purge"))
+            .headers(self.auth_headers())
+            .json(&json!({ "name": name, "version": version }))
+            .send()
+            .await?;
+        match res.status() {
+            StatusCode::NO_CONTENT => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
+            _ => Err(api_error(res, "error").await),
+        }
+    }
+
     async fn send_object_get(
         &self,
         name: &str,
@@ -1153,6 +1227,28 @@ impl Client {
             _ => Err(api_error(res, "error").await),
         }
     }
+}
+
+/// One page of an object's versions.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VersionsResponse {
+    pub name: String,
+    pub versions: Vec<VersionInfo>,
+    /// `None` on the last page.
+    pub next_before: Option<u64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VersionInfo {
+    pub version: u64,
+    pub size: u64,
+    pub content_hash: String,
+    pub created_at_unix_ms: u64,
+    pub current: bool,
+    /// When the next version replaced this one; `None` for the current one.
+    pub superseded_at_unix_ms: Option<u64>,
+    /// When it is removed, unless the account's quota needs the room before.
+    pub expires_at_unix_ms: Option<u64>,
 }
 
 /// What a bearer credential may be used for.

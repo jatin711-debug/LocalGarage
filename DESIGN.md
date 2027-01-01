@@ -113,6 +113,37 @@ content-addressed chunks are therefore never unlinked merely because one
 user’s trash entry was purged. A rebuild reconstructs the exact live/trash
 state by replaying object commit, delete, restore, and purge records.
 
+### Overwritten versions
+
+Writing to a name that exists never changes the version that was there: it
+becomes an **old version**, which its owner can read, restore or purge for the
+same 30 days (`OLD_VERSION_RETENTION`), counted from when it was replaced.
+Without that, what an overwrite replaced stayed on disk with nobody able to see
+it, count it or remove it.
+
+- **No new record kinds.** Nothing is journaled when a version becomes old:
+  which version is live, and when each one stopped being so, follows from the
+  commits. Expiry and purging append a single-version `ObjectDelete` carrying
+  that time as its deletion time, then an `ObjectPurge`, in one batch. Restoring
+  appends an `ObjectCommit` of the same manifest as the next version, after
+  verifying its payload, so it can itself be undone. Builds from before this
+  feature replay all of it correctly.
+- **Derived.** The `old_versions` table is rebuilt from the journal. A delete
+  moves only the live version to Trash; the older ones keep their own dates.
+- **A quota covers both.** Live files and old versions together stay within an
+  account's quota, and the old versions give way, oldest first, once a write has
+  been acknowledged. They therefore never cause an upload to be refused, and an
+  account without a quota keeps the full 30 days. `usage_bytes` is live files
+  only; `old_version_bytes` reports the rest. Trash does not count toward the
+  quota.
+- **Space comes back later.** Purging releases the references; the chunks then
+  wait out the GC grace period, which counts from when the version was replaced.
+
+`GET /v1/versions?name=` lists versions, `GET /v1/objects/{name}?version=N`
+reads one, and `POST /v1/versions/restore` and `/purge` act on them.
+
+### Garbage collection
+
 GC excludes chunks referenced by retained manifests or active upload sessions,
 regardless of the configured grace period. Loose and packed blobs left by
 aborted uploads or crashes are discovered from disk only after their payload
@@ -257,7 +288,7 @@ The administrator-only maintenance routes are explicit control-plane operations:
 |---|---|---|
 | `POST /v1/system/pack` | Pack eligible loose chunks after durable creation and index update. | Reject (`read_only_replica`) |
 | `POST /v1/system/scrub` | Verify loose and packed payload CRC/BLAKE3 integrity; read-only. | Allowed |
-| `POST /v1/system/gc` | Preview by default; with `"apply": true`, reclaim expired tombstones and compact dead pack entries. | Reject |
+| `POST /v1/system/gc` | Preview by default; with `"apply": true`, purge Trash and old versions past their 30 days, then reclaim expired tombstones and compact dead pack entries. Uses the server's clock only. A preview changes nothing, so it does not count what the purge would release. | Reject |
 | `POST /v1/system/compact` | Copy-forward journal records and reclaim old segments. | Reject |
 
 The response from scrub is a complete report, not a boolean. Clients must
@@ -397,7 +428,8 @@ but never promises more physical space than the device has. Member responses
 remain owner-scoped and do not expose node-wide capacity or usage telemetry.
 
 Quota admission and the resulting write share the daemon's writer lock.
-Replacing a live name credits its current plaintext size; single and bulk
+Replacing a live name credits its current plaintext size (the replaced version
+is then trimmed to fit, see "Overwritten versions"); single and bulk
 Trash restores check their resulting live usage before journaling. Resumable
 uploads count plaintext bytes across all staged chunks, including replacement
 of a sequence, and recheck quota and object limits at commit. Commit verifies
