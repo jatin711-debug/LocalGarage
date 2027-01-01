@@ -3194,3 +3194,50 @@ fn an_older_index_learns_its_overwritten_versions() {
     drop(open(tmp.path()));
     assert_eq!(old_rows(tmp.path()), rows);
 }
+
+#[test]
+fn an_object_with_too_many_chunks_is_refused_while_it_arrives() {
+    use lg_core::chunk::{ChunkEngine, FixedChunker};
+    use lg_core::durability::NoSyncDurability;
+    use lg_core::journal::{Body, ChunkRef, ObjectCommit, Record, MAX_OBJECT_CHUNKS};
+
+    // The most that is accepted still fits in a record, with the longest name.
+    let commit = Record::ObjectCommit(ObjectCommit {
+        object_id: lg_core::journal::ObjectId([7; 16]),
+        name: "n".repeat(1100),
+        version: u64::MAX,
+        size: u64::from(MAX_OBJECT_CHUNKS) * u64::from(u32::MAX),
+        content_hash: Blake3::of(b""),
+        body: Body::Chunked(vec![
+            ChunkRef {
+                hash: Blake3::of(b""),
+                len: u32::MAX,
+            };
+            MAX_OBJECT_CHUNKS as usize
+        ]),
+        user_meta: vec![("key".repeat(300), "value".repeat(1000))],
+        created_at_unix_ms: u64::MAX,
+        crypto_scheme: 0,
+    });
+    assert!(commit.encode().unwrap().len() <= journal::MAX_RECORD_LEN);
+
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    let chunks = ChunkEngine::new(FixedChunker::new(8), 4);
+    let (mut engine, _) =
+        Engine::open_with_chunker(tmp.path(), NoSyncDurability, chunks, config()).unwrap();
+    let most = vec![0u8; MAX_OBJECT_CHUNKS as usize * 8];
+    engine.put("most", &most[..]).unwrap();
+    let more = [&most[..], b"x"].concat();
+    assert!(matches!(
+        engine.put("more", &more[..]),
+        Err(Error::TooManyChunks { .. })
+    ));
+    assert!(engine.head("more").unwrap().is_none());
+
+    let session = engine.create_upload_session("more").unwrap();
+    assert!(matches!(
+        engine.stage_upload_chunk(&session, MAX_OBJECT_CHUNKS, &b"x"[..]),
+        Err(Error::TooManyChunks { .. })
+    ));
+}

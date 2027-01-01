@@ -17,6 +17,10 @@ use std::sync::{Condvar, Mutex};
 use lg_core::engine::init;
 use lg_testkit::{verify, verify_and_reuse, Verdict};
 
+#[cfg(unix)]
+#[path = "crash/power.rs"]
+mod power;
+
 /// Crash cases running at once, over all tests of this binary. Each one is its
 /// own process on its own directory, and spends most of its time in fsync.
 static RUNNING: Mutex<usize> = Mutex::new(0);
@@ -104,7 +108,11 @@ fn run_workload(failpoints: &str) -> Case {
 }
 
 fn check(case: &Case, context: &str) -> Verdict {
-    let verdict = verify_and_reuse(&case.root, &case.ack)
+    check_store(&case.root, &case.ack, context)
+}
+
+fn check_store(root: &Path, ack: &Path, context: &str) -> Verdict {
+    let verdict = verify_and_reuse(root, ack)
         .unwrap_or_else(|e| panic!("{context}: the store could not even be opened: {e}"));
 
     assert!(
@@ -116,17 +124,17 @@ fn check(case: &Case, context: &str) -> Verdict {
     // The index and staging tree are derived/transient. Rebuild after every
     // crash case so a test cannot pass merely because recovery reused a stale
     // SQLite view.
-    let index = case.root.join("index.db");
+    let index = root.join("index.db");
     std::fs::remove_file(&index).expect("remove the derived index before testing replay");
-    let _ = std::fs::remove_file(case.root.join("index.db-wal"));
-    let _ = std::fs::remove_file(case.root.join("index.db-shm"));
-    let staging = case.root.join("staging");
+    let _ = std::fs::remove_file(root.join("index.db-wal"));
+    let _ = std::fs::remove_file(root.join("index.db-shm"));
+    let staging = root.join("staging");
     if staging.exists() {
         std::fs::remove_dir_all(&staging).unwrap_or_else(|e| {
             panic!("{context}: failed to remove staging for rebuild test: {e}")
         });
     }
-    let rebuilt = lg_testkit::verify::verify(&case.root, &case.ack)
+    let rebuilt = lg_testkit::verify::verify(root, ack)
         .unwrap_or_else(|e| panic!("{context}: rebuild verification failed: {e}"));
     assert_eq!(
         verdict.account_usage, rebuilt.account_usage,
@@ -573,7 +581,13 @@ fn run_replica_workload(failpoints: &str) -> ReplicaCase {
     init(&replica_root).unwrap();
 
     // 1. Seed the primary with deterministic workload
-    lg_testkit::workload::run(&primary_root, &primary_ack, 20).unwrap();
+    lg_testkit::workload::run(
+        &lg_testkit::disk::Disk::Real,
+        &primary_root,
+        &primary_ack,
+        20,
+    )
+    .unwrap();
 
     // 2. Spawn victim child replicating from primary into replica under armed failpoints
     let status = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))

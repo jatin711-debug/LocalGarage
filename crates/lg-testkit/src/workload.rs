@@ -14,13 +14,14 @@ use lg_core::durability::PlatformDurability;
 use lg_core::engine::{Engine, EngineConfig};
 use lg_core::Result;
 
+use crate::disk::Disk;
 use crate::oracle::{AckLog, Op};
 
 /// Small enough that a few kilobytes exercises multi-chunk objects.
 pub const CHUNK_SIZE: usize = 8 * 1024;
 pub const INLINE_MAX: usize = 512;
 
-pub type HarnessEngine = Engine<PlatformDurability, FixedChunker>;
+pub type HarnessEngine = Engine<Disk, FixedChunker>;
 
 /// Shared by the victim and the verifier: they must agree, or reassembly would
 /// differ from what was written for reasons that have nothing to do with crashes.
@@ -40,7 +41,11 @@ pub fn config() -> EngineConfig {
 }
 
 pub fn open(root: &Path) -> Result<HarnessEngine> {
-    Ok(Engine::open_with_chunker(root, PlatformDurability, chunk_engine(), config())?.0)
+    open_on(&Disk::Real, root)
+}
+
+pub fn open_on(disk: &Disk, root: &Path) -> Result<HarnessEngine> {
+    Ok(Engine::open_with_chunker(root, disk.clone(), chunk_engine(), config())?.0)
 }
 
 pub fn object_name(i: u32) -> String {
@@ -85,8 +90,8 @@ fn date_photo(engine: &mut HarnessEngine, i: u32, data: &[u8]) -> Result<()> {
 ///
 /// Returns normally only if no failpoint fired. The interesting runs end with
 /// the process gone.
-pub fn run(root: &Path, ack_path: &Path, objects: u32) -> Result<()> {
-    let mut engine = open(root)?;
+pub fn run(disk: &Disk, root: &Path, ack_path: &Path, objects: u32) -> Result<()> {
+    let mut engine = open_on(disk, root)?;
     let mut log = AckLog::create(ack_path).map_err(|e| lg_core::Error::io(ack_path, e))?;
 
     let io_err = |e| lg_core::Error::io(ack_path, e);
@@ -151,19 +156,49 @@ pub fn run(root: &Path, ack_path: &Path, objects: u32) -> Result<()> {
         }
 
         // Every 13th, run pack_small_blobs to exercise packed blob storage under crash victim execution
-        if i >= 13 && i % 13 == 12 {
-            let _ = engine.pack_small_blobs(16 * 1024);
+        if i % 13 == 12 {
+            engine.pack_small_blobs(16 * 1024)?;
         }
     }
 
     Ok(())
 }
 
+/// Carry on after a process running [`run`] was killed: store the contents it
+/// was busy with again, as a client would, under new names. They find chunks
+/// whose writer never got to flush them. Packing comes first: it removes loose
+/// copies of what a pack found on disk already holds.
+pub fn run_after_kill(disk: &Disk, root: &Path, ack_path: &Path, objects: u32) -> Result<()> {
+    let io = |e| lg_core::Error::io(ack_path, e);
+    let last = AckLog::read(ack_path).map_err(io)?.pop();
+    let mut log = AckLog::resume(ack_path).map_err(io)?;
+    let mut engine = open_on(disk, root)?;
+    engine.pack_small_blobs(16 * 1024)?;
+    let busy_with = match last.map(|attempt| attempt.op) {
+        Some(Op::Put { hash, .. }) => (0..objects)
+            .chain(1_000..1_000 + objects)
+            .map(content)
+            .find(|data| lg_core::Blake3::of(data) == hash),
+        _ => None,
+    };
+    for (i, data) in busy_with.into_iter().chain([content(3)]).enumerate() {
+        let op = Op::Put {
+            name: format!("again/{i}"),
+            size: data.len() as u64,
+            hash: lg_core::Blake3::of(&data),
+        };
+        let id = log.begin(&op).map_err(io)?;
+        engine.put(op.name(), &data[..])?;
+        log.end(id).map_err(io)?;
+    }
+    Ok(())
+}
+
 /// The hardening workload exercises name-scoped retries, capped Drop writes,
 /// resumable commits and orphan collection with retained Trash and sessions.
 /// Every acknowledged logical operation has an independent durable oracle.
-pub fn run_hardening(root: &Path, ack_path: &Path, packed: bool) -> Result<()> {
-    let mut engine = open(root)?;
+pub fn run_hardening(disk: &Disk, root: &Path, ack_path: &Path, packed: bool) -> Result<()> {
+    let mut engine = open_on(disk, root)?;
     let mut log = AckLog::create(ack_path).map_err(|e| lg_core::Error::io(ack_path, e))?;
     let io_err = |e| lg_core::Error::io(ack_path, e);
 
@@ -276,7 +311,7 @@ pub fn run_hardening(root: &Path, ack_path: &Path, packed: bool) -> Result<()> {
 /// and a restore of a version that has been copied forward. Every logical
 /// operation is bracketed in the ack log; the verifier also rebuilds the index
 /// from the compacted journal.
-pub fn run_compaction(root: &Path, ack_path: &Path) -> Result<()> {
+pub fn run_compaction(disk: &Disk, root: &Path, ack_path: &Path) -> Result<()> {
     fn put(
         engine: &mut HarnessEngine,
         log: &mut AckLog,
@@ -306,7 +341,7 @@ pub fn run_compaction(root: &Path, ack_path: &Path) -> Result<()> {
         log.end(id).map_err(|e| lg_core::Error::io(ack_path, e))
     }
 
-    let mut engine = open(root)?;
+    let mut engine = open_on(disk, root)?;
     let mut log = AckLog::create(ack_path).map_err(|e| lg_core::Error::io(ack_path, e))?;
     let (e, l, a) = (&mut engine, &mut log, ack_path);
 
@@ -352,7 +387,7 @@ pub fn run_compaction(root: &Path, ack_path: &Path) -> Result<()> {
 /// and let the rest expire, be collected and be compacted away. The versions
 /// share chunks with each other, so a reference dropped once too often shows
 /// as a damaged current file.
-pub fn run_versions(root: &Path, ack_path: &Path) -> Result<()> {
+pub fn run_versions(disk: &Disk, root: &Path, ack_path: &Path) -> Result<()> {
     const NAMES: u32 = 3;
     /// 31 days: everything replaced until now is past its retention.
     const LATER_MS: u64 = 31 * 24 * 60 * 60 * 1000;
@@ -364,7 +399,7 @@ pub fn run_versions(root: &Path, ack_path: &Path) -> Result<()> {
         body
     }
     let io = |e| lg_core::Error::io(ack_path, e);
-    let mut engine = open(root)?;
+    let mut engine = open_on(disk, root)?;
     let mut log = AckLog::create(ack_path).map_err(io)?;
     let mut change = |name: u32, data: &[u8], act: &mut dyn FnMut() -> Result<()>| {
         let id = log
@@ -426,13 +461,13 @@ pub fn run_versions(root: &Path, ack_path: &Path) -> Result<()> {
 /// anywhere inside one leaves the whole group in flight. Each group writes new
 /// objects, writes one of them a second time (the second version must see the
 /// first), and deletes an object an earlier group acknowledged.
-pub fn run_group_commit(root: &Path, ack_path: &Path) -> Result<()> {
+pub fn run_group_commit(disk: &Disk, root: &Path, ack_path: &Path) -> Result<()> {
     fn account_object(i: u32) -> String {
         let account = if i.is_multiple_of(2) { "alice" } else { "bob" };
         format!("users/{account}/{}", object_name(i))
     }
 
-    let mut engine = open(root)?;
+    let mut engine = open_on(disk, root)?;
     let mut log = AckLog::create(ack_path).map_err(|e| lg_core::Error::io(ack_path, e))?;
     let io = |e| lg_core::Error::io(ack_path, e);
 
@@ -534,10 +569,10 @@ pub const CONFIG_KEYS: [&str; 2] = ["people/a/1", "people/a/2"];
 /// Two related config records rewritten together again and again, the way
 /// naming people does, with compaction in between. After each edit returns,
 /// its number is appended to `ack_path` and synced.
-pub fn run_configs(root: &Path, ack_path: &Path) -> Result<()> {
+pub fn run_configs(disk: &Disk, root: &Path, ack_path: &Path) -> Result<()> {
     use std::io::Write;
     let io = |e| lg_core::Error::io(ack_path, e);
-    let mut engine = open(root)?;
+    let mut engine = open_on(disk, root)?;
     let mut acks = std::fs::File::create(ack_path).map_err(io)?;
     for edit in 1..=CONFIG_EDITS {
         engine.set_configs(&CONFIG_KEYS.map(|key| (key.to_string(), edit.to_string())))?;
@@ -570,11 +605,11 @@ pub fn vault_body(n: u32) -> Vec<u8> {
 
 /// Encrypt an empty vault and fill it. The number of each finished object is
 /// appended to `ack_path` and synced.
-pub fn run_vault(root: &Path, ack_path: &Path) -> Result<()> {
+pub fn run_vault(disk: &Disk, root: &Path, ack_path: &Path) -> Result<()> {
     use std::io::Write;
     let io = |e| lg_core::Error::io(ack_path, e);
     let mut acks = std::fs::File::create(ack_path).map_err(io)?;
-    let mut engine = open(root)?;
+    let mut engine = open_on(disk, root)?;
     engine.unlock(Some(vault_key(VAULT_PASSPHRASE)?))?;
     for n in 0..VAULT_OBJECTS {
         engine.put(&format!("vault/{n}"), &vault_body(n)[..])?;

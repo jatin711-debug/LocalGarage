@@ -126,6 +126,18 @@ impl<D: Durability> JournalWriter<D> {
     {
         std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
 
+        // A process that died may have left records it never flushed. They read
+        // back like any other, and would be applied to the index, yet a power
+        // cut could still take them away. Flush them before building on them.
+        if let Some(tail) = replay::list_segments(dir)?.last() {
+            OpenOptions::new()
+                .append(true)
+                .open(&tail.path)
+                .and_then(|file| durability.sync_file(&file))
+                .map_err(|e| Error::io(&tail.path, e))?;
+            durability.sync_dir(dir).map_err(|e| Error::io(dir, e))?;
+        }
+
         let mut outcome = replay::replay_with(dir, node_id, from_lsn, config.replay_policy, visit)?;
         if let Some(truncation) = &outcome.truncation {
             if let (ReplayPolicy::Strict, Some(index_next)) = (config.replay_policy, index_next) {

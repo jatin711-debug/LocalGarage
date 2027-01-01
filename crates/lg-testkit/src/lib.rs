@@ -8,8 +8,14 @@
 //! The kill is a real one. Failpoints call [`std::process::abort`], so no
 //! destructor runs, no buffer is flushed, and nothing gets a chance to tidy up.
 //! A graceful shutdown would prove nothing about power loss.
+//!
+//! Neither does a kill, entirely: what the process wrote is still in the page
+//! cache, flushed or not. [`power`] covers that half.
 
+pub mod disk;
 pub mod oracle;
+#[cfg(unix)]
+pub mod power;
 pub mod verify;
 pub mod workload;
 

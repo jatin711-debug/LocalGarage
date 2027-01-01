@@ -935,11 +935,30 @@ A `Durability` trait, implemented per platform, from the first commit.
 | Atomic replace | `rename` | `MoveFileExW(MOVEFILE_REPLACE_EXISTING \| MOVEFILE_WRITE_THROUGH)` |
 
 Syncing a directory makes the entries *in* it durable, not the directory's own
-entry in its parent. Every durable directory the engine creates (the blob
-fan-out, the pack directory, the data directory and its layout at `init`, backup
-bundle trees) is created through `Durability::create_dir_all`, which flushes each
-newly created directory into its parent before returning. A fan-out directory
-that already existed costs one `stat`.
+entry in its parent. Every durable directory the engine creates (the pack
+directory, the data directory and its layout at `init`, backup bundle trees) is
+created through `Durability::create_dir_all`, which flushes each newly created
+directory into its parent before returning. The blob fan-out is created under a
+lock per first byte of the hash, so no writer can use a directory that another
+one has created but not flushed yet.
+
+**What is found on disk is not known to be durable.** A process can be killed
+between a write and its flush; the page cache keeps the bytes, so the next
+process reads them back as if nothing had happened, and a power cut can still
+take them away. Anything about to be relied on is therefore flushed by whoever
+finds it:
+
+- on open, the journal tail and its directory, before a record is applied to the
+  index; the data directory and `blobs/`; and every pack the index does not know;
+- the first time a process uses `blobs/ab`, that directory and `blobs/` itself;
+- on every deduplicated write, the directory holding the existing blob.
+
+The harness has two halves. Failpoints kill a real process, which finds errors in
+the order of operations but none in flushing. `lg-testkit`'s `power` module
+records what was actually flushed and, at every flush, builds the disk a power
+cut would leave: only what was flushed, or that plus a random part of the rest,
+with the index current, rolled back or gone. Leaving out any one kind of flush
+fails the suite.
 
 `init` writes `SALT` and then `node_id`, each to a temporary file that is flushed
 and renamed into place, with the directory flushed after each. `node_id` marks a
@@ -1067,6 +1086,7 @@ heterogeneous links this project targets.
 | Retention floor | max(24h, 1 GiB) | **The replication protocol** |
 | Follower position expiry | 7 days | How long an offline follower can rejoin incrementally before it needs a full resync |
 | GC grace period | > max upload duration; ships at 30 days, the Trash retention (`gc_grace` defaults to `TRASH_RETENTION`) | Correctness of the resurrect rule |
+| Chunks per object | 27,900 (about 109 GiB at 4 MiB) | Nothing to lower; raising it means a larger `MAX_RECORD_LEN`, which older builds refuse to read |
 | Session TTL | 24 h | Client resume expectations |
 | Free-space floor | max(1 GiB, 2%) | Nothing; safe to tune |
 | Scrub rate | 10 MB/s, weekly | Nothing; safe to tune (`--scrub-rate`, `--scrub-interval-hours`) |

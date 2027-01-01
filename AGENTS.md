@@ -159,7 +159,10 @@ cargo test -p lg-testkit --profile crash    crash-injection suite
 
 **Any change touching the write path, replay, GC, or compaction requires a
 crash-injection test.** Not a unit test — a test that kills the process at a
-failpoint and asserts the invariants hold on restart.
+failpoint and asserts the invariants hold on restart. A kill leaves the page
+cache intact, so it says nothing about a missing `fsync`: new flushes, and new
+state that recovery relies on, also belong in a workload run by
+`lg-testkit/tests/crash/power.rs`.
 
 The two assertions that matter:
 

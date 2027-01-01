@@ -40,7 +40,7 @@ use crate::index::{
 use crate::journal::{
     Body, Checkpoint, ConfigSet, JournalConfig, JournalWriter, ObjectCommit, ObjectDelete,
     ObjectId, ObjectPurge, ObjectRestore, Record, ReplayOutcome, SecurityEvent,
-    IDEMPOTENCY_META_KEY,
+    IDEMPOTENCY_META_KEY, MAX_OBJECT_CHUNKS,
 };
 pub use crate::scrub::{Pace, ScrubReport, Scrubber};
 use crate::upload::{
@@ -678,6 +678,13 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         let blobs = BlobStore::open(&layout.blobs(), &layout.staging(), durability.clone())?;
         let engine_durability = durability.clone();
 
+        // A process that died may have created what is found here without
+        // getting to flush its name: the node's identity, the directories of
+        // the store, the one for packs. Everything below relies on them.
+        for dir in [&layout.root, &layout.blobs()] {
+            durability.sync_dir(dir).map_err(|e| Error::io(dir, e))?;
+        }
+
         // One pass: recover the journal and materialize whatever the index has
         // not seen. The writer position and the index cursor come from the same
         // scan, so they cannot drift.
@@ -728,6 +735,8 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         let pack_scan =
             crate::pack::scan_pack_dir_report(&layout.packs(), &|id| known_packs.contains(id))?;
         if !pack_scan.entries.is_empty() {
+            let found = pack_scan.entries.iter().map(|entry| entry.1.as_str());
+            crate::pack::flush_packs(&layout.packs(), &found.collect(), &engine_durability)?;
             index.insert_pack_entries_if_absent(&pack_scan.entries)?;
         }
 
@@ -3258,6 +3267,11 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         seq: u32,
         max_size: u64,
     ) -> Result<ChunkStager<D>> {
+        if seq >= MAX_OBJECT_CHUNKS {
+            return Err(Error::TooManyChunks {
+                max: MAX_OBJECT_CHUNKS,
+            });
+        }
         self.ensure_index_current()?;
         self.ensure_free_space()?;
         let scheme = self

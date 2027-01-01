@@ -76,20 +76,31 @@ pub fn verify(root: &Path, ack_path: &Path) -> Result<Verdict> {
     // sequential workload, a whole group for a group commit. Their names are
     // exempt: both outcomes are legitimate. An unfinished operation followed
     // by a finished one means the workload carried on past a failure.
-    let in_flight = attempts.iter().rev().take_while(|a| !a.completed).count();
+    let in_flight = attempts
+        .iter()
+        .rev()
+        .take_while(|a| !a.completed && !a.abandoned)
+        .count();
     let settled = attempts.len() - in_flight;
     for attempt in &attempts[settled..] {
         verdict.indeterminate.push(attempt.op.name().to_string());
     }
-    if attempts[..settled].iter().any(|a| !a.completed) {
+    if attempts[..settled]
+        .iter()
+        .any(|a| !a.completed && !a.abandoned)
+    {
         verdict
             .violations
             .push("an operation never completed, yet later ones were attempted".to_string());
     }
 
     let mut expected: BTreeMap<String, Expected> = BTreeMap::new();
-    for attempt in attempts.iter().filter(|a| a.completed) {
+    for attempt in &attempts {
         match &attempt.op {
+            op if attempt.abandoned => {
+                expected.remove(op.name());
+            }
+            _ if !attempt.completed => {}
             Op::Put { name, size, hash } => {
                 expected.insert(
                     name.clone(),

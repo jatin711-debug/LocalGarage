@@ -20,7 +20,7 @@ pub use record::{
     ObjectPurge, ObjectRestore, QuotaUsage, Record, SecurityEvent, IDEMPOTENCY_META_KEY,
     INLINE_MAX, KIND_ANNOTATION, KIND_CHECKPOINT, KIND_CONFIG_SET, KIND_OBJECT_COMMIT,
     KIND_OBJECT_DELETE, KIND_OBJECT_PURGE, KIND_OBJECT_RESTORE, KIND_QUOTA_USAGE,
-    KIND_SECURITY_EVENT,
+    KIND_SECURITY_EVENT, MAX_OBJECT_CHUNKS,
 };
 pub use replay::{
     apply_truncation, list_orphans, list_segments, replay, replay_with, ReplayOutcome,

@@ -51,6 +51,9 @@ pub struct Attempt {
     /// False when the process died between starting the operation and recording
     /// that it finished.
     pub completed: bool,
+    /// The process died during this operation and another one carried on. Its
+    /// outcome stays unknown, unless a later operation settles it.
+    pub abandoned: bool,
 }
 
 pub struct AckLog {
@@ -67,6 +70,15 @@ impl AckLog {
             .open(path)?;
         file.sync_all()?;
         Ok(AckLog { file, next_id: 0 })
+    }
+
+    /// Continue the log of a process that died.
+    pub fn resume(path: &Path) -> io::Result<Self> {
+        let next_id = Self::read(path)?.last().map_or(0, |last| last.id + 1);
+        let file = OpenOptions::new().append(true).open(path)?;
+        let mut log = AckLog { file, next_id };
+        log.write_durable("KILLED\n")?;
+        Ok(log)
     }
 
     /// Announce an operation about to be attempted. Durable before it returns.
@@ -128,6 +140,7 @@ impl AckLog {
                             hash,
                         },
                         completed: false,
+                        abandoned: false,
                     });
                 }
                 ["BEG", id, "DEL", name] => {
@@ -138,12 +151,18 @@ impl AckLog {
                             name: (*name).to_string(),
                         },
                         completed: false,
+                        abandoned: false,
                     });
                 }
                 ["END", id] => {
                     let Ok(id) = id.parse::<u64>() else { continue };
                     if let Some(attempt) = attempts.iter_mut().find(|a| a.id == id) {
                         attempt.completed = true;
+                    }
+                }
+                ["KILLED"] => {
+                    for attempt in attempts.iter_mut().filter(|a| !a.completed) {
+                        attempt.abandoned = true;
                     }
                 }
                 _ => {}

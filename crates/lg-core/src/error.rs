@@ -89,6 +89,10 @@ pub enum Error {
     #[error("object size {size} exceeds the {max} byte upload limit")]
     ObjectTooLarge { size: u64, max: u64 },
 
+    /// The commit record lists every chunk and must fit in one journal record.
+    #[error("an object can have at most {max} chunks; upload it in larger ones")]
+    TooManyChunks { max: u32 },
+
     #[error("error on the object stream: {0}")]
     Stream(#[source] std::io::Error),
 
