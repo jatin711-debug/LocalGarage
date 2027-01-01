@@ -225,7 +225,7 @@ async fn spawn_bounded_bridge() -> Bridge {
         "davuser",
         "davuser-password-123",
         "member",
-        Some(16 << 20),
+        Some(128 << 20),
     )
     .unwrap();
     let scopes = vec!["objects:read".to_string(), "objects:write".to_string()];
@@ -767,6 +767,68 @@ async fn webdav_reports_real_dates_and_streams_ranges() {
         tail.bytes().await.unwrap().as_ref(),
         &payload[payload.len() - 10..]
     );
+}
+
+/// `curl -C -` asks for everything from where it stopped. It used to get 16 MiB
+/// and take that for the rest of the file.
+#[tokio::test]
+async fn webdav_resumes_a_download_to_the_end_and_only_of_the_same_file() {
+    let bridge = spawn_bounded_bridge().await;
+    let big: Vec<u8> = (0..20u32 << 20).map(|i| (i % 251) as u8).collect();
+    bridge.client.put("big", big.clone()).await.unwrap();
+    let url = format!("{}/big", bridge.dav);
+    let whole = bridge.http.get(&url).send().await.unwrap();
+    let etag = whole.headers()["etag"].clone();
+    let head = bridge.http.head(&url).send().await.unwrap();
+    assert_eq!(head.headers()["etag"], etag);
+
+    let resume = || {
+        let request = bridge.http.get(&url).header("If-Range", etag.clone());
+        request.header("Range", "bytes=1000-")
+    };
+    let rest = resume().send().await.unwrap();
+    assert_eq!(rest.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(rest.bytes().await.unwrap() == big[1000..]);
+
+    // Longer than the listing the bridge has seen, and another file by now.
+    let other: Vec<u8> = big.iter().rev().chain(&big).copied().collect();
+    bridge.client.put("big", other.clone()).await.unwrap();
+    let all = resume().send().await.unwrap();
+    assert_eq!(all.status(), StatusCode::OK);
+    assert!(all.bytes().await.unwrap() == other);
+    let past = bridge.http.get(&url).header("Range", "bytes=99999999-");
+    let past = past.send().await.unwrap();
+    assert_eq!(past.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+}
+
+#[tokio::test]
+async fn webdav_deletes_folders_and_does_not_replace_a_folder_by_what_is_in_it() {
+    let bridge = spawn_bounded_bridge().await;
+    for name in ["ph/ph/a.jpg", "ph/ph/ph/b.jpg", "ph/other.jpg", "phone.txt"] {
+        bridge
+            .client
+            .put(name, name.as_bytes().to_vec())
+            .await
+            .unwrap();
+    }
+    for from in ["ph/ph", "ph/other.jpg"] {
+        let moved = bridge
+            .http
+            .request(method("MOVE"), format!("{}/{from}", bridge.dav))
+            .header("Destination", format!("{}/ph", bridge.dav));
+        let moved = moved.send().await.unwrap();
+        assert_eq!(moved.status(), StatusCode::FORBIDDEN, "{from}");
+    }
+    assert!(bridge.client.head("ph/other.jpg").await.unwrap().is_some());
+
+    let delete = |path: &'static str| {
+        let request = bridge.http.delete(format!("{}/{path}", bridge.dav));
+        async move { request.send().await.unwrap().status() }
+    };
+    assert_eq!(delete("ph/").await, StatusCode::NO_CONTENT);
+    assert_eq!(delete("ph").await, StatusCode::NOT_FOUND);
+    let left = bridge.client.list("", None, None).await.unwrap().names;
+    assert_eq!(left, ["phone.txt"]);
 }
 
 /// A WebDAV bridge acts with one member's token and nothing else: it cannot

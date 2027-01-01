@@ -93,11 +93,21 @@ export interface ListOptions {
   limit?: number;
 }
 
+export interface SessionChunk {
+  seq: number;
+  /** The hash staging the chunk returned. */
+  hash: string;
+  /** Bytes sent. */
+  len: number;
+}
+
 export interface SessionStatus {
   session_id: string;
   name: string;
   bytes: number;
   chunk_count: number;
+  /** The chunks that have arrived; missing from a daemon older than v0.12. */
+  chunks?: SessionChunk[];
   created_at_unix_ms: number;
   updated_at_unix_ms: number;
 }
@@ -238,18 +248,31 @@ export interface ResumableUploadOptions {
   concurrency?: number;
   signal?: AbortSignal;
   onProgress?: (uploadedBytes: number, totalBytes: number) => void;
+  /**
+   * Called with the id of the upload session before anything is sent. With it
+   * the session outlives a failed upload, so that `sessionId` can go on with it
+   * later; the daemon drops sessions nobody has touched for a day. Without it a
+   * failed upload is given up.
+   */
+  onSession?: (sessionId: string) => void;
+  /**
+   * Go on with this session: only the chunks that are missing are sent. Name,
+   * data and `chunkSize` have to be the same as before.
+   */
+  sessionId?: string;
 }
 
 /**
  * Error kinds after which re-sending the same write with the same idempotency
  * key is safe and expected to succeed: the node is catching its index up from
- * the journal (`index_behind`, `index_stale`) or a staged chunk moved under
- * the upload (`upload_raced`).
+ * the journal (`index_behind`, `index_stale`), a staged chunk moved under
+ * the upload (`upload_raced`), or it has too much to do (`busy`).
  */
 export const RETRYABLE_WRITE_KINDS: ReadonlySet<string> = new Set([
   "index_behind",
   "index_stale",
   "upload_raced",
+  "busy",
 ]);
 
 /** Re-sends of a buffered write after a retryable failure before it is thrown. */
@@ -407,7 +430,13 @@ export class LocalGarageClient {
     if (!clean || clean.includes("\\")) {
       throw new Error("object names must be non-empty and use '/' separators");
     }
-    return clean.split("/").map((part) => encodeURIComponent(part)).join("/");
+    const parts = clean.split("/");
+    // `fetch` resolves these before sending, and the request would reach
+    // something else: deleting "../trash" would empty the Trash.
+    if (parts.some((part) => part === "." || part === "..")) {
+      throw new Error("object names may not contain '.' or '..' path segments");
+    }
+    return parts.map((part) => encodeURIComponent(part)).join("/");
   }
 
   private component(value: string): string {
@@ -772,21 +801,24 @@ export class LocalGarageClient {
           true,
         );
       } catch (error) {
-        if (
-          !(error instanceof LocalGarageError) ||
-          !RETRYABLE_WRITE_KINDS.has(error.kind) ||
-          attempt >= WRITE_RETRIES
-        ) {
-          throw error;
-        }
-        await sleepAbortable(writeRetryDelay(error, attempt), signal);
+        // Staging a chunk again replaces it, so it can be repeated without an
+        // answer too. `fetch` throws a TypeError when there is no connection.
+        const again = error instanceof LocalGarageError
+          ? RETRYABLE_WRITE_KINDS.has(error.kind)
+          : error instanceof TypeError;
+        if (!again || attempt >= WRITE_RETRIES) throw error;
+        const delay = error instanceof LocalGarageError
+          ? writeRetryDelay(error, attempt)
+          : 1000 * 2 ** attempt;
+        await sleepAbortable(delay, signal);
       }
     }
   }
 
   /**
    * Upload through a resumable session in bounded chunks, then commit the
-   * object atomically.
+   * object atomically. A chunk that does not get through is sent again a few
+   * times; see `onSession` and `sessionId` for going on after that.
    *
    * A Blob is sliced per request, so only the active in-flight chunks are read
    * into memory at a time. Empty input is sent as a plain PUT, because the
@@ -810,9 +842,25 @@ export class LocalGarageClient {
       options.onProgress?.(0, 0);
       return meta;
     }
-    const sessionId = await this.createUploadSession(name, options.signal);
     const totalChunks = Math.ceil(total / chunkSize);
+    const lengthOf = (seq: number) => Math.min(chunkSize, total - seq * chunkSize);
+    const arrived = new Set<number>();
     let uploadedBytes = 0;
+    if (options.sessionId !== undefined) {
+      const status = await this.getUploadSession(options.sessionId);
+      const chunks = status.chunks ?? [];
+      if (status.name !== name || chunks.some((chunk) => chunk.len !== lengthOf(chunk.seq))) {
+        throw new Error("the upload session belongs to a different upload");
+      }
+      for (const chunk of chunks) {
+        arrived.add(chunk.seq);
+        uploadedBytes += chunk.len;
+      }
+      options.onProgress?.(uploadedBytes, total);
+    }
+    const sessionId = options.sessionId ?? await this.createUploadSession(name, options.signal);
+    options.onSession?.(sessionId);
+    const resumable = options.onSession !== undefined || options.sessionId !== undefined;
     let nextSeq = 0;
     try {
       const workerCount = Math.min(concurrency, totalChunks);
@@ -821,8 +869,9 @@ export class LocalGarageClient {
           if (options.signal?.aborted) throw new DOMException("Upload cancelled", "AbortError");
           const seq = nextSeq++;
           if (seq >= totalChunks) return;
+          if (arrived.has(seq)) continue;
           const offset = seq * chunkSize;
-          const end = Math.min(offset + chunkSize, total);
+          const end = offset + lengthOf(seq);
           // Blob.slice is lazy and subarray is a view: neither copies the input.
           const chunk = source instanceof Blob ? source.slice(offset, end) : source.subarray(offset, end);
           await this.stageChunk(sessionId, seq, chunk, options.signal);
@@ -834,7 +883,10 @@ export class LocalGarageClient {
       // Await here so a failed commit still aborts the session below.
       return await this.commitUploadSession(sessionId, options.signal);
     } catch (error) {
-      try { await this.abortUploadSession(sessionId); } catch { /* preserve upload error */ }
+      nextSeq = totalChunks; // the other workers stop
+      if (!resumable) {
+        try { await this.abortUploadSession(sessionId); } catch { /* preserve upload error */ }
+      }
       throw error;
     }
   }

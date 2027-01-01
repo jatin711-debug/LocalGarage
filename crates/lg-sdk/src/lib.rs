@@ -509,6 +509,26 @@ impl Client {
         check_object_response(name, res).await
     }
 
+    /// Pass a reader's `Range` and `If-Range` on as they are. Whether it gets a
+    /// part or everything is the daemon's answer.
+    pub(crate) async fn get_object_as_asked(
+        &self,
+        name: &str,
+        asked: &HeaderMap,
+    ) -> Result<ObjectDownload> {
+        let mut req = self
+            .http
+            .get(self.object_url(name)?)
+            .headers(self.auth_headers());
+        for header in [RANGE, reqwest::header::IF_RANGE] {
+            if let Some(value) = asked.get(&header) {
+                req = req.header(header, value);
+            }
+        }
+        let res = check_object_response(name, req.send().await?).await?;
+        Ok(ObjectDownload::new(res))
+    }
+
     /// Download an object as a non-blocking byte stream.
     ///
     /// The returned length is the advertised Content-Length, or 0 when the

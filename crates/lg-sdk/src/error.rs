@@ -37,7 +37,7 @@ pub enum Error {
 
 /// Error kinds after which re-sending the same write with the same idempotency
 /// key is safe and expected to succeed.
-const RETRYABLE_WRITE_KINDS: &[&str] = &["index_behind", "index_stale", "upload_raced"];
+const RETRYABLE_WRITE_KINDS: &[&str] = &["index_behind", "index_stale", "upload_raced", "busy"];
 
 impl Error {
     /// The daemon's machine-readable error kind, for errors it reported.
