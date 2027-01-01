@@ -125,13 +125,12 @@ desktop proxy.
   the origins are plain HTTP, so the cookie is never `Secure`; the README
   defers HSTS (`ops/cloudflared/README.md:66-67`). An active network attacker
   can force a top-level `http://` navigation and read the cookie.
-- F4: the limiter cap lets an attacker evict a target's cooldown by sending
-  thousands of logins for distinct non-existent usernames (cheap: the entry is
-  inserted before the semaphore wait, and the request can be abandoned). The
-  effective guess rate becomes bounded only by the two Argon2 slots. Not
-  tested; the eviction order depends on `HashMap` internals.
-- F7: anyone can keep any account, including the only admin, in cooldown with
-  10 bad attempts per 15 minutes. Bearer tokens are unaffected.
+- F4 (since fixed): the limiter cap let an attacker evict a target's cooldown by
+  sending thousands of logins for distinct non-existent usernames. Names without
+  an account are now counted apart and cannot push out one that has.
+- F7: anyone can keep an account whose name they know, including the only admin,
+  in cooldown with 10 bad attempts per 15 minutes. Bearer tokens, open sessions
+  and every other account are unaffected.
 - Argon2 for account creation and password changes runs inside `blocking`
   while the engine lock is held (`routes.rs:445-457`, `:579-587`, `:700-708`),
   which stalls every write for the duration of one hash.
@@ -460,7 +459,7 @@ in recoverable form.
 | F4 | Sessions | medium | **Fixed.** A login check allocates a username entry only after a failure. Active cooldowns survive capacity pressure. | `crates/lg-daemon/src/rate_limit.rs` | A shared budget of 128 failures per minute also limits attempts across names. The cost: a client that keeps failing 128 times a minute holds every password sign-in in cooldown for as long as it keeps going. Existing sessions and bearer tokens are unaffected; an edge rate limit (Cloudflare) is the mitigation. |
 | F5 | Bearer / WebDAV | medium | **Fixed.** Each loopback bridge requires a generated mount password and validates the request authority before dispatch. | `crates/lg-sdk/src/webdav/auth.rs`, `crates/lg-cli/src/windows_mount.rs` | Manual clients use Basic or Digest. Windows receives credentials through the network provider API. |
 | F6 | CSRF | low | **Fixed:** only a `Bearer` header exempts a request. CSRF is skipped when any `Authorization` header is present, but a non-`Bearer ` header falls through to cookie authentication. | `routes.rs:1792-1798`, `crates/lg-daemon/src/lib.rs:333-346` | Skip CSRF only when the principal was authenticated by a bearer token; reject non-Bearer `Authorization`. |
-| F7 | Sessions | low | Any client can hold any username, including the last admin, in a 5-minute cooldown indefinitely. | `rate_limit.rs:72-75` | Combine with edge per-IP limits; consider counting only failures against existing accounts. |
+| F7 | Sessions | low | **Partly fixed:** failures against some names no longer hold up the others, and made-up names no longer count against accounts. Any client can hold any username, including the last admin, in a 5-minute cooldown indefinitely. | `rate_limit.rs:72-75` | Combine with edge per-IP limits; consider counting only failures against existing accounts. |
 | F8 | CSRF / XSS | low | **Fixed** for file names (escaped); no CSP yet. Drop page writes `file.name` into `innerHTML` on the daemon origin; no CSP on daemon HTML. | `crates/lg-daemon/src/drop_ui.rs:614-618` | Use `textContent`; add a CSP to `/`, `/app`, and `/drop/*`. |
 | F9 | Bearer | low | No bearer token expires; bootstrap mints an additional admin-equivalent token on every start. | `crates/lg-daemon/src/auth.rs:51-59`, `scripts/bootstrap.sh:145-147` | Add `expires_at`; mint only during setup or replace the labelled token. |
 | F10 | Bearer | low | Admin role overrides token scopes, so every user token on an admin account is full admin and CSRF-exempt. | `auth.rs:75-77`, `routes.rs:320-333` | Require an explicit `admin` scope for admin routes when the caller is a bearer token. |
@@ -481,10 +480,10 @@ in recoverable form.
 | F25 | CSRF | info | Logout has no authentication or CSRF check. | `routes.rs:237-245` | Require the CSRF header when a session is present. |
 | F26 | Sessions | info | No `__Host-` prefix and first-match cookie parsing allow a same-site host to plant a session cookie. | `lib.rs:458-463` | Use `__Host-lg_session`. |
 | F27 | Bearer | info | Unused `authorize_blob_read` would let user tokens read any blob by hash. | `lib.rs:409-415` | Delete it. |
-| F28 | Bearer | info | A malformed stored user-token hash aborts all later token checks (`?`), and `hex_bytes` can panic on non-ASCII input. Needs a journal write. | `auth.rs:350`, `:1453-1461` | `continue` on a bad record; validate ASCII hex. |
-| F29 | Sessions | info | Session map is unbounded per account; pruning removes only expired entries at 256+. | `auth.rs:500-502` | Cap sessions per account, evicting the oldest. |
+| F28 | Bearer | info | **Fixed:** non-ASCII input is refused. A malformed stored user-token hash aborts all later token checks (`?`), and `hex_bytes` can panic on non-ASCII input. Needs a journal write. | `auth.rs:350`, `:1453-1461` | `continue` on a bad record; validate ASCII hex. |
+| F29 | Sessions | info | **Fixed:** 64 sessions per account, and the oldest one ends. Session map is unbounded per account; pruning removes only expired entries at 256+. | `auth.rs:500-502` | Cap sessions per account, evicting the oldest. |
 | F30 | Sessions | info | Argon2 for account and password mutations runs with the engine lock held. | `routes.rs:445-457`, `:579-587`, `:700-708` | Hash before taking the engine lock. |
-| F31 | Sessions | info | Argon2 cost parameters are not stored in the verifier. | `auth.rs:1383-1387` | Use the PHC string format with explicit parameters. |
+| F31 | Sessions | info | **Fixed:** the parameters behind `v1` are written out in the code and covered by a test. Argon2 cost parameters are not stored in the verifier. | `auth.rs:1383-1387` | Use the PHC string format with explicit parameters. |
 | F32 | Proxy | info | Health discloses a follower's `primary_url` without authentication. | `routes.rs:770` | Omit it from unauthenticated health. |
 | F33 | Bearer | info | `reset_user_password` and `revoke_user_tokens` update the in-memory store after releasing the engine, leaving a short window where old credentials still work. | `routes.rs:589-592`, `:627-631` | Publish under the engine as `set_user_state` does. |
 

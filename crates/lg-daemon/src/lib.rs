@@ -25,6 +25,7 @@ pub mod body;
 pub mod cache;
 pub mod diagnostics;
 pub mod discovery;
+mod download;
 pub mod drop_ui;
 pub mod faces;
 pub mod group;
@@ -39,8 +40,10 @@ pub mod retry;
 pub mod routes;
 pub mod scrub;
 pub mod search;
+mod server;
 pub mod tls;
 pub mod tokens;
+mod uploads;
 pub mod versions;
 
 use std::net::SocketAddr;
@@ -172,7 +175,8 @@ pub struct AppState {
     data_root: std::path::PathBuf,
     started: Instant,
     thumbnail_permits: Arc<tokio::sync::Semaphore>,
-    upload_permits: Arc<tokio::sync::Semaphore>,
+    uploads: Arc<uploads::Uploads>,
+    downloads: download::Downloads,
     search: Arc<search::SearchService>,
     faces: Arc<faces::FaceService>,
     photo_dates: Arc<photo_dates::PhotoDates>,
@@ -248,7 +252,8 @@ impl AppState {
             data_root,
             started: Instant::now(),
             thumbnail_permits: Arc::new(tokio::sync::Semaphore::new(4)),
-            upload_permits: Arc::new(tokio::sync::Semaphore::new(64)),
+            uploads: Arc::default(),
+            downloads: download::Downloads::default(),
             search,
             faces,
             photo_dates: Arc::new(photo_dates::PhotoDates::new(vault_encrypted)),
@@ -323,8 +328,13 @@ impl AppState {
     }
 
     /// Bounded concurrency limiter for active streaming upload tasks.
-    pub fn upload_permits(&self) -> &Arc<tokio::sync::Semaphore> {
-        &self.upload_permits
+    pub fn downloads(&self) -> &download::Downloads {
+        &self.downloads
+    }
+
+    /// Uploads in progress and who they belong to.
+    pub(crate) fn uploads(&self) -> &uploads::Uploads {
+        &self.uploads
     }
 
     /// Single-flight gate and last confirmed follower `next_lsn` for
@@ -786,8 +796,21 @@ fn compact_journal(
 /// held it off.
 const MAINTENANCE_RETRY: Duration = Duration::from_secs(60);
 
+/// Have the allocator give chunk-sized buffers back to the system when they are
+/// freed. glibc stops doing so once it has seen a few, and keeps up to one set
+/// per thread: several hundred megabytes after a busy minute, for good.
+fn return_freed_buffers() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: takes two integers and only changes how malloc behaves from here
+    // on. Should it fail, everything works as before.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1024 * 1024);
+    }
+}
+
 /// Bind and serve until the process is asked to stop.
 pub async fn serve(state: AppState) -> std::io::Result<()> {
+    return_freed_buffers();
     let bind = state.config.bind;
     if state.config.allow_anonymous && !bind.ip().is_loopback() {
         return Err(std::io::Error::new(
@@ -797,7 +820,6 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
     }
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let local = listener.local_addr()?;
-    tracing::info!(endpoint = %format!("http://{local}"), node = %state.node_id(), "serving");
     if state.config.tls.is_none()
         && !state.config.allow_insecure_cookies
         && !local.ip().is_loopback()
@@ -1116,94 +1138,27 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
         });
     }
 
-    let mut shutdown_rx_main = shutdown_tx.subscribe();
-    let shutdown_tx_signal = shutdown_tx.clone();
-    let stopping = state.stopping();
-    let shutdown_future = async move {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("shutdown requested");
-        stopping.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = shutdown_tx_signal.send(());
+    let tls = match &state.config.tls {
+        Some(tls) => Some(tls::load_server_config(&tls.cert_path, &tls.key_path)?),
+        None => None,
     };
-
-    if let Some(tls_cfg) = &state.config.tls {
-        let server_config = tls::load_server_config(&tls_cfg.cert_path, &tls_cfg.key_path)?;
-        let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
-        let app = router(state.clone());
-        let conn_limit = Arc::new(tokio::sync::Semaphore::new(1024));
-        let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-
-        tokio::pin!(shutdown_future);
-
-        tracing::info!(endpoint = %format!("https://{local}"), node = %state.node_id(), "serving HTTPS");
-
-        loop {
-            tokio::select! {
-                res = listener.accept() => {
-                    let (stream, _remote_addr) = match res {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            tracing::warn!("accept error: {e}");
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                            continue;
-                        }
-                    };
-                    let _ = stream.set_nodelay(true);
-                    let permit = match conn_limit.clone().acquire_owned().await {
-                        Ok(permit) => permit,
-                        Err(_) => break,
-                    };
-                    let acceptor = acceptor.clone();
-                    let app = app.clone();
-                    let watcher = graceful.watcher();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
-                            Ok(Ok(tls_stream)) => {
-                                let io = hyper_util::rt::TokioIo::new(tls_stream);
-                                let service = hyper_util::service::TowerToHyperService::new(app);
-                                let mut builder = hyper_util::server::conn::auto::Builder::new(
-                                    hyper_util::rt::TokioExecutor::new(),
-                                );
-                                builder
-                                    .http1()
-                                    .timer(hyper_util::rt::TokioTimer::new())
-                                    .header_read_timeout(Duration::from_secs(30));
-                                builder
-                                    .http2()
-                                    .timer(hyper_util::rt::TokioTimer::new())
-                                    .adaptive_window(true)
-                                    .keep_alive_interval(Some(Duration::from_secs(30)))
-                                    .keep_alive_timeout(Duration::from_secs(20));
-                                let conn = builder.serve_connection_with_upgrades(io, service);
-                                if let Err(e) = watcher.watch(conn).await {
-                                    tracing::debug!("tls connection error: {e}");
-                                }
-                            }
-                            Ok(Err(e)) => {
-                                tracing::debug!("tls handshake error: {e}");
-                            }
-                            Err(_) => {
-                                tracing::debug!("tls handshake timed out");
-                            }
-                        }
-                    });
-                }
-                _ = &mut shutdown_future => break,
-                _ = shutdown_rx_main.recv() => break,
-            }
-        }
-        tokio::select! {
-            _ = graceful.shutdown() => {}
-            _ = tokio::time::sleep(Duration::from_secs(30)) => {
-                tracing::warn!("TLS graceful shutdown timed out after 30s");
-            }
-        }
-        Ok(())
-    } else {
-        tracing::info!(endpoint = %format!("http://{local}"), node = %state.node_id(), "serving HTTP");
-        axum::serve(listener, router(state))
-            .with_graceful_shutdown(shutdown_future)
-            .await
-    }
+    tracing::info!(endpoint = %format!("{proto}://{local}"), node = %state.node_id(), "serving");
+    let stopping = state.stopping();
+    let told = stopping.clone();
+    let stop = async move {
+        server::stop_requested().await;
+        tracing::info!("shutdown requested");
+        told.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = shutdown_tx.send(());
+    };
+    server::run(
+        listener,
+        tls.map(tokio_rustls::TlsAcceptor::from),
+        router(state),
+        stopping,
+        stop,
+        server::SHUTDOWN_TIMEOUT,
+    )
+    .await;
+    Ok(())
 }

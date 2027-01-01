@@ -701,7 +701,10 @@ deferred.
 
 - Hash fanout and packs reduce inode pressure for large libraries.
 - SQLite queries use keyset pagination and owner/kind/date/name indexes.
-- HTTP handlers stream ranges; they do not buffer full objects.
+- HTTP handlers stream ranges; they do not buffer full objects. All downloads
+  together hold at most 32 verified chunks, however many clients there are and
+  however slowly they read. Other limits are listed in DESIGN.md under "One
+  client cannot take the daemon away from the others".
 - Blocking file I/O, hashing, decoding, and thumbnails run through
   `spawn_blocking` with bounded worker concurrency.
 - The daemon uses a process-local Moka cache for generated thumbnails. It is

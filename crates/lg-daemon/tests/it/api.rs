@@ -634,37 +634,76 @@ async fn a_reserved_metadata_key_cannot_be_forged_through_the_api() {
     assert_eq!(status, StatusCode::CREATED);
 }
 
-#[tokio::test]
-async fn a_corrupt_blob_fails_the_download_rather_than_truncating_it_silently() {
-    let h = open_daemon();
-    let data = payload(30_000);
-    h.put("target", &data).await;
-
-    // Damage every blob under the store.
-    let root = h._tmp.path().join("data").join("blobs");
-    fn wreck(dir: &std::path::Path) {
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                wreck(&path);
-            } else {
-                std::fs::write(&path, b"wrecked").unwrap();
-            }
+/// Overwrite every blob below `dir` whose bytes `wanted` accepts.
+fn wreck(dir: &std::path::Path, wanted: &dyn Fn(&[u8]) -> bool) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            wreck(&path, wanted);
+        } else if wanted(&std::fs::read(&path).unwrap()) {
+            std::fs::write(&path, b"wrecked").unwrap();
         }
     }
-    wreck(&root);
+}
 
-    let (status, got, headers) = h.get("target").await;
+#[tokio::test]
+async fn a_corrupt_blob_fails_the_download_rather_than_truncating_it_silently() {
+    const CHUNK: usize = lg_core::chunk::CHUNK_SIZE;
+    let h = open_daemon();
+    let data = [vec![1u8; CHUNK], vec![2u8; 100_000]].concat();
+    h.put("target", &data).await;
+    let blobs = h._tmp.path().join("data").join("blobs");
 
-    // The status and length were already committed before verification could
-    // fail, so the client sees a short body against a declared length. That is
+    // Damage past the first chunk shows once the status and length are out, so
+    // the client gets a short body against the declared length. That is
     // detectable; serving unverified bytes would not be.
+    wreck(&blobs, &|bytes| bytes[0] == 2);
+    let (status, got, headers) = h.get("target").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers["content-length"], "30000");
-    assert!(
-        got.len() < data.len(),
-        "a damaged object must not be served in full"
-    );
+    assert_eq!(headers["content-length"], data.len().to_string());
+    assert!(got.len() <= CHUNK);
+
+    // Damage in the first chunk is found in time to say so.
+    wreck(&blobs, &|_| true);
+    let (status, body, _) = h.get("target").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(json(&body)["kind"], "data_corrupt");
+}
+
+#[tokio::test]
+async fn a_resumed_download_never_mixes_two_versions() {
+    let h = open_daemon();
+    let range = |range: &str, if_range: Option<&str>| {
+        let request = h.request("GET", "/v1/objects/film").header("range", range);
+        match if_range {
+            Some(etag) => request.header("if-range", etag).build(),
+            None => request.build(),
+        }
+    };
+    h.put("film", &payload(30_000)).await;
+    let (_, _, headers) = h.get("film").await;
+    let old = headers["etag"].to_str().unwrap();
+
+    let (status, body, _) = h.send(range("bytes=20000-", Some(old))).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body, payload(30_000)[20_000..]);
+
+    // Replaced in the meantime: the rest of the new file does not belong to the
+    // start of the old one, so the client gets all of it.
+    h.put("film", &vec![9; 30_000]).await;
+    for condition in [old, "Fri, 01 Jan 2027 00:00:00 GMT"] {
+        let (status, body, headers) = h.send(range("bytes=20000-", Some(condition))).await;
+        assert_eq!(status, StatusCode::OK, "{condition}");
+        assert_eq!(headers["content-length"], "30000");
+        assert_eq!(body, vec![9; 30_000]);
+    }
+
+    // What is not a range this server understands is answered in full.
+    for odd in ["bytes=5-2", "bytes=x-", "lines=1-2", "bytes=0-1,5-9"] {
+        let (status, body, _) = h.send(range(odd, None)).await;
+        assert_eq!(status, StatusCode::OK, "{odd}");
+        assert_eq!(body.len(), 30_000, "{odd}");
+    }
 }
 
 // ---- multipart upload sessions ----

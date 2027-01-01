@@ -33,6 +33,8 @@ pub struct ThumbnailKey {
 pub enum ThumbnailFailureKind {
     Missing,
     Corrupt,
+    /// The object is intact, but no thumbnail can be made of it.
+    Unsupported,
     Internal,
 }
 

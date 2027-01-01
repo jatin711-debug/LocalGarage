@@ -102,7 +102,7 @@ impl GroupCommitter {
     /// lock. When another thread is already leading a batch, this caller waits
     /// directly on its private oneshot channel instead of waking on a shared
     /// condvar (no thundering herd).
-    pub fn run<T, F>(&self, commit: F) -> ApiResult<T>
+    pub fn run<T, F>(self: &Arc<Self>, commit: F) -> ApiResult<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut DaemonEngine) -> ApiResult<T> + Send + 'static,
@@ -120,7 +120,17 @@ impl GroupCommitter {
         };
 
         if become_leader {
-            self.drain_as_leader();
+            // The first batch holds this commit. Under steady load there is
+            // always a next one, and this caller's client is waiting.
+            let more = self.run_next_batch();
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) if more => {
+                    let this = self.clone();
+                    runtime.spawn_blocking(move || this.drain_as_leader());
+                }
+                _ if more => self.drain_as_leader(),
+                _ => {}
+            }
         }
 
         rx.blocking_recv()
@@ -167,16 +177,20 @@ impl GroupCommitter {
     /// Because the leader drains every batch that arrived while syncing,
     /// followers never need to wake to re-elect a leader.
     fn drain_as_leader(&self) {
+        while self.run_next_batch() {}
+    }
+
+    /// Run one batch. `false` once the queue is empty, which also ends this
+    /// caller's lead; after `true` it has to go on, or let somebody else.
+    fn run_next_batch(&self) -> bool {
         let mut queue = self.queue.lock();
-        loop {
-            let take = queue.entries.len().min(MAX_BATCH);
-            if take == 0 {
-                queue.leading = false;
-                return;
-            }
-            let batch: Vec<Entry> = queue.entries.drain(..take).collect();
+        let take = queue.entries.len().min(MAX_BATCH);
+        let batch: Vec<Entry> = queue.entries.drain(..take).collect();
+        if !batch.is_empty() {
             MutexGuard::unlocked(&mut queue, || self.run_batch(batch));
         }
+        queue.leading = !queue.entries.is_empty();
+        queue.leading
     }
 
     fn run_batch(&self, batch: Vec<Entry>) {

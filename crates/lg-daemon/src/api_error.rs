@@ -85,6 +85,13 @@ impl ApiError {
         ApiError::new(StatusCode::FORBIDDEN, "read_only_replica", msg)
     }
 
+    /// Everything this needs is in use right now.
+    pub fn busy(message: impl Into<String>) -> Self {
+        let mut error = ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy", message);
+        error.retry_after_secs = Some(5);
+        error
+    }
+
     pub fn rate_limited(retry_after_secs: u64, message: impl Into<String>) -> Self {
         let mut error = ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", message);
         error.retry_after_secs = Some(retry_after_secs);

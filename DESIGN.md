@@ -478,6 +478,33 @@ Browser session cookies carry `Secure` by default, including when the public
 HTTPS origin forwards to a plain HTTP daemon. Operators serving a browser over
 plain HTTP on a trusted LAN can opt in with `--allow-insecure-cookies`.
 
+### One client cannot take the daemon away from the others
+
+A client may be slow, paused or hostile. What it holds meanwhile is bounded, and
+what everybody needs is never waited for behind it.
+
+| What | Bound |
+|---|---|
+| Connections | 1024 over HTTP and HTTPS together. 10 s for the TLS handshake, 60 s for the request header. A client that leaves data unread for 15 minutes is dropped. |
+| Downloads | 32 verified chunks (128 MiB) in memory over all downloads. A client that stops reading gives its chunk back after 3 s, at once if somebody waits for it, and the chunk is read and verified again when it goes on. Waiting for one takes at most 20 s. |
+| Uploads | 64 at a time: 32 for one account, 16 for all Drop links together, 8 for one. Waiting for a slot takes at most 60 s. The next 64 KiB may take a client 120 s, not counting time spent on the disk. |
+| Decoding photos | 512 MiB for all of it together, in the order asked for. What an image needs is known from its header, and one that needs more is refused. |
+| Sign-ins | Two password checks at a time. Ten failures put a name on hold for five minutes; during a wave of guessing (128 failures a minute) three do for the rest of the minute. A name nobody has guessed at is never put on hold. |
+
+When a wait is over the answer is `503 busy` with `Retry-After`; nothing has
+happened to the object and the request can simply be sent again.
+
+A download whose first chunk does not verify is answered with an error. Damage
+further in can only end the connection before `Content-Length` is reached; no
+byte of a damaged chunk is sent in either case. `Range` is honoured with
+`If-Range` only for the exact `ETag`: a resumed download never joins the parts
+of two versions.
+
+**Stopping.** `SIGTERM`, `SIGINT` and their Windows counterparts refuse new
+connections and let requests in progress finish for up to 30 s. Clients that are
+not reading are not waited for. None of this is needed for safety, as a commit
+is durable before it is acknowledged; it spares clients a failed request.
+
 ### Deployment contract
 
 The checked-in `scripts/bootstrap.sh` and `scripts/bootstrap.ps1` are the
@@ -595,8 +622,9 @@ commit and either waits or, when no batch is running, leads one:
    affect the rest.
 4. `finish_group`: one journal fsync, **the commit point for every record in
    the batch**, then commit the index transaction.
-5. Only then settle each commit's result; the next leader takes whatever
-   queued meanwhile.
+5. Only then settle each commit's result. The leader's own commit is in the
+   first batch; whatever queued meanwhile is led by another thread, so that no
+   client waits for the commits of others that came later.
 
 Failure handling follows from where the commit point is:
 

@@ -94,7 +94,15 @@ const BLUE: [u8; 3] = [20, 20, 220];
 const WHITE: [u8; 3] = [255, 255, 255];
 
 fn open(root: &Path, faces: Option<FaceConfig>, key: Option<MasterKey>) -> (AppState, Router) {
-    let (engine, _) = Engine::open(root, PlatformDurability, EngineConfig::default()).unwrap();
+    // The worker that committed the last request may still be letting go.
+    let mut tries = 0;
+    let (engine, _) = loop {
+        match Engine::open(root, PlatformDurability, EngineConfig::default()) {
+            Err(lg_core::Error::DataDirLocked { .. }) if tries < 200 => tries += 1,
+            opened => break opened.unwrap(),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
     let tokens = TokenStore::load(&engine).unwrap();
     let config = DaemonConfig {
         faces,

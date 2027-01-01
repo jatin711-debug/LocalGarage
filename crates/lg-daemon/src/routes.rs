@@ -31,10 +31,7 @@ use tokio::sync::mpsc;
 
 use crate::api_error::{ApiError, ApiResult};
 use crate::auth::Principal;
-use crate::body::{
-    ChannelReader, UploadMessage, DOWNLOAD_CHANNEL_DEPTH, UPLOAD_CHANNEL_DEPTH,
-    UPLOAD_COALESCE_BYTES,
-};
+use crate::body::{ChannelReader, UploadMessage, UPLOAD_CHANNEL_DEPTH, UPLOAD_COALESCE_BYTES};
 use crate::metrics::Metrics;
 use crate::{AppState, DaemonEngine};
 
@@ -114,6 +111,17 @@ fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
         let candidate = candidate.strip_prefix("W/").unwrap_or(candidate);
         candidate == "*" || candidate == etag
     })
+}
+
+/// Whether a `Range` still applies. A client resuming a download sends the ETag
+/// of what it has in `If-Range`; if the object is another one by now, it must
+/// get all of it, or it would end up with parts of both.
+fn if_range_holds(headers: &HeaderMap, etag: &str) -> bool {
+    match headers.get(header::IF_RANGE) {
+        None => true,
+        // Dates never match: none was ever sent to compare with.
+        Some(condition) => condition.as_bytes() == etag.as_bytes(),
+    }
 }
 
 fn serve_static_asset(
@@ -283,7 +291,9 @@ pub async fn login(
             .await
             .map_err(|_| ApiError::engine_unusable())?;
     let Some(principal) = verified else {
-        state.rate_limiter().record_login_failure(&username);
+        state
+            .rate_limiter()
+            .record_login_failure(&username, check.is_for_an_account());
         Metrics::incr(&state.metrics().auth_failures, 1);
         return Err(ApiError::unauthorized("invalid username or password"));
     };
@@ -291,7 +301,9 @@ pub async fn login(
         let mut tokens = state.tokens().write();
         // The account may have been disabled or reset while Argon2 ran.
         if !tokens.password_check_is_current(&check) {
-            state.rate_limiter().record_login_failure(&username);
+            state
+                .rate_limiter()
+                .record_login_failure(&username, check.is_for_an_account());
             Metrics::incr(&state.metrics().auth_failures, 1);
             return Err(ApiError::unauthorized("invalid username or password"));
         }
@@ -1750,12 +1762,7 @@ pub async fn put_object(
     state.metrics().requests.fetch_add(1, RELAXED);
     validate_name(&name)?;
 
-    let _upload_permit = state
-        .upload_permits()
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| ApiError::engine_unusable())?;
+    let _slot = state.uploads().admit(&principal).await?;
 
     let token = headers
         .get(IDEMPOTENCY_HEADER)
@@ -1818,7 +1825,7 @@ pub async fn put_object(
         })
     });
 
-    let bytes_in = forward_upload(body, tx, declared_len).await;
+    let bytes_in = forward_upload(body, tx, declared_len, |_| Ok(())).await;
 
     let committed = commit.await.map_err(|_| ApiError::engine_unusable())??;
 
@@ -1866,132 +1873,59 @@ pub async fn get_object(
     };
     let head = plan.head.clone();
 
-    let range_header = headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-
-    if range_header.is_none() {
-        let etag = format!("\"{}\"", head.content_hash.to_hex());
-        if if_none_match_matches(&headers, &etag) {
-            let mut response = StatusCode::NOT_MODIFIED.into_response();
-            apply_object_headers(response.headers_mut(), &head);
-            return Ok(response);
-        }
-    }
-
-    if let Some(range_raw) = range_header {
-        match parse_range(&range_raw, head.size) {
-            Some(Ok((start, end))) => {
-                let range_len = end - start + 1;
-                if matches!(plan.body, lg_core::engine::ReadBody::Inline(_)) {
-                    let bytes = blocking(move || {
-                        let mut out = Vec::new();
-                        blob_reader.stream_range_owned_chunks(&plan, start, end, |chunk| {
-                            out = chunk;
-                            Ok(())
-                        })?;
-                        Ok(out)
-                    })
-                    .await?;
-                    Metrics::incr(&state.metrics().gets, 1);
-                    Metrics::incr(&state.metrics().bytes_out, range_len);
-                    let mut response = Body::from(bytes).into_response();
-                    *response.status_mut() = StatusCode::PARTIAL_CONTENT;
-                    apply_object_headers(response.headers_mut(), &head);
-                    set_header(
-                        response.headers_mut(),
-                        "content-length",
-                        range_len.to_string(),
-                    );
-                    set_header(
-                        response.headers_mut(),
-                        "content-range",
-                        format!("bytes {start}-{end}/{}", head.size),
-                    );
-                    return Ok(response);
-                }
-
-                let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(DOWNLOAD_CHANNEL_DEPTH);
-                tokio::task::spawn_blocking(move || {
-                    if let Err(e) =
-                        blob_reader.stream_range_owned_chunks(&plan, start, end, |chunk| {
-                            tx.blocking_send(Ok(Bytes::from(chunk)))
-                                .map_err(|_| io::Error::other("client disconnected"))
-                        })
-                    {
-                        let _ = tx.blocking_send(Err(io::Error::other(e.to_string())));
-                    }
-                });
-
-                Metrics::incr(&state.metrics().gets, 1);
-                Metrics::incr(&state.metrics().bytes_out, range_len);
-
-                let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-                let mut response = Body::from_stream(stream).into_response();
-                *response.status_mut() = StatusCode::PARTIAL_CONTENT;
-                apply_object_headers(response.headers_mut(), &head);
-                set_header(
-                    response.headers_mut(),
-                    "content-length",
-                    range_len.to_string(),
-                );
-                set_header(
-                    response.headers_mut(),
-                    "content-range",
-                    format!("bytes {start}-{end}/{}", head.size),
-                );
-                return Ok(response);
-            }
-            _ => {
-                let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-                set_header(
-                    response.headers_mut(),
-                    "content-range",
-                    format!("bytes */{}", head.size),
-                );
-                set_header(response.headers_mut(), "accept-ranges", "bytes".to_string());
-                return Ok(response);
-            }
-        }
-    }
-
-    // Fast path for small inline objects: verify and return bytes directly
-    // without allocating a streaming mpsc channel or a second blocking task.
-    if matches!(plan.body, lg_core::engine::ReadBody::Inline(_)) {
-        let bytes = blocking(move || {
-            let verified = blob_reader.resolve_inline(&plan)?.unwrap_or_default();
-            Ok(verified)
-        })
-        .await?;
-        Metrics::incr(&state.metrics().gets, 1);
-        Metrics::incr(&state.metrics().bytes_out, head.size);
-        let mut response = Body::from(bytes).into_response();
-        *response.status_mut() = StatusCode::OK;
+    let etag = format!("\"{}\"", head.content_hash.to_hex());
+    if if_none_match_matches(&headers, &etag) {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
         apply_object_headers(response.headers_mut(), &head);
         return Ok(response);
     }
 
-    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(DOWNLOAD_CHANNEL_DEPTH);
-    tokio::task::spawn_blocking(move || {
-        if let Err(e) = blob_reader.stream_owned_chunks(&plan, |chunk| {
-            tx.blocking_send(Ok(Bytes::from(chunk)))
-                .map_err(|_| io::Error::other("client disconnected"))
-        }) {
-            // Verification failed partway. The response is already committed to
-            // a 200, so the body simply stops short of Content-Length and the
-            // client rejects it.
-            let _ = tx.blocking_send(Err(io::Error::other(e.to_string())));
+    let range = headers
+        .get(header::RANGE)
+        .filter(|_| if_range_holds(&headers, &etag))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| parse_range(raw, head.size));
+    let (status, start, len) = match range {
+        None => (StatusCode::OK, 0, head.size),
+        Some(Ok((start, end))) => (StatusCode::PARTIAL_CONTENT, start, end - start + 1),
+        Some(Err(())) => {
+            let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            set_header(
+                response.headers_mut(),
+                "content-range",
+                format!("bytes */{}", head.size),
+            );
+            set_header(response.headers_mut(), "accept-ranges", "bytes".to_string());
+            return Ok(response);
         }
-    });
+    };
 
+    let body = if matches!(plan.body, lg_core::engine::ReadBody::Inline(_)) {
+        let bytes = blocking(move || Ok(blob_reader.resolve_inline(&plan)?)).await?;
+        let bytes = Bytes::from(bytes.unwrap_or_default());
+        // Its length was checked with its hash.
+        Body::from(bytes.slice(start as usize..(start + len) as usize))
+    } else {
+        let end = (start + len).saturating_sub(1);
+        state
+            .downloads()
+            .body(blob_reader, plan, start, end)
+            .await?
+    };
     Metrics::incr(&state.metrics().gets, 1);
-    Metrics::incr(&state.metrics().bytes_out, head.size);
+    Metrics::incr(&state.metrics().bytes_out, len);
 
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-    let mut response = Body::from_stream(stream).into_response();
-    *response.status_mut() = StatusCode::OK;
+    let mut response = body.into_response();
+    *response.status_mut() = status;
     apply_object_headers(response.headers_mut(), &head);
+    if status == StatusCode::PARTIAL_CONTENT {
+        set_header(response.headers_mut(), "content-length", len.to_string());
+        set_header(
+            response.headers_mut(),
+            "content-range",
+            format!("bytes {start}-{}/{}", start + len - 1, head.size),
+        );
+    }
     Ok(response)
 }
 
@@ -2137,14 +2071,15 @@ pub async fn thumbnail(
                 .blob_reader()
                 .stream(&plan, &mut source)
                 .map_err(thumbnail_failure)?;
-            let (decoded, orientation) = crate::search::decode_photo(&source).map_err(|error| {
-                crate::cache::ThumbnailFailure::new(
-                    crate::cache::ThumbnailFailureKind::Corrupt,
-                    format!("image decode failed: {error}"),
-                )
-            })?;
-            let mut thumbnail = decoded.thumbnail(320, 320);
-            thumbnail.apply_orientation(orientation);
+            // The bytes matched their hash, so whatever is wrong with the image
+            // was wrong when it was uploaded: no reason to call it damaged.
+            let thumbnail = crate::search::decode_photo(&source, |img| img.thumbnail(320, 320))
+                .map_err(|error| {
+                    crate::cache::ThumbnailFailure::new(
+                        crate::cache::ThumbnailFailureKind::Unsupported,
+                        format!("no thumbnail for this image: {error}"),
+                    )
+                })?;
             let bytes = encode_thumbnail(&thumbnail).map_err(|error| {
                 crate::cache::ThumbnailFailure::new(
                     crate::cache::ThumbnailFailureKind::Internal,
@@ -2232,6 +2167,11 @@ fn thumbnail_api_error(error: crate::cache::ThumbnailFailure) -> ApiError {
         Kind::Corrupt => ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "data_corrupt",
+            error.message,
+        ),
+        Kind::Unsupported => ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "thumbnail_unavailable",
             error.message,
         ),
         Kind::Internal => {
@@ -2333,12 +2273,7 @@ pub async fn stage_chunk(
     check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
-    let _upload_permit = state
-        .upload_permits()
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| ApiError::engine_unusable())?;
+    let _slot = state.uploads().admit(&principal).await?;
 
     let (tx, rx) = mpsc::channel::<UploadMessage>(UPLOAD_CHANNEL_DEPTH);
     let engine = state.engine();
@@ -2380,7 +2315,7 @@ pub async fn stage_chunk(
         Ok(guard.record_staged_chunk(staged, budget)?)
     });
 
-    forward_upload(body, tx, declared_len).await;
+    forward_upload(body, tx, declared_len, |_| Ok(())).await;
 
     let (hash, len) = stage.await.map_err(|_| ApiError::engine_unusable())??;
 
@@ -2963,39 +2898,32 @@ fn content_type_for_name(name: &str) -> &'static str {
     }
 }
 
+/// The one range a `Range` header asks for, as inclusive offsets. `None` if the
+/// header is to be ignored, which RFC 9110 requires for one that is malformed
+/// and allows for several ranges at once. `Some(Err)` if it cannot be satisfied.
 fn parse_range(range_header: &str, total_size: u64) -> Option<Result<(u64, u64), ()>> {
-    let range_str = range_header.strip_prefix("bytes=")?;
-    if range_str.contains(',') {
-        return Some(Err(()));
+    let (start, end) = range_header.strip_prefix("bytes=")?.split_once('-')?;
+    let (start, end) = (start.trim(), end.trim());
+    let last = total_size.checked_sub(1);
+    if start.is_empty() {
+        let suffix: u64 = end.parse().ok()?;
+        return Some(match last {
+            Some(last) if suffix > 0 => Ok((total_size.saturating_sub(suffix), last)),
+            _ => Err(()),
+        });
     }
-    if let Some((start_str, end_str)) = range_str.split_once('-') {
-        if start_str.is_empty() {
-            let suffix: u64 = end_str.parse().ok()?;
-            if suffix == 0 || total_size == 0 {
-                return Some(Err(()));
-            }
-            let start = total_size.saturating_sub(suffix);
-            let end = total_size.saturating_sub(1);
-            Some(Ok((start, end)))
-        } else {
-            let start: u64 = start_str.parse().ok()?;
-            if total_size == 0 || start >= total_size {
-                return Some(Err(()));
-            }
-            let end = if end_str.is_empty() {
-                total_size.saturating_sub(1)
-            } else {
-                let parsed_end: u64 = end_str.parse().ok()?;
-                parsed_end.min(total_size.saturating_sub(1))
-            };
-            if start > end {
-                return Some(Err(()));
-            }
-            Some(Ok((start, end)))
-        }
-    } else {
-        Some(Err(()))
+    let start: u64 = start.parse().ok()?;
+    let end: u64 = match end {
+        "" => u64::MAX,
+        end => end.parse().ok()?,
+    };
+    if end < start {
+        return None;
     }
+    Some(match last {
+        Some(last) if start <= last => Ok((start, end.min(last))),
+        _ => Err(()),
+    })
 }
 
 fn hex16(bytes: &[u8; 16]) -> String {
@@ -3024,19 +2952,27 @@ where
 /// Small TCP/HTTP2 data frames are coalesced up to [`UPLOAD_COALESCE_BYTES`]
 /// before waking the blocking writer, and a single pinned idle timer is reset
 /// per frame rather than allocating a new timer entry on every frame.
+///
+/// `admit` is asked about the size of each frame and ends the upload by
+/// returning an error.
 async fn forward_upload(
     mut body: Body,
     tx: mpsc::Sender<UploadMessage>,
     expected: Option<u64>,
+    mut admit: impl FnMut(u64) -> io::Result<()>,
 ) -> u64 {
     let mut bytes = 0u64;
     let mut pending = BytesMut::new();
+    // What is left of the time for the next UPLOAD_MIN_PROGRESS bytes. Only
+    // waiting for the client counts, not waiting for the disk.
+    let mut patience = UPLOAD_IDLE_TIMEOUT;
+    let mut progress = 0usize;
     let idle = tokio::time::sleep(UPLOAD_IDLE_TIMEOUT);
     tokio::pin!(idle);
 
     loop {
-        idle.as_mut()
-            .reset(tokio::time::Instant::now() + UPLOAD_IDLE_TIMEOUT);
+        let asked = tokio::time::Instant::now();
+        idle.as_mut().reset(asked + patience);
         let frame = tokio::select! {
             biased;
             _ = tx.closed() => return bytes,
@@ -3046,12 +2982,22 @@ async fn forward_upload(
                 return bytes;
             }
         };
+        patience = patience.saturating_sub(asked.elapsed());
         let Some(frame) = frame else { break };
         match frame {
             Ok(frame) => {
                 if let Ok(data) = frame.into_data() {
                     if data.is_empty() {
                         continue;
+                    }
+                    progress += data.len();
+                    if progress >= UPLOAD_MIN_PROGRESS {
+                        progress = 0;
+                        patience = UPLOAD_IDLE_TIMEOUT;
+                    }
+                    if let Err(error) = admit(data.len() as u64) {
+                        let _ = tx.send(UploadMessage::Error(error)).await;
+                        return bytes;
                     }
                     bytes = bytes.saturating_add(data.len() as u64);
                     if expected.is_some_and(|size| bytes > size) {
@@ -3140,16 +3086,19 @@ fn stage_outside_engine(
     }
 }
 
-/// How long an upload body may go without delivering a byte. Staging no
-/// longer holds the engine, but a stalled client still holds a blocking
-/// thread, a session, and pinned chunks.
+/// How long an upload may take to deliver the next [`UPLOAD_MIN_PROGRESS`]
+/// bytes. Staging no longer holds the engine, but a stalled client still holds
+/// a slot, a blocking thread, a session, and pinned chunks.
 const UPLOAD_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// About half a kilobyte per second: slower than any link somebody would upload
+/// over, and enough to end an upload that is only kept open.
+const UPLOAD_MIN_PROGRESS: usize = 64 * 1024;
 
 fn idle_upload_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::TimedOut,
         format!(
-            "no upload data for {} seconds",
+            "almost no upload data for {} seconds",
             UPLOAD_IDLE_TIMEOUT.as_secs()
         ),
     )
@@ -4245,33 +4194,26 @@ pub async fn drop_upload(
 ) -> ApiResult<Response> {
     check_writable(&state)?;
 
-    let _upload_permit = state
-        .upload_permits()
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| ApiError::engine_unusable())?;
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-
-    let token = {
+    let usable_token = || {
         let guard = state.tokens().read();
-        let Some(t) = guard.get_drop_token(&token_id) else {
+        let Some(token) = guard.get_drop_token(&token_id) else {
             return Err(ApiError::not_found("drop token not found"));
         };
-        if t.is_expired(now) {
+        if token.is_expired(crate::now_unix_ms()) {
             return Err(ApiError::bad_request("magic drop link has expired"));
         }
-        if !t.has_quota(0) {
+        if !token.has_quota(0) {
             return Err(ApiError::payload_too_large(
                 "magic drop upload quota exceeded",
             ));
         }
-        t.clone()
+        Ok(token.clone())
     };
+    // Before and after: made-up links must not get to wait for a slot, and one
+    // may be revoked or used up while it waits.
+    usable_token()?;
+    let _slot = state.uploads().admit_drop(&token_id).await?;
+    let token = usable_token()?;
 
     let name_from_query = uri.query().and_then(|q| {
         q.split('&').find_map(|pair| {
@@ -4380,112 +4322,19 @@ pub async fn drop_upload(
         })
     });
 
-    let mut body = body;
-    let mut streamed_bytes = 0u64;
     let mut quota_exceeded = false;
-    let mut body_failed = false;
-    let mut pending = BytesMut::new();
-    let idle = tokio::time::sleep(UPLOAD_IDLE_TIMEOUT);
-    tokio::pin!(idle);
-
-    loop {
-        idle.as_mut()
-            .reset(tokio::time::Instant::now() + UPLOAD_IDLE_TIMEOUT);
-        let frame = tokio::select! {
-            biased;
-            _ = tx.closed() => {
-                body_failed = true;
-                break;
-            }
-            frame = body.frame() => frame,
-            _ = &mut idle => {
-                body_failed = true;
-                let _ = tx.send(UploadMessage::Error(idle_upload_error())).await;
-                break;
-            }
-        };
-        let Some(frame) = frame else { break };
-        match frame {
-            Ok(frame) => {
-                if let Ok(data) = frame.into_data() {
-                    if data.is_empty() {
-                        continue;
-                    }
-                    let chunk_len = data.len() as u64;
-                    streamed_bytes = streamed_bytes.saturating_add(chunk_len);
-
-                    if upfront_len.is_none() {
-                        if reservation.reserve(chunk_len).is_err() {
-                            quota_exceeded = true;
-                            let _ = tx
-                                .send(UploadMessage::Error(io::Error::new(
-                                    io::ErrorKind::PermissionDenied,
-                                    "magic drop upload quota exceeded",
-                                )))
-                                .await;
-                            break;
-                        }
-                    } else if upfront_len.is_some_and(|length| streamed_bytes > length) {
-                        body_failed = true;
-                        let _ = tx
-                            .send(UploadMessage::Error(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "body exceeds Content-Length",
-                            )))
-                            .await;
-                        break;
-                    }
-                    if pending.is_empty() && data.len() >= UPLOAD_COALESCE_BYTES {
-                        if tx.send(UploadMessage::Data(data)).await.is_err() {
-                            body_failed = true;
-                            break;
-                        }
-                    } else {
-                        if pending.is_empty() {
-                            pending.reserve(UPLOAD_COALESCE_BYTES.max(data.len()));
-                        }
-                        pending.extend_from_slice(&data);
-                        if pending.len() >= UPLOAD_COALESCE_BYTES {
-                            let chunk = pending.split().freeze();
-                            if tx.send(UploadMessage::Data(chunk)).await.is_err() {
-                                body_failed = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                body_failed = true;
-                let _ = tx
-                    .send(UploadMessage::Error(io::Error::other(e.to_string())))
-                    .await;
-                break;
-            }
+    forward_upload(body, tx, upfront_len, |bytes| {
+        // A declared length is reserved already.
+        if upfront_len.is_none() && reservation.reserve(bytes).is_err() {
+            quota_exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "magic drop upload quota exceeded",
+            ));
         }
-    }
-    if !quota_exceeded
-        && !body_failed
-        && !pending.is_empty()
-        && tx
-            .send(UploadMessage::Data(pending.freeze()))
-            .await
-            .is_err()
-    {
-        body_failed = true;
-    }
-    if !quota_exceeded && !body_failed {
-        let message = if upfront_len.is_some_and(|length| length != streamed_bytes) {
-            UploadMessage::Error(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "body does not match Content-Length",
-            ))
-        } else {
-            UploadMessage::Complete
-        };
-        let _ = tx.send(message).await;
-    }
-    drop(tx);
+        Ok(())
+    })
+    .await;
 
     let commit_res = commit.await.map_err(|_| ApiError::engine_unusable());
     if quota_exceeded {

@@ -277,8 +277,11 @@ where
     Ok(())
 }
 
-/// Maximum number of active node-local browser sessions held in memory.
+/// Maximum number of active node-local browser sessions held in memory, and how
+/// many of them one account may have, so that nobody signs others out by signing
+/// in over and over. The oldest one ends.
 const MAX_ACTIVE_SESSIONS: usize = 4096;
+const MAX_SESSIONS_PER_ACCOUNT: usize = 64;
 
 pub struct TokenStore {
     /// Legacy node tokens keyed by BLAKE3 digest of the secret -> label.
@@ -661,16 +664,21 @@ impl TokenStore {
         if self.sessions.len() >= SESSION_PRUNE_THRESHOLD {
             self.sessions.retain(|_, s| s.expires_at_unix_ms > now);
         }
-        while self.sessions.len() >= MAX_ACTIVE_SESSIONS {
-            let Some(oldest_key) = self
+        let own = self
+            .sessions
+            .values()
+            .filter(|s| s.account_id == account_id);
+        let crowded = own.count() >= MAX_SESSIONS_PER_ACCOUNT;
+        if crowded || self.sessions.len() >= MAX_ACTIVE_SESSIONS {
+            let oldest = self
                 .sessions
                 .iter()
+                .filter(|(_, s)| !crowded || s.account_id == account_id)
                 .min_by_key(|(_, s)| s.expires_at_unix_ms)
-                .map(|(k, _)| *k)
-            else {
-                break;
-            };
-            self.sessions.remove(&oldest_key);
+                .map(|(k, _)| *k);
+            if let Some(oldest) = oldest {
+                self.sessions.remove(&oldest);
+            }
         }
         let id_hash = Blake3::of(session_secret.as_bytes());
         self.sessions.insert(
@@ -1706,11 +1714,24 @@ pub fn normalize_username(username: &str) -> Result<String> {
     Ok(normalized)
 }
 
+/// The parameters behind `argon2id$v1$`. Written out rather than taken from the
+/// library: if its defaults changed, nobody could sign in any more. Stronger
+/// ones need a `v2`.
+fn password_argon2() -> Result<argon2::Argon2<'static>> {
+    let params = argon2::Params::new(19 * 1024, 2, 1, None)
+        .map_err(|e| lg_core::Error::Crypto(format!("Argon2id parameters: {e}")))?;
+    Ok(argon2::Argon2::new(
+        argon2::Algorithm::Argon2id,
+        argon2::Version::V0x13,
+        params,
+    ))
+}
+
 fn hash_password(password: &str) -> Result<String> {
     let mut salt = [0u8; 16];
     getrandom_fill(&mut salt)?;
     let mut digest = [0u8; 32];
-    argon2::Argon2::default()
+    password_argon2()?
         .hash_password_into(password.as_bytes(), &salt, &mut digest)
         .map_err(|e| lg_core::Error::Crypto(format!("Argon2id password hashing failed: {e}")))?;
     Ok(format!(
@@ -1731,6 +1752,12 @@ pub struct PasswordCheck {
 }
 
 impl PasswordCheck {
+    /// Whether there is an enabled account by the name that was given. Not for
+    /// the client to learn.
+    pub fn is_for_an_account(&self) -> bool {
+        self.principal.is_some()
+    }
+
     /// Run Argon2. Expensive by design: call it off the async executor and
     /// without holding the token store lock.
     pub fn verify(&self, password: &str) -> Option<Principal> {
@@ -1753,11 +1780,9 @@ fn dummy_password_hash() -> &'static str {
     DUMMY.get_or_init(|| {
         let salt = [0x5a_u8; 16];
         let mut digest = [0u8; 32];
-        let _ = argon2::Argon2::default().hash_password_into(
-            b"localgarage-unknown-account",
-            &salt,
-            &mut digest,
-        );
+        let _ = password_argon2().map(|argon2| {
+            argon2.hash_password_into(b"localgarage-unknown-account", &salt, &mut digest)
+        });
         format!("argon2id$v1${}${}", hex_encode(&salt), hex_encode(&digest))
     })
 }
@@ -1774,13 +1799,11 @@ fn verify_password_hash(encoded: &str, password: &str) -> bool {
         return false;
     };
     let mut actual = vec![0u8; expected.len()];
-    if argon2::Argon2::default()
-        .hash_password_into(password.as_bytes(), &salt, &mut actual)
-        .is_err()
-    {
-        return false;
-    }
-    constant_time_eq(&actual, &expected)
+    password_argon2().is_ok_and(|argon2| {
+        argon2
+            .hash_password_into(password.as_bytes(), &salt, &mut actual)
+            .is_ok()
+    }) && constant_time_eq(&actual, &expected)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -1788,7 +1811,8 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_bytes(value: &str) -> Option<Vec<u8>> {
-    if !value.len().is_multiple_of(2) {
+    // Slicing below is by bytes, and would panic in the middle of a character.
+    if !value.len().is_multiple_of(2) || !value.is_ascii() {
         return None;
     }
     (0..value.len())
@@ -2090,5 +2114,27 @@ mod tests {
         let (again, _, _) = store.create_session(&principal).unwrap();
         store.revoke_account_sessions("ana");
         assert!(store.session_principal(&again).is_none(), "revoked");
+    }
+
+    #[test]
+    fn signing_in_over_and_over_ends_only_ones_own_sessions() {
+        let mut store = store_with(vec![account("ana", "a", true), account("bob", "b", true)]);
+        let ana = store.password_check("ana").verify("a").unwrap();
+        let bob = store.password_check("bob").verify("b").unwrap();
+        let (kept, _, _) = store.create_session(&ana).unwrap();
+        for _ in 0..MAX_SESSIONS_PER_ACCOUNT * 2 {
+            store.create_session(&bob).unwrap();
+        }
+        assert!(store.session_principal(&kept).is_some());
+        assert_eq!(store.sessions.len(), 1 + MAX_SESSIONS_PER_ACCOUNT);
+    }
+
+    /// Passwords stored by any released version must keep working.
+    #[test]
+    fn stored_password_hashes_keep_their_meaning() {
+        let stored = "argon2id$v1$5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a$77f17e47ee6aeeb98e543b56e1cf2a63bb617fc8a271047757e4efa78986e5b9";
+        assert!(verify_password_hash(stored, "localgarage-unknown-account"));
+        assert!(!verify_password_hash(stored, "another"));
+        assert!(!verify_password_hash("argon2id$v1$a\u{e9}b$00", "x"));
     }
 }

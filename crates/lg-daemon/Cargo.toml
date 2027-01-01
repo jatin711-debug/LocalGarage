@@ -34,6 +34,9 @@ parking_lot = { workspace = true }
 moka = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [[bin]]
 name = "lgd"
 path = "src/bin/lgd.rs"
@@ -42,3 +45,4 @@ test = false
 [dev-dependencies]
 tempfile.workspace = true
 tower = { version = "0.5.3", features = ["util"] }
+tokio = { version = "1.53.1", features = ["test-util", "io-util"] }
