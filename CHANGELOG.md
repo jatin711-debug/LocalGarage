@@ -94,6 +94,8 @@ updating is recommended for everybody.
 - 413 `quota_exceeded` if an account is full. Before, this was `object_too_large`,
   which now means that no account could store it.
 - Errors about damage no longer show where files are on the server. The log does.
+- If the disk is full to the last byte, the error says so (507 `out_of_space`), or
+  that the daemon must be restarted (503 `journal_unusable`).
 - Searching with `?tag=` on a node without an embedder is 503 `embedder_disabled`.
 - Deleting an account forgets its password. To use it again, set a new one first.
 - Refused: `PUT` with `Content-Range`, which replaced the whole object with one

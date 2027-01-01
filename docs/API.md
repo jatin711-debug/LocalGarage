@@ -56,7 +56,8 @@ clients:
 | 503 | `index_behind` | **The write is stored.** See below. |
 | 503 | `index_stale`, `upload_raced`, `busy` | Nothing was stored. Try again. |
 | 503 | `vault_locked` | The vault is encrypted and the daemon was started without its key. |
-| 507 | `out_of_space` | The disk is full. |
+| 503 | `journal_unusable` | The node could not write to its disk. It stores nothing more until it is restarted. |
+| 507 | `out_of_space` | The disk is almost full: less than 1 GiB or 2 % of it is free. |
 
 ### Writing safely
 

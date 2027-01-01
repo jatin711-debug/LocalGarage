@@ -24,6 +24,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use lg_core::Error;
 use serde_json::json;
+use std::io::ErrorKind;
 
 #[derive(Debug)]
 pub struct ApiError {
@@ -68,6 +69,17 @@ impl ApiError {
     /// There is room on the node, but not for this account or Drop link.
     pub fn quota_exceeded(message: impl Into<String>) -> Self {
         ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "quota_exceeded", message)
+    }
+
+    /// Nothing more can be stored until the daemon opens the vault again.
+    pub fn journal_unusable(error: &Error) -> Self {
+        tracing::error!(%error, "the journal cannot be written; restart the daemon");
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "journal_unusable",
+            "this node could not write to its disk and accepts no more changes; \
+             make sure the disk has room, then restart it",
+        )
     }
 
     /// An upload that failed. Its size is limited by the smaller of `maximum`,
@@ -194,7 +206,7 @@ impl From<&Error> for ApiError {
             Error::IndexStale { .. } | Error::IndexGap { .. } => {
                 (S::SERVICE_UNAVAILABLE, "index_stale")
             }
-            Error::JournalUnusable { .. } => (S::SERVICE_UNAVAILABLE, "journal_unusable"),
+            Error::JournalUnusable { .. } => return ApiError::journal_unusable(error),
             // Nothing was committed; an immediate retry is expected to work.
             Error::StagedChunkVanished { .. } => (S::SERVICE_UNAVAILABLE, "upload_raced"),
             Error::MaintenanceHeld { .. } => (S::CONFLICT, "maintenance_deferred"),
@@ -211,6 +223,14 @@ impl From<&Error> for ApiError {
             Error::Journal(_) => (S::INTERNAL_SERVER_ERROR, "journal_damaged"),
 
             Error::OutOfSpace { .. } => (S::INSUFFICIENT_STORAGE, "out_of_space"),
+            Error::Io { source, .. } if source.kind() == ErrorKind::StorageFull => {
+                tracing::error!(%error, "the disk is full");
+                return ApiError::new(
+                    S::INSUFFICIENT_STORAGE,
+                    "out_of_space",
+                    "the disk of this node is full",
+                );
+            }
             Error::HistoryUnavailable { .. } => (S::CONFLICT, "replication_resync_required"),
             Error::LsnGap { .. } => (S::CONFLICT, "replication_lsn_gap"),
             Error::ReplicationDiverged { .. } => (S::CONFLICT, "replication_history_diverged"),
@@ -252,7 +272,7 @@ impl From<&Error> for ApiError {
                 "the object is damaged on the disk of this node; upload it again if you have a copy"
                     .to_string()
             }
-            "internal" | "index_corrupt" | "journal_damaged" | "journal_unusable" => {
+            "internal" | "index_corrupt" | "journal_damaged" => {
                 tracing::error!(%error, kind, "a request failed");
                 "something is wrong on this node; its log says what".to_string()
             }

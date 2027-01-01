@@ -18,7 +18,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use axum::http::StatusCode;
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::oneshot;
 
@@ -263,17 +262,14 @@ fn group_error(error: &lg_core::Error) -> ApiError {
         | lg_core::Error::IndexGap { .. }
         | lg_core::Error::JournalUnusable { .. } => ApiError::from(error),
         // Anything else failed the shared sync, which stops the writer.
-        _ => ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "journal_unusable",
-            error.to_string(),
-        ),
+        _ => ApiError::journal_unusable(error),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
     use lg_core::durability::PlatformDurability;
     use lg_core::engine::{init, Engine, EngineConfig};
 

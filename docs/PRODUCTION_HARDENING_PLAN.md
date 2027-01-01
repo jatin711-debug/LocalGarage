@@ -124,8 +124,10 @@ tests; downloads are tested, and can be checked and taken back.
 - [ ] Add journal/frame/chunker/manifest property tests and fuzz targets.
 - [ ] Add long-running crash/restart, ENOSPC, corrupt-frame, wrong-key, and
       interrupted-upgrade scenarios. Done: power cuts at every flush, damaged
-      tails, wrong keys, and updating and going back between releases. Left: a
-      full disk, and a crash during an update.
+      tails, wrong keys, and updating and going back between releases. A disk
+      filled to the last byte was tried by hand: nothing is lost, and a node that
+      could not write its journal works again after a restart. Left: a test for
+      that, `GET /v1/health` saying so until then, and a crash during an update.
 
 ## Phase 2 — scalable single-node execution
 
