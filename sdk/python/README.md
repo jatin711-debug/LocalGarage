@@ -1,7 +1,7 @@
 # LocalGarage Python SDK
 
 The Python client is a standard-library-only synchronous client for the
-LocalGarage v0.11.2 API. It works on desktop Python and Termux without adding a
+LocalGarage [API](../../docs/API.md). It works on desktop Python and Termux without adding a
 runtime dependency.
 
 ```python
@@ -17,15 +17,17 @@ The client includes:
 - bearer-token and browser-session login/logout/password-reset flows;
 - owner-scoped library filters, cursor pagination, HEAD, range reads, and
   thumbnail access;
-- bounded resumable uploads (`SESSION_CHUNK_MAX` is 4 MiB);
+- bounded resumable uploads (`SESSION_CHUNK_MAX` is 4 MiB), which can go on after a
+  lost connection or a restart of your program: keep the id that `on_session` gives
+  you, and pass it as `session_id`;
 - administrator account, token-revocation, audit, diagnostics, backup, and
   maintenance helpers; and replication record/blob transfer helpers for
   replication-scoped credentials;
 - structured `LocalGarageError` values with HTTP status, stable error kind, and
   `Retry-After` information;
 - an idempotency key on every `put` (generated unless you pass one), re-sent up
-  to `write_retries` (3) times after `index_behind`, `index_stale`, or
-  `upload_raced`, so a write the node committed is applied once. When retries
+  to `write_retries` (3) times after `index_behind`, `index_stale`,
+  `upload_raced`, or `busy`, so a write the node committed is applied once. When retries
   run out, `error.committed` says whether the write is nevertheless durable.
 
 `verify_tls=True` is the default. Use `ca_file` for a private CA. Disabling TLS

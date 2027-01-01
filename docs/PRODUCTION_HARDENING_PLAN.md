@@ -17,8 +17,35 @@ an acknowledged object less durable or the journal less authoritative.
 - Documentation labels features as implemented, experimental, or planned.
 - No scalability change moves the commit point away from journal fsync.
 
-Status as of 2026-12-03 (`development`). A checked item names the commit that
-did it; an open item that is partly done says what is left.
+A checked item names the commit that did it where that helps; an open item that
+is partly done says what is left.
+
+## What is left for 1.0
+
+1.0 is a **single node**. Until it is out, no features are added: only fixes,
+tests, and documentation ([`COMPATIBILITY.md`](COMPATIBILITY.md) lists what is
+experimental and does not hold 1.0 up).
+
+Done in 0.12: acknowledged files survive a damaged journal tail, a wrong
+passphrase, a rotten backup source, and a crash followed by a power cut; slow and
+hostile clients cannot take the daemon away from the others; replaced versions
+are kept and expire; the API and the vault format have a written contract with
+tests; downloads are tested, and can be checked and taken back.
+
+- [ ] **Soak on real hardware.** `scripts/soak.py` for at least a week each on a
+      Raspberry Pi with an SD card or USB disk, a Windows PC, and a Linux server,
+      with the power really cut several times.
+- [ ] **External security review** of authentication, the HTTP surface, Drop links
+      and encryption, starting from [`THREAT_MODEL.md`](THREAT_MODEL.md).
+- [ ] **Decide whether an encrypted vault should hide the hashes of its files.**
+      Today the journal has the plain BLAKE3 of every object, so whoever can read
+      the vault can tell whether it holds a file they already have. A keyed hash
+      would hide that, and would change `content_hash` and the `ETag` of encrypted
+      vaults in the API, which is not possible within 1.x.
+- [ ] One release candidate that runs for a month without a fix to the write path,
+      replay, GC or compaction.
+- [ ] Measured limits: how many files, accounts and clients a Raspberry Pi and a PC
+      can serve.
 
 ## Phase 0 — release blockers
 
@@ -41,7 +68,10 @@ did it; an open item that is partly done says what is left.
 - [x] Fix the medium threat-model findings: F3 (no `Secure` cookie behind
       Cloudflare) and F4 (login lockout evictable) in 524603d, F5 (WebDAV
       bridge has no authentication) in bb46bb8.
-- [ ] Address the remaining low and informational findings in the threat model.
+- [ ] Address the remaining low and informational findings in the threat model. Left
+      for a single node: F7 (somebody who knows a name can keep its password
+      sign-in on hold), F9 (tokens do not expire), F18 (secrets as arguments),
+      F24 to F26.
 
 ### Recovery and backup
 
@@ -93,7 +123,9 @@ did it; an open item that is partly done says what is left.
       an operator command.
 - [ ] Add journal/frame/chunker/manifest property tests and fuzz targets.
 - [ ] Add long-running crash/restart, ENOSPC, corrupt-frame, wrong-key, and
-      interrupted-upgrade scenarios.
+      interrupted-upgrade scenarios. Done: power cuts at every flush, damaged
+      tails, wrong keys, and updating and going back between releases. Left: a
+      full disk, and a crash during an update.
 
 ## Phase 2 — scalable single-node execution
 
@@ -135,7 +167,9 @@ bounded HTTP streams -> concurrent stage/hash workers -> durable blobs
 
 ## Phase 3 — SDK and API production contract
 
-- [ ] Publish a machine-readable API contract and compatibility policy.
+- [x] Publish an API contract and compatibility policy. ([`API.md`](API.md),
+      [`COMPATIBILITY.md`](COMPATIBILITY.md), checked by
+      `crates/lg-daemon/tests/it/contract.rs`)
 - [x] Make Rust, Python, and TypeScript URI/TLS behavior consistent; transports
       unable to enforce a fingerprint reject pinned URIs with guidance.
 - [ ] Add explicit connect/request timeouts, cancellation, retry classification,
@@ -174,16 +208,16 @@ bounded HTTP streams -> concurrent stage/hash workers -> durable blobs
 - [ ] Pin and periodically update the supported Rust toolchain.
 - [x] Run web typechecks/builds and SDK integration tests in CI.
 - [ ] Run dependency audit/deny and the authenticated browser E2E smoke test in CI.
-- [ ] Produce Linux x86-64/ARM64, Windows x86-64, and macOS universal artifacts.
-- [ ] Publish checksums, signatures, SBOMs, and build provenance.
-- [ ] Add systemd, launchd, and Windows Service installation/upgrade/rollback
-      paths, including data-format compatibility tests.
+- [x] Produce Linux x86-64/ARM64, Windows x86-64, and macOS artifacts for both chips,
+      each started and tried before it is published (Apple Silicon is only built).
+- [ ] Publish checksums, signatures, SBOMs, and build provenance. Checksums, signed
+      provenance and licenses are done; SBOMs and signed Windows and macOS programs
+      are not.
+- [x] Add systemd, launchd, and Windows installation, upgrade and rollback paths,
+      including data-format compatibility tests. (`lg service generate`,
+      [`UPGRADING.md`](UPGRADING.md), `scripts/compat.sh`)
 
 ## Release gates
 
-A production beta requires all Phase 0 items, the quota and retention work from
-Phase 1, the writer actor and read pool from Phase 2, cross-SDK CI, signed
-release artifacts, and a documented restore drill. A 1.0 release additionally
-requires an external security review, sustained crash/soak results, upgrade and
-rollback tests, and measured performance envelopes on Windows, Linux, macOS,
-and ARM64 Linux.
+The gates for 1.0 are at the top, under "What is left for 1.0". Phases 2 to 4 are
+about scale and comfort; what is open there does not hold 1.0 up.

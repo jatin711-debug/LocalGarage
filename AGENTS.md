@@ -13,7 +13,21 @@ LocalGarage is a single-binary Rust daemon that turns an ordinary machine into a
 durable network storage endpoint. Content-addressed chunks, an append-only
 journal as the source of truth, and a derived SQLite index.
 
-**Status: v0.11.2 is current: photo capture dates and newest-first listings, people in photos (faces found by an optional external server), a bundled model server under `ai/`, and the v0.8 semantic search are implemented and verified.** The layout below is the active codebase architecture.
+**Status: on the way to 1.0, which is a single node.** Until then there is a
+feature freeze: fixes, tests and documentation only. What is left is at the top of
+[docs/PRODUCTION_HARDENING_PLAN.md](docs/PRODUCTION_HARDENING_PLAN.md).
+
+Two documents are promises to users. A change that breaks one of them is wrong,
+even if nothing in the code complains:
+
+- [docs/API.md](docs/API.md) — requests, fields, statuses and error kinds. Add to it
+  in the same change that adds to the API.
+- [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) — vaults, commands, and what is
+  experimental. Never change a file in `crates/lg-core/tests/fixtures/`.
+
+Say what changes for users in [CHANGELOG.md](CHANGELOG.md), in the same change.
+
+The layout below is the active codebase architecture.
 
 The embedded dashboard is built ahead of time with local Preact components. It
 is the dependency-light UI for Termux, mobile browsers, and the single-binary
@@ -131,6 +145,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 cargo test -p lg-testkit --profile crash    crash-injection suite
+bash scripts/compat.sh <older lg> <newer lg>    update a vault and take it back
 ```
 
 ---

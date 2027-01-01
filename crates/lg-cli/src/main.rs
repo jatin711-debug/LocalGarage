@@ -79,7 +79,8 @@ struct ServeArgs {
     /// credential from `lg token mint --replication-push`.
     #[arg(long, conflicts_with_all = ["follow", "sync_replication_to"])]
     accept_sync_replication: bool,
-    /// Passphrase for zero-knowledge at-rest ChaCha20-Poly1305 encryption.
+    /// Passphrase for encrypting file contents on the disk. Others on this
+    /// machine can see it here; prefer LG_PASSPHRASE or --key-file.
     #[arg(long)]
     passphrase: Option<String>,
     /// Path to 32-byte binary or 64-char hex key file for at-rest encryption.
@@ -94,7 +95,7 @@ struct ServeArgs {
     /// How fast the background scrub may read, in MB/s (0 removes the limit).
     #[arg(long, default_value_t = lg_daemon::scrub::DEFAULT_BYTES_PER_SECOND / 1_000_000)]
     scrub_rate: u64,
-    /// Optional external HTTP embedder URL (or LG_EMBEDDER_URL), e.g. http://127.0.0.1:11434 or http://127.0.0.1:8080/v1/embeddings.
+    /// Experimental: external HTTP embedder URL (or LG_EMBEDDER_URL), e.g. http://127.0.0.1:11434 or http://127.0.0.1:8080/v1/embeddings.
     #[arg(long)]
     embedder_url: Option<String>,
     /// Model name sent to the external HTTP embedder (or LG_EMBEDDER_MODEL).
@@ -109,7 +110,7 @@ struct ServeArgs {
     /// Explicitly allow persisting plaintext-derived embeddings in index.db on encrypted vaults.
     #[arg(long)]
     embedder_allow_encrypted: bool,
-    /// Optional external HTTP face server URL (or LG_FACES_URL), e.g. http://127.0.0.1:8081/v1/faces.
+    /// Experimental: external HTTP face server URL (or LG_FACES_URL), e.g. http://127.0.0.1:8081/v1/faces.
     #[arg(long)]
     faces_url: Option<String>,
     /// Model name sent to the face server and stored with its results (or LG_FACES_MODEL).
@@ -147,13 +148,13 @@ enum Commands {
     },
     /// Start the LocalGarage storage daemon.
     Serve(Box<ServeArgs>),
-    /// Discover LocalGarage storage nodes on the local area network.
+    /// Find LocalGarage nodes on the local network (experimental).
     Discover {
         /// Timeout in seconds to listen for node discovery beacons (default: 2s).
         #[arg(long, default_value = "2")]
         timeout: u64,
     },
-    /// Promote a follower node to an independent primary.
+    /// Promote a follower node to an independent primary (experimental).
     Promote {
         /// Path to the data directory.
         path: PathBuf,
@@ -178,7 +179,7 @@ enum Commands {
         #[command(subcommand)]
         cmd: TlsCommands,
     },
-    /// Manage WAN Peer-to-Peer (P2P) replication tickets and sync sessions.
+    /// Manage tickets for replication between nodes (experimental).
     P2p {
         #[command(subcommand)]
         cmd: P2pCommands,
@@ -257,7 +258,7 @@ enum Commands {
         #[arg(long, default_value = "262144")]
         max_size: u64,
     },
-    /// Mount a remote LocalGarage endpoint as a virtual filesystem.
+    /// Mount a node as a network folder (experimental).
     Mount {
         /// Endpoint URL (e.g. http://127.0.0.1:7700 or https://127.0.0.1:7700).
         endpoint: String,
@@ -467,11 +468,11 @@ enum UserCommands {
     },
     /// List local accounts.
     List { path: PathBuf },
-    /// Disable an account without deleting its journal history.
+    /// Disable an account: it cannot sign in, and its files stay.
     Disable { path: PathBuf, username: String },
     /// Re-enable a disabled account.
     Enable { path: PathBuf, username: String },
-    /// Tombstone an account while preserving its journal ownership history.
+    /// Delete an account: its password is forgotten, and its files stay.
     Delete { path: PathBuf, username: String },
     /// Replace an account password, reading the new value from stdin.
     ResetPassword {
@@ -696,8 +697,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             admin_password_stdin,
             allow_unsafe_filesystem,
         } => {
-            let username =
-                admin_username.ok_or("--admin-username is required for a fresh v0.7 vault")?;
+            let username = admin_username.ok_or("--admin-username is required for a new vault")?;
             if !admin_password_stdin {
                 return Err(
                     "--admin-password-stdin is required for the initial administrator".into(),
@@ -972,7 +972,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("Data directory: {}", path.display());
             if is_enc {
                 println!(
-                    "🔐 Zero-Knowledge At-Rest Encryption: ACTIVE (ChaCha20-Poly1305 / Argon2id)"
+                    "🔐 File contents are encrypted on the disk (ChaCha20-Poly1305 / Argon2id)"
                 );
             }
             if state.search().is_active() {

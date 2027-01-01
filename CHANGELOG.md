@@ -42,6 +42,8 @@ updating is recommended for everybody.
   upload to be refused: they give way when an account reaches its limit.
 - The background check of all files runs weekly at 10 MB/s, goes on after a
   restart, and no longer stops cleanup from running.
+- The documentation no longer calls encrypted vaults "zero-knowledge". The contents
+  of files are encrypted; names, sizes, dates and a hash of each file are not.
 - A vault and its backups can only be opened by the user who made them. For
   existing ones on Linux and macOS, run `chmod 700` on the folder.
 
@@ -52,6 +54,10 @@ updating is recommended for everybody.
 - One visitor of a Magic Drop link, or one slow client, can no longer keep
   everybody else from uploading.
 - Stopping the daemon lets uploads finish, for up to 30 seconds.
+- A node started with `--allow-anonymous` answers only to `localhost`, so that a
+  web page you visit cannot reach it through your browser.
+- A node that only this machine can reach no longer announces itself to the
+  network.
 - Somebody guessing passwords no longer keeps everybody from signing in.
 - A specially made image can no longer use up the memory.
 - An idle vault no longer rewrites its journal over and over.
@@ -80,6 +86,16 @@ updating is recommended for everybody.
 - New: `/v1/versions`, `/v1/admin/tokens`, and `DELETE /v1/drop-tokens/{id}`.
 - New answers: 503 `busy` when there are too many uploads at once; 415
   `thumbnail_unavailable` for images no thumbnail can be made of.
+- The API is written down in [docs/API.md](docs/API.md), and
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) says what stays the same from now
+  on and what is experimental.
+- Every error under `/v1` is JSON with `error` and `kind`. Some were plain text, and
+  a body that could not be understood was 422 instead of 400.
+- 413 `quota_exceeded` if an account is full. Before, this was `object_too_large`,
+  which now means that no account could store it.
+- Errors about damage no longer show where files are on the server. The log does.
+- Searching with `?tag=` on a node without an embedder is 503 `embedder_disabled`.
+- Deleting an account forgets its password. To use it again, set a new one first.
 - Refused: `PUT` with `Content-Range`, which replaced the whole object with one
   part of it; a token label that is in use.
 - `GET /v1/system/diagnostics` no longer starts a full check unless asked with

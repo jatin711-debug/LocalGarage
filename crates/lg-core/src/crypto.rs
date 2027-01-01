@@ -1,4 +1,5 @@
-//! Zero-knowledge at-rest and convergent chunk encryption for LocalGarage.
+//! Encryption of chunks at rest. It is convergent: the same bytes under the
+//! same key give the same ciphertext, so they are stored once.
 //!
 //! Provides authenticated encryption using **AEAD ChaCha20-Poly1305** combined with
 //! deterministic convergent nonce derivation via **BLAKE3 keyed hashing**.

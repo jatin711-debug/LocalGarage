@@ -1,7 +1,14 @@
 # LocalGarage System Architecture
-**Status:** v0.7.2 trust and operations hardening plus safe deletion workflows. This document describes the locked architecture for LocalGarage.
+This document describes the locked architecture for LocalGarage.
 Anything not written here is not decided. Anything written here changes only by
 editing this file first.
+
+**1.0 is a single node.** What has to be right for it is the vault, the daemon,
+the API and the clients. Replication, P2P, mounting and the AI features exist,
+are off by default, and are *experimental*: they keep working, but nothing may
+depend on them, and a change that makes them nicer never makes the single node
+worse. [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) lists them and says what
+stays the same within 1.x; [docs/API.md](docs/API.md) is the API contract.
 
 ---
 
@@ -11,8 +18,8 @@ A single-binary daemon that turns an ordinary machine — Windows PC, Linux box,
 macOS, NAS, Raspberry Pi — into a durable network storage endpoint.
 
 ```
-lg init D:\Storage --quota 500G
-lg serve
+lg init D:\Storage
+lg serve D:\Storage --bind 192.168.1.20:7700 --tls
 → https://192.168.1.20:7700
 ```
 
@@ -151,7 +158,9 @@ file's last modification is older than the grace cutoff. Candidates remain
 transient and are rechecked against all references inside the GC transaction;
 no orphan timestamps or reference rows are persisted in the derived index.
 An unavailable timestamp conservatively keeps the payload. Collection is
-refused when the index is behind the journal. Rebuild reconstructs logical
+refused when the index is behind the journal, and while the journal has
+segments that were set aside (`*.orphan`): they may hold acknowledged history,
+and its payloads look unreferenced to an index built without it. Rebuild reconstructs logical
 references from the journal before physical candidates can be reclaimed.
 The daemon also refuses writer-backed operations against a stale index until
 restart replays the durable history. This pre-admission error is distinct from
@@ -230,7 +239,7 @@ an index failure after a successful journal commit.
 ║  └──────────────────────────────────────────────────────────────────┘  ║
 ║                                                                        ║
 ║  ┌──────────────────────────────────────────────────────────────────┐  ║
-║  │ REPLICATION            v0.1 absent · v0.2 mDNS + journal ship    │  ║
+║  │ REPLICATION            experimental · journal shipping           │  ║
 ║  │ retention floor = min(checkpoint, slowest follower ack), 24h min │  ║
 ║  │ follower past the floor does a full resync                       │  ║
 ║  │ later: iroh for QUIC · NAT traversal · off-LAN nodes             │  ║
@@ -317,9 +326,9 @@ Pack, GC, and compaction answer `409 maintenance_deferred` while a backup or a
 scrub confirmation holds maintenance; periodic workers try again a minute later
 rather than waiting for their next tick.
 
-## v0.7.2 trust and operations hardening plus safe deletion workflows
+## Backups, audit and diagnostics
 
-The v0.7.2 operational layer adds verified directory backups, new-target-only
+This layer adds verified directory backups, new-target-only
 restore, journal-authoritative security events, bounded rate limiting, and a
 shared sanitized diagnostics snapshot. These features do not change the core
 authority model:
@@ -347,7 +356,16 @@ starts after the bundle is published; it can never move or remove a file the
 copy has listed. Before publishing, every captured journal segment must have
 been copied at exactly its captured length, and the copied journal must replay
 with no damaged frame and end at the cutoff. Restore verification repeats the
-replay check against the bundle's own `node_id`. The
+replay check against the bundle's own `node_id`.
+
+Every payload is compared with its hash while it is copied, and every chunk that
+a retained version needs must be in the bundle. If something is damaged or
+missing, the job fails and names the files: a backup that hides a loss is worse
+than none, because it replaces the last good one. `--allow-damaged` is the
+explicit way to save what can still be read; the manifest then lists the
+damage, and verify and restore report it again.
+
+The
 bundle contains journal segments through the durable cutoff, payload files,
 node identity, and `SALT` when present. It excludes `index.db`, staging, keys,
 and plaintext. A temporary bundle without a complete manifest is not a
@@ -369,13 +387,9 @@ immediate in memory and durable for user tokens. Self-disable/delete and
 last-enabled-admin disable/delete are rejected before mutation. Login and
 admin/password mutation rate limits are process-local, return `429` with
 `Retry-After`, and are intentionally not journaled.
-Login failures accumulate by normalized username. Ten failures within 15
-minutes put that name in cooldown for five minutes. A process-wide budget of
-128 failed checks per minute also bounds attempts across names. An active
-cooldown retains its place when the table is full. The budget is shared on
-purpose: a client that keeps failing at that rate holds every password
-sign-in in cooldown, while existing sessions and bearer tokens keep working.
-Edge rate limits are the answer to that, not a larger budget.
+Login failures accumulate by normalized username; the limits are in the table
+under "One client cannot take the daemon away from the others". Existing
+sessions and bearer tokens keep working while a name is on hold.
 
 `/v1/health` remains unauthenticated but exposes only sanitized node health;
 passwords, bearer secrets, keys, request bodies, and arbitrary host paths are
@@ -526,7 +540,7 @@ the explicit `make purge-data CONFIRM=DELETE` guard. `BACKUP_ROOT` is passed
 through the Makefile and platform bootstrap scripts to `lg serve --backup-root`;
 when omitted, verified backup bundles are stored under `<DATA_DIR>/backups`.
 The Makefile also exposes `doctor`, `backup-verify`, `restore`, `crash-test`,
-and `soak-test` wrappers for the v0.7.2 operational workflows.
+and `soak-test` wrappers for the operational workflows.
 
 ```
 WRITE                                            touches
@@ -927,7 +941,7 @@ them changes the replication protocol.
 | Durability | Platform trait from commit one | Unix fsync-and-rename; Windows `FlushFileBuffers` + `MOVEFILE_WRITE_THROUGH` |
 | Identity | `node_id` in the journal record format from migration one | Free now, expensive later |
 | Client | SDK, CLI, WebDAV, and the web clients share the daemon API | No S3 compatibility |
-| Resumable uploads | tus-style (`HEAD` returns offset, `PATCH` appends) | Do not invent a protocol; clients exist in every language |
+| Resumable uploads | Sessions of numbered chunks, committed as one object | Chunks arrive in parallel and in any order, and one that is sent again replaces itself. Was planned as tus-style, which appends to one offset |
 
 ### Why standalone chunk hashes, not BLAKE3 subtree hashes
 
@@ -1063,15 +1077,20 @@ Filesystem capability probe at `init`:
 
 ## Roadmap
 
-**v0.1 — trustworthy single node.** `init` / `serve` / `status` / `fsck` /
-`scrub` / `rebuild-index` / `gc`. One volume, one tenant, bearer tokens hashed at
+What is left for 1.0 and what comes after is in
+[docs/PRODUCTION_HARDENING_PLAN.md](docs/PRODUCTION_HARDENING_PLAN.md). This is
+how the project got here.
+
+**v0.1 — trustworthy single node.** `init` / `serve` / `status` / `scrub` /
+`rebuild-index` / `gc`. One volume, one tenant, bearer tokens hashed at
 rest, TLS with a generated CA plus fingerprint pinning. PUT (streaming) / GET
 (ranged) / HEAD / DELETE / LIST (prefix + cursor). Resumable uploads. Versioning
 and retention. Quotas, free-space floor, scrubber, health, metrics. Rust SDK and
-CLI. Single static binary with Windows Service / systemd / launchd installers.
+CLI. Single binary, with definitions for systemd, launchd and the Windows task
+scheduler (`lg service generate`).
 **And the crash-injection harness.**
 
-**v0.2 — second node.** mDNS discovery, journal shipping, chunk pull by hash,
+**v0.2 — second node.** LAN discovery, journal shipping, chunk pull by hash,
 repair from peer. Async replication to a follower — not consensus. Reads from
 either node, writes to primary, manual failover.
 
@@ -1083,7 +1102,7 @@ either node, writes to primary, manual failover.
   port mapping remains planned and must not report success until an
   `AddPortMapping` request has completed and the TCP endpoint is verified.
 - Rich interactive Terminal UI dashboard (`lg-tui`).
-- Zero-Knowledge At-Rest Encryption (ChaCha20-Poly1305 AEAD + Argon2id KDF).
+- Encryption of file contents at rest (ChaCha20-Poly1305 AEAD + Argon2id KDF).
 
 **v0.6 — operator and production hardening.** The storage hardening pass is
 implemented and verified, including strict contiguous replication, packed-blob
@@ -1131,13 +1150,15 @@ heterogeneous links this project targets.
 
 ## Subsystems and Active Implementations
 
-### 1. Zero-Knowledge At-Rest Encryption
+### 1. Encryption of File Contents at Rest
 - **Scheme**: ChaCha20-Poly1305 with Argon2id passphrase key derivation.
 - **Per-Vault Unique Salt**: Generated as 16 random bytes during `lg init` and stored in `<data_root>/SALT`.
 - **Convergent Encryption**: Nonces are deterministically derived from `BLAKE3_keyed(master_key, plaintext)[..12]`. This preserves cross-object deduplication for identical plaintext chunks under the same master key without leaking content to blind replica nodes.
 - **Security Considerations**:
   - *Confirmation-of-File*: Any party who has read access to the encrypted blob store and already possesses candidate plaintext can verify whether that plaintext exists in the vault. This is an inherent property of all content-addressed convergent encryption schemes (restic, Tahoe-LAFS) and is the explicit trade-off for deduplication.
+  - *What is not hidden*: names, sizes, times, accounts, and the BLAKE3 hash of every object's plaintext are in the journal in the clear. Whoever can read the vault can tell whether it holds a file they already have. File contents are hidden.
   - *Record Scheme Flag*: Object commit records carry `crypto_scheme: 1`, enabling exact manifest length checks and distinct `Error::WrongKey` authentication reporting.
+- **Key check**: the first time a vault is given a key, a keyed check value of it is committed to the journal. From then on a start with another key or with none is refused, and every upload checks it again under the writer lock. A mistyped passphrase used to be accepted and made new files unreadable with the right one. A vault encrypted before this existed has no check value; its key must decrypt a stored object first.
 
 ### 2. Self-Describing Small-Blob Packfiles (`blobs/packs/`)
 - **Layout**: `[4-byte magic b"LPK1"][32-byte BLAKE3][4-byte u32 LE len][N bytes payload][4-byte CRC32C]`.
@@ -1152,8 +1173,9 @@ heterogeneous links this project targets.
   lifetime and checks the listener authority before accepting Basic or Digest
   authentication. The Windows client passes the password directly to the network
   provider. Manual clients enter it at their WebDAV credential prompt.
-- **Streaming Range Reads**: Dynamic 16 MiB window streaming with `206 Partial Content` allowing instant media playback in Windows Media Player and VLC without full-file RAM buffering. The window bounds how much one response covers, never how much it buffers: bytes stream through as the daemon verifies them, and `Content-Range` comes from the daemon's live response rather than the cached listing.
-- **MOVE and COPY**: Files and whole folders, with `Overwrite` honoured (`F` and an existing destination is `412`; a replaced destination is `204`, a new one `201`). Folders are name prefixes, so a transfer copies object by object and is not atomic: a failure leaves every source in place, and a MOVE removes its sources only after every copy committed. With `Overwrite: T` objects at the destination that the transfer did not write are removed after the copy, reaching the state RFC 4918 describes without deleting the destination before the copy is known to have succeeded.
+- **Range Reads**: `Range` and `If-Range` are passed on to the daemon as the client sent them, and bytes stream through as the daemon verifies them, never buffered as a whole. Status, `Content-Range` and `ETag` come from the daemon's live response rather than the cached listing. Ranges used to be cut to 16 MiB, which made clients that resume a download keep only a part of it.
+- **MOVE and COPY**: Files and whole folders, with `Overwrite` honoured (`F` and an existing destination is `412`; a replaced destination is `204`, a new one `201`). Folders are name prefixes, so a transfer copies object by object and is not atomic: a failure leaves every source in place, and a MOVE removes its sources only after every copy committed. With `Overwrite: T` objects at the destination that the transfer did not write are removed after the copy, reaching the state RFC 4918 describes without deleting the destination before the copy is known to have succeeded. A transfer onto a folder that contains its own source is refused (`403`): replacing that folder would remove the source's neighbours.
+- **DELETE of a folder** moves everything below it to Trash, object by object.
 - **Timestamps**: `getlastmodified` (RFC 7231 date) and `creationdate` (RFC 3339) are the version's commit time; folders, which exist only as prefixes, report the listing time.
 - **Windows WebClient Registry Notice**: WebDAV on Windows defaults to 50 MB; `lg mount` automatically inspects `FileSizeLimitInBytes` and guides operators to configure 4 GB limits.
 
