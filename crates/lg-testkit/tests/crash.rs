@@ -298,8 +298,8 @@ fn run_mode(mode: &str, failpoints: &str) -> Case {
 }
 
 /// Copy-forward reorders each object's history. A kill at every compaction
-/// boundary, in each of the three passes, must leave the acknowledged state
-/// intact both on recovery and after rebuilding the index from the journal.
+/// boundary, in each of the three passes and in the ones that take a segment at
+/// a time, must leave the acknowledged state intact both on recovery and after rebuilding the index from the journal.
 #[test]
 fn compaction_failpoints_survive_being_killed_and_rebuilt() {
     let clean = run_compaction_workload("");
@@ -311,7 +311,7 @@ fn compaction_failpoints_survive_being_killed_and_rebuilt() {
     assert_eq!(verdict.attempts, verdict.completed);
     assert!(verdict.objects_in_store > 0);
 
-    run_cases(&specs(COMPACTION_FAILPOINTS, &[1, 2, 3]), |spec| {
+    run_cases(&specs(COMPACTION_FAILPOINTS, &[1, 2, 3, 4, 5, 6]), |spec| {
         let case = run_compaction_workload(spec);
         assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
         check(&case, spec);

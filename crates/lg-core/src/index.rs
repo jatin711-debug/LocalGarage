@@ -618,6 +618,24 @@ impl Index {
         }
     }
 
+    /// How many records in the journal before `end` still describe something:
+    /// the commits of the versions there, the deletes of those in Trash, and
+    /// what has no position in the index (configuration, quota usage, audit
+    /// events), all of which is assumed to be there. Never too few, give or
+    /// take records that only an operator writes.
+    pub fn live_records_before(&self, end: Lsn) -> Result<u64> {
+        let live: i64 = self.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM object_versions WHERE lsn < ?1)
+                  + (SELECT COUNT(*) FROM object_versions WHERE deleted_at IS NOT NULL AND lsn < ?1)
+                  + (SELECT COUNT(*) FROM config)
+                  + (SELECT COUNT(*) FROM quota_usage)
+                  + (SELECT COUNT(*) FROM security_events)",
+            [i64_of(end)],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(live).unwrap_or(0))
+    }
+
     /// LSN of the most recent checkpoint record, which is what journal retention
     /// is measured against.
     pub fn checkpoint_lsn(&self) -> Result<Option<Lsn>> {

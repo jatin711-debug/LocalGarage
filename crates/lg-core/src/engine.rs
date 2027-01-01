@@ -206,8 +206,8 @@ pub struct GcStats {
     pub chunks_pinned: u64,
 }
 
-/// How much journal history compaction must keep. Each bound alone keeps a
-/// suffix of the journal; compaction keeps the longest of them.
+/// What one compaction pass may do. The first three each keep a suffix of the
+/// journal; compaction keeps the longest of them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RetentionPolicy {
     /// Keep segments created less than this long ago.
@@ -217,6 +217,13 @@ pub struct RetentionPolicy {
     pub floor_lsn: Option<u64>,
     /// Keep at least this many bytes of the newest journal segments.
     pub retain_newest_bytes: u64,
+    /// Compact only history of which at least this share of the records, in
+    /// percent, describes nothing any more. Whatever does is copied, so without
+    /// a minimum each pass rewrites a journal it cannot make any smaller.
+    pub min_dead_percent: u8,
+    /// Stop after this many segments; 0 for no limit. Lets a caller give the
+    /// engine to others between two.
+    pub max_segments: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1789,6 +1796,17 @@ pub struct ReadPlan {
     pub body: ReadBody,
 }
 
+impl ReadPlan {
+    /// How many bytes of the object `chunk` holds.
+    pub fn plain_len(&self, chunk: &ResolvedChunk) -> u64 {
+        let overhead = match self.head.crypto_scheme {
+            1 => crate::crypto::CRYPTO_OVERHEAD as u64,
+            _ => 0,
+        };
+        u64::from(chunk.len).saturating_sub(overhead)
+    }
+}
+
 /// Standalone concurrent blob reader that streams verified chunks without
 /// holding the engine or database lock.
 #[derive(Clone, Debug)]
@@ -1985,20 +2003,7 @@ impl BlobReader {
             ReadBody::Chunked(chunks) => {
                 let mut total = 0u64;
                 for chunk in chunks {
-                    let bytes = self.fetch_chunk(chunk)?;
-                    if bytes.len() as u64 != u64::from(chunk.len) {
-                        return Err(Error::ChunkLenMismatch {
-                            hash: chunk.hash.to_hex(),
-                            expected: u64::from(chunk.len),
-                            actual: bytes.len() as u64,
-                        });
-                    }
-                    let plain = if plan.head.crypto_scheme == 1 {
-                        let c = self.crypto.as_ref().ok_or(Error::KeyRequired)?;
-                        c.decrypt_chunk_in_place(bytes)?
-                    } else {
-                        bytes
-                    };
+                    let plain = self.plain_chunk(plan, chunk)?;
                     let len = plain.len() as u64;
                     if len > 0 {
                         sink(plain).map_err(Error::Stream)?;
@@ -2008,6 +2013,24 @@ impl BlobReader {
                 Ok(total)
             }
         }
+    }
+
+    /// Fetch one chunk of `plan` as the client is to see it: verified against
+    /// its hash and, in an encrypted vault, decrypted.
+    pub fn plain_chunk(&self, plan: &ReadPlan, chunk: &ResolvedChunk) -> Result<Vec<u8>> {
+        let bytes = self.fetch_chunk(chunk)?;
+        if bytes.len() as u64 != u64::from(chunk.len) {
+            return Err(Error::ChunkLenMismatch {
+                hash: chunk.hash.to_hex(),
+                expected: u64::from(chunk.len),
+                actual: bytes.len() as u64,
+            });
+        }
+        if plan.head.crypto_scheme == 1 {
+            let c = self.crypto.as_ref().ok_or(Error::KeyRequired)?;
+            return c.decrypt_chunk_in_place(bytes);
+        }
+        Ok(bytes)
     }
 
     /// Stream an inclusive byte range `[start, end]` as verified owned slices.
@@ -2045,14 +2068,8 @@ impl BlobReader {
             ReadBody::Chunked(chunks) => {
                 let mut offset = 0u64;
                 let mut total_written = 0u64;
-                let overhead = if plan.head.crypto_scheme == 1 {
-                    crate::crypto::CRYPTO_OVERHEAD as u64
-                } else {
-                    0
-                };
-
                 for chunk in chunks {
-                    let chunk_len = (chunk.len as u64).saturating_sub(overhead);
+                    let chunk_len = plan.plain_len(chunk);
                     let chunk_start = offset;
                     let chunk_end = offset + chunk_len.saturating_sub(1);
                     offset += chunk_len;
@@ -2064,21 +2081,7 @@ impl BlobReader {
                         break;
                     }
 
-                    let bytes = self.fetch_chunk(chunk)?;
-                    if bytes.len() as u64 != u64::from(chunk.len) {
-                        return Err(Error::ChunkLenMismatch {
-                            hash: chunk.hash.to_hex(),
-                            expected: u64::from(chunk.len),
-                            actual: bytes.len() as u64,
-                        });
-                    }
-
-                    let mut plain = if plan.head.crypto_scheme == 1 {
-                        let c = self.crypto.as_ref().ok_or(Error::KeyRequired)?;
-                        c.decrypt_chunk_in_place(bytes)?
-                    } else {
-                        bytes
-                    };
+                    let mut plain = self.plain_chunk(plan, chunk)?;
 
                     let slice_start = if start > chunk_start {
                         (start - chunk_start) as usize
@@ -3891,7 +3894,7 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         self.compact_with_policy(RetentionPolicy {
             older_than_ms,
             floor_lsn: retention_floor_lsn,
-            retain_newest_bytes: 0,
+            ..RetentionPolicy::default()
         })
     }
 
@@ -3903,6 +3906,8 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
             older_than_ms,
             floor_lsn: retention_floor_lsn,
             retain_newest_bytes,
+            min_dead_percent,
+            max_segments,
         } = policy;
         self.ensure_maintenance_allowed("journal compaction")?;
         // Every record in a segment this pass may drop is at or below the
@@ -3912,6 +3917,23 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         let now = now_unix_ms();
         let cutoff = now.saturating_sub(older_than_ms);
         let current_active_path = self.journal.current_segment_path().to_path_buf();
+
+        // The end of the longest run of segments with enough to reclaim. The
+        // segments are not read for this: a pass that finds nothing to do must
+        // not cost anything.
+        let mut worthwhile = all_segments.len();
+        if min_dead_percent > 0 {
+            worthwhile = 0;
+            let first_lsn = all_segments.first().map_or(0, |segment| segment.first_lsn);
+            for (index, next) in all_segments.iter().enumerate().skip(1) {
+                let records = next.first_lsn.saturating_sub(first_lsn);
+                let live = self.index.live_records_before(next.first_lsn)?;
+                let dead = records.saturating_sub(live);
+                if u128::from(dead) * 100 >= u128::from(records) * u128::from(min_dead_percent) {
+                    worthwhile = index;
+                }
+            }
+        }
 
         // Bytes of journal newer than each segment, for the size bound.
         let mut sizes = Vec::with_capacity(all_segments.len());
@@ -3945,8 +3967,11 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         // earlier one, which only holds for a prefix of the journal. Every
         // `break` below therefore ends the pass rather than skipping ahead.
         for (segment_index, segment_info) in all_segments.iter().enumerate() {
-            if segment_info.path == current_active_path {
+            if segment_info.path == current_active_path || segment_index >= worthwhile {
                 break;
+            }
+            if max_segments > 0 && stats.segments_compacted >= max_segments {
+                return Ok(stats);
             }
             // Too little history would remain after this segment.
             if newer_bytes[segment_index] < retain_newest_bytes {

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use lg_core::chunk::{ChunkEngine, FixedChunker};
 use lg_core::durability::PlatformDurability;
-use lg_core::engine::{Engine, EngineConfig};
+use lg_core::engine::{Engine, EngineConfig, RetentionPolicy};
 use lg_core::Result;
 
 use crate::disk::Disk;
@@ -341,6 +341,26 @@ pub fn run_compaction(disk: &Disk, root: &Path, ack_path: &Path) -> Result<()> {
         log.end(id).map_err(|e| lg_core::Error::io(ack_path, e))
     }
 
+    /// Bring back object `i`, last written with `seed`.
+    fn restore(
+        engine: &mut HarnessEngine,
+        log: &mut AckLog,
+        ack_path: &Path,
+        i: u32,
+        seed: u32,
+    ) -> Result<()> {
+        let data = content(seed);
+        let id = log
+            .begin(&Op::Put {
+                name: object_name(i),
+                size: data.len() as u64,
+                hash: lg_core::Blake3::of(&data),
+            })
+            .map_err(|e| lg_core::Error::io(ack_path, e))?;
+        engine.restore_with_lsn(&object_name(i))?;
+        log.end(id).map_err(|e| lg_core::Error::io(ack_path, e))
+    }
+
     let mut engine = open_on(disk, root)?;
     let mut log = AckLog::create(ack_path).map_err(|e| lg_core::Error::io(ack_path, e))?;
     let (e, l, a) = (&mut engine, &mut log, ack_path);
@@ -367,19 +387,33 @@ pub fn run_compaction(disk: &Disk, root: &Path, ack_path: &Path) -> Result<()> {
     delete(e, l, a, 4)?;
     e.compact(0)?;
 
-    let data = content(6);
-    let id = l
-        .begin(&Op::Put {
-            name: object_name(6),
-            size: data.len() as u64,
-            hash: lg_core::Blake3::of(&data),
-        })
-        .map_err(|err| lg_core::Error::io(a, err))?;
-    e.restore_with_lsn(&object_name(6))?;
-    l.end(id).map_err(|err| lg_core::Error::io(a, err))?;
+    restore(e, l, a, 6, 6)?;
     put(e, l, a, 2, 202)?;
     e.roll_journal()?;
     e.compact(0)?;
+
+    // The way the daemon does it: one segment, then others get a turn, and only
+    // while there is enough to drop. Deleting and restoring is history that
+    // leaves nothing behind.
+    for i in 5..8 {
+        for _ in 0..2 {
+            delete(e, l, a, i)?;
+            restore(e, l, a, i, i)?;
+        }
+        put(e, l, a, i + 3, i + 3)?;
+        e.roll_journal()?;
+    }
+    for i in 0..4 {
+        let stats = e.compact_with_policy(RetentionPolicy {
+            min_dead_percent: 25,
+            max_segments: 1,
+            ..RetentionPolicy::default()
+        })?;
+        put(e, l, a, i, 300 + i)?;
+        if stats.segments_compacted == 0 {
+            break;
+        }
+    }
     Ok(())
 }
 

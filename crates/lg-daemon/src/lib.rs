@@ -745,6 +745,43 @@ pub(crate) fn purge_expired(
     Ok(last)
 }
 
+/// How much of the oldest history must be dead before it is rewritten. Every
+/// pass then drops at least a quarter of the records it reads.
+const COMPACTION_MIN_DEAD_PERCENT: u8 = 25;
+
+/// One pass of periodic compaction, a segment at a time so that requests get the
+/// engine in between.
+fn compact_journal(
+    engine: &Mutex<DaemonEngine>,
+    follower_lsn: Option<lg_core::Lsn>,
+) -> lg_core::Result<lg_core::engine::CompactionStats> {
+    let mut total = lg_core::engine::CompactionStats::default();
+    loop {
+        let mut guard = engine.lock();
+        let checkpoint_lsn = guard.index().checkpoint_lsn().unwrap_or(None);
+        // DESIGN.md "Compaction and retention": keep what the slowest follower
+        // and the checkpoint need, and never less than the newest 24 hours or
+        // 1 GiB.
+        let stats = guard.compact_with_policy(lg_core::engine::RetentionPolicy {
+            older_than_ms: replication::RETENTION_MIN_AGE.as_millis() as u64,
+            floor_lsn: replication::retention_floor(checkpoint_lsn, follower_lsn),
+            retain_newest_bytes: replication::RETENTION_MIN_BYTES,
+            min_dead_percent: COMPACTION_MIN_DEAD_PERCENT,
+            max_segments: 1,
+        })?;
+        drop(guard);
+        total.segments_examined = total.segments_examined.max(stats.segments_examined);
+        total.segments_compacted += stats.segments_compacted;
+        total.records_copied += stats.records_copied;
+        total.bytes_reclaimed += stats.bytes_reclaimed;
+        // The copies are too new to be compacted again, so this ends by itself;
+        // the bound is for a clock that jumps.
+        if stats.segments_compacted == 0 || total.segments_compacted >= total.segments_examined {
+            return Ok(total);
+        }
+    }
+}
+
 /// Wait before collection or compaction tries again when a backup or scrub
 /// held it off.
 const MAINTENANCE_RETRY: Duration = Duration::from_secs(60);
@@ -922,16 +959,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                             let engine = state_worker.engine();
                             let follower_lsn = state_worker.replication().slowest_follower_lsn();
                             let res = tokio::task::spawn_blocking(move || {
-                                let mut guard = engine.lock();
-                                let checkpoint_lsn = guard.index().checkpoint_lsn().unwrap_or(None);
-                                // DESIGN.md "Compaction and retention": keep what the
-                                // slowest follower and the checkpoint need, and never
-                                // less than the newest 24 hours or 1 GiB.
-                                guard.compact_with_policy(lg_core::engine::RetentionPolicy {
-                                    older_than_ms: crate::replication::RETENTION_MIN_AGE.as_millis() as u64,
-                                    floor_lsn: crate::replication::retention_floor(checkpoint_lsn, follower_lsn),
-                                    retain_newest_bytes: crate::replication::RETENTION_MIN_BYTES,
-                                })
+                                compact_journal(&engine, follower_lsn)
                             }).await;
                             match res {
                                 Ok(Err(lg_core::Error::MaintenanceHeld { .. })) => {

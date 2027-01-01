@@ -837,6 +837,15 @@ compacted journal identical:
    Compaction first replays it from the journal (replay rule 8) and refuses if
    it cannot.
 
+**Only history worth dropping is rewritten.** Everything live in a compacted
+segment is written again, so compacting a journal that is all live costs its
+whole size and gains nothing, every time. Periodic compaction takes the longest
+run of oldest segments of which at least a quarter of the records is dead. The
+live ones are counted in the index, by LSN, without reading a segment; records
+with no LSN there (configuration, audit events, quota usage) count as live. It
+takes one segment at a time and lets go of the engine in between. `lg compact`
+compacts whatever the other limits allow.
+
 No record format changes: the explicit delete is an ordinary `ObjectDelete`.
 Journals compacted by v0.7.2 and earlier may already hold copies ordered after
 the deletes that should hide them. Rule 1 corrects their heads on rebuild, but a

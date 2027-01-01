@@ -2383,6 +2383,7 @@ fn compaction_keeps_the_newest_bytes_it_is_asked_to() {
         older_than_ms: 0,
         floor_lsn: None,
         retain_newest_bytes: u64::MAX,
+        ..Default::default()
     };
     let stats = engine.compact_with_policy(keep_everything).unwrap();
     assert_eq!(stats.segments_compacted, 0, "{stats:?}");
@@ -2394,6 +2395,61 @@ fn compaction_keeps_the_newest_bytes_it_is_asked_to() {
     let stats = engine.compact_with_policy(keep_nothing).unwrap();
     assert!(stats.segments_compacted > 0, "{stats:?}");
     assert_eq!(read(&engine, "same-name").as_deref(), Some(&[2u8; 64][..]));
+}
+
+#[test]
+fn compaction_leaves_history_alone_that_it_could_only_copy() {
+    let (_tmp, mut engine) = fresh();
+    let policy = lg_core::engine::RetentionPolicy {
+        min_dead_percent: 25,
+        ..Default::default()
+    };
+    for segment in 0..4u8 {
+        for i in 0..20u8 {
+            engine.put(&format!("{segment}/{i}"), &[i][..]).unwrap();
+        }
+        engine.roll_journal().unwrap();
+    }
+    let stats = engine.compact_with_policy(policy).unwrap();
+    assert_eq!(stats.segments_compacted, 0, "all of it is live: {stats:?}");
+
+    // Half of the second segment is dead, enough to rewrite the first two but
+    // not all four.
+    for i in 0..11u8 {
+        engine.delete(&format!("1/{i}")).unwrap();
+        engine.purge_with_lsn(&format!("1/{i}")).unwrap();
+    }
+    let stats = engine
+        .compact_with_policy(lg_core::engine::RetentionPolicy {
+            max_segments: 1,
+            ..policy
+        })
+        .unwrap();
+    assert_eq!(stats.segments_compacted, 1, "one at a time: {stats:?}");
+    let stats = engine.compact_with_policy(policy).unwrap();
+    assert!((1..3).contains(&stats.segments_compacted), "{stats:?}");
+    engine.roll_journal().unwrap();
+
+    // The copies are all live, so the next pass has nothing to do but the
+    // segment holding the deletes and purges.
+    let mut passes = 0;
+    while engine
+        .compact_with_policy(policy)
+        .unwrap()
+        .segments_compacted
+        > 0
+    {
+        engine.roll_journal().unwrap();
+        passes += 1;
+        assert!(passes < 3, "it keeps rewriting live history");
+    }
+    for segment in 0..4u8 {
+        for i in 0..20u8 {
+            let gone = segment == 1 && i < 11;
+            let got = read(&engine, &format!("{segment}/{i}"));
+            assert_eq!(got, (!gone).then(|| vec![i]), "{segment}/{i}");
+        }
+    }
 }
 
 // ---- replay from any boundary ----
