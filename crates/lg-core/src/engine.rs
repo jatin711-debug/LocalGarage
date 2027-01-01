@@ -4043,22 +4043,12 @@ fn crypto_overhead(scheme: u8) -> Result<u64> {
 
 /// Exclusive claim on the data directory, held for the life of the engine.
 struct DataDirLock<D: Durability> {
-    file: Option<File>,
+    file: File,
     durability: D,
 }
 
 impl<D: Durability> DataDirLock<D> {
     fn acquire(path: &Path, durability: D) -> Result<Self> {
-        if std::env::var("LG_SKIP_LOCK")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-        {
-            return Ok(DataDirLock {
-                file: None,
-                durability,
-            });
-        }
-
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -4083,19 +4073,14 @@ impl<D: Durability> DataDirLock<D> {
         let _ = writeln!(file, "{}", std::process::id());
         let _ = file.flush();
 
-        Ok(DataDirLock {
-            file: Some(file),
-            durability,
-        })
+        Ok(DataDirLock { file, durability })
     }
 }
 
 impl<D: Durability> Drop for DataDirLock<D> {
     fn drop(&mut self) {
-        if let Some(file) = self.file.take() {
-            let _ = file.set_len(0);
-            let _ = self.durability.unlock_file(&file);
-        }
+        let _ = self.file.set_len(0);
+        let _ = self.durability.unlock_file(&self.file);
     }
 }
 

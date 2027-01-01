@@ -992,15 +992,15 @@ pub const CLI_DOCS: &[CliDocItem] = &[
     CliDocItem {
         name: "token",
         summary: "Mint and manage cryptographic bearer access tokens",
-        syntax: "lg token <SUBCOMMAND> <DATA_DIR> [ARGS]",
-        description: "Mints, lists, or revokes node bearer tokens. Only a token's hash is kept, in the journal; the secret is shown once. These commands open the data directory, so run them with the daemon stopped.",
+        syntax: "lg token <SUBCOMMAND> <URL|DATA_DIR> [ARGS]",
+        description: "Mints, lists, or revokes node bearer tokens. Only a token's hash is kept, in the journal; the secret is shown once. Give the URL of a running node, or the data directory of a stopped one.",
         flags: &[
-            ("mint <PATH> <LABEL>", "Mint a new token with a label (--replication, --replication-push for replication credentials)"),
-            ("list <PATH>", "List active token labels"),
-            ("revoke <PATH> <LABEL>", "Revoke a token by its label"),
+            ("mint <TARGET> <LABEL>", "Mint a new token with a label (--user for one account, --replication, --replication-push)"),
+            ("list <TARGET>", "List tokens without their secrets"),
+            ("revoke <TARGET> <LABEL|ID>", "Revoke a token; on a running node it stops working at once"),
         ],
         examples: &[
-            "lg token mint ./my-storage \"backup-agent\"",
+            "lg token mint http://127.0.0.1:7700 \"backup-agent\"",
             "lg token list ./my-storage",
         ],
     },

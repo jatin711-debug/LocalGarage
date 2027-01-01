@@ -40,6 +40,7 @@ pub mod routes;
 pub mod scrub;
 pub mod search;
 pub mod tls;
+pub mod tokens;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -569,7 +570,7 @@ fn parse_session_cookie(cookie: &str) -> Option<&str> {
 /// without binding a socket.
 pub fn router(state: AppState) -> axum::Router {
     use axum::extract::DefaultBodyLimit;
-    use axum::routing::{get, patch, post, put};
+    use axum::routing::{delete, get, patch, post, put};
     use tower_http::limit::RequestBodyLimitLayer;
 
     // Bounded conversion at the transport interface; see `max_object_bytes`.
@@ -601,6 +602,8 @@ pub fn router(state: AppState) -> axum::Router {
             "/v1/admin/users/{username}/tokens/revoke",
             post(routes::revoke_user_tokens),
         )
+        .route("/v1/admin/tokens", get(tokens::list).post(tokens::mint))
+        .route("/v1/admin/tokens/{id}", delete(tokens::revoke))
         .route("/v1/admin/audit", get(routes::audit))
         .route("/v1/health", get(routes::health))
         .route("/v1/metrics", get(routes::metrics))
@@ -673,6 +676,7 @@ pub fn router(state: AppState) -> axum::Router {
             "/v1/drop-tokens",
             get(routes::list_drop_tokens).post(routes::create_drop_token),
         )
+        .route("/v1/drop-tokens/{id}", delete(tokens::revoke_drop))
         .layer(middleware::from_fn(security_headers))
         .layer(RequestBodyLimitLayer::new(max))
         .with_state(state)

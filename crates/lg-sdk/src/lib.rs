@@ -55,6 +55,8 @@ fn precompute_auth_header(token: Option<&str>) -> Option<HeaderValue> {
 pub struct Client {
     endpoint: String,
     auth_header: Option<HeaderValue>,
+    /// Cookie and CSRF token of a signed-in session, instead of a bearer token.
+    session: Option<(HeaderValue, HeaderValue)>,
     http: HttpClient,
 }
 
@@ -65,6 +67,7 @@ impl Client {
         Ok(Client {
             endpoint,
             auth_header: None,
+            session: None,
             http: default_http_builder().build()?,
         })
     }
@@ -76,6 +79,7 @@ impl Client {
         Ok(Client {
             endpoint,
             auth_header: precompute_auth_header(Some(&token)),
+            session: None,
             http: default_http_builder().build()?,
         })
     }
@@ -94,6 +98,7 @@ impl Client {
         Ok(Client {
             endpoint,
             auth_header: precompute_auth_header(token.as_deref()),
+            session: None,
             http,
         })
     }
@@ -110,6 +115,7 @@ impl Client {
         Ok(Client {
             endpoint,
             auth_header: precompute_auth_header(token.as_deref()),
+            session: None,
             http,
         })
     }
@@ -127,6 +133,7 @@ impl Client {
         Ok(Client {
             endpoint,
             auth_header: precompute_auth_header(token.as_deref()),
+            session: None,
             http,
         })
     }
@@ -166,6 +173,7 @@ impl Client {
         Ok(Client {
             endpoint,
             auth_header: precompute_auth_header(token.as_deref()),
+            session: None,
             http,
         })
     }
@@ -219,7 +227,72 @@ impl Client {
         if let Some(val) = &self.auth_header {
             headers.insert(AUTHORIZATION, val.clone());
         }
+        if let Some((cookie, csrf)) = &self.session {
+            headers.insert(reqwest::header::COOKIE, cookie.clone());
+            headers.insert("x-csrf-token", csrf.clone());
+        }
         headers
+    }
+
+    /// Sign in with an account's password. The returned client acts as that
+    /// account until [`Client::sign_out`], for 12 hours at most.
+    ///
+    /// Programs should use a bearer token instead; this is for a person at a
+    /// terminal, and for obtaining the first token.
+    pub async fn sign_in(&self, username: &str, password: &str) -> Result<Client> {
+        #[derive(serde::Deserialize)]
+        struct Login {
+            csrf_token: String,
+            must_change_password: bool,
+        }
+        let res = self
+            .http
+            .post(self.url("/v1/auth/login"))
+            .json(&serde_json::json!({ "username": username, "password": password }))
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(api_error(res, "sign_in_failed").await);
+        }
+        let cookie = res
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .and_then(|value| HeaderValue::from_str(value).ok());
+        let login: Login = res.json().await?;
+        if login.must_change_password {
+            return Err(Error::Configuration(
+                "the account still has a temporary password; change it in the dashboard first"
+                    .to_string(),
+            ));
+        }
+        let session = cookie.zip(HeaderValue::from_str(&login.csrf_token).ok());
+        if session.is_none() {
+            return Err(Error::Configuration(
+                "the node answered the sign-in without a session".to_string(),
+            ));
+        }
+        Ok(Client {
+            endpoint: self.endpoint.clone(),
+            auth_header: None,
+            session,
+            http: self.http.clone(),
+        })
+    }
+
+    /// End the session of a client returned by [`Client::sign_in`].
+    pub async fn sign_out(self) -> Result<()> {
+        let res = self
+            .http
+            .post(self.url("/v1/auth/logout"))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(api_error(res, "sign_out_failed").await);
+        }
+        Ok(())
     }
 
     /// Put an object from an in-memory buffer.
@@ -1013,6 +1086,109 @@ impl Client {
 
         Ok(res.json().await?)
     }
+
+    /// Stop a Magic Drop link from accepting files. Returns `false` if there
+    /// is no such link. Files that were already received stay.
+    pub async fn revoke_drop_token(&self, id: &str) -> Result<bool> {
+        self.delete_credential("/v1/drop-tokens", id).await
+    }
+
+    /// List every credential of the node, without secrets (administrators).
+    pub async fn list_tokens(&self) -> Result<Vec<TokenInfo>> {
+        #[derive(serde::Deserialize)]
+        struct Listing {
+            tokens: Vec<TokenInfo>,
+        }
+        let res = self
+            .http
+            .get(self.url("/v1/admin/tokens"))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(api_error(res, "error").await);
+        }
+        Ok(res.json::<Listing>().await?.tokens)
+    }
+
+    /// Mint a credential (administrators). `username` names the account that
+    /// a [`TokenKind::Account`] token acts for, and must be `None` otherwise.
+    ///
+    /// The secret is in the returned value and cannot be asked for again.
+    pub async fn mint_token(
+        &self,
+        kind: TokenKind,
+        label: &str,
+        username: Option<&str>,
+    ) -> Result<MintedToken> {
+        let res = self
+            .http
+            .post(self.url("/v1/admin/tokens"))
+            .headers(self.auth_headers())
+            .json(&serde_json::json!({ "kind": kind, "label": label, "username": username }))
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(api_error(res, "error").await);
+        }
+        Ok(res.json().await?)
+    }
+
+    /// Revoke the credential with this id (administrators). It has stopped
+    /// working when this returns. `false` if there is no such credential.
+    pub async fn revoke_token(&self, id: &str) -> Result<bool> {
+        self.delete_credential("/v1/admin/tokens", id).await
+    }
+
+    async fn delete_credential(&self, collection: &str, id: &str) -> Result<bool> {
+        let res = self
+            .http
+            .delete(self.url(&format!("{collection}/{}", encode_path_segment(id))))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        match res.status() {
+            status if status.is_success() => Ok(true),
+            reqwest::StatusCode::NOT_FOUND => Ok(false),
+            _ => Err(api_error(res, "error").await),
+        }
+    }
+}
+
+/// What a bearer credential may be used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenKind {
+    /// Acts for one account, with that account's role.
+    Account,
+    /// Acts for the node itself: a full administrator without an account.
+    Node,
+    /// Reads replication history and payloads, nothing else.
+    Replication,
+    /// Delivers replicated history to a node that accepts it.
+    ReplicationPush,
+}
+
+/// A credential as administrators see it, without its secret.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TokenInfo {
+    /// Names exactly one credential: `tok_…`, or `<kind>:<label>`.
+    pub id: String,
+    pub kind: TokenKind,
+    pub label: String,
+    /// The account an account token acts for.
+    pub username: Option<String>,
+    pub scopes: Vec<String>,
+    /// False once revoked, or while its account is disabled.
+    pub enabled: bool,
+}
+
+/// A credential that was just created, with its secret.
+#[derive(Clone, serde::Deserialize)]
+pub struct MintedToken {
+    #[serde(flatten)]
+    pub info: TokenInfo,
+    pub token: String,
 }
 
 /// Metadata describing an ephemeral Magic Drop capability token.

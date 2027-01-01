@@ -406,7 +406,7 @@ fn require_scope(principal: Principal, scope: &str) -> ApiResult<Principal> {
     }
 }
 
-fn require_admin(principal: Principal) -> ApiResult<Principal> {
+pub(crate) fn require_admin(principal: Principal) -> ApiResult<Principal> {
     if principal.is_admin() {
         Ok(principal)
     } else {
@@ -418,7 +418,10 @@ fn require_admin(principal: Principal) -> ApiResult<Principal> {
     }
 }
 
-fn require_admin_mutating(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal> {
+pub(crate) fn require_admin_mutating(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> ApiResult<Principal> {
     let principal = require_admin(authenticate_mutating(state, headers)?)?;
     if let Some(account_id) = principal.account_id.as_deref() {
         if let Some(retry_after) = state.rate_limiter().allow_mutation(account_id) {
@@ -2509,7 +2512,7 @@ async fn account_storage(state: &AppState, account_id: Option<&str>) -> ApiResul
     .await
 }
 
-fn authenticate(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal> {
+pub(crate) fn authenticate(state: &AppState, headers: &HeaderMap) -> ApiResult<Principal> {
     let principal = authenticate_any(state, headers)?;
     if principal.must_change_password {
         return Err(ApiError::new(

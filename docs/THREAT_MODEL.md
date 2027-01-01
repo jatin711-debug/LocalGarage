@@ -234,8 +234,7 @@ on a machine running `lg mount`.
   token reads and writes every account's library (`routes.rs:1815-1821`).
 - User tokens carry scopes and an `enabled` flag but no expiry
   (`auth.rs:51-59`). `lg user token` always mints `objects:read` and
-  `objects:write` (`crates/lg-cli/src/main.rs:1091-1096`); there is no HTTP
-  route to mint one. `Principal::can` returns true for any admin regardless
+  `objects:write`, and so does `POST /v1/admin/tokens`. `Principal::can` returns true for any admin regardless
   of scope (`auth.rs:75-77`), and admin routes check only the role
   (`routes.rs:320-330`), so a user token on an admin account is a full admin
   credential that also bypasses CSRF.
@@ -244,10 +243,10 @@ on a machine running `lg mount`.
   same in `scripts/bootstrap.ps1:100-101`). Old ones remain valid.
 - Revocation: `POST /v1/admin/users/{u}/tokens/revoke` disables all of an
   account's user tokens and sessions immediately (`routes.rs:601-637`).
-  Node, replication, and push tokens can be revoked only through
-  `lg token revoke <label>` (`main.rs:991-997`), which opens the engine and
-  therefore needs the data-directory lock (`crates/lg-core/src/engine.rs:3262-3290`),
-  i.e. the daemon must be stopped; the daemon loads tokens at startup.
+  Any single token, of any kind, is revoked by
+  `DELETE /v1/admin/tokens/{id}` (`lg token revoke <URL> <label>`); the daemon
+  has stopped accepting it when the request returns. With the daemon stopped,
+  `lg token revoke <PATH> <label>` does the same in the data directory.
 - Replication pull tokens are accepted only by `GET /v1/replication/records`
   and `GET /v1/blobs/{h}` (`lib.rs:366-382`, `routes.rs:2249`, `:2649`); push
   tokens only by the two push routes and only on a node started with
@@ -260,9 +259,10 @@ on a machine running `lg mount`.
 - Drop tokens: the id `drp_<16 hex chars>` (64 bits, `auth.rs:1529-1530`) is
   the credential and is stored in plaintext in journaled config
   (`auth.rs:1547-1549`), so it is in the index, in backups, and in the
-  replication stream. Minting writes no `SecurityEvent` (`auth.rs:1549`).
-  There is no revoke route or CLI command and no upper bound on
-  `expires_in_secs` (`auth.rs:1535`, unchecked multiply). Uploads are
+  replication stream. Creating and revoking a link write a `SecurityEvent`
+  that does not name the id. `DELETE /v1/drop-tokens/{id}`
+  (`lg drop revoke <URL> <ID>`) stops a link, also for an upload under way.
+  There is no upper bound on `expires_in_secs`. Uploads are
   confined to the prefix: `..` segments are rejected (`routes.rs:1994-2014`)
   and a non-account link may not write under `users/` (`routes.rs:3216-3223`).
   Expiry is checked before any storage work (`routes.rs:3175-3177`).
@@ -371,7 +371,7 @@ on a machine running `lg mount`.
   before it is validated (`routes.rs:2261`), and compaction keeps history from
   the slowest follower seen in the last 7 days
   (`replication.rs:172`, `:236-248`, `:270-275`).
-- Revocation is the offline `lg token revoke` described in section 3.
+- Revocation is `lg token revoke`, described in section 3.
 
 **What leaks if a ticket is shared.** Read access to all tenants' objects
 (and metadata even in an encrypted vault), offline cracking material for every
@@ -464,14 +464,14 @@ in recoverable form.
 | F8 | CSRF / XSS | low | **Fixed** for file names (escaped); no CSP yet. Drop page writes `file.name` into `innerHTML` on the daemon origin; no CSP on daemon HTML. | `crates/lg-daemon/src/drop_ui.rs:614-618` | Use `textContent`; add a CSP to `/`, `/app`, and `/drop/*`. |
 | F9 | Bearer | low | No bearer token expires; bootstrap mints an additional admin-equivalent token on every start. | `crates/lg-daemon/src/auth.rs:51-59`, `scripts/bootstrap.sh:145-147` | Add `expires_at`; mint only during setup or replace the labelled token. |
 | F10 | Bearer | low | Admin role overrides token scopes, so every user token on an admin account is full admin and CSRF-exempt. | `auth.rs:75-77`, `routes.rs:320-333` | Require an explicit `admin` scope for admin routes when the caller is a bearer token. |
-| F11 | Bearer / P2P | low | Node, replication, and push tokens (and so tickets) can be revoked only with the daemon stopped. | `main.rs:991-997`, `crates/lg-core/src/engine.rs:3262-3290` | Add an admin HTTP revoke route that updates the in-memory store. |
-| F12 | Drop | low | Drop ids are 64-bit plaintext capabilities in the journal, backups, and replication stream; no revoke, no lifetime bound, no audit event, unchecked `expires_in_secs * 1000`. | `auth.rs:1529-1549` | Store a digest keyed by a public id, add revoke and a maximum lifetime, use `checked_mul`, journal a `SecurityEvent`. |
+| F11 | Bearer / P2P | low | **Fixed:** `DELETE /v1/admin/tokens/{id}`. Node, replication, and push tokens (and so tickets) can be revoked only with the daemon stopped. | `main.rs:991-997`, `crates/lg-core/src/engine.rs:3262-3290` | Add an admin HTTP revoke route that updates the in-memory store. |
+| F12 | Drop | low | **Partly fixed:** links can be revoked (`DELETE /v1/drop-tokens/{id}`), creating and revoking one is audited, and an overflowing lifetime is refused. Drop ids are 64-bit plaintext capabilities in the journal, backups, and replication stream; no revoke, no lifetime bound, no audit event, unchecked `expires_in_secs * 1000`. | `auth.rs:1529-1549` | Store a digest keyed by a public id, add revoke and a maximum lifetime, use `checked_mul`, journal a `SecurityEvent`. |
 | F13 | P2P | low | A pull-token holder can pin compaction at LSN 0 by polling `from_lsn=0`; the ack is recorded before validation. | `routes.rs:2261`, `crates/lg-daemon/src/replication.rs:236-248` | Record the ack only after a successful, in-range read; cap retention by size. |
 | F14 | P2P | low | Tickets are unsigned, unexpiring, and carry any token the operator supplies, including a node admin token. | `crates/lg-daemon/src/p2p.rs:20-47`, `main.rs:1132-1144` | Mint a dedicated replication token inside `p2p ticket`; add an expiry. |
 | F15 | Proxy | low | Anonymous mode's loopback check does not cover tunnels or DNS rebinding; the daemon does not validate `Host`. | `lib.rs:600-606` | Refuse anonymous mode when tokens exist or require an explicit unsafe flag; validate `Host` on loopback binds. |
 | F16 | Proxy | low | **Fixed:** `/v1/metrics` requires an administrator. `/v1/metrics` is unauthenticated and exposes node capacity, usage, and auth counters (contradicts DESIGN.md:372). | `routes.rs:780-786` | Require admin or a metrics token, or bind metrics separately. |
 | F17 | Redaction | low | **Partly fixed:** on Unix `key.pem` is readable by its owner only, also when an older version created it; the data directory still has default permissions. TLS private key and data directory created with default permissions. | `crates/lg-daemon/src/tls.rs:83-84` | Create `key.pem` with mode 0600 (and restrict the data dir) on Unix. |
-| F18 | Redaction | low | Replication tokens, passphrase, and client tokens are accepted on argv; `audit` and `backup` require it. | `main.rs:66-93`, `:336-337`, `:400-412`, `:474-476` | Accept these from stdin, file, or environment only. |
+| F18 | Redaction | low | Replication tokens, passphrase, and client tokens are accepted on argv. **Partly fixed:** `audit` and `backup` no longer require it; every client command reads `LG_TOKEN`. | `main.rs:66-93`, `:336-337`, `:400-412`, `:474-476` | Accept these from stdin, file, or environment only. |
 | F19 | Sessions | low | Account delete is a disable; re-enabling restores the old password. | `auth.rs:1121-1124`, `routes.rs:476-515` | Add a `deleted` flag that blocks re-enable, or clear the verifier on delete. |
 | F20 | Sessions | low | **Fixed** for resets over HTTP of another account. `lg user reset-password` on the daemon host stays permanent on purpose, for recovery without a browser. Admin password reset sets `must_change_password = false`. | `auth.rs:1264-1267` | Set it to `true`, as account creation does. |
 | F21 | Bearer / SDK | low | An `lg://` URI with `token=` but no `fp`/`tls` yields plain HTTP carrying the bearer. | `crates/lg-sdk/src/lib.rs:1388`, `:1402`, `:175-176` | Refuse a token on a non-TLS `lg://` URI unless the host is loopback. |

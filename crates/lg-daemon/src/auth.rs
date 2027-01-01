@@ -34,6 +34,9 @@ pub const ACCOUNT_PREFIX: &str = "auth.account.";
 /// Journaled user-scoped API credentials.
 pub const USER_TOKEN_PREFIX: &str = "auth.user-token.";
 
+/// Labels are typed by people and shown in lists.
+const MAX_LABEL_CHARS: usize = 100;
+
 const SESSION_TTL_MS: u64 = 12 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,6 +58,60 @@ pub struct UserToken {
     pub account_id: String,
     pub hash: String,
     pub scopes: Vec<String>,
+    pub enabled: bool,
+}
+
+/// What a bearer credential may be used for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenKind {
+    /// Acts for one account, with that account's role.
+    #[default]
+    Account,
+    /// Acts for the node itself: a full administrator without an account.
+    Node,
+    /// Reads replication history and payloads, nothing else.
+    Replication,
+    /// Delivers replicated history to a node that accepts it.
+    ReplicationPush,
+}
+
+impl TokenKind {
+    /// Where credentials identified by their label live, and the name their
+    /// audit events carry. Account tokens have ids of their own.
+    fn labelled(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            TokenKind::Account => None,
+            TokenKind::Node => Some((TOKEN_PREFIX, "token")),
+            TokenKind::Replication => Some((REPLICATION_TOKEN_PREFIX, "replication_token")),
+            TokenKind::ReplicationPush => {
+                Some((REPLICATION_PUSH_TOKEN_PREFIX, "replication_push_token"))
+            }
+        }
+    }
+
+    /// The prefix of such a credential's id, e.g. `node` in `node:laptop`.
+    fn id_prefix(self) -> &'static str {
+        match self {
+            TokenKind::Account => "tok",
+            TokenKind::Node => "node",
+            TokenKind::Replication => "replication",
+            TokenKind::ReplicationPush => "replication_push",
+        }
+    }
+}
+
+/// A credential as administrators see it. The secret is not kept anywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenInfo {
+    /// Names exactly one credential: `tok_…`, or `<kind>:<label>`.
+    pub id: String,
+    pub kind: TokenKind,
+    pub label: String,
+    /// The account an account token acts for.
+    pub username: Option<String>,
+    pub scopes: Vec<String>,
+    /// False once revoked, or while its account is disabled.
     pub enabled: bool,
 }
 
@@ -367,6 +424,45 @@ impl TokenStore {
             .collect()
     }
 
+    /// Every credential, sorted by kind and label.
+    pub fn token_infos(&self) -> Vec<TokenInfo> {
+        let labelled = |kind: TokenKind, labels: &HashMap<Blake3, String>| {
+            labels
+                .values()
+                .map(|label| TokenInfo {
+                    id: format!("{}:{label}", kind.id_prefix()),
+                    kind,
+                    label: label.clone(),
+                    username: None,
+                    scopes: Vec::new(),
+                    enabled: true,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut infos = labelled(TokenKind::Node, &self.tokens_by_hash);
+        infos.extend(labelled(
+            TokenKind::Replication,
+            &self.replication_pull_by_hash,
+        ));
+        infos.extend(labelled(
+            TokenKind::ReplicationPush,
+            &self.replication_push_by_hash,
+        ));
+        infos.extend(self.user_tokens.iter().map(|token| {
+            let account = self.account_by_id(&token.account_id);
+            TokenInfo {
+                id: token.id.clone(),
+                kind: TokenKind::Account,
+                label: token.label.clone(),
+                username: account.map(|account| account.username.clone()),
+                scopes: token.scopes.clone(),
+                enabled: token.enabled && account.is_some_and(|account| account.enabled),
+            }
+        }));
+        infos.sort_by(|a, b| (a.kind as u8, &a.label, &a.id).cmp(&(b.kind as u8, &b.label, &b.id)));
+        infos
+    }
+
     /// Returns the label of the matching token, if any.
     pub fn verify(&self, presented: &str) -> Option<&str> {
         let presented = Blake3::of(presented.as_bytes());
@@ -484,7 +580,7 @@ impl TokenStore {
     /// Adopt freshly loaded durable credentials, keeping node-local sessions
     /// and reservations, and revoking sessions whose account no longer
     /// permits them.
-    fn replace_credentials(&mut self, fresh: TokenStore) {
+    pub(crate) fn replace_credentials(&mut self, fresh: TokenStore) {
         let stale_accounts: Vec<String> = self
             .accounts
             .iter()
@@ -745,38 +841,7 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
-    mint_with_actor(engine, label, None)
-}
-
-/// Mint a node token and record the administrative actor in the audit trail.
-pub fn mint_with_actor<D, C>(
-    engine: &mut Engine<D, C>,
-    label: &str,
-    actor_account_id: Option<&str>,
-) -> Result<MintedToken>
-where
-    D: lg_core::durability::Durability + Clone,
-    C: lg_core::chunk::Chunker,
-{
-    let secret = random_secret()?;
-    let hash = Blake3::of(secret.as_bytes());
-    let event = make_security_event(
-        actor_account_id,
-        None,
-        None,
-        "token.minted",
-        "node token minted",
-    )?;
-    commit_config_with_event(
-        engine,
-        format!("{TOKEN_PREFIX}{label}"),
-        hash.to_hex(),
-        event,
-    )?;
-    Ok(MintedToken {
-        label: label.to_string(),
-        secret,
-    })
+    mint_labelled(engine, TokenKind::Node, label, None)
 }
 
 /// Mint a credential that lets a synchronous-replication primary push history
@@ -787,25 +852,7 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
-    let secret = random_secret()?;
-    let hash = Blake3::of(secret.as_bytes());
-    let event = make_security_event(
-        None,
-        None,
-        None,
-        "replication_push_token.minted",
-        "replication push token minted",
-    )?;
-    commit_config_with_event(
-        engine,
-        format!("{REPLICATION_PUSH_TOKEN_PREFIX}{label}"),
-        hash.to_hex(),
-        event,
-    )?;
-    Ok(MintedToken {
-        label: label.to_string(),
-        secret,
-    })
+    mint_labelled(engine, TokenKind::ReplicationPush, label, None)
 }
 
 /// Mint a token restricted to replication control-plane endpoints.
@@ -814,13 +861,68 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
-    mint_replication_with_actor(engine, label, None)
+    mint_labelled(engine, TokenKind::Replication, label, None)
 }
 
-/// Mint a replication token and record the administrative actor in the audit
-/// trail.
-pub fn mint_replication_with_actor<D, C>(
+/// Mint any kind of credential and attribute it to an administrator. The
+/// secret is returned once, next to what was recorded.
+pub fn mint_token<D, C>(
     engine: &mut Engine<D, C>,
+    kind: TokenKind,
+    label: &str,
+    username: Option<&str>,
+    actor_account_id: Option<&str>,
+) -> Result<(TokenInfo, String)>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
+    let invalid = |message: &str| lg_core::Error::InvalidInput(message.to_string());
+    let label = label.trim();
+    if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS {
+        return Err(invalid("a token label must have 1 to 100 characters"));
+    }
+    if label.chars().any(char::is_control) {
+        return Err(invalid("a token label must not contain control characters"));
+    }
+    let (id, secret) = match (kind, username) {
+        (TokenKind::Account, Some(username)) => {
+            let store = TokenStore::load(engine)?;
+            let account = store
+                .account_by_username(&normalize_username(username)?)
+                .ok_or_else(|| {
+                    lg_core::Error::NotFound(format!("account not found: {username}"))
+                })?;
+            mint_account_token(
+                engine,
+                account,
+                label,
+                vec!["objects:read".to_string(), "objects:write".to_string()],
+                actor_account_id,
+            )?
+        }
+        (TokenKind::Account, None) => {
+            return Err(invalid("name the account the token is for"));
+        }
+        (_, Some(_)) => {
+            return Err(invalid("only an account token belongs to an account"));
+        }
+        (_, None) => {
+            let minted = mint_labelled(engine, kind, label, actor_account_id)?;
+            (format!("{}:{label}", kind.id_prefix()), minted.secret)
+        }
+    };
+    let info = TokenStore::load(engine)?
+        .token_infos()
+        .into_iter()
+        .find(|info| info.id == id)
+        .ok_or_else(|| lg_core::Error::NotFound(format!("token not found: {id}")))?;
+    Ok((info, secret))
+}
+
+fn mint_labelled<D, C>(
+    engine: &mut Engine<D, C>,
+    kind: TokenKind,
     label: &str,
     actor_account_id: Option<&str>,
 ) -> Result<MintedToken>
@@ -828,21 +930,29 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
+    let Some((prefix, name)) = kind.labelled() else {
+        return Err(lg_core::Error::InvalidInput(
+            "an account token needs an account".to_string(),
+        ));
+    };
+    let key = format!("{prefix}{label}");
+    // The label is the identity. Replacing it would silently cut off whoever
+    // holds the credential that has it now.
+    if engine.config(&key)?.is_some_and(|hash| !hash.is_empty()) {
+        return Err(lg_core::Error::InvalidInput(format!(
+            "a token labelled {label:?} already exists; revoke it first or choose another label"
+        )));
+    }
     let secret = random_secret()?;
     let hash = Blake3::of(secret.as_bytes());
     let event = make_security_event(
         actor_account_id,
         None,
         None,
-        "replication_token.minted",
-        "replication token minted",
+        &format!("{name}.minted"),
+        "token minted",
     )?;
-    commit_config_with_event(
-        engine,
-        format!("{REPLICATION_TOKEN_PREFIX}{label}"),
-        hash.to_hex(),
-        event,
-    )?;
+    commit_config_with_event(engine, key, hash.to_hex(), event)?;
     Ok(MintedToken {
         label: label.to_string(),
         secret,
@@ -1102,17 +1212,21 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
-    mint_user_token_with_actor(engine, account, label, scopes, None)
+    let (_, secret) = mint_account_token(engine, account, label, scopes, None)?;
+    Ok(MintedToken {
+        label: label.to_string(),
+        secret,
+    })
 }
 
-/// Mint a user-scoped token and attribute the operation to an administrator.
-pub fn mint_user_token_with_actor<D, C>(
+/// Returns the new token's id and its secret.
+fn mint_account_token<D, C>(
     engine: &mut Engine<D, C>,
     account: &Account,
     label: &str,
     scopes: Vec<String>,
     actor_account_id: Option<&str>,
-) -> Result<MintedToken>
+) -> Result<(String, String)>
 where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
@@ -1137,10 +1251,7 @@ where
         "user token minted",
     )?;
     commit_config_with_event(engine, format!("{USER_TOKEN_PREFIX}{id}"), value, event)?;
-    Ok(MintedToken {
-        label: label.to_string(),
-        secret,
-    })
+    Ok((id, secret))
 }
 
 pub fn set_account_enabled<D, C>(
@@ -1195,10 +1306,10 @@ where
     Ok(count)
 }
 
-/// Revoke a token selected by its operator-visible label.
-pub fn revoke_token_by_label<D, C>(
+/// Revoke the credential with this id.
+pub fn revoke_token<D, C>(
     engine: &mut Engine<D, C>,
-    label: &str,
+    id: &str,
     actor_account_id: Option<&str>,
 ) -> Result<()>
 where
@@ -1206,11 +1317,7 @@ where
     C: lg_core::chunk::Chunker,
 {
     let store = TokenStore::load(engine)?;
-    if let Some(token) = store
-        .user_tokens()
-        .iter()
-        .find(|token| token.label == label && token.enabled)
-    {
+    if let Some(token) = store.user_tokens().iter().find(|token| token.id == id) {
         let mut revoked = token.clone();
         revoked.enabled = false;
         let value = serde_json::to_string(&revoked).map_err(|e| {
@@ -1221,39 +1328,72 @@ where
             Some(&token.account_id),
             Some(&token.id),
             "user_token.revoked",
-            "user token revoked by label",
+            "user token revoked",
         )?;
-        commit_config_with_event(
-            engine,
-            format!("{USER_TOKEN_PREFIX}{}", token.id),
-            value,
-            event,
-        )?;
-        return Ok(());
+        return commit_config_with_event(engine, format!("{USER_TOKEN_PREFIX}{id}"), value, event);
     }
-    for (prefix, action) in [
-        (TOKEN_PREFIX, "token.revoked"),
-        (REPLICATION_TOKEN_PREFIX, "replication_token.revoked"),
-        (
-            REPLICATION_PUSH_TOKEN_PREFIX,
-            "replication_push_token.revoked",
-        ),
-    ] {
-        if engine.config(&format!("{prefix}{label}"))?.is_some() {
-            let event = make_security_event(
-                actor_account_id,
-                None,
-                None,
-                action,
-                "token revoked by label",
-            )?;
-            commit_config_with_event(engine, format!("{prefix}{label}"), String::new(), event)?;
-            return Ok(());
-        }
+    let found = store.token_infos().into_iter().find(|info| info.id == id);
+    let Some((info, (prefix, name))) =
+        found.and_then(|info| info.kind.labelled().map(|place| (info, place)))
+    else {
+        return Err(lg_core::Error::NotFound(format!("token not found: {id}")));
+    };
+    let event = make_security_event(
+        actor_account_id,
+        None,
+        None,
+        &format!("{name}.revoked"),
+        "token revoked",
+    )?;
+    commit_config_with_event(
+        engine,
+        format!("{prefix}{}", info.label),
+        String::new(),
+        event,
+    )
+}
+
+/// Find the one credential a person means by `name`: its id, or its label if
+/// no other working credential has the same one.
+pub fn find_token<'a>(tokens: &'a [TokenInfo], name: &str) -> Result<&'a TokenInfo> {
+    if let Some(token) = tokens.iter().find(|token| token.id == name) {
+        return Ok(token);
     }
-    Err(lg_core::Error::NotFound(format!(
-        "token not found: {label}"
-    )))
+    let mut matching = tokens
+        .iter()
+        .filter(|token| token.label == name && token.enabled);
+    match (matching.next(), matching.next()) {
+        (Some(token), None) => Ok(token),
+        (None, _) => Err(lg_core::Error::NotFound(format!("token not found: {name}"))),
+        (Some(first), Some(second)) => Err(lg_core::Error::InvalidInput(format!(
+            "several tokens are labelled {name:?}, among them {} and {}; name one by its id",
+            first.id, second.id
+        ))),
+    }
+}
+
+/// Stop a Drop link from accepting anything more.
+pub fn revoke_drop_token<D, C>(
+    engine: &mut Engine<D, C>,
+    id: &str,
+    actor_account_id: Option<&str>,
+) -> Result<()>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
+    let key = format!("{DROP_TOKEN_PREFIX}{id}");
+    if engine.config(&key)?.is_none_or(|value| value.is_empty()) {
+        return Err(lg_core::Error::NotFound("drop token not found".to_string()));
+    }
+    let event = make_security_event(
+        actor_account_id,
+        None,
+        None,
+        "drop_token.revoked",
+        "drop link revoked",
+    )?;
+    commit_config_with_event(engine, key, String::new(), event)
 }
 
 pub fn set_account_enabled_with_actor<D, C>(
@@ -1726,11 +1866,13 @@ where
     }
     let rand = random_secret()?;
     let id = format!("drp_{}", &rand[..16]);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let expires_at_unix_ms = now_ms + (expires_in_secs * 1000);
+    let now_ms = now_ms();
+    let expires_at_unix_ms = expires_in_secs
+        .checked_mul(1000)
+        .and_then(|lifetime| now_ms.checked_add(lifetime))
+        .ok_or_else(|| {
+            lg_core::Error::InvalidInput("the drop link's lifetime is too long".to_string())
+        })?;
 
     let token = DropToken {
         id: id.clone(),
@@ -1744,7 +1886,14 @@ where
 
     let serialized = serde_json::to_string(&token)
         .map_err(|e| lg_core::Error::Encode(format!("failed to serialize drop token: {e}")))?;
-    engine.set_config(&format!("{DROP_TOKEN_PREFIX}{id}"), &serialized)?;
+    // The id is the capability itself, so the event must not name it.
+    let event = make_security_event(None, None, None, "drop_token.minted", "drop link created")?;
+    commit_config_with_event(
+        engine,
+        format!("{DROP_TOKEN_PREFIX}{id}"),
+        serialized,
+        event,
+    )?;
 
     Ok(token)
 }

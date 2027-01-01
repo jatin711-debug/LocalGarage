@@ -9,10 +9,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::{Args, Parser, Subcommand};
 use lg_core::durability::PlatformDurability;
 use lg_core::engine::{Engine, EngineConfig};
-use lg_daemon::auth::{mint, mint_replication, TokenStore};
+use lg_daemon::auth::TokenStore;
 use lg_daemon::tls::{ensure_node_certificate, TlsConfig};
 use lg_daemon::{serve, AppState, DaemonConfig};
 use lg_sdk::Client;
+
+mod tokens;
+
+use tokens::TokenCommands;
 
 #[derive(Parser)]
 #[command(
@@ -79,9 +83,6 @@ struct ServeArgs {
     /// Path to 32-byte binary or 64-char hex key file for at-rest encryption.
     #[arg(long)]
     key_file: Option<PathBuf>,
-    /// Skip directory mutual exclusion locking (for exotic filesystems or sandbox debugging).
-    #[arg(long)]
-    skip_lock: bool,
     /// Root directory for verified backup bundles (default: <PATH>/backups).
     #[arg(long)]
     backup_root: Option<PathBuf>,
@@ -393,7 +394,7 @@ enum Commands {
         #[arg(long, default_value_t = 100)]
         limit: usize,
         #[arg(long)]
-        token: String,
+        token: Option<String>,
         #[arg(long)]
         insecure: bool,
         #[arg(long)]
@@ -420,37 +421,6 @@ enum ServiceCommands {
 }
 
 #[derive(Subcommand)]
-enum TokenCommands {
-    /// Mint a new bearer token and persist its hash in the journal.
-    Mint {
-        /// Path to the data directory.
-        path: PathBuf,
-        /// Human-readable label for this token.
-        label: String,
-        /// Skip directory mutual exclusion locking.
-        #[arg(long)]
-        skip_lock: bool,
-        /// Mint a credential accepted only by replication control-plane routes.
-        #[arg(long)]
-        replication: bool,
-        /// Mint a credential a synchronous-replication primary uses to push
-        /// history into this node (started with --accept-sync-replication).
-        #[arg(long, conflicts_with = "replication")]
-        replication_push: bool,
-    },
-    /// List active token labels.
-    List {
-        /// Path to the data directory.
-        path: PathBuf,
-        /// Skip directory mutual exclusion locking.
-        #[arg(long)]
-        skip_lock: bool,
-    },
-    /// Revoke a token by its operator-visible label.
-    Revoke { path: PathBuf, label: String },
-}
-
-#[derive(Subcommand)]
 enum BackupCommands {
     /// Start an administrator-authorized online backup job.
     Start {
@@ -460,8 +430,10 @@ enum BackupCommands {
         /// this the job fails and names them.
         #[arg(long)]
         allow_damaged: bool,
+        /// Administrator bearer token. Prefer LG_TOKEN, which other users
+        /// of this machine cannot see.
         #[arg(long)]
-        token: String,
+        token: Option<String>,
         #[arg(long)]
         insecure: bool,
         #[arg(long)]
@@ -471,8 +443,10 @@ enum BackupCommands {
     Status {
         endpoint: String,
         job_id: String,
+        /// Administrator bearer token. Prefer LG_TOKEN, which other users
+        /// of this machine cannot see.
         #[arg(long)]
-        token: String,
+        token: Option<String>,
         #[arg(long)]
         insecure: bool,
         #[arg(long)]
@@ -576,6 +550,22 @@ enum DropCommands {
         #[arg(long)]
         ca_cert: Option<PathBuf>,
     },
+    /// Stop a Magic Drop link from accepting files. What was received stays.
+    Revoke {
+        /// Remote node endpoint URL.
+        endpoint: String,
+        /// The link's token id, as shown by `lg drop list`.
+        id: String,
+        /// Bearer authentication token for the node.
+        #[arg(long)]
+        token: Option<String>,
+        /// Trust self-signed TLS certificates without validation.
+        #[arg(long)]
+        insecure: bool,
+        /// Path to custom CA certificate PEM file.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+    },
     /// List active Magic Drop upload links.
     List {
         /// Remote node endpoint URL.
@@ -616,6 +606,12 @@ fn main() -> ExitCode {
 
     if let Err(e) = runtime.block_on(run(cli)) {
         eprintln!("error: {e}");
+        if let Some(lg_core::Error::DataDirLocked { .. }) = e.downcast_ref() {
+            eprintln!(
+                "The node is running. Stop it first, or use a command that talks to it: \
+                 `lg token` and `lg drop` take its URL, and the dashboard manages accounts."
+            );
+        }
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -739,7 +735,6 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 accept_sync_replication,
                 passphrase,
                 key_file,
-                skip_lock,
                 backup_root,
                 scrub_interval_hours,
                 scrub_rate,
@@ -754,9 +749,6 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 faces_api_key,
                 faces_allow_encrypted,
             } = *serve_args;
-            if skip_lock {
-                std::env::set_var("LG_SKIP_LOCK", "1");
-            }
             let salt = lg_core::engine::Layout::new(&path).load_salt()?;
             let master_key = load_master_key(passphrase, key_file, salt.as_deref())?;
             if master_key.is_some() && salt.is_none() {
@@ -1138,54 +1130,7 @@ Start-Service -Name "LocalGarage""#,
                 Ok(())
             }
         },
-        Commands::Token { cmd } => match cmd {
-            TokenCommands::Mint {
-                path,
-                label,
-                skip_lock,
-                replication,
-                replication_push,
-            } => {
-                if skip_lock {
-                    std::env::set_var("LG_SKIP_LOCK", "1");
-                }
-                let (mut engine, _) =
-                    Engine::open(&path, PlatformDurability, EngineConfig::default())?;
-                let minted = if replication_push {
-                    lg_daemon::auth::mint_replication_push(&mut engine, &label)?
-                } else if replication {
-                    mint_replication(&mut engine, &label)?
-                } else {
-                    mint(&mut engine, &label)?
-                };
-                println!("Token minted successfully!");
-                println!("Label:  {}", minted.label);
-                println!("Token:  {}", minted.secret);
-                println!(
-                    "\nStore this token securely; only its cryptographic hash is saved in the journal."
-                );
-                Ok(())
-            }
-            TokenCommands::List { path, skip_lock } => {
-                if skip_lock {
-                    std::env::set_var("LG_SKIP_LOCK", "1");
-                }
-                let (engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
-                let tokens = TokenStore::load(&engine)?;
-                println!("Active tokens ({}):", tokens.len());
-                for label in tokens.labels() {
-                    println!("  - {label}");
-                }
-                Ok(())
-            }
-            TokenCommands::Revoke { path, label } => {
-                let (mut engine, _) =
-                    Engine::open(&path, PlatformDurability, EngineConfig::default())?;
-                lg_daemon::auth::revoke_token_by_label(&mut engine, &label, None)?;
-                println!("Token revoked: {label}");
-                Ok(())
-            }
-        },
+        Commands::Token { cmd } => tokens::run(cmd).await,
         Commands::User { cmd } => match cmd {
             UserCommands::Create {
                 path,
@@ -1408,6 +1353,20 @@ Start-Service -Name "LocalGarage""#,
                     println!("========================================================================\n");
                     Ok(())
                 }
+                DropCommands::Revoke {
+                    endpoint,
+                    id,
+                    token,
+                    insecure,
+                    ca_cert,
+                } => {
+                    let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
+                    if !client.revoke_drop_token(&id).await? {
+                        return Err(format!("no such Magic Drop link: {id}").into());
+                    }
+                    println!("Magic Drop link revoked: {id}");
+                    Ok(())
+                }
                 DropCommands::List {
                     endpoint,
                     token,
@@ -1470,7 +1429,7 @@ Start-Service -Name "LocalGarage""#,
                 insecure,
                 ca_cert,
             } => {
-                let client = create_client(&endpoint, Some(token), insecure, ca_cert.as_ref())?;
+                let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
                 let job = client.start_backup_with(&name, allow_damaged).await?;
                 println!(
                     "Backup job started: {}",
@@ -1485,7 +1444,7 @@ Start-Service -Name "LocalGarage""#,
                 insecure,
                 ca_cert,
             } => {
-                let client = create_client(&endpoint, Some(token), insecure, ca_cert.as_ref())?;
+                let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
                 let job = client.backup_status(&job_id).await?;
                 println!("{job}");
                 Ok(())
@@ -2078,7 +2037,7 @@ Start-Service -Name "LocalGarage""#,
             insecure,
             ca_cert,
         } => {
-            let client = create_client(&endpoint, Some(token), insecure, ca_cert.as_ref())?;
+            let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
             let audit = client.audit(after, limit).await?;
             println!("{audit}");
             Ok(())
@@ -2435,7 +2394,9 @@ mod tests {
             ..EngineConfig::default()
         };
         let (mut engine, _) = Engine::open(&root, PlatformDurability, config).unwrap();
-        let admin = mint(&mut engine, "primary").unwrap().secret;
+        let admin = lg_daemon::auth::mint(&mut engine, "primary")
+            .unwrap()
+            .secret;
         let account = create_account(
             &mut engine,
             "quota",

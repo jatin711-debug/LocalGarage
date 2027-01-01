@@ -212,3 +212,48 @@ async fn sdk_get_range_inline_and_suffix() {
     let slice2 = client.get_range("alphabet.txt", 10, None).await.unwrap();
     assert_eq!(slice2, b"abcdefghijklmnopqrstuvwxyz");
 }
+
+/// The way from a fresh node to a first token without stopping it: sign in
+/// with the administrator's password and mint one.
+#[tokio::test]
+async fn a_signed_in_administrator_mints_and_revokes_tokens() {
+    use lg_sdk::TokenKind;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("data");
+    init(&root).unwrap();
+    let (mut engine, _) = Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
+    lg_daemon::auth::create_account(&mut engine, "root", "a-long-password", "admin", None).unwrap();
+    let tokens = TokenStore::load(&engine).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let state = AppState::new(engine, tokens, DaemonConfig::default());
+    tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+
+    let anonymous = Client::new(&endpoint).unwrap();
+    assert!(anonymous.sign_in("root", "wrong-password").await.is_err());
+    let admin = anonymous.sign_in("root", "a-long-password").await.unwrap();
+    let minted = admin
+        .mint_token(TokenKind::Account, "laptop", Some("root"))
+        .await
+        .unwrap();
+    assert_eq!(minted.info.username.as_deref(), Some("root"));
+    let link = admin
+        .create_drop_token("party", "drops/party", 3600, None)
+        .await
+        .unwrap();
+
+    let laptop = Client::with_token(&endpoint, &minted.token).unwrap();
+    laptop.put("hello.txt", &b"hi"[..]).await.unwrap();
+    assert_eq!(laptop.list_tokens().await.unwrap().len(), 1);
+    assert!(laptop.revoke_drop_token(&link.id).await.unwrap());
+    assert!(!laptop.revoke_drop_token(&link.id).await.unwrap());
+
+    assert!(admin.revoke_token(&minted.info.id).await.unwrap());
+    assert!(laptop.list("", None, None).await.is_err());
+    assert!(!admin.revoke_token("node:unknown").await.unwrap());
+
+    let after = admin.clone();
+    admin.sign_out().await.unwrap();
+    assert!(after.list_tokens().await.is_err(), "the session has ended");
+}

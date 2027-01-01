@@ -335,11 +335,11 @@ Shortcuts: `1`–`5` or `Tab` to switch views, `j/k` to move, `/` to filter, `R`
 - `lg gc <PATH> [--apply]` — Preview (default) or reclaim unreferenced chunks past the 30-day grace period.
 - `lg compact <PATH> [--older-than-secs <SECS>]` — Copy live journal records forward and drop old segments.
 - `lg rebuild-index <PATH>` — Rebuild `index.db` from LSN 0 by replaying the journal. Refuses if acknowledged history is damaged or missing; `--salvage-journal` accepts that loss and keeps the cut history as `*.orphan`.
-- `lg backup start|status|verify` and `lg restore <BUNDLE_DIR> <EMPTY_TARGET_DIR>` — Verified online backups and full-scrub restores onto a clean target.
+- `lg backup start|status`, `lg verify-backup <BUNDLE_DIR>` and `lg restore <BUNDLE_DIR> <EMPTY_TARGET_DIR>` — Verified online backups and full-scrub restores onto a clean target.
 
 ### Accounts, Tokens, Data, WebDAV & P2P
 - `lg user create|list|token|disable|enable|reset-password|delete` — Manage local accounts, quotas, and user-scoped tokens.
-- `lg token mint|list|revoke` — Mint service/replication tokens (`--replication`, `--replication-push`).
+- `lg token mint|list|revoke <URL|PATH>` — Manage bearer tokens on a running node (`--token`/`LG_TOKEN`, or `--admin-username <USER> --admin-password-stdin`) or in the directory of a stopped one. `--user <NAME>` limits a token to one account; `--replication`, `--replication-push` mint replication credentials.
 - `lg put|get|list|delete|health|metrics|audit` — Fast streaming CLI client operations (reads `LG_TOKEN`).
 - `lg mount <ENDPOINT> <MOUNT_PATH> [--token <TOKEN>] [--read-only]` — Private loopback WebDAV bridge with per-mount credentials.
 - `lg p2p ticket <PATH>` / `lg p2p sync <PATH> <TICKET>` / `lg discover` — TLS-pinned WAN P2P sync and LAN UDP discovery.
@@ -395,7 +395,7 @@ Authenticate via `Authorization: Bearer <TOKEN>` or browser session cookie (`POS
 - **People**: `GET|POST /v1/people`, `PATCH|DELETE /v1/people/{id}`, `POST /v1/people/{id}/confirm`, `POST /v1/people/{id}/reject`.
 - **Resumable Uploads**: `POST /v1/uploads/sessions`, `PUT /v1/uploads/sessions/{id}/chunks/{seq}`, `GET /v1/uploads/sessions/{id}`, `POST /v1/uploads/sessions/{id}/commit`, `DELETE /v1/uploads/sessions/{id}`.
 - **Trash**: `GET /v1/trash`, `POST /v1/trash/restore`, `POST /v1/trash/restore-all`, `POST /v1/trash/purge`, `DELETE /v1/trash`.
-- **System & Admin**: `GET /v1/health`, `GET /v1/metrics` (Prometheus format, admin only), `GET /v1/system/diagnostics`, `POST /v1/system/{pack,scrub,gc,compact,backups}`, `GET /v1/admin/{users,audit}`.
+- **System & Admin**: `GET /v1/health`, `GET /v1/metrics` (Prometheus format, admin only), `GET /v1/system/diagnostics`, `POST /v1/system/{pack,scrub,gc,compact,backups}`, `GET /v1/admin/{users,audit}`, `GET|POST /v1/admin/tokens`, `DELETE /v1/admin/tokens/{id}`, `DELETE /v1/drop-tokens/{id}`.
 
 Structured JSON errors (`{"error": "...", "kind": "<slug>"}`):
 - `503 index_behind` (`"committed": true`, `"durable_through_lsn"`) — write **is durable**; retry with the same `x-lg-idempotency-key`.
