@@ -1,3 +1,4 @@
+import { randomId, retrying } from "./http";
 import { encodeObjectPath } from "./timeline";
 import type { SearchMode } from "./types";
 
@@ -57,26 +58,25 @@ export type RequestFn = (path: string, init?: RequestInit) => Promise<any>;
 /**
  * Upload a single file using direct `PUT` for files `<= 4 MiB` (1 RTT) and
  * 3-way concurrent chunk staging for larger files, reporting progress cleanly.
+ * Every step is repeated while the connection is gone: the key and the chunk's
+ * position make sure that nothing is stored twice.
  */
 export async function uploadSingleFile(
   file: File,
   req: RequestFn,
   onProgress: (percent: number) => void,
 ): Promise<void> {
-  const key = typeof crypto !== "undefined" && "randomUUID" in crypto
-    ? crypto.randomUUID().replace(/-/g, "")
-    : `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`;
-
   if (file.size <= DIRECT_PUT_LIMIT) {
     onProgress(18);
-    await req(objectApiUrl(file.name), {
+    const key = randomId();
+    await retrying(() => req(objectApiUrl(file.name), {
       method: "PUT",
       headers: {
         "Content-Type": file.type || "application/octet-stream",
         "x-lg-idempotency-key": key,
       },
       body: file,
-    });
+    }));
     onProgress(100);
     return;
   }
@@ -94,14 +94,14 @@ export async function uploadSingleFile(
     await runPool(seqs, 3, async (seq) => {
       const start = seq * CHUNK_SIZE;
       const chunk = file.slice(start, Math.min(file.size, start + CHUNK_SIZE));
-      await req(
+      await retrying(() => req(
         `/v1/uploads/sessions/${encodeURIComponent(sessionId!)}/chunks/${seq}`,
         {
           method: "PUT",
           headers: { "Content-Type": file.type || "application/octet-stream" },
           body: chunk,
         },
-      );
+      ));
       completed += 1;
       onProgress(Math.min(94, (completed / totalChunks) * 94));
     });

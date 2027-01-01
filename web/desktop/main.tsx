@@ -17,6 +17,7 @@ import type {
 import { DATE_RETRIES, DATE_RETRY_MS, groupObjectsByTimeline, timelineTimestamp } from "../src/shared/timeline";
 import type { TimelineBucket } from "../src/shared/timeline";
 import { objectApiUrl, runPool, SMART_TAG_META, thumbnailApiUrl, uploadSingleFile } from "../src/shared/helpers";
+import { checkSessionKept, endsSession, randomId, responseError, SESSION_ENDED } from "../src/shared/http";
 import { restoreVersionInit, VERSIONS_NOTE, versionTime, versionsUrl } from "../src/shared/versions";
 import type { FileVersion, VersionsResponse } from "../src/shared/versions";
 import { appendTrashPage, bulkTrashDescription, bulkTrashTitle, nextTrashCursor, trashCountLabel, trashPageUrl } from "../src/shared/trash";
@@ -80,6 +81,9 @@ type DeleteProgressState = {
   totalBytes: number;
 };
 
+/** Set by `App`, which shows the sign-in page. */
+let onSessionEnded = () => {};
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = (init.method || "GET").toUpperCase();
   const headers = new Headers(init.headers);
@@ -93,18 +97,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers,
   });
   if (!response.ok) {
-    let message = `${response.status} ${response.statusText}`;
-    try {
-      const body = (await response.json()) as {
-        error?: string;
-        message?: string;
-        code?: string;
-      };
-      message = body.error || body.message || body.code || message;
-    } catch (_) {
-      // Preserve the HTTP status when an error response is not JSON.
-    }
-    throw new Error(message);
+    if (endsSession(path, response.status)) onSessionEnded();
+    throw await responseError(response);
   }
   return response.status === 204 ? (null as T) : ((await response.json()) as T);
 }
@@ -307,7 +301,7 @@ function AuthFrame({ children }: { children: ReactNode }) {
   );
 }
 
-function Login({ onLogin }: { onLogin: (user: SessionUser) => void }) {
+function Login({ notice, onLogin }: { notice: string; onLogin: (user: SessionUser) => void }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -322,6 +316,7 @@ function Login({ onLogin }: { onLogin: (user: SessionUser) => void }) {
         body: JSON.stringify({ username, password }),
       });
       csrfToken = result.csrf_token || "";
+      await checkSessionKept(request);
       onLogin(result);
     } catch (cause) {
       setError(errMsg(cause, "Could not sign in"));
@@ -335,6 +330,7 @@ function Login({ onLogin }: { onLogin: (user: SessionUser) => void }) {
         <header>
           <Logo />
           <h2>Sign in to LocalGarage</h2>
+          {notice && !error && <p className="muted" role="status">{notice}</p>}
         </header>
         <label className="field">
           Username
@@ -1247,7 +1243,7 @@ function Library({
     setUploadPanelOpen(true);
     const queue = files.map((file) => ({
       file,
-      id: `${file.name}-${crypto.randomUUID()}`,
+      id: `${file.name}-${randomId()}`,
     }));
     setUploadItems((items) =>
       [
@@ -1691,12 +1687,18 @@ const FileCard = memo(function FileCard({ row, look, selecting, selected, onOpen
 function App() {
   const [user, setUser] = useState<SessionUser | null>(null);
   const [loading, setLoading] = useState(true);
+  const [notice, setNotice] = useState("");
   async function refreshUser() {
     const result = await request<SessionUser>("/v1/auth/me");
     csrfToken = result.csrf_token || csrfToken;
     setUser(result);
   }
   useEffect(() => {
+    onSessionEnded = () => {
+      csrfToken = "";
+      setNotice(SESSION_ENDED);
+      setUser(null);
+    };
     void refreshUser()
       .catch(() => setUser(null))
       .finally(() => setLoading(false));
@@ -1706,6 +1708,7 @@ function App() {
       await request("/v1/auth/logout", { method: "POST" });
     } finally {
       csrfToken = "";
+      setNotice("");
       setUser(null);
     }
   }
@@ -1716,7 +1719,7 @@ function App() {
         Opening LocalGarage…
       </div>
     );
-  if (!user) return <Login onLogin={setUser} />;
+  if (!user) return <Login notice={notice} onLogin={setUser} />;
   if (user.must_change_password)
     return <PasswordReset user={user} onComplete={setUser} onLogout={logout} />;
   return (

@@ -6,6 +6,7 @@ import type { IconName } from "./components/ui";
 import type { AdminUser, LibraryObject, SearchMode, SearchStatus, SessionUser, TrashObject } from "./shared/types";
 import { DATE_RETRIES, DATE_RETRY_MS, groupObjectsByTimeline, timelineTimestamp } from "./shared/timeline";
 import { nextSearchMode, objectApiUrl, runPool, SEARCH_MODE_LABELS, SMART_TAG_META, thumbnailApiUrl, uploadSingleFile } from "./shared/helpers";
+import { checkSessionKept, endsSession, randomId, responseError, SESSION_ENDED } from "./shared/http";
 import { restoreVersionInit, VERSIONS_NOTE, versionTime, versionsUrl } from "./shared/versions";
 import type { FileVersion, VersionsResponse } from "./shared/versions";
 import { appendTrashPage, bulkTrashDescription, bulkTrashTitle, nextTrashCursor, trashCountLabel, trashPageUrl } from "./shared/trash";
@@ -77,6 +78,9 @@ function isAbortError(cause: unknown): boolean {
   return cause instanceof DOMException && cause.name === "AbortError";
 }
 
+/** Set by `Root`, which shows the sign-in page. */
+let onSessionEnded = () => {};
+
 async function request(path: string, init?: RequestInit): Promise<any> {
   const method = (init?.method || "GET").toUpperCase();
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -84,12 +88,8 @@ async function request(path: string, init?: RequestInit): Promise<any> {
   if (method !== "GET" && method !== "HEAD" && csrfToken) headers["X-CSRF-Token"] = csrfToken;
   const response = await fetch(path, { credentials: "same-origin", ...init, headers });
   if (!response.ok) {
-    let message = response.status + " " + response.statusText;
-    try {
-      const body = await response.json();
-      message = body.error || body.message || body.code || message;
-    } catch (_) {}
-    throw new Error(message);
+    if (endsSession(path, response.status)) onSessionEnded();
+    throw await responseError(response);
   }
   return response.status === 204 ? null : response.json();
 }
@@ -286,7 +286,7 @@ function LoginFrame(props: { children: ComponentChildren }) {
   </main>;
 }
 
-function Login(props: { onLogin: (user: User) => void }) {
+function Login(props: { notice: string; onLogin: (user: User) => void }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -301,6 +301,7 @@ function Login(props: { onLogin: (user: User) => void }) {
         body: JSON.stringify({ username, password }),
       });
       csrfToken = result.csrf_token || "";
+      await checkSessionKept(request);
       props.onLogin({
         account_id: result.account_id,
         username: result.username,
@@ -324,6 +325,7 @@ function Login(props: { onLogin: (user: User) => void }) {
   return (
     <LoginFrame>
         <h2>Sign in to LocalGarage</h2>
+        {props.notice && !error && <p class="muted" role="status">{props.notice}</p>}
         <form onSubmit={submit}>
           <label>Username<Input value={username} onInput={(e) => setUsername((e.target as HTMLInputElement).value)} required /></label>
           <label>Password<Input type="password" value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} required /></label>
@@ -1133,7 +1135,7 @@ function Library(props: { user: User; logout: () => void }) {
     setUploadFading(false);
     const queue = files.map((file) => ({
       file,
-      id: `${file.name}-${crypto.randomUUID()}`,
+      id: `${file.name}-${randomId()}`,
     }));
     setUploadItems((items) => [
       ...queue.map(({ file, id }) => ({ id, name: file.name, progress: 0, state: "uploading" as const })),
@@ -1255,16 +1257,23 @@ function Pagination(props: { page: number; hasPrevious: boolean; hasNext: boolea
 function Root() {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
+  const [notice, setNotice] = useState("");
+  const show = (next: User | null, why = "") => {
+    if (!next) csrfToken = "";
+    setNotice(why);
+    setUser(next);
+  };
   useEffect(() => {
+    onSessionEnded = () => show(null, SESSION_ENDED);
     void request("/v1/auth/me").then((result) => {
       csrfToken = result.csrf_token || "";
       setUser(result);
     }).catch(() => setUser(null)).finally(() => setLoading(false));
   }, []);
   if (loading) return <div class="boot"><Logo />Connecting…</div>;
-  if (!user) return <Login onLogin={setUser} />;
-  if (user.must_change_password) return <PasswordReset user={user} onComplete={setUser} logout={() => { csrfToken = ""; setUser(null); }} />;
-  return <Library user={user} logout={() => { csrfToken = ""; setUser(null); }} />;
+  if (!user) return <Login notice={notice} onLogin={show} />;
+  if (user.must_change_password) return <PasswordReset user={user} onComplete={show} logout={() => show(null)} />;
+  return <Library user={user} logout={() => show(null)} />;
 }
 
 render(<Root />, document.getElementById("app")!);
