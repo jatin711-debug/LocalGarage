@@ -281,7 +281,7 @@ enum Commands {
         endpoint: String,
         /// Object name on the node (e.g. models/llama.bin).
         name: String,
-        /// Local file to upload.
+        /// Local file to upload, or - to read standard input.
         file: PathBuf,
         /// Bearer authentication token.
         #[arg(long)]
@@ -613,7 +613,11 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Err(e) = runtime.block_on(run(cli)) {
+    let result = runtime.block_on(run(cli));
+    // A backup being copied, or a read from a terminal, is not worth waiting
+    // for: whatever has to survive is durable already.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+    if let Err(e) = result {
         eprintln!("error: {e}");
         if let Some(lg_core::Error::DataDirLocked { .. }) = e.downcast_ref() {
             eprintln!(
@@ -711,6 +715,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             let password = read_stdin_password()?;
+            // Before anything is created: a vault without an administrator is of
+            // no use, and the next attempt would find it in the way.
+            lg_daemon::auth::check_new_account(&username, &password)?;
             let node_id = init(
                 &path,
                 lg_core::engine::InitOptions {
@@ -1873,8 +1880,24 @@ Start-Service -Name "LocalGarage""#,
             ca_cert,
         } => {
             let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
-            let source = tokio::fs::File::open(&file).await?;
-            let len = source.metadata().await?.len();
+            let from_stdin = file == std::path::Path::new("-");
+            let known = if from_stdin {
+                None
+            } else {
+                // A pipe and the files under /proc say that they are empty.
+                let source = tokio::fs::File::open(&file).await?;
+                let metadata = source.metadata().await?;
+                if metadata.is_file() && metadata.len() > 0 {
+                    Some((source, metadata.len()))
+                } else {
+                    let (meta, local) = put_unsized(&client, &name, source).await?;
+                    return report_upload(&meta, &local, &file);
+                }
+            };
+            let Some((source, len)) = known else {
+                let (meta, local) = put_unsized(&client, &name, tokio::io::stdin()).await?;
+                return report_upload(&meta, &local, &file);
+            };
             let pb = byte_progress_bar(len);
             pb.set_message("Uploading...");
             // Stream the file with its length declared (bounded-quota
@@ -1897,29 +1920,10 @@ Start-Service -Name "LocalGarage""#,
                 }
             };
             pb.finish_with_message("Upload complete!");
-            if let Ok(local) = digest_rx.await {
-                if !local.eq_ignore_ascii_case(&meta.content_hash) {
-                    return Err(format!(
-                        "version {} of '{}' was committed with hash {}, but the bytes read from {} hash to {local}",
-                        meta.version,
-                        meta.name,
-                        meta.content_hash,
-                        file.display()
-                    )
-                    .into());
-                }
-            }
-            println!("\n✅ Uploaded successfully!");
-            println!("Object ID:     {}", meta.object_id);
-            println!("Name:          {}", meta.name);
-            println!("Version:       {}", meta.version);
-            println!("Size (bytes):  {}", meta.size);
-            println!("BLAKE3 Hash:   {}", meta.content_hash);
-            println!("LSN:           {}", meta.lsn);
-            if meta.deduplicated {
-                println!("Deduplicated:  Yes");
-            }
-            Ok(())
+            // The digest is missing only when there was nothing to read.
+            let local = digest_rx.await;
+            let local = local.unwrap_or_else(|_| meta.content_hash.clone());
+            report_upload(&meta, &local, &file)
         }
         Commands::Get {
             endpoint,
@@ -2102,6 +2106,93 @@ fn byte_progress_bar(len: u64) -> indicatif::ProgressBar {
 /// Read size for streamed uploads. Each read is one blocking file operation,
 /// so it is kept large.
 const UPLOAD_READ_CHUNK: usize = 1024 * 1024;
+
+/// Chunks of [`put_unsized`] on their way at the same time.
+const UNSIZED_IN_FLIGHT: usize = 3;
+
+/// Upload everything `source` gives until it ends, without knowing beforehand
+/// how much that is. Returns the BLAKE3 digest of what was read as well.
+///
+/// Accounts with a quota have to declare the length of an upload, so anything
+/// that is not over after one chunk goes through an upload session, whose
+/// chunks each have a length.
+async fn put_unsized(
+    client: &lg_sdk::Client,
+    name: &str,
+    mut source: impl tokio::io::AsyncRead + Unpin,
+) -> Result<(lg_sdk::ObjectMeta, String), Box<dyn std::error::Error>> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut hasher = lg_core::Blake3Hasher::new();
+    let mut next = async || -> std::io::Result<lg_sdk::Bytes> {
+        let mut chunk = Vec::with_capacity(64 * 1024);
+        let limit = lg_sdk::SESSION_CHUNK_MAX as u64;
+        (&mut source).take(limit).read_to_end(&mut chunk).await?;
+        hasher.update(&chunk);
+        Ok(chunk.into())
+    };
+
+    let first = next().await?;
+    if first.len() < lg_sdk::SESSION_CHUNK_MAX {
+        let meta = client.put(name, first).await?;
+        return Ok((meta, hasher.finish().to_hex()));
+    }
+    let session = client.create_upload_session(name).await?;
+    let staged = async {
+        let mut sending = tokio::task::JoinSet::new();
+        let (mut seq, mut chunk) = (0u32, first);
+        while !chunk.is_empty() {
+            if sending.len() == UNSIZED_IN_FLIGHT {
+                sending.join_next().await.transpose()?.transpose()?;
+            }
+            let (client, session) = (client.clone(), session.clone());
+            sending.spawn(async move { client.stage_chunk(&session, seq, chunk).await });
+            seq += 1;
+            chunk = next().await?;
+        }
+        while let Some(sent) = sending.join_next().await {
+            sent??;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(client.commit_upload_session(&session).await?)
+    };
+    match staged.await {
+        Ok(meta) => Ok((meta, hasher.finish().to_hex())),
+        Err(error) => {
+            // Nobody knows the session, so nobody could go on with it.
+            let _ = client.abort_upload_session(&session).await;
+            Err(error)
+        }
+    }
+}
+
+/// Say what was uploaded, once it is certain to be what was read.
+fn report_upload(
+    meta: &lg_sdk::ObjectMeta,
+    local: &str,
+    file: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !local.eq_ignore_ascii_case(&meta.content_hash) {
+        return Err(format!(
+            "version {} of '{}' was committed with hash {}, but the bytes read from {} hash to {local}",
+            meta.version,
+            meta.name,
+            meta.content_hash,
+            file.display()
+        )
+        .into());
+    }
+    println!("\n✅ Uploaded successfully!");
+    println!("Object ID:     {}", meta.object_id);
+    println!("Name:          {}", meta.name);
+    println!("Version:       {}", meta.version);
+    println!("Size (bytes):  {}", meta.size);
+    println!("BLAKE3 Hash:   {}", meta.content_hash);
+    println!("LSN:           {}", meta.lsn);
+    if meta.deduplicated {
+        println!("Deduplicated:  Yes");
+    }
+    Ok(())
+}
 
 /// State for [`file_upload_stream`].
 struct UploadSource {
