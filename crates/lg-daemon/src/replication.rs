@@ -174,6 +174,17 @@ fn parse_fingerprint(value: &str) -> Result<[u8; 32], Box<dyn std::error::Error 
 /// promotion naming this node's own identity changes how it starts.
 pub const PROMOTED_NODE_KEY: &str = "replication.promoted_node";
 
+/// Whether this data directory was durably promoted to a primary, which
+/// outlives the replica flags it may still be started with.
+pub fn promoted_here(engine: &crate::DaemonEngine) -> bool {
+    let node_id = engine.node_id().to_string();
+    engine
+        .config(PROMOTED_NODE_KEY)
+        .ok()
+        .flatten()
+        .is_some_and(|node| node == node_id)
+}
+
 /// A follower not heard from for this long no longer holds back journal
 /// compaction. Without an expiry, one decommissioned follower would pin the
 /// journal forever.

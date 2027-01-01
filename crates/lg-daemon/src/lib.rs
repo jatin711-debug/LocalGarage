@@ -207,12 +207,7 @@ impl AppState {
         // A durable promotion of this node outlives the flags it was started
         // with: following again would splice the old primary's history onto
         // writes this node accepted as primary.
-        let promoted_here = engine
-            .config(replication::PROMOTED_NODE_KEY)
-            .ok()
-            .flatten()
-            .is_some_and(|node| node == node_id_str);
-        if promoted_here {
+        if replication::promoted_here(&engine) {
             if config.follow.is_some() || config.accept_sync_replication {
                 tracing::warn!(
                     "this node was promoted to primary; ignoring its replica configuration"

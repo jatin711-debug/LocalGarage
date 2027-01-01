@@ -151,6 +151,11 @@ impl From<&Error> for ApiError {
             Error::SessionChunkTooLarge { .. } => (S::PAYLOAD_TOO_LARGE, "too_large"),
             Error::ObjectTooLarge { .. } => (S::PAYLOAD_TOO_LARGE, "too_large"),
 
+            // Nothing was written. The operator has to restart with the key.
+            Error::VaultLocked | Error::VaultKeyMismatch | Error::KeyRequired => {
+                (S::SERVICE_UNAVAILABLE, "vault_locked")
+            }
+
             Error::ReservedMetaKey { .. } => (S::BAD_REQUEST, "reserved_meta_key"),
             Error::InlineTooLarge { .. } | Error::RecordTooLarge { .. } => {
                 (S::PAYLOAD_TOO_LARGE, "too_large")

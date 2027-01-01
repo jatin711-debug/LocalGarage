@@ -102,11 +102,10 @@ impl Layout {
 
     pub fn load_salt(&self) -> Result<Option<Vec<u8>>> {
         let path = self.salt_file();
-        if path.exists() {
-            let bytes = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
-            Ok(Some(bytes))
-        } else {
-            Ok(None)
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::io(&path, e)),
         }
     }
 }
@@ -347,6 +346,9 @@ pub struct InitOptions {
     pub allow_unsafe_filesystem: bool,
 }
 
+/// Journaled when a vault is first given a key; see [`Engine::unlock`].
+const KEY_CHECK_CONFIG: &str = "vault.key_check";
+
 /// Prepare a fresh data directory and mint its node identity and unique cryptographic salt.
 ///
 /// Refuses a directory on a network or FAT filesystem; see
@@ -453,15 +455,135 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
         self.durability.clone()
     }
 
-    /// Attach a cryptographic suite for transparent zero-knowledge at-rest encryption.
+    /// Attach a cryptographic suite without checking it against the vault.
+    /// Anything that accepts writes should use [`Engine::unlock`].
     pub fn with_crypto(mut self, crypto: crate::crypto::CryptoSuite) -> Self {
         self.crypto = Some(crypto);
         self
     }
 
-    /// Set or update the active cryptographic suite.
+    /// Set or clear the cryptographic suite without checking it against the
+    /// vault. Anything that accepts writes should use [`Engine::unlock`].
     pub fn set_crypto(&mut self, crypto: Option<crate::crypto::CryptoSuite>) {
         self.crypto = crypto;
+    }
+
+    /// Attach the vault key for a node that accepts writes, or confirm that
+    /// the vault needs none. Call this once after opening, before any write.
+    ///
+    /// A key that is not the one the vault was encrypted with is refused
+    /// ([`Error::VaultKeyMismatch`]), and so is a missing one
+    /// ([`Error::VaultLocked`]). Before this check existed both were accepted:
+    /// new files became unreadable with the right passphrase, or were stored in
+    /// the clear.
+    ///
+    /// The first time a vault is given a key, a [`CryptoSuite::key_check`] of
+    /// it is committed to the journal. It is durable when this returns, so no
+    /// object can be encrypted under a key the vault does not record. A vault
+    /// encrypted by an older version has none yet; its key must first decrypt
+    /// an object already stored.
+    pub fn unlock(&mut self, crypto: Option<CryptoSuite>) -> Result<()> {
+        let Some(crypto) = crypto else {
+            self.crypto = None;
+            if self.recorded_key_check()?.is_some() || self.holds_encrypted_data()? {
+                return Err(Error::VaultLocked);
+            }
+            return Ok(());
+        };
+        // A typo in the very first passphrase must not lock the vault to it:
+        // while nothing is encrypted, another key may take its place.
+        if self.holds_encrypted_data()? {
+            self.check_key(&crypto)?;
+        }
+        let check = crypto.key_check();
+        if self.recorded_key_check()?.as_ref() != Some(&check) {
+            self.set_config(KEY_CHECK_CONFIG, &check)?;
+        }
+        self.crypto = Some(crypto);
+        Ok(())
+    }
+
+    /// Whether any object version, in Trash or not, or any upload still in
+    /// flight is encrypted.
+    fn holds_encrypted_data(&self) -> Result<bool> {
+        if !self.index.smallest_encrypted_versions(1)?.is_empty() {
+            return Ok(true);
+        }
+        for session in self.index.sessions()? {
+            if self.index.session_crypto_scheme(&session.session_id)? != Some(0) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// [`Engine::unlock`] for a node that only follows another one's journal.
+    ///
+    /// It may hold encrypted data without the key, because it never writes any
+    /// of its own, and it must not journal anything itself. A wrong key is
+    /// still refused.
+    pub fn unlock_replica(&mut self, crypto: Option<CryptoSuite>) -> Result<()> {
+        if let Some(crypto) = &crypto {
+            self.check_key(crypto)?;
+        }
+        self.crypto = crypto;
+        Ok(())
+    }
+
+    fn recorded_key_check(&self) -> Result<Option<String>> {
+        self.index.config(KEY_CHECK_CONFIG)
+    }
+
+    /// Refuse a key that demonstrably is not this vault's.
+    fn check_key(&self, crypto: &CryptoSuite) -> Result<()> {
+        if let Some(recorded) = self.recorded_key_check()? {
+            return if recorded == crypto.key_check() {
+                Ok(())
+            } else {
+                Err(Error::VaultKeyMismatch)
+            };
+        }
+        // No record: a vault from an older version, or one never encrypted.
+        // One object that decrypts settles it. Several are tried because such
+        // a vault may already hold files written under a mistyped passphrase,
+        // and the smallest are the cheapest to read.
+        const SAMPLES: u32 = 64;
+        let reader = BlobReader::new(self.blobs.root(), self.layout.packs(), Some(crypto.clone()));
+        let mut refused = false;
+        for (object_id, version) in self.index.smallest_encrypted_versions(SAMPLES)? {
+            let (Some(head), Some(body)) = (
+                self.index.version(&object_id, version)?,
+                self.index.planned_body(&object_id, version)?,
+            ) else {
+                continue;
+            };
+            let plan = ReadPlan {
+                head,
+                body: ReadBody::from(body),
+            };
+            match reader.stream(&plan, &mut std::io::sink()) {
+                Ok(_) => return Ok(()),
+                Err(Error::WrongKey) => refused = true,
+                // A damaged or missing payload says nothing about the key.
+                Err(_) => {}
+            }
+        }
+        if refused {
+            return Err(Error::VaultKeyMismatch);
+        }
+        Ok(())
+    }
+
+    /// The crypto scheme for a new upload. Refuses when the vault records a
+    /// key other than the one attached, whatever path attached it: a replica
+    /// promoted without its key must not start storing plaintext.
+    fn write_scheme(&self) -> Result<u8> {
+        match (self.recorded_key_check()?, &self.crypto) {
+            (None, crypto) => Ok(u8::from(crypto.is_some())),
+            (Some(_), None) => Err(Error::VaultLocked),
+            (Some(recorded), Some(crypto)) if recorded == crypto.key_check() => Ok(1),
+            (Some(_), Some(_)) => Err(Error::VaultKeyMismatch),
+        }
     }
 
     /// Access active cryptographic suite if encryption is enabled.
@@ -1067,8 +1189,8 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     pub fn begin_put(&mut self, name: &str) -> Result<Stager<D, C>> {
         self.ensure_index_current()?;
         self.ensure_free_space()?;
+        let scheme = self.write_scheme()?;
         let session_id = new_session_id()?;
-        let scheme = u8::from(self.crypto.is_some());
         self.index
             .create_session(&session_id, name, now_unix_ms())?;
         if let Err(e) = self.index.set_session_crypto_scheme(&session_id, scheme) {
@@ -2946,11 +3068,11 @@ impl<D: Durability + Clone, C: Chunker> Engine<D, C> {
     /// Create a new resumable upload session.
     pub fn create_upload_session(&mut self, name: &str) -> Result<String> {
         self.ensure_free_space()?;
+        let scheme = self.write_scheme()?;
         let now = now_unix_ms();
         let session_id = new_session_id()?;
         self.index.create_session(&session_id, name, now)?;
-        self.index
-            .set_session_crypto_scheme(&session_id, u8::from(self.crypto.is_some()))?;
+        self.index.set_session_crypto_scheme(&session_id, scheme)?;
         Ok(session_id)
     }
 

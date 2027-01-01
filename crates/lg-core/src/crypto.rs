@@ -142,6 +142,19 @@ impl CryptoSuite {
         &self.master_key
     }
 
+    /// A value that identifies this key without revealing it.
+    ///
+    /// Recorded in the journal when a vault is first encrypted, so that a
+    /// mistyped passphrase is noticed at startup rather than after files have
+    /// been written that the right one cannot read. It gives someone holding
+    /// the disk nothing new: any encrypted chunk already tells them whether a
+    /// guessed passphrase is right.
+    pub fn key_check(&self) -> String {
+        let mut hasher = blake3::Hasher::new_keyed(self.master_key.as_bytes());
+        hasher.update(b"LocalGarage.VaultKeyCheck.v1");
+        hasher.finalize().to_hex().to_string()
+    }
+
     /// Deterministically derive a 96-bit (12-byte) convergent nonce from (master_key, plain_chunk).
     pub fn derive_chunk_nonce(&self, plain_bytes: &[u8]) -> [u8; NONCE_LEN] {
         let mut hasher = blake3::Hasher::new_keyed(self.master_key.as_bytes());

@@ -451,6 +451,11 @@ impl Index {
                 [],
             )?;
         }
+        // Created after the column it reads, which older indexes gain above.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_versions_encrypted
+                 ON object_versions(size, object_id, version) WHERE crypto_scheme != 0;",
+        )?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version != SCHEMA_VERSION {
             upgrade(&mut conn)?;
@@ -483,6 +488,23 @@ impl Index {
     /// `JournalWriter::open_with`.
     pub fn resume_from(&self) -> Result<Lsn> {
         Ok(self.last_applied_lsn()?.map_or(0, |lsn| lsn + 1))
+    }
+
+    /// Encrypted object versions, smallest first.
+    pub fn smallest_encrypted_versions(&self, limit: u32) -> Result<Vec<(ObjectId, u64)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT object_id, version FROM object_versions
+             WHERE crypto_scheme != 0 ORDER BY size, object_id, version LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, version) = row?;
+            out.push((ObjectId(bytes16(&id)?), version as u64));
+        }
+        Ok(out)
     }
 
     /// The LSN replay would resume from according to the index file at `path`,

@@ -479,3 +479,36 @@ pub fn run_configs(root: &Path, ack_path: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+/// The passphrases [`run_vault`] and its checks use.
+pub const VAULT_PASSPHRASE: &str = "correct horse battery staple";
+pub const WRONG_PASSPHRASE: &str = "correct horse battery stable";
+/// Objects written by [`run_vault`].
+pub const VAULT_OBJECTS: u32 = 6;
+
+pub fn vault_key(passphrase: &str) -> Result<lg_core::crypto::CryptoSuite> {
+    Ok(lg_core::crypto::CryptoSuite::new(
+        lg_core::crypto::MasterKey::from_passphrase(passphrase, None)?,
+    ))
+}
+
+/// The body [`run_vault`] stores under `vault/{n}`: inline and chunked.
+pub fn vault_body(n: u32) -> Vec<u8> {
+    vec![n as u8 + 1; [100, 30_000][n as usize % 2]]
+}
+
+/// Encrypt an empty vault and fill it. The number of each finished object is
+/// appended to `ack_path` and synced.
+pub fn run_vault(root: &Path, ack_path: &Path) -> Result<()> {
+    use std::io::Write;
+    let io = |e| lg_core::Error::io(ack_path, e);
+    let mut acks = std::fs::File::create(ack_path).map_err(io)?;
+    let mut engine = open(root)?;
+    engine.unlock(Some(vault_key(VAULT_PASSPHRASE)?))?;
+    for n in 0..VAULT_OBJECTS {
+        engine.put(&format!("vault/{n}"), &vault_body(n)[..])?;
+        writeln!(acks, "{n}").map_err(io)?;
+        acks.sync_data().map_err(io)?;
+    }
+    Ok(())
+}

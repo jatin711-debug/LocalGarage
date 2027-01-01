@@ -921,6 +921,87 @@ fn rotten_acknowledged_history_survives_a_restart() {
     check(&case, "after the medium was repaired");
 }
 
+/// A kill at any point while a vault is first encrypted must leave it bound to
+/// its key from the first encrypted object on: never readable under no key,
+/// never writable under another one.
+#[test]
+fn a_kill_while_encrypting_a_vault_never_leaves_its_key_unrecorded() {
+    use lg_core::Error;
+    use lg_testkit::workload::{
+        open, vault_body, vault_key, VAULT_OBJECTS, VAULT_PASSPHRASE, WRONG_PASSPHRASE,
+    };
+
+    let run = |spec: &str| -> usize {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        let ack = tmp.path().join("acks.log");
+        init(&root).unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+            .arg("--vault")
+            .arg(&root)
+            .arg(&ack)
+            .env("LG_FAILPOINTS", spec)
+            .status()
+            .expect("the vault victim should spawn");
+        assert_eq!(status.success(), spec.is_empty(), "{spec}: unexpected exit");
+        let acked = std::fs::read_to_string(&ack).unwrap().lines().count();
+
+        for rebuild in [false, true] {
+            if rebuild {
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = std::fs::remove_file(root.join(format!("index.db{suffix}")));
+                }
+            }
+            let mut engine = open(&root).unwrap();
+            let stored = engine.list("vault/", None, 100).unwrap();
+            assert!(
+                stored.len() >= acked,
+                "{spec}: an acknowledged object is gone"
+            );
+            if !stored.is_empty() {
+                assert!(
+                    matches!(
+                        engine.unlock(Some(vault_key(WRONG_PASSPHRASE).unwrap())),
+                        Err(Error::VaultKeyMismatch)
+                    ),
+                    "{spec}: another key was accepted (rebuild: {rebuild})"
+                );
+                assert!(
+                    matches!(engine.unlock(None), Err(Error::VaultLocked)),
+                    "{spec}: no key was accepted (rebuild: {rebuild})"
+                );
+            }
+            engine
+                .unlock(Some(vault_key(VAULT_PASSPHRASE).unwrap()))
+                .unwrap();
+            for name in stored {
+                let n: u32 = name["vault/".len()..].parse().unwrap();
+                let mut out = Vec::new();
+                engine.get(&name, &mut out).unwrap();
+                assert_eq!(out, vault_body(n), "{spec}: {name}");
+            }
+        }
+        acked
+    };
+
+    assert_eq!(run(""), VAULT_OBJECTS as usize);
+    let killed = specs(
+        &[
+            "journal.before_append",
+            "journal.after_append",
+            "journal.after_sync",
+            "index.before_apply",
+            "index.after_apply",
+        ],
+        &[1, 2, 4],
+    );
+    let acked = run_cases(&killed, |spec| run(spec));
+    assert!(
+        acked.contains(&0) && acked.iter().any(|n| *n >= 2),
+        "{acked:?}"
+    );
+}
+
 /// Longer deterministic restart coverage for nightly and release validation.
 /// The normal PR suite keeps its bounded matrix; this case deliberately
 /// reuses the same vault across many failpoint/rebuild cycles.

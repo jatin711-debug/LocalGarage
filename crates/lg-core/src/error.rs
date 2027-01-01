@@ -101,6 +101,16 @@ pub enum Error {
     #[error("encryption key is required to decrypt this object")]
     KeyRequired,
 
+    /// The vault records an encryption key and none was given. Nothing was
+    /// written: new data would have been stored in the clear.
+    #[error("this vault is encrypted and was started without its key; start it with the original passphrase or key file")]
+    VaultLocked,
+
+    /// The key given is not the one the vault was encrypted with. Nothing was
+    /// written: new data would have been unreadable with the right key.
+    #[error("the passphrase or key does not match the one this vault was encrypted with")]
+    VaultKeyMismatch,
+
     #[error("manifest names chunk {hash} as {expected} bytes but the stored blob is {actual}")]
     ChunkLenMismatch {
         hash: String,

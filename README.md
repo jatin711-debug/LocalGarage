@@ -320,7 +320,7 @@ Shortcuts: `1`–`5` or `Tab` to switch views, `j/k` to move, `/` to filter, `R`
 - `lg init <PATH> [--admin-username <USER>] [--admin-password-stdin] [--allow-unsafe-filesystem]` — Initialize a vault (refuses network mounts and, unless opted in, FAT32/exFAT).
 - `lg serve <PATH> [OPTIONS]` — Start the HTTP/2 + optional TLS daemon:
   - `--bind <ADDR>` (default `127.0.0.1:7700`), `--tls`, `--allow-insecure-cookies`, `--allow-anonymous`, `--backup-root <DIR>`, `--auto-remote`
-  - **Encryption**: `--passphrase <STR>` / `LG_PASSPHRASE`, `--key-file <FILE>` / `LG_ENCRYPTION_KEY`
+  - **Encryption**: `--passphrase <STR>` / `LG_PASSPHRASE`, `--key-file <FILE>` / `LG_KEY_FILE` (64 hex digits, a passphrase, or 32 raw bytes), or `LG_ENCRYPTION_KEY`. Once a vault is encrypted, the daemon refuses to start with a different key or with none
   - **Semantic Search**: `--embedder-url <URL>` / `LG_EMBEDDER_URL`, `--embedder-model <MODEL>` / `LG_EMBEDDER_MODEL`, `--embedder-dim <128|256|512|768>` / `LG_EMBEDDER_DIM`, `--embedder-api-key <KEY>` / `LG_EMBEDDER_API_KEY`, `--embedder-allow-encrypted`
   - **People**: `--faces-url <URL>` / `LG_FACES_URL`, `--faces-model <MODEL>` / `LG_FACES_MODEL`, `--faces-match-threshold <0-1>` / `LG_FACES_MATCH_THRESHOLD`, `--faces-api-key <KEY>` / `LG_FACES_API_KEY`, `--faces-allow-encrypted`
   - **Async Follower**: `--follow <URL> --follow-token <TOKEN> [--follow-ca-cert <PEM> | --follow-insecure]`

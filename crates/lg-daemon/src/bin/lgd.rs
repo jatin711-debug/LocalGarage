@@ -84,8 +84,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            let (engine, recovery) =
+            let (mut engine, recovery) =
                 Engine::open(&root, PlatformDurability, EngineConfig::default())?;
+            // This binary takes no key, so it must not serve an encrypted
+            // vault: it would store new files in the clear.
+            engine.unlock(None)?;
             if recovery.was_dirty() {
                 tracing::warn!(
                     records_applied = recovery.records_applied,

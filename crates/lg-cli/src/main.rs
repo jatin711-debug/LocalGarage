@@ -605,6 +605,47 @@ fn main() -> ExitCode {
     }
 }
 
+/// The vault key from, in order, a passphrase, a key file, or the environment.
+fn load_master_key(
+    passphrase: Option<String>,
+    key_file: Option<PathBuf>,
+    salt: Option<&[u8]>,
+) -> Result<Option<lg_core::crypto::MasterKey>, Box<dyn std::error::Error>> {
+    use lg_core::crypto::MasterKey;
+
+    // 64 hex digits are the key itself; any other text is a passphrase.
+    let from_text = |text: &str| -> lg_core::Result<MasterKey> {
+        let text = text.trim();
+        if text.len() == 64 {
+            MasterKey::from_hex(text)
+        } else {
+            MasterKey::from_passphrase(text, salt)
+        }
+    };
+    if let Some(passphrase) = passphrase.or_else(|| std::env::var("LG_PASSPHRASE").ok()) {
+        return Ok(Some(MasterKey::from_passphrase(&passphrase, salt)?));
+    }
+    if let Some(path) = key_file.or_else(|| std::env::var("LG_KEY_FILE").ok().map(PathBuf::from)) {
+        let content = std::fs::read(&path)
+            .map_err(|e| format!("Failed to read key file {}: {e}", path.display()))?;
+        if let Ok(text) = std::str::from_utf8(&content) {
+            return Ok(Some(from_text(text)?));
+        }
+        let raw: [u8; 32] = content.try_into().map_err(|content: Vec<u8>| {
+            format!(
+                "Key file {} must hold 64 hex digits, a passphrase, or exactly 32 raw bytes (got {} bytes)",
+                path.display(),
+                content.len()
+            )
+        })?;
+        return Ok(Some(MasterKey::from_raw(raw)));
+    }
+    match std::env::var("LG_ENCRYPTION_KEY") {
+        Ok(text) => Ok(Some(from_text(&text)?)),
+        Err(_) => Ok(None),
+    }
+}
+
 fn create_client(
     endpoint: &str,
     token: Option<String>,
@@ -697,57 +738,26 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if skip_lock {
                 std::env::set_var("LG_SKIP_LOCK", "1");
             }
-            let salt = lg_core::engine::Layout::new(&path)
-                .load_salt()
-                .ok()
-                .flatten();
-            if salt.is_none()
-                && (passphrase.is_some()
-                    || key_file.is_some()
-                    || std::env::var("LG_PASSPHRASE").is_ok()
-                    || std::env::var("LG_ENCRYPTION_KEY").is_ok())
-            {
+            let salt = lg_core::engine::Layout::new(&path).load_salt()?;
+            let master_key = load_master_key(passphrase, key_file, salt.as_deref())?;
+            if master_key.is_some() && salt.is_none() {
                 tracing::warn!(
                     "Vault has no unique SALT file (legacy format); falling back to default global salt"
                 );
             }
 
-            let master_key =
-                if let Some(p) = passphrase.or_else(|| std::env::var("LG_PASSPHRASE").ok()) {
-                    Some(lg_core::crypto::MasterKey::from_passphrase(
-                        &p,
-                        salt.as_deref(),
-                    )?)
-                } else if let Some(kf) =
-                    key_file.or_else(|| std::env::var("LG_KEY_FILE").ok().map(PathBuf::from))
-                {
-                    let content = std::fs::read_to_string(&kf)
-                        .map_err(|e| format!("Failed to read key file {}: {e}", kf.display()))?;
-                    let trimmed = content.trim();
-                    if trimmed.len() == 64 {
-                        Some(lg_core::crypto::MasterKey::from_hex(trimmed)?)
-                    } else {
-                        Some(lg_core::crypto::MasterKey::from_passphrase(
-                            trimmed,
-                            salt.as_deref(),
-                        )?)
-                    }
-                } else if let Ok(env_key) = std::env::var("LG_ENCRYPTION_KEY") {
-                    let trimmed = env_key.trim();
-                    if trimmed.len() == 64 {
-                        Some(lg_core::crypto::MasterKey::from_hex(trimmed)?)
-                    } else {
-                        Some(lg_core::crypto::MasterKey::from_passphrase(
-                            trimmed,
-                            salt.as_deref(),
-                        )?)
-                    }
-                } else {
-                    None
-                };
-
-            let (engine, recovery) =
+            let (mut engine, recovery) =
                 Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+            // Before anything is served: a wrong or missing key must stop the
+            // start, not surface as files nobody can read later.
+            let replica = (follow.is_some() || accept_sync_replication)
+                && !lg_daemon::replication::promoted_here(&engine);
+            let crypto = master_key.clone().map(lg_core::crypto::CryptoSuite::new);
+            if replica {
+                engine.unlock_replica(crypto)?;
+            } else {
+                engine.unlock(crypto)?;
+            }
             if recovery.was_dirty() {
                 tracing::warn!(
                     records_applied = recovery.records_applied,
