@@ -629,9 +629,11 @@ pub async fn create_user(
     let role = req.role;
     let quota_bytes = req.quota_bytes;
     let actor_account_id = principal.account_id.clone();
-    let account = blocking(move || {
+    let tokens = state.tokens().clone();
+    let reader = state.reader();
+    let mut answer = blocking(move || {
         let mut guard = engine_lock(&engine)?;
-        Ok(crate::auth::create_account_with_hash_with_actor(
+        let account = crate::auth::create_account_with_hash_with_actor(
             &mut guard,
             &username,
             password_hash,
@@ -639,23 +641,14 @@ pub async fn create_user(
             quota_bytes,
             true,
             actor_account_id.as_deref(),
-        )?)
+        )?;
+        tokens.write().add_account(account.clone());
+        drop(guard);
+        account_json(&reader, &account)
     })
     .await?;
-    state.tokens().write().add_account(account.clone());
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "id": account.id,
-            "username": account.username,
-            "role": account.role,
-            "enabled": account.enabled,
-            "quota_bytes": account.quota_bytes,
-            "must_change_password": account.must_change_password,
-            "temporary_password": temporary_password,
-        })),
-    )
-        .into_response())
+    answer["temporary_password"] = json!(temporary_password);
+    Ok((StatusCode::CREATED, Json(answer)).into_response())
 }
 
 pub async fn set_user_state(
@@ -952,7 +945,7 @@ pub async fn health(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
     let durability = if is_follower {
         "replicated-follower: replicating from primary"
     } else {
-        "single-node: corruption is detected, not repairable. Add a second node for redundancy."
+        "single-node: corruption is detected, not repairable. Keep a backup on another disk."
     };
 
     Ok(Json(json!({
@@ -1283,11 +1276,13 @@ pub async fn list_objects(
         .into_response());
     }
 
-    if requested_mode == crate::search::SearchMode::Semantic && !embedder_active {
+    let needs_embedder =
+        requested_mode == crate::search::SearchMode::Semantic || tag_filter.is_some();
+    if needs_embedder && !embedder_active {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "embedder_disabled",
-            "semantic search requires starting the daemon with --embedder-url",
+            "semantic search and tags require starting the daemon with --embedder-url",
         ));
     }
 
@@ -1860,7 +1855,7 @@ pub async fn put_object(
             condition.check(&guard, &task_name)?;
             let budget = object_write_budget(&guard, &principal, &task_name, max_object_bytes)?;
             if let Some(size) = declared_len {
-                check_upload_budget(size, budget)?;
+                check_upload_budget(size, budget, max_object_bytes)?;
             } else if account_quota(&guard, &principal)?.is_some() {
                 return Err(ApiError::new(
                     StatusCode::LENGTH_REQUIRED,
@@ -1872,7 +1867,8 @@ pub async fn put_object(
         };
 
         // Streaming, without the engine: a slow client delays only itself.
-        let staged = stage_outside_engine(&engine, stager, ChannelReader::new(rx))?;
+        let staged =
+            stage_outside_engine(&engine, stager, ChannelReader::new(rx), max_object_bytes)?;
 
         // Commit, briefly under the engine and sharing an fsync with
         // concurrent commits. Other writes may have committed while this one
@@ -1893,7 +1889,7 @@ pub async fn put_object(
                 .and_then(|()| {
                     object_write_budget(engine, &principal, &task_name, max_object_bytes)
                 })
-                .and_then(|budget| check_upload_budget(staged.size(), budget));
+                .and_then(|budget| check_upload_budget(staged.size(), budget, max_object_bytes));
             if let Err(e) = admitted {
                 engine.abandon_upload(staged.session_id());
                 return Err(e);
@@ -2114,7 +2110,7 @@ pub async fn thumbnail(
             ));
         }
         if plan.head.size > 16 * 1024 * 1024 {
-            return Err(ApiError::payload_too_large(
+            return Err(ApiError::too_large(
                 "thumbnail source exceeds the bounded 16 MiB decoder limit",
             ));
         }
@@ -2397,19 +2393,22 @@ pub async fn stage_chunk(
             };
             Ok(budget.saturating_sub(staged_elsewhere))
         };
+        let refused = |error| ApiError::of_upload(error, max_object_bytes);
         // Admission under the engine; the chunk body is read without it.
         let stager = {
             let mut guard = engine_lock(&engine)?;
             let budget = session_budget(&guard)?;
-            guard.begin_stage_chunk(&id, seq, budget)?
+            guard.begin_stage_chunk(&id, seq, budget).map_err(refused)?
         };
-        let staged = stager.write_with_hint(
-            ChannelReader::new(rx),
-            declared_len.and_then(|n| usize::try_from(n).ok()),
-        )?;
+        let staged = stager
+            .write_with_hint(
+                ChannelReader::new(rx),
+                declared_len.and_then(|n| usize::try_from(n).ok()),
+            )
+            .map_err(refused)?;
         let mut guard = engine_lock(&engine)?;
         let budget = session_budget(&guard)?;
-        let (hash, stored) = guard.record_staged_chunk(staged, budget)?;
+        let (hash, stored) = guard.record_staged_chunk(staged, budget).map_err(refused)?;
         let session = guard.session(&id)?;
         let sent = session.map_or(stored, |session| session.sent_len(stored));
         Ok((hash, sent))
@@ -2495,7 +2494,7 @@ pub async fn commit_session(
             ensure_session_name_owned(&session.name, &task_principal)?;
             let budget =
                 object_write_budget(&guard, &task_principal, &session.name, max_object_bytes)?;
-            check_upload_budget(guard.upload_session_size(&id)?, budget)?;
+            check_upload_budget(guard.upload_session_size(&id)?, budget, max_object_bytes)?;
             guard.begin_commit_upload_session(&id)?
         };
         let prepared = session_committer.prepare()?;
@@ -2506,7 +2505,7 @@ pub async fn commit_session(
             ensure_session_name_owned(&session.name, &task_principal)?;
             let budget =
                 object_write_budget(engine, &task_principal, &session.name, max_object_bytes)?;
-            check_upload_budget(engine.upload_session_size(&id)?, budget)?;
+            check_upload_budget(engine.upload_session_size(&id)?, budget, max_object_bytes)?;
             let committed = engine.finish_commit_upload_session(prepared, Vec::new())?;
             let quota = account_quota(engine, &task_principal).unwrap_or_default();
             fit_old_versions(engine, quota);
@@ -2876,9 +2875,11 @@ fn drop_target_account(prefix: &str) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-pub(crate) fn check_upload_budget(size: u64, maximum: u64) -> ApiResult<()> {
-    if size > maximum {
-        return Err(lg_core::Error::ObjectTooLarge { size, max: maximum }.into());
+/// `maximum` is the limit of every object, which `budget` is a part of.
+pub(crate) fn check_upload_budget(size: u64, budget: u64, maximum: u64) -> ApiResult<()> {
+    if size > budget {
+        let error = lg_core::Error::ObjectTooLarge { size, max: budget };
+        return Err(ApiError::of_upload(error, maximum));
     }
     Ok(())
 }
@@ -2902,7 +2903,7 @@ fn enforce_restore_quota(
             total = total.saturating_sub(previous).saturating_add(restored.size);
         }
     }
-    check_upload_budget(total, quota)?;
+    check_upload_budget(total, quota, u64::MAX)?;
     Ok(())
 }
 
@@ -3184,13 +3185,14 @@ fn stage_outside_engine(
         lg_core::chunk::FixedChunker,
     >,
     reader: ChannelReader,
+    maximum: u64,
 ) -> ApiResult<lg_core::upload::StagedUpload> {
     let session_id = stager.session_id().to_string();
     match stager.write(reader) {
         Ok(staged) => Ok(staged),
         Err(e) => {
             engine.lock().abandon_upload(&session_id);
-            Err(e.into())
+            Err(ApiError::of_upload(e, maximum))
         }
     }
 }
@@ -4272,7 +4274,7 @@ impl DropReservation {
         self.tokens
             .read()
             .try_reserve_quota(&self.id, bytes)
-            .map_err(ApiError::payload_too_large)?;
+            .map_err(ApiError::quota_exceeded)?;
         self.bytes = self.bytes.saturating_add(bytes);
         Ok(())
     }
@@ -4312,9 +4314,7 @@ pub async fn drop_upload(
             return Err(ApiError::bad_request("magic drop link has expired"));
         }
         if !token.has_quota(0) {
-            return Err(ApiError::payload_too_large(
-                "magic drop upload quota exceeded",
-            ));
+            return Err(ApiError::quota_exceeded("magic drop upload quota exceeded"));
         }
         Ok(token.clone())
     };
@@ -4394,7 +4394,7 @@ pub async fn drop_upload(
                 let bounded = quota.is_some();
                 let budget = quota_budget(&guard, quota, &task_name, u64::MAX)?;
                 match upfront_len {
-                    Some(size) => check_upload_budget(size, budget)?,
+                    Some(size) => check_upload_budget(size, budget, u64::MAX)?,
                     None if bounded => {
                         return Err(ApiError::new(
                             StatusCode::LENGTH_REQUIRED,
@@ -4407,14 +4407,14 @@ pub async fn drop_upload(
             }
             guard.begin_put(&task_name)?
         };
-        let staged = stage_outside_engine(&engine, stager, ChannelReader::new(rx))?;
+        let staged = stage_outside_engine(&engine, stager, ChannelReader::new(rx), u64::MAX)?;
         // The durable quota is checked and recorded with the commit, under
         // the engine, so concurrent drops cannot both spend the same bytes.
         committer.run(move |engine| {
             if let Some(account) = target_account.as_deref() {
                 let admitted = drop_account_quota(engine, account)
                     .and_then(|quota| quota_budget(engine, quota, &task_name, u64::MAX))
-                    .and_then(|budget| check_upload_budget(staged.size(), budget));
+                    .and_then(|budget| check_upload_budget(staged.size(), budget, u64::MAX));
                 if let Err(e) = admitted {
                     engine.abandon_upload(staged.session_id());
                     return Err(e);
@@ -4447,9 +4447,7 @@ pub async fn drop_upload(
 
     let commit_res = commit.await.map_err(|_| ApiError::engine_unusable());
     if quota_exceeded {
-        return Err(ApiError::payload_too_large(
-            "magic drop upload quota exceeded",
-        ));
+        return Err(ApiError::quota_exceeded("magic drop upload quota exceeded"));
     }
 
     let (committed, durable_bytes) = match commit_res? {

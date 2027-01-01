@@ -1283,3 +1283,97 @@ async fn a_node_without_sign_in_answers_only_to_its_own_machine() {
         );
     }
 }
+
+/// Clients branch on `kind`, so every error has one, also those that never
+/// reach a handler.
+#[tokio::test]
+async fn every_error_is_json_with_a_kind() {
+    let h = harness_with_config(DaemonConfig {
+        max_object_bytes: 1 << 20,
+        ..DaemonConfig::default()
+    });
+    assert_eq!(
+        put(&h, &h.alice, "small", b"1234").await,
+        StatusCode::CREATED
+    );
+    let big = vec![0; (1 << 20) + 1];
+    let quota = vec![0; ALICE_QUOTA as usize + 1];
+    let json = |body: &str| (Some("application/json"), body.as_bytes().to_vec());
+    for (method, path, (content_type, body), code, kind) in [
+        ("GET", "/v1/nothing", (None, vec![]), 404, "not_found"),
+        (
+            "PATCH",
+            "/v1/objects",
+            (None, vec![]),
+            405,
+            "method_not_allowed",
+        ),
+        (
+            "POST",
+            "/v1/uploads/sessions",
+            json("{"),
+            400,
+            "bad_request",
+        ),
+        (
+            "POST",
+            "/v1/uploads/sessions",
+            json("{}"),
+            400,
+            "bad_request",
+        ),
+        (
+            "POST",
+            "/v1/uploads/sessions",
+            (None, b"{}".to_vec()),
+            415,
+            "unsupported_media_type",
+        ),
+        (
+            "GET",
+            "/v1/objects?limit=many",
+            (None, vec![]),
+            400,
+            "bad_request",
+        ),
+        (
+            "GET",
+            "/v1/objects?tag=pets",
+            (None, vec![]),
+            503,
+            "embedder_disabled",
+        ),
+        ("PUT", "/v1/objects/big", (None, big), 413, "too_large"),
+        (
+            "PUT",
+            "/v1/objects/big",
+            (None, quota),
+            413,
+            "quota_exceeded",
+        ),
+    ] {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", h.alice))
+            .header("content-length", body.len());
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        let request = request.body(Body::from(body)).unwrap();
+        let (status, answer) = send(&h.app, request).await;
+        assert_eq!(status.as_u16(), code, "{method} {path}: {answer}");
+        assert_eq!(answer["kind"], kind, "{method} {path}");
+        assert!(!answer["error"].as_str().unwrap().is_empty());
+    }
+
+    let request = Request::get("/v1/objects/small")
+        .header("authorization", format!("Bearer {}", h.alice))
+        .header("range", "bytes=9-")
+        .body(Body::empty())
+        .unwrap();
+    let response = h.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(response.headers()["content-range"], "bytes */4");
+    assert_eq!(response.headers()["content-type"], "application/json");
+}

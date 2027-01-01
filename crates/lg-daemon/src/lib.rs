@@ -117,7 +117,7 @@ pub struct DaemonConfig {
     /// minted for pushing (`lg token mint --replication-push`) may deliver
     /// records or chunks. Every other node refuses pushed records.
     pub accept_sync_replication: bool,
-    /// Optional cryptographic master key for zero-knowledge at-rest encryption.
+    /// Optional master key for encrypting file contents at rest.
     pub encryption_key: Option<lg_core::crypto::MasterKey>,
     /// Destination root for verified backup bundles.
     pub backup_root: std::path::PathBuf,
@@ -688,8 +688,8 @@ pub fn router(state: AppState) -> axum::Router {
             state.clone(),
             anonymous_is_local,
         ))
-        .layer(middleware::from_fn(security_headers))
         .layer(RequestBodyLimitLayer::new(max))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
 
@@ -747,7 +747,11 @@ fn is_local_host(authority: &str) -> bool {
 /// the private thumbnail cache, by setting `Cache-Control` itself.
 async fn security_headers(request: Request, next: Next) -> Response {
     let is_api = request.uri().path() == "/v1" || request.uri().path().starts_with("/v1/");
+    let has_body = request.method() != axum::http::Method::HEAD;
     let mut response = next.run(request).await;
+    if is_api && has_body {
+        response = api_error::in_json(response).await;
+    }
     let headers = response.headers_mut();
 
     insert_header_if_absent(headers, "x-content-type-options", "nosniff");

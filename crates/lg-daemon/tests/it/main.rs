@@ -3,6 +3,7 @@
 
 mod api;
 mod authz;
+mod contract;
 mod drop_test;
 mod faces;
 mod hardening;

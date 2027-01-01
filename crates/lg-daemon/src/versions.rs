@@ -136,7 +136,7 @@ pub async fn restore(
                 .map(|old| old.version.size)
                 .ok_or_else(not_found)?;
             let budget = object_write_budget(engine, &task_principal, &name, max_object_bytes)?;
-            check_upload_budget(size, budget)?;
+            check_upload_budget(size, budget, max_object_bytes)?;
             let committed = engine
                 .restore_version(&name, request.version)?
                 .ok_or_else(not_found)?;
