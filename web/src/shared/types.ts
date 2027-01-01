@@ -51,6 +51,7 @@ export type AdminUser = {
   username: string;
   role: string;
   enabled: boolean;
+  deleted: boolean;
   quota_bytes: number | null;
   usage_bytes: number;
   must_change_password: boolean;

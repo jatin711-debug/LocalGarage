@@ -54,7 +54,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use parking_lot::{Mutex, RwLock};
 
 use lg_core::chunk::FixedChunker;
@@ -519,17 +519,6 @@ impl AppState {
         }
     }
 
-    /// Authorize a blob read for either an ordinary client or a replication
-    /// worker. Replication needs to fetch verified payloads before applying
-    /// metadata, but its credential must not gain access to mutation routes.
-    pub fn authorize_blob_read(&self, header: Option<&str>) -> Result<(), ApiError> {
-        if self.config.allow_anonymous {
-            return Ok(());
-        }
-        self.authorize(header)
-            .or_else(|_| self.authorize_replication(header))
-    }
-
     fn authorize_with(&self, header: Option<&str>, replication: bool) -> Result<(), ApiError> {
         if self.config.allow_anonymous {
             return Ok(());
@@ -695,9 +684,60 @@ pub fn router(state: AppState) -> axum::Router {
             get(routes::list_drop_tokens).post(routes::create_drop_token),
         )
         .route("/v1/drop-tokens/{id}", delete(tokens::revoke_drop))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            anonymous_is_local,
+        ))
         .layer(middleware::from_fn(security_headers))
         .layer(RequestBodyLimitLayer::new(max))
         .with_state(state)
+}
+
+/// Without authentication, listening on a loopback address is all that protects
+/// a node. A web page that somebody on this machine visits gets around that: it
+/// can send requests to the node, and with a name that resolves to 127.0.0.1 it
+/// can read the answers. So can a tunnel that was pointed here. Browsers and
+/// tunnels say which name was asked for, and it must be one of this machine's.
+async fn anonymous_is_local(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if state.config.allow_anonymous {
+        let text = |name| {
+            let value = request.headers().get(name)?;
+            Some(value.to_str().unwrap_or_default())
+        };
+        let host = request
+            .uri()
+            .host()
+            .or_else(|| text(axum::http::header::HOST));
+        let origin = text(axum::http::header::ORIGIN);
+        if !host.is_none_or(is_local_host) || !origin.is_none_or(is_local_host) {
+            return ApiError::new(
+                axum::http::StatusCode::FORBIDDEN,
+                "anonymous_is_local",
+                "this node has no sign-in and can only be used from this machine, as localhost",
+            )
+            .into_response();
+        }
+    }
+    next.run(request).await
+}
+
+/// Whether `host`, `host:port` or `scheme://host:port` is this machine.
+fn is_local_host(authority: &str) -> bool {
+    let authority = authority
+        .split_once("://")
+        .map_or(authority, |(_, rest)| rest);
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Apply response protections at the daemon boundary.
@@ -854,9 +894,12 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
         role: state.role().to_string(),
         tls: state.config.tls.is_some(),
     };
-    tokio::spawn(async move {
-        crate::discovery::run_discovery_responder(node_info, shutdown_rx_disc).await;
-    });
+    // Nobody else can reach a node on a loopback address.
+    if !local.ip().is_loopback() {
+        tokio::spawn(async move {
+            crate::discovery::run_discovery_responder(node_info, shutdown_rx_disc).await;
+        });
+    }
 
     // Background Replication Worker (Follower mode)
     if let Some(follow_cfg) = state

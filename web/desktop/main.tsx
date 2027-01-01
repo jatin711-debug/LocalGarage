@@ -833,7 +833,7 @@ function AdminScreen({
             <tbody>
               {users.map((account) => {
                 const self = account.username === user.username;
-                const state = [account.role === "admin" ? "Administrator" : "Member", self && "you", !account.enabled && "turned off", account.must_change_password && "has not set a password yet"].filter(Boolean).join(", ");
+                const state = [account.role === "admin" ? "Administrator" : "Member", self && "you", account.deleted ? "deleted" : !account.enabled && "turned off", !account.deleted && account.must_change_password && "has not set a password yet"].filter(Boolean).join(", ");
                 return (
                   <tr key={account.id}>
                     <td><strong>{account.username}</strong><small>{state}</small></td>
@@ -852,7 +852,7 @@ function AdminScreen({
                     <td>
                       <div className="account-actions">
                         <Button size="sm" variant="outline" onClick={() => void save(account)}>Save limit</Button>
-                        {!self && <Button size="sm" variant="ghost" onClick={() => void toggle(account)}>{account.enabled ? "Turn off" : "Turn on"}</Button>}
+                        {!self && !account.deleted && <Button size="sm" variant="ghost" onClick={() => void toggle(account)}>{account.enabled ? "Turn off" : "Turn on"}</Button>}
                       </div>
                     </td>
                   </tr>

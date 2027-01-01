@@ -48,6 +48,10 @@ pub struct Account {
     pub quota_bytes: Option<u64>,
     #[serde(default)]
     pub must_change_password: bool,
+    /// Deleted, not only turned off: its password is gone. Setting a new one
+    /// makes it an account that is turned off. Its files are still there.
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1202,6 +1206,7 @@ where
         enabled: true,
         quota_bytes,
         must_change_password,
+        deleted: false,
     };
     let value = serde_json::to_string(&account)
         .map_err(|e| lg_core::Error::Encode(format!("failed to serialize account: {e}")))?;
@@ -1428,8 +1433,8 @@ where
     update_account_with_actor(engine, username, Some(enabled), None, actor_account_id)
 }
 
-/// Tombstone an account and revoke its user-scoped tokens in the same journal
-/// commit. The account record remains durable so ownership and audit history
+/// Mark an account as deleted, forget its password and revoke its user-scoped
+/// tokens in the same journal commit. The account record remains durable so ownership and audit history
 /// remain reconstructable after an index rebuild.
 pub fn delete_account_with_actor<D, C>(
     engine: &mut Engine<D, C>,
@@ -1448,6 +1453,8 @@ where
         .ok_or_else(|| lg_core::Error::NotFound(format!("account not found: {normalized}")))?;
     let updated = Account {
         enabled: false,
+        deleted: true,
+        password_hash: String::new(),
         ..account
     };
     let value = serde_json::to_string(&updated)
@@ -1509,6 +1516,11 @@ where
         .account_by_username(&normalized)
         .cloned()
         .ok_or_else(|| lg_core::Error::NotFound(format!("account not found: {normalized}")))?;
+    if account.deleted && enabled == Some(true) {
+        return Err(lg_core::Error::InvalidInput(format!(
+            "{normalized} was deleted; give the account a new password first"
+        )));
+    }
     let updated = Account {
         enabled: enabled.unwrap_or(account.enabled),
         quota_bytes: quota_bytes.unwrap_or(account.quota_bytes),
@@ -1608,6 +1620,7 @@ where
     let updated = Account {
         password_hash,
         must_change_password,
+        deleted: false,
         ..account
     };
     let value = serde_json::to_string(&updated)
@@ -2054,6 +2067,7 @@ mod tests {
             enabled,
             quota_bytes: None,
             must_change_password: false,
+            deleted: false,
         }
     }
 

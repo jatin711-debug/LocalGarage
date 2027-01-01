@@ -124,6 +124,8 @@ export interface AdminUser {
   username: string;
   role: string;
   enabled: boolean;
+  /** Turned off, and without a password until an administrator sets one. */
+  deleted?: boolean;
   quota_bytes?: number | null;
   usage_bytes: number;
   must_change_password: boolean;

@@ -1019,8 +1019,7 @@ Filesystem capability probe at `init`:
   covers mapped drives and UNC shares). There is no override.
 - **Refuse** FAT32/exFAT (non-atomic rename-over-existing, no hardlinks) —
   common on Pi SD cards and cheap NAS boxes — unless the operator accepts the
-  risk with `lg init --allow-unsafe-filesystem` (`lgd init <dir>
-  --allow-unsafe-filesystem`).
+  risk with `lg init --allow-unsafe-filesystem`.
 - Anything the probe does not recognise (FUSE, 9p, Android `sdcardfs`, an
   unlisted type, a platform without a probe) is accepted and reported, never
   refused: a wrong refusal would leave an operator with no way to start.

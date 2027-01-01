@@ -680,10 +680,10 @@ function Admin(props: { close: () => void; currentUser: User; onSearchRefresh?: 
         <div class="user-table">
           <div class="user-row user-heading"><span>User</span><span>Usage / remaining</span><span>Quota</span><span>State</span><span /></div>
           {users.map((user) => <div class="user-row" key={user.id}>
-            <div><strong>{user.username}</strong><small>{user.role}{user.must_change_password ? ", password reset pending" : ""}{user.username === props.currentUser.username ? ", current account" : ""}</small></div>
+            <div><strong>{user.username}</strong><small>{user.role}{user.deleted ? ", deleted" : user.must_change_password ? ", password reset pending" : ""}{user.username === props.currentUser.username ? ", current account" : ""}</small></div>
             <div class="usage-cell"><strong>{bytes(user.usage_bytes)}</strong><small>{user.quota_bytes === null ? "Unlimited" : `${bytes(remainingBytes(user.usage_bytes, user.quota_bytes) ?? 0)} remaining`}</small><div class="storage-progress"><span style={{ width: `${usagePercent(user.usage_bytes, user.quota_bytes)}%` }} /></div></div>
             <Input class="quota-input" type="number" min="0" step="0.01" value={quotaInputs[user.username] ?? ""} placeholder="Unlimited" onInput={(e) => setQuotaInputs({ ...quotaInputs, [user.username]: (e.target as HTMLInputElement).value })} />
-            <Button size="sm" disabled={user.username === props.currentUser.username} title={user.username === props.currentUser.username ? "You cannot disable the account you are using" : undefined} variant={user.enabled ? "outline" : "default"} onClick={() => void toggle(user)}>{user.username === props.currentUser.username ? "Current" : user.enabled ? "Disable" : "Enable"}</Button>
+            <Button size="sm" disabled={user.deleted || user.username === props.currentUser.username} title={user.username === props.currentUser.username ? "You cannot disable the account you are using" : undefined} variant={user.enabled ? "outline" : "default"} onClick={() => void toggle(user)}>{user.username === props.currentUser.username ? "Current" : user.enabled ? "Disable" : "Enable"}</Button>
             <Button size="sm" variant="ghost" onClick={() => void save(user)}>Save</Button>
           </div>)}
         </div>

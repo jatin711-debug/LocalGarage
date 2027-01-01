@@ -94,12 +94,12 @@ if ($Mode -in @("setup", "start")) {
         if ($LASTEXITCODE -ne 0) { throw "LocalGarage initialization failed" }
         $VaultExists = $true
         Write-Host "Administrator password (save it now): $password"
+        Write-Host "Administrator API token (save it now): $(Mint-AdminToken)"
     } else {
         Write-Host "Vault already initialized at $DataDir; administrator password unchanged."
+        Write-Host "For another administrator API token, run this script with -TokenOnly"
     }
 
-    $AdminToken = Mint-AdminToken
-    Write-Host "Administrator API token (save it now): $AdminToken"
     Write-Host "Embedded dashboard: http://127.0.0.1:$($Bind.Split(':')[-1])/app"
 }
 

@@ -27,7 +27,6 @@ hyper = "1"
 hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio"] }
 tower-http = { version = "0.7.0", features = ["limit"] }
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "http2"] }
 parking_lot = { workspace = true }
@@ -36,11 +35,6 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = "0.2"
-
-[[bin]]
-name = "lgd"
-path = "src/bin/lgd.rs"
-test = false
 
 [dev-dependencies]
 tempfile.workspace = true

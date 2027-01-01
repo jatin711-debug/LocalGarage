@@ -58,7 +58,7 @@ async fn ask(address: SocketAddr) -> TcpStream {
     socket.set_recv_buffer_size(16 * 1024).unwrap();
     let mut client = socket.connect(address).await.unwrap();
     client
-        .write_all(b"GET /v1/objects/film HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .write_all(b"GET /v1/objects/film HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
     client
@@ -103,7 +103,8 @@ async fn a_drop_link_cannot_keep_others_from_uploading() {
     let (_tmp, address, link) = daemon().await;
     let start = |target: String| async move {
         let mut client = TcpStream::connect(address).await.unwrap();
-        let request = format!("{target} HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhello");
+        let request =
+            format!("{target} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nhello");
         client.write_all(request.as_bytes()).await.unwrap();
         client
     };

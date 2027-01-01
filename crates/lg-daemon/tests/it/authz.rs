@@ -1181,3 +1181,105 @@ async fn a_revoked_drop_link_accepts_nothing_more() {
     );
     assert_eq!(status(&h.app, endless).await, StatusCode::BAD_REQUEST);
 }
+
+/// Deleting an account and turning it on again used to bring back its old
+/// password.
+#[tokio::test]
+async fn a_deleted_account_comes_back_only_with_a_new_password() {
+    let h = harness();
+    let admin = |method: &str, path: &str, body: Value| {
+        let path = format!("/v1/admin/users{path}");
+        request(As::Bearer(&h.admin), method, &path, body.to_string())
+    };
+    let sign_in = |password: &str| {
+        let body = json!({ "username": "alice", "password": password }).to_string();
+        request(As::Nobody, "POST", "/v1/auth/login", body)
+    };
+
+    let (code, body) = send(&h.app, admin("DELETE", "/alice", json!({}))).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["enabled"], &body["deleted"]),
+        (&json!(false), &json!(true))
+    );
+    let (_, users) = send(&h.app, admin("GET", "", json!({}))).await;
+    let mut users = users.as_array().unwrap().iter();
+    assert_eq!(users.find(|user| user["username"] == "alice"), Some(&body));
+
+    let (code, body) = send(&h.app, admin("POST", "/alice", json!({ "enabled": true }))).await;
+    assert_eq!(
+        (code, &body["kind"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid_input"))
+    );
+    assert_eq!(
+        status(&h.app, sign_in(ALICE_PASSWORD)).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let new = json!({ "password": "a-new-password-1" });
+    let (code, body) = send(&h.app, admin("POST", "/alice/password", new)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["enabled"], &body["deleted"]),
+        (&json!(false), &json!(false))
+    );
+    let (code, body) = send(&h.app, admin("POST", "/alice", json!({ "enabled": true }))).await;
+    assert_eq!((code, &body["enabled"]), (StatusCode::OK, &json!(true)));
+    assert_eq!(
+        status(&h.app, sign_in(ALICE_PASSWORD)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status(&h.app, sign_in("a-new-password-1")).await,
+        StatusCode::OK
+    );
+}
+
+/// A web page can send requests to a node on this machine, and read the answers
+/// if its own name resolves to 127.0.0.1.
+#[tokio::test]
+async fn a_node_without_sign_in_answers_only_to_its_own_machine() {
+    let open = harness_with_config(DaemonConfig {
+        allow_anonymous: true,
+        ..DaemonConfig::default()
+    });
+    let closed = harness();
+    let ask = |h: &Harness, name: &str, value: &str| {
+        let request = Request::get("/v1/objects")
+            .header("authorization", format!("Bearer {}", h.admin))
+            .header(name, value)
+            .body(Body::empty())
+            .unwrap();
+        let app = h.app.clone();
+        async move { status(&app, request).await }
+    };
+    for (name, value) in [
+        ("host", "localhost:7700"),
+        ("host", "127.0.0.1"),
+        ("host", "[::1]:7700"),
+        ("origin", "http://localhost:3001"),
+    ] {
+        assert_eq!(
+            ask(&open, name, value).await,
+            StatusCode::OK,
+            "{name}: {value}"
+        );
+    }
+    for (name, value) in [
+        ("host", "evil.example"),
+        ("host", "127.0.0.1.evil.example:7700"),
+        ("host", "localhost.evil.example"),
+        ("host", "192.168.1.5:7700"),
+        ("host", ""),
+        ("origin", "https://evil.example"),
+        ("origin", "null"),
+    ] {
+        let code = ask(&open, name, value).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{name}: {value}");
+        assert_eq!(
+            ask(&closed, name, value).await,
+            StatusCode::OK,
+            "{name}: {value}"
+        );
+    }
+}

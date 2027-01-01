@@ -152,6 +152,7 @@ class AdminUser:
     quota_bytes: Optional[int]
     usage_bytes: int
     must_change_password: bool
+    deleted: bool = False
 
 
 @dataclass

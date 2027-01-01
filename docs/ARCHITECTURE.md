@@ -19,7 +19,7 @@ the two web applications are all views or clients of that same engine.
 
 ```mermaid
 flowchart LR
-    C["Clients\nCLI · SDK · WebDAV · browser · TUI"] -->|authenticated HTTPS| D["lgd\nAxum daemon"]
+    C["Clients\nCLI · SDK · WebDAV · browser · TUI"] -->|authenticated HTTPS| D["lg serve\nAxum daemon"]
 
     subgraph N["One LocalGarage node"]
         D --> A["Auth and ownership"]
@@ -728,7 +728,7 @@ because Termux and a desktop browser have different resource budgets.
 flowchart LR
     BROWSER["Browser"] --> EMBED["/app\nembedded Preact bundle"]
     BROWSER --> DESKTOP["PC dashboard\nReact + Vite + shadcn-style primitives"]
-    EMBED --> DAEMON["127.0.0.1:7700\nlgd API"]
+    EMBED --> DAEMON["127.0.0.1:7700\nLocalGarage API"]
     DESKTOP --> BUN["Bun production server\n127.0.0.1:3001"]
     BUN -->|proxy /v1/*| DAEMON
     EMBED --> API["same auth, library, upload, quota API"]
@@ -779,7 +779,7 @@ flowchart TD
     STATE --> FILTER["Cached object filter"]
     FILTER --> RENDER
     ACTION["Admin/operator action"] --> CLIENT["Bounded reqwest client"]
-    CLIENT --> DAEMON["Authenticated lgd API"]
+    CLIENT --> DAEMON["Authenticated LocalGarage API"]
     DAEMON --> REFRESH
     RENDER --> SCREEN["Terminal"]
     RENDER -. never performs .-> BLOCKING["Network or filesystem blocking"]
@@ -802,7 +802,7 @@ P2P tickets require HTTPS and certificate fingerprint pinning.
 flowchart LR
     subgraph Host["Windows · Linux · macOS · Termux"]
         LAUNCH["start-localgarage.*\nMakefile / bootstrap scripts"] --> INIT["init data directory\nbootstrap admin"]
-        INIT --> LGD["lgd\nloopback 127.0.0.1:7700"]
+        INIT --> LGD["lg serve\nloopback 127.0.0.1:7700"]
         LGD --> EMBED["embedded /app"]
         BUN["optional Bun desktop server\n127.0.0.1:3001"] --> LGD
     end
@@ -824,7 +824,7 @@ purge.
 flowchart LR
     CF["Cloudflare edge\nTLS, WAF, rate limits"] --> DHOST["storage.example.com"]
     CF --> UIHOST["dashboard.example.com"]
-    DHOST --> DORIGIN["127.0.0.1:7700\nlgd API / WebDAV"]
+    DHOST --> DORIGIN["127.0.0.1:7700\nLocalGarage API / WebDAV"]
     UIHOST --> UIORIGIN["127.0.0.1:3001\nBun desktop server"]
     UIORIGIN --> DORIGIN
     DORIGIN --> VAULT["LocalGarage data directory"]
@@ -863,10 +863,10 @@ diagnostics report `filesystem_type`, `filesystem_class`, and
 ### Index rebuild
 
 ```text
-stop lgd
+stop the daemon
 remove index.db
 remove everything under staging/
-start lgd
+start the daemon
 → validate journal
 → replay records from LSN 0
 → reconstruct accounts, objects, owners, quotas, tombstones
@@ -1093,7 +1093,7 @@ part of the journal.
 | Owner scope | Authenticated account filter applied before object resolution |
 | Continuation LSN | Follower’s next required journal position |
 | Resync floor | Earliest LSN still available for incremental replication |
-| Embedded UI | Low-memory Preact app served by `lgd` at `/app` |
+| Embedded UI | Low-memory Preact app served by the daemon at `/app` |
 | Desktop UI | React/Vite bundle served by Bun and proxying the same daemon API |
 
 ## Change checklist

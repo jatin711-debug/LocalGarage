@@ -572,6 +572,24 @@ fn deactivation_allowed(
     Ok(())
 }
 
+/// An account as every route for administrators answers with it.
+fn account_json(
+    reader: &lg_core::EngineReader,
+    account: &crate::auth::Account,
+) -> ApiResult<serde_json::Value> {
+    let usage_bytes = reader.logical_usage(&format!("users/{}/", account.id))?;
+    Ok(json!({
+        "id": account.id,
+        "username": account.username,
+        "role": account.role,
+        "enabled": account.enabled,
+        "deleted": account.deleted,
+        "quota_bytes": account.quota_bytes,
+        "usage_bytes": usage_bytes,
+        "must_change_password": account.must_change_password,
+    }))
+}
+
 pub async fn list_users(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     let principal = require_admin(authenticate(&state, &headers)?)?;
     let _ = principal;
@@ -580,17 +598,7 @@ pub async fn list_users(State(state): State<AppState>, headers: HeaderMap) -> Ap
     let response = blocking(move || {
         let mut response = Vec::with_capacity(accounts.len());
         for account in accounts {
-            let prefix = format!("users/{}/", account.id);
-            let usage_bytes = reader.logical_usage(&prefix)?;
-            response.push(json!({
-                "id": account.id,
-                "username": account.username,
-                "role": account.role,
-                "enabled": account.enabled,
-                "quota_bytes": account.quota_bytes,
-                "usage_bytes": usage_bytes,
-                "must_change_password": account.must_change_password,
-            }));
+            response.push(account_json(&reader, &account)?);
         }
         Ok(response)
     })
@@ -693,18 +701,8 @@ pub async fn set_user_state(
     })
     .await?;
     let reader = state.reader();
-    let prefix = format!("users/{}/", account.id);
-    let usage_bytes = blocking(move || Ok(reader.logical_usage(&prefix)?)).await?;
-    Ok(Json(json!({
-        "id": account.id,
-        "username": account.username,
-        "role": account.role,
-        "enabled": account.enabled,
-        "quota_bytes": account.quota_bytes,
-        "usage_bytes": usage_bytes,
-        "must_change_password": account.must_change_password,
-    }))
-    .into_response())
+    let answer = blocking(move || account_json(&reader, &account)).await?;
+    Ok(Json(answer).into_response())
 }
 
 /// Disable an account while retaining its journal history. Account deletion
@@ -735,12 +733,9 @@ pub async fn delete_user(
         Ok(account)
     })
     .await?;
-    Ok(Json(json!({
-        "id": account.id,
-        "username": account.username,
-        "enabled": account.enabled,
-    }))
-    .into_response())
+    let reader = state.reader();
+    let answer = blocking(move || account_json(&reader, &account)).await?;
+    Ok(Json(answer).into_response())
 }
 
 /// Set an account's password as an administrator. Unless administrators reset
@@ -759,28 +754,28 @@ pub async fn reset_user_password(
         && crate::auth::normalize_username(&username).map_err(ApiError::from)?
             == principal.username;
     let engine = state.engine();
-    let account = blocking(move || {
+    let tokens = state.tokens().clone();
+    let reader = state.reader();
+    let answer = blocking(move || {
         let mut guard = engine_lock(&engine)?;
-        Ok(crate::auth::reset_account_password_hash_with_actor(
+        let account = crate::auth::reset_account_password_hash_with_actor(
             &mut guard,
             &username,
             password_hash,
             !own_account,
             principal.account_id.as_deref(),
-        )?)
+        )?;
+        // While the engine is held, like every change to an account.
+        let mut tokens = tokens.write();
+        tokens.revoke_account_sessions(&account.id);
+        tokens.revoke_account_tokens(&account.id);
+        tokens.add_account(account.clone());
+        drop(tokens);
+        drop(guard);
+        account_json(&reader, &account)
     })
     .await?;
-    let mut tokens = state.tokens().write();
-    tokens.revoke_account_sessions(&account.id);
-    tokens.revoke_account_tokens(&account.id);
-    tokens.add_account(account.clone());
-    Ok(Json(json!({
-        "id": account.id,
-        "username": account.username,
-        "enabled": account.enabled,
-        "must_change_password": account.must_change_password,
-    }))
-    .into_response())
+    Ok(Json(answer).into_response())
 }
 
 pub async fn revoke_user_tokens(
@@ -800,20 +795,17 @@ pub async fn revoke_user_tokens(
     let engine = state.engine();
     let account_id = account.id.clone();
     let actor = principal.account_id.clone();
+    let tokens = state.tokens().clone();
     let revoked = blocking(move || {
         let mut guard = engine_lock(&engine)?;
-        Ok(crate::auth::revoke_user_tokens_with_actor(
-            &mut guard,
-            &account_id,
-            actor.as_deref(),
-        )?)
+        let revoked =
+            crate::auth::revoke_user_tokens_with_actor(&mut guard, &account_id, actor.as_deref())?;
+        let mut tokens = tokens.write();
+        tokens.revoke_account_tokens(&account_id);
+        tokens.revoke_account_sessions(&account_id);
+        Ok(revoked)
     })
     .await?;
-    {
-        let mut tokens = state.tokens().write();
-        tokens.revoke_account_tokens(&account.id);
-        tokens.revoke_account_sessions(&account.id);
-    }
     Ok(Json(json!({
         "username": account.username,
         "revoked": revoked,
@@ -936,7 +928,7 @@ pub async fn dashboard(headers: HeaderMap) -> Response {
     )
 }
 
-pub async fn health(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn health(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let reader = state.reader();
@@ -950,6 +942,13 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Response> {
 
     let is_follower = state.is_replica();
     let role = state.role();
+    // Where the other node is, is not for everybody who can reach this one.
+    let primary_url = state
+        .config()
+        .follow
+        .as_ref()
+        .filter(|_| authenticate(&state, &headers).is_ok_and(|user| user.is_admin()))
+        .map(|follow| &follow.primary_url);
     let durability = if is_follower {
         "replicated-follower: replicating from primary"
     } else {
@@ -959,7 +958,7 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Response> {
     Ok(Json(json!({
         "status": "ok",
         "role": role,
-        "primary_url": state.config().follow.as_ref().map(|f| &f.primary_url),
+        "primary_url": primary_url,
         "node_id": state.node_id_str(),
         "uptime_seconds": state.uptime_secs(),
         "next_lsn": next_lsn,
