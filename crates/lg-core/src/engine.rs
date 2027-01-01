@@ -411,6 +411,7 @@ pub fn init_with_options<D: Durability>(
         });
     }
 
+    crate::durability::keep_to_owner(root);
     for dir in [layout.journal(), layout.blobs(), layout.staging()] {
         durability
             .create_dir_all(&dir)

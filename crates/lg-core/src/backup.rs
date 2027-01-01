@@ -214,6 +214,7 @@ where
     );
     let temp_path = backup_root.join(temp_name);
     fs::create_dir_all(&temp_path).map_err(|e| Error::io(&temp_path, e))?;
+    crate::durability::keep_to_owner(&temp_path);
     let result = fill_and_publish(snapshot, backup_root, &temp_path, &final_path, on_damage);
     if result.is_err() {
         // A full-size copy that will never be published only eats the space
@@ -537,6 +538,7 @@ where
     } else {
         fs::create_dir_all(target).map_err(|e| Error::io(target, e))?;
     }
+    crate::durability::keep_to_owner(target);
 
     let mut copy_buf = vec![0u8; 1024 * 1024];
     let mut created_dirs: BTreeSet<PathBuf> = BTreeSet::new();

@@ -363,6 +363,21 @@ impl FilesystemProbe {
     }
 }
 
+/// Keep other accounts of this machine out of a directory: the files below a
+/// vault or a backup are stored as they are unless it is encrypted.
+///
+/// A filesystem without permissions (FAT, some Android storage) refuses, and
+/// has nothing to offer instead, so that is not an error.
+pub(crate) fn keep_to_owner(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
 /// Whether a read failed because the medium could not deliver the data, rather
 /// than because of permissions, limits or a missing file.
 pub fn is_media_error(error: &std::io::Error) -> bool {

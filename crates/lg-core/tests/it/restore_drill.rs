@@ -329,3 +329,25 @@ fn a_rotten_packed_payload_fails_the_backup() {
     };
     assert_eq!(damage.objects.len(), 1);
 }
+
+/// The files below a vault are as readable as their contents.
+#[cfg(unix)]
+#[test]
+fn other_accounts_cannot_look_into_a_vault_or_its_backups() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("vault");
+    // As `mkdir` leaves it.
+    std::fs::create_dir(&vault).unwrap();
+    std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o755)).unwrap();
+    init(&vault).unwrap();
+    let (mut engine, _) =
+        Engine::open(&vault, PlatformDurability, EngineConfig::default()).unwrap();
+    let (bundle, _) = backup::create(&mut engine, &tmp.path().join("backups"), "b").unwrap();
+    let restored = tmp.path().join("restored");
+    backup::restore(&bundle, &restored, PlatformDurability).unwrap();
+    for dir in [vault, bundle, restored] {
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+    }
+}
