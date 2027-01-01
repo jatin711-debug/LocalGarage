@@ -356,7 +356,7 @@ Shortcuts: `1`–`5` or `Tab` to switch views, `j/k` to move, `/` to filter, `R`
 
 ### Accounts, Tokens and Data
 - `lg user create|list|token|disable|enable|reset-password|delete` — Manage local accounts, quotas, and user-scoped tokens.
-- `lg token mint|list|revoke <URL|PATH>` — Manage bearer tokens on a running node (`--token`/`LG_TOKEN`, or `--admin-username <USER> --admin-password-stdin`) or in the directory of a stopped one. `--user <NAME>` limits a token to one account; `--replication`, `--replication-push` mint replication credentials.
+- `lg token mint|list|revoke <URL|PATH>` — Manage bearer tokens on a running node (`--token`/`LG_TOKEN`, or `--admin-username <USER> --admin-password-stdin`, which needs HTTPS, this machine, or `--insecure`) or in the directory of a stopped one. `--user <NAME>` limits a token to one account; `--replication`, `--replication-push` mint replication credentials.
 - `lg put|get|list|delete|health|metrics|audit` — Fast streaming CLI client operations (reads `LG_TOKEN`). `lg put <URL> <NAME> -` stores what comes through a pipe.
 - `lg mount <ENDPOINT> <MOUNT_PATH> [--token <TOKEN>] [--read-only]` — Private loopback WebDAV bridge with per-mount credentials (experimental).
 - `lg p2p ticket <PATH>` / `lg p2p sync <PATH> <TICKET>` / `lg discover` — TLS-pinned WAN P2P sync and LAN UDP discovery (experimental).

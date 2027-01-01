@@ -64,7 +64,8 @@ pub struct RemoteArgs {
     /// Read that administrator's password from stdin.
     #[arg(long, requires = "admin_username")]
     admin_password_stdin: bool,
-    /// Trust self-signed TLS certificates without validation.
+    /// Trust self-signed TLS certificates without validation, and send the
+    /// administrator's password without encryption if the address is http://.
     #[arg(long)]
     insecure: bool,
     /// Path to custom CA certificate PEM file.
@@ -98,6 +99,16 @@ impl Node {
             remote.insecure,
             remote.ca_cert.as_ref(),
         )?;
+        // A token can be revoked. A password is often used elsewhere too.
+        if remote.admin_username.is_some() && client.is_exposed() && !remote.insecure {
+            return Err(format!(
+                "{} is reached without encryption, so others in the network could read the \
+                 administrator's password. Use an https:// address, or run this on the node \
+                 itself. In a network you trust, --insecure sends it anyway",
+                client.endpoint()
+            )
+            .into());
+        }
         Ok(match remote.admin_username {
             Some(username) => Node::Running {
                 client: client

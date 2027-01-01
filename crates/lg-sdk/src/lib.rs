@@ -208,6 +208,21 @@ impl Client {
         &self.endpoint
     }
 
+    /// Whether requests go through a network without encryption, where anybody
+    /// on the way can read them.
+    pub fn is_exposed(&self) -> bool {
+        let Ok(url) = reqwest::Url::parse(&self.endpoint) else {
+            return true;
+        };
+        let host = url.host_str().unwrap_or_default();
+        let this_machine = host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        url.scheme() != "https" && !this_machine
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.endpoint)
     }
@@ -239,6 +254,9 @@ impl Client {
     ///
     /// Programs should use a bearer token instead; this is for a person at a
     /// terminal, and for obtaining the first token.
+    ///
+    /// The password is sent as it is. Ask [`Client::is_exposed`] first whether
+    /// others can read it on the way.
     pub async fn sign_in(&self, username: &str, password: &str) -> Result<Client> {
         #[derive(serde::Deserialize)]
         struct Login {
@@ -1756,6 +1774,31 @@ mod tests {
         assert_eq!(url, "https://storage.local:7700");
         assert_eq!(tok, None);
         assert!(tls);
+    }
+
+    #[test]
+    fn only_https_and_this_machine_are_private() {
+        let exposed = |endpoint: &str| Client::new(endpoint).unwrap().is_exposed();
+        for private in [
+            "https://nas.example",
+            "http://localhost:7700",
+            "http://LOCALHOST:7700",
+            "http://127.0.0.1:7700",
+            "http://127.8.8.8",
+            "http://[::1]:7700",
+        ] {
+            assert!(!exposed(private), "{private}");
+        }
+        for open in [
+            "http://192.168.1.50:7700",
+            "http://nas.local:7700",
+            "http://[fe80::1]:7700",
+            "http://localhost.example:7700",
+            "http://127.0.0.1@nas.example:7700",
+            "http://localhost:80@nas.example",
+        ] {
+            assert!(exposed(open), "{open}");
+        }
     }
 
     #[test]

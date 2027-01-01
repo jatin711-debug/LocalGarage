@@ -21,7 +21,8 @@ updating is recommended for everybody.
   an error when they ask for the status of an upload session.
 - **`lgd` is gone.** Use `lg serve`; it takes the same data directory.
 - **`--skip-lock` and `LG_SKIP_LOCK` are gone.** `lg token mint|list|revoke`
-  now take the address of a running node.
+  now take the address of a running node. With a password instead of a token, it
+  has to be `https://` or this machine, or `--insecure` has to allow it.
 - **Overwritten files are kept for 30 days**, so the vault grows if you replace
   large files often. What older versions left behind from overwritten files is
   cleaned up 30 days after it was replaced.

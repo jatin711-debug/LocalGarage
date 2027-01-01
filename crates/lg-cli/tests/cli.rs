@@ -189,3 +189,28 @@ fn a_service_definition_survives_an_awkward_path() {
         "-Argument 'serve \"{escaped}\" --bind 127.0.0.1:7700 --tls'"
     )));
 }
+
+/// Anybody on the way could read it, and then run the node.
+#[test]
+fn an_administrators_password_is_not_sent_in_the_clear() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("vault");
+    assert!(init(&vault, PASSWORD).status.success());
+    let list = |url: &str| {
+        let sign_in = ["--admin-username", "ana", "--admin-password-stdin"];
+        let args = [&["token", "list", url][..], &sign_in].concat();
+        lg(&args, PASSWORD.as_bytes())
+    };
+
+    // An address for documentation, where nothing ever answers.
+    let refused = list("http://192.0.2.1:7700");
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success());
+    assert!(why.contains("without encryption"), "{why}");
+
+    // This machine is not a network.
+    let node = Node::start(&vault);
+    let listed = list(&node.url);
+    let why = String::from_utf8_lossy(&listed.stderr);
+    assert!(listed.status.success(), "{why}");
+}
