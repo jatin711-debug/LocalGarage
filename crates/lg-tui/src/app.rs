@@ -198,7 +198,6 @@ pub struct LauncherForm {
     pub data_dir: String,
     pub port: String,
     pub encryption: bool,
-    pub passphrase: String,
     pub tls: bool,
     pub allow_anonymous: bool,
     pub auto_remote: bool,
@@ -212,7 +211,6 @@ impl Default for LauncherForm {
             data_dir: "./my-storage".to_string(),
             port: "7700".to_string(),
             encryption: false,
-            passphrase: "vault-secret-passphrase".to_string(),
             tls: true,
             allow_anonymous: false,
             auto_remote: false,
@@ -682,7 +680,9 @@ impl App {
             cmd.push_str(&format!(" --bind 127.0.0.1:{}", self.launcher.port));
         }
         if self.launcher.encryption {
-            cmd.push_str(&format!(" --passphrase \"{}\"", self.launcher.passphrase));
+            // Not a passphrase: everybody on the machine can read the
+            // arguments of a program, and here it would be on the screen too.
+            cmd.push_str(" --key-file <KEY_FILE>");
         }
         if self.launcher.allow_anonymous {
             cmd.push_str(" --allow-anonymous");
@@ -886,13 +886,13 @@ pub const CLI_DOCS: &[CliDocItem] = &[
             ("--allow-anonymous", "Permit unauthenticated read/write requests without bearer tokens"),
             ("--tls", "Enable HTTPS encryption with automatic self-signed certificates"),
             ("--auto-remote", "Inspect UPnP/STUN connectivity and print a safe LAN URI"),
-            ("--passphrase <PASS>", "Passphrase for zero-knowledge ChaCha20-Poly1305 at-rest encryption"),
-            ("--key-file <PATH>", "Path to 32-byte raw/hex key file for at-rest encryption"),
+            ("--passphrase <PASS>", "Passphrase for at-rest encryption. Others on the machine can read it here; LG_PASSPHRASE or --key-file hide it"),
+            ("--key-file <PATH>", "File with the key for at-rest encryption: 64 hex digits, a passphrase, or 32 raw bytes"),
             ("--sync-replication-to <URL>", "Target replica URL for zero-RPO synchronous 2-node replication"),
         ],
         examples: &[
             "lg serve ./my-storage --bind 127.0.0.1:7700 --allow-anonymous",
-            "lg serve ./my-storage --passphrase 'super-secret-vault-key'",
+            "lg serve ./my-storage --key-file /etc/localgarage/vault.key",
             "lg serve ./my-storage --tls --auto-remote",
             "lg serve ./primary-data --sync-replication-to http://192.168.1.50:7700",
         ],

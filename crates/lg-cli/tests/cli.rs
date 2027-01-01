@@ -153,3 +153,39 @@ fn a_node_told_to_stop_closes_its_vault() {
     let text = String::from_utf8_lossy(&status.stdout).into_owned();
     assert!(text.contains("Previous shutdown:   Clean"), "{text}");
 }
+
+#[test]
+fn a_service_definition_survives_an_awkward_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("50% off & $HOME <b> it's");
+    let vault = vault.to_str().unwrap();
+    let generate = |target: &str| {
+        let args = ["service", "generate", vault, "--target", target, "--tls"];
+        let output = lg(&args, b"");
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let unit = generate("systemd");
+    let escaped = vault.replace('\\', r"\\").replace('%', "%%");
+    let exec = unit.lines().find(|line| line.starts_with("ExecStart="));
+    let in_exec = escaped.replace('$', "$$");
+    assert!(
+        exec.unwrap().ends_with(&format!(
+            r#"lg" "serve" "{in_exec}" "--bind" "127.0.0.1:7700" "--tls""#
+        )) || !cfg!(target_os = "linux")
+    );
+    assert!(unit.contains(&format!("ReadWritePaths=\"{escaped}\"\n")));
+    assert!(unit.contains("\nUser=localgarage\n"), "not as root");
+
+    let plist = generate("launchd");
+    assert!(plist.starts_with("<?xml"), "nothing may come before this");
+    let escaped = vault.replace('&', "&amp;").replace('<', "&lt;");
+    assert!(plist.contains(&format!("<string>{escaped}</string>")));
+
+    let task = generate("windows");
+    let escaped = vault.replace('\'', "''");
+    assert!(task.contains(&format!(
+        "-Argument 'serve \"{escaped}\" --bind 127.0.0.1:7700 --tls'"
+    )));
+}

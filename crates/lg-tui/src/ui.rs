@@ -900,9 +900,9 @@ fn render_launcher(f: &mut Frame, app: &App, area: Rect) {
             toggle_badge(form.encryption),
             Span::styled(
                 if form.encryption {
-                    format!(" (ChaCha20-Poly1305: \"{}\")", form.passphrase)
+                    " (ChaCha20-Poly1305, with the key in a file)"
                 } else {
-                    " (Plaintext storage)".to_string()
+                    " (Plaintext storage)"
                 },
                 Style::default().fg(COLOR_MUTED),
             ),
