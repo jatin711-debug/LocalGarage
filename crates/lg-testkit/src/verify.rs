@@ -14,7 +14,7 @@
 //! an unacknowledged write is behaving correctly; an engine that surfaces one
 //! with three of its four chunks is not.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use lg_core::index::ListCursor;
@@ -32,6 +32,9 @@ pub struct Verdict {
     pub objects_in_store: usize,
     /// Recovered logical usage, including accounts whose last file was deleted.
     pub account_usage: BTreeMap<String, u64>,
+    /// Overwritten versions that can still be read: name, version, and when
+    /// each was replaced.
+    pub old_versions: BTreeSet<(String, u64, u64)>,
     /// Names of the operations in flight when the process died. Their
     /// outcome is unknowable, so they are exempt from enforcement, though what
     /// the store holds for them must still be whole. A sequential workload
@@ -73,20 +76,31 @@ pub fn verify(root: &Path, ack_path: &Path) -> Result<Verdict> {
     // sequential workload, a whole group for a group commit. Their names are
     // exempt: both outcomes are legitimate. An unfinished operation followed
     // by a finished one means the workload carried on past a failure.
-    let in_flight = attempts.iter().rev().take_while(|a| !a.completed).count();
+    let in_flight = attempts
+        .iter()
+        .rev()
+        .take_while(|a| !a.completed && !a.abandoned)
+        .count();
     let settled = attempts.len() - in_flight;
     for attempt in &attempts[settled..] {
         verdict.indeterminate.push(attempt.op.name().to_string());
     }
-    if attempts[..settled].iter().any(|a| !a.completed) {
+    if attempts[..settled]
+        .iter()
+        .any(|a| !a.completed && !a.abandoned)
+    {
         verdict
             .violations
             .push("an operation never completed, yet later ones were attempted".to_string());
     }
 
     let mut expected: BTreeMap<String, Expected> = BTreeMap::new();
-    for attempt in attempts.iter().filter(|a| a.completed) {
+    for attempt in &attempts {
         match &attempt.op {
+            op if attempt.abandoned => {
+                expected.remove(op.name());
+            }
+            _ if !attempt.completed => {}
             Op::Put { name, size, hash } => {
                 expected.insert(
                     name.clone(),
@@ -203,6 +217,7 @@ pub fn verify(root: &Path, ack_path: &Path) -> Result<Verdict> {
                     .violations
                     .push(format!("{name}: present but unreadable: {e}")),
             }
+            check_old_versions(&engine.reader(), name, &mut verdict)?;
         }
         cursor = page.last().cloned();
     }
@@ -255,6 +270,41 @@ pub fn verify(root: &Path, ack_path: &Path) -> Result<Verdict> {
     Ok(verdict)
 }
 
+/// What a file used to contain is held to the same standard as what it
+/// contains now: readable in full, and exactly what was written.
+fn check_old_versions(
+    reader: &lg_core::EngineReader,
+    name: &str,
+    verdict: &mut Verdict,
+) -> Result<()> {
+    for old in reader.old_versions(name, None, usize::MAX)? {
+        let version = old.version.version;
+        verdict
+            .old_versions
+            .insert((name.to_string(), version, old.superseded_at_unix_ms));
+        let mut got = Vec::new();
+        let read = match reader.read_plan_of(name, version)? {
+            Some(plan) => reader.blob_reader().stream(&plan, &mut got).map(drop),
+            None => {
+                verdict
+                    .violations
+                    .push(format!("{name} v{version}: listed but not there"));
+                continue;
+            }
+        };
+        if let Err(e) = read {
+            verdict
+                .violations
+                .push(format!("{name} v{version}: unreadable: {e}"));
+        } else if Blake3::of(&got) != old.version.content_hash {
+            verdict
+                .violations
+                .push(format!("{name} v{version}: not what was written"));
+        }
+    }
+    Ok(())
+}
+
 fn check_newest_first(
     reader: &lg_core::EngineReader,
     prefix: &str,
@@ -305,12 +355,16 @@ pub fn verify_and_reuse(root: &Path, ack_path: &Path) -> Result<Verdict> {
 
     let mut engine = workload::open(root)?;
     let data = workload::content(9_999);
-    engine.put("after-recovery/probe", &data[..])?;
+    let probe = "after-recovery/probe";
+    engine.put(probe, &data[..])?;
 
     let mut got = Vec::new();
-    engine.get("after-recovery/probe", &mut got)?;
+    engine.get(probe, &mut got)?;
 
     let mut verdict = verdict;
+    // On a store used for several rounds the probe replaced an earlier one.
+    verdict.old_versions.retain(|(name, ..)| name != probe);
+    check_old_versions(&engine.reader(), probe, &mut verdict)?;
     if got != data {
         verdict
             .violations

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use lg_core::backup::OnDamage;
 use parking_lot::Mutex;
 use serde::Serialize;
 
@@ -21,8 +22,14 @@ pub struct BackupJob {
     pub bytes: u64,
     pub bundle: Option<String>,
     pub error: Option<String>,
+    /// Files the vault can no longer read in full. With a `failed` status
+    /// they are why nothing was published; with `completed`, they were
+    /// explicitly accepted and the backup is missing those payloads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub damage: Option<lg_core::backup::PayloadDamage>,
 }
 
+#[derive(Default)]
 struct BackupCompletion {
     status: &'static str,
     cutoff_lsn: Option<u64>,
@@ -30,6 +37,7 @@ struct BackupCompletion {
     bytes: u64,
     bundle: Option<String>,
     error: Option<String>,
+    damage: Option<lg_core::backup::PayloadDamage>,
 }
 
 const MAX_COMPLETED_BACKUP_JOBS: usize = 64;
@@ -115,6 +123,7 @@ impl BackupManager {
         &self,
         engine: Arc<parking_lot::Mutex<DaemonEngine>>,
         name: String,
+        on_damage: OnDamage,
         actor_account_id: Option<String>,
     ) -> Result<String, String> {
         lg_core::backup::validate_backup_name(&name).map_err(|error| error.to_string())?;
@@ -144,6 +153,7 @@ impl BackupManager {
                 bytes: 0,
                 bundle: None,
                 error: None,
+                damage: None,
             },
         );
         let manager = Arc::new(self.clone_handle());
@@ -171,11 +181,11 @@ impl BackupManager {
                         lg_core::backup::capture(&mut *guard)
                     };
                     snapshot.and_then(|snapshot| {
-                        lg_core::backup::create_snapshot(snapshot, &root, &name)
+                        lg_core::backup::create_snapshot_with(snapshot, &root, &name, on_damage)
                     })
                 });
                 match result {
-                    Ok((path, manifest)) => {
+                    Ok((path, manifest, damage)) => {
                         let audit = commit_backup_event(
                             &engine,
                             actor_for_task.as_deref(),
@@ -191,6 +201,7 @@ impl BackupManager {
                                 bytes: manifest.total_bytes,
                                 bundle: Some(path.display().to_string()),
                                 error: audit.err().map(|error| error.to_string()),
+                                damage: (!damage.is_empty()).then_some(damage),
                             },
                         );
                     }
@@ -205,11 +216,12 @@ impl BackupManager {
                             &job_for_task,
                             BackupCompletion {
                                 status: "failed",
-                                cutoff_lsn: None,
-                                files: 0,
-                                bytes: 0,
-                                bundle: None,
                                 error: Some(error.to_string()),
+                                damage: match error {
+                                    lg_core::Error::BackupDamaged { damage } => Some(*damage),
+                                    _ => None,
+                                },
+                                ..BackupCompletion::default()
                             },
                         );
                     }
@@ -221,11 +233,8 @@ impl BackupManager {
                 &job_id,
                 BackupCompletion {
                     status: "failed",
-                    cutoff_lsn: None,
-                    files: 0,
-                    bytes: 0,
-                    bundle: None,
                     error: Some(format!("failed to spawn backup thread: {error}")),
+                    ..BackupCompletion::default()
                 },
             );
             return Err(format!("failed to spawn backup thread: {error}"));
@@ -258,6 +267,7 @@ impl BackupManager {
             job.bytes = completion.bytes;
             job.bundle = completion.bundle;
             job.error = completion.error;
+            job.damage = completion.damage;
         }
         jobs.prune_completed();
         drop(jobs);

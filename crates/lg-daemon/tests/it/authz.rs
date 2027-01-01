@@ -579,7 +579,7 @@ async fn drop_prefixes_are_validated_when_minted() {
 #[tokio::test]
 async fn a_member_cannot_administer_the_node() {
     let h = harness();
-    let attempts: [(&str, &str, Body); 18] = [
+    let attempts: [(&str, &str, Body); 22] = [
         ("POST", "/v1/system/pack", Body::from("{}")),
         ("POST", "/v1/system/scrub", Body::empty()),
         ("POST", "/v1/system/gc", Body::from("{}")),
@@ -614,6 +614,14 @@ async fn a_member_cannot_administer_the_node() {
         ("GET", "/v1/admin/audit", Body::empty()),
         ("GET", "/v1/drop-tokens", Body::empty()),
         ("POST", "/v1/drop-tokens", Body::from(r#"{"label":"mine"}"#)),
+        ("DELETE", "/v1/drop-tokens/anything", Body::empty()),
+        ("GET", "/v1/admin/tokens", Body::empty()),
+        (
+            "POST",
+            "/v1/admin/tokens",
+            Body::from(r#"{"label":"mine","kind":"node"}"#),
+        ),
+        ("DELETE", "/v1/admin/tokens/node:any", Body::empty()),
     ];
     for (method, path, body) in attempts {
         let (code, response) = send(&h.app, request(As::Bearer(&h.bob), method, path, body)).await;
@@ -1024,4 +1032,348 @@ async fn the_drop_page_escapes_the_administrators_label() {
     assert!(!page.contains("<script>alert(1)"), "label was not escaped");
     assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(!page.contains("drops/<b>") && page.contains("drops/&lt;b&gt;"));
+}
+
+/// Credentials change on a running node: minted ones work at once, revoked
+/// ones stop at once, and both survive a restart.
+#[tokio::test]
+async fn an_administrator_manages_tokens_on_a_running_node() {
+    let h = harness();
+    let mint = |body: serde_json::Value| {
+        request(
+            As::Bearer(&h.admin),
+            "POST",
+            "/v1/admin/tokens",
+            body.to_string(),
+        )
+    };
+    let list = |token: &str| request(As::Bearer(token), "GET", "/v1/admin/tokens", Body::empty());
+    let revoke = |id: &str| {
+        request(
+            As::Bearer(&h.admin),
+            "DELETE",
+            &format!("/v1/admin/tokens/{id}"),
+            Body::empty(),
+        )
+    };
+
+    let (code, node) = send(
+        &h.app,
+        mint(json!({ "label": "backup / box", "kind": "node" })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{node}");
+    assert_eq!(node["id"], "node:backup / box");
+    let node_secret = node["token"].as_str().unwrap();
+    let (code, phone) = send(
+        &h.app,
+        mint(json!({ "label": "phone", "username": "alice" })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{phone}");
+    let phone_secret = phone["token"].as_str().unwrap();
+    assert_eq!(
+        put(&h, phone_secret, "from-phone.txt", b"hi").await,
+        StatusCode::CREATED
+    );
+
+    let (code, listing) = send(&h.app, list(node_secret)).await;
+    assert_eq!(code, StatusCode::OK, "{listing}");
+    let text = listing.to_string();
+    assert!(text.contains("backup / box") && text.contains("phone"));
+    for secret in [node_secret, phone_secret] {
+        assert!(!text.contains(secret), "a secret is shown only once");
+        let hash = lg_core::Blake3::of(secret.as_bytes()).to_hex();
+        assert!(!text.contains(&hash), "{text}");
+    }
+
+    // A second credential under the same label would cut off the first.
+    for (body, why) in [
+        (json!({ "label": "backup / box", "kind": "node" }), "taken"),
+        (json!({ "label": "  ", "kind": "node" }), "empty"),
+        (json!({ "label": "x" }), "no account"),
+        (
+            json!({ "label": "x", "kind": "node", "username": "alice" }),
+            "account on a node token",
+        ),
+    ] {
+        let (code, body) = send(&h.app, mint(body)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{why}: {body}");
+    }
+    let (code, _) = send(&h.app, mint(json!({ "label": "x", "username": "nobody" }))).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+
+    assert_eq!(
+        status(&h.app, revoke("node:backup%20%2F%20box")).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        status(&h.app, list(node_secret)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let phone_id = phone["id"].as_str().unwrap();
+    assert_eq!(
+        status(&h.app, revoke(phone_id)).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put(&h, phone_secret, "again.txt", b"hi").await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status(&h.app, revoke("node:never%20existed")).await,
+        StatusCode::NOT_FOUND
+    );
+
+    // The browser needs its CSRF token for these, as for any mutation.
+    let (cookie, _) = login(&h, "root", ADMIN_PASSWORD).await;
+    let forged = request(
+        As::Browser(&cookie, None),
+        "POST",
+        "/v1/admin/tokens",
+        json!({ "label": "forged", "kind": "node" }).to_string(),
+    );
+    assert_eq!(status(&h.app, forged).await, StatusCode::FORBIDDEN);
+
+    let root = h._tmp.path().to_path_buf();
+    let Harness { _tmp, app, .. } = h;
+    drop(app);
+    let (engine, _) = Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
+    let tokens = TokenStore::load(&engine).unwrap();
+    let node_secret = node["token"].as_str().unwrap();
+    assert!(tokens.principal_for_token(node_secret).is_none());
+    assert!(tokens
+        .principal_for_token(phone["token"].as_str().unwrap())
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_revoked_drop_link_accepts_nothing_more() {
+    let h = harness();
+    let upload = || {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/drop/{}/upload", h.open_drop))
+            .header("x-lg-file-name", "a.bin")
+            .header("content-length", "3")
+            .body(Body::from("abc"))
+            .unwrap()
+    };
+    assert_eq!(status(&h.app, upload()).await, StatusCode::CREATED);
+    let revoke = || {
+        request(
+            As::Bearer(&h.admin),
+            "DELETE",
+            &format!("/v1/drop-tokens/{}", h.open_drop),
+            Body::empty(),
+        )
+    };
+    assert_eq!(status(&h.app, revoke()).await, StatusCode::NO_CONTENT);
+    assert!(!status(&h.app, upload()).await.is_success());
+    assert_eq!(status(&h.app, revoke()).await, StatusCode::NOT_FOUND);
+
+    // A lifetime that does not fit is refused instead of wrapping around.
+    let endless = request(
+        As::Bearer(&h.admin),
+        "POST",
+        "/v1/drop-tokens",
+        json!({ "label": "x", "prefix": "", "expires_in_secs": u64::MAX }).to_string(),
+    );
+    assert_eq!(status(&h.app, endless).await, StatusCode::BAD_REQUEST);
+}
+
+/// Deleting an account and turning it on again used to bring back its old
+/// password.
+#[tokio::test]
+async fn a_deleted_account_comes_back_only_with_a_new_password() {
+    let h = harness();
+    let admin = |method: &str, path: &str, body: Value| {
+        let path = format!("/v1/admin/users{path}");
+        request(As::Bearer(&h.admin), method, &path, body.to_string())
+    };
+    let sign_in = |password: &str| {
+        let body = json!({ "username": "alice", "password": password }).to_string();
+        request(As::Nobody, "POST", "/v1/auth/login", body)
+    };
+
+    let (code, body) = send(&h.app, admin("DELETE", "/alice", json!({}))).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["enabled"], &body["deleted"]),
+        (&json!(false), &json!(true))
+    );
+    let (_, users) = send(&h.app, admin("GET", "", json!({}))).await;
+    let mut users = users.as_array().unwrap().iter();
+    assert_eq!(users.find(|user| user["username"] == "alice"), Some(&body));
+
+    let (code, body) = send(&h.app, admin("POST", "/alice", json!({ "enabled": true }))).await;
+    assert_eq!(
+        (code, &body["kind"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid_input"))
+    );
+    assert_eq!(
+        status(&h.app, sign_in(ALICE_PASSWORD)).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let new = json!({ "password": "a-new-password-1" });
+    let (code, body) = send(&h.app, admin("POST", "/alice/password", new)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["enabled"], &body["deleted"]),
+        (&json!(false), &json!(false))
+    );
+    let (code, body) = send(&h.app, admin("POST", "/alice", json!({ "enabled": true }))).await;
+    assert_eq!((code, &body["enabled"]), (StatusCode::OK, &json!(true)));
+    assert_eq!(
+        status(&h.app, sign_in(ALICE_PASSWORD)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status(&h.app, sign_in("a-new-password-1")).await,
+        StatusCode::OK
+    );
+}
+
+/// A web page can send requests to a node on this machine, and read the answers
+/// if its own name resolves to 127.0.0.1.
+#[tokio::test]
+async fn a_node_without_sign_in_answers_only_to_its_own_machine() {
+    let open = harness_with_config(DaemonConfig {
+        allow_anonymous: true,
+        ..DaemonConfig::default()
+    });
+    let closed = harness();
+    let ask = |h: &Harness, name: &str, value: &str| {
+        let request = Request::get("/v1/objects")
+            .header("authorization", format!("Bearer {}", h.admin))
+            .header(name, value)
+            .body(Body::empty())
+            .unwrap();
+        let app = h.app.clone();
+        async move { status(&app, request).await }
+    };
+    for (name, value) in [
+        ("host", "localhost:7700"),
+        ("host", "127.0.0.1"),
+        ("host", "[::1]:7700"),
+        ("origin", "http://localhost:3001"),
+    ] {
+        assert_eq!(
+            ask(&open, name, value).await,
+            StatusCode::OK,
+            "{name}: {value}"
+        );
+    }
+    for (name, value) in [
+        ("host", "evil.example"),
+        ("host", "127.0.0.1.evil.example:7700"),
+        ("host", "localhost.evil.example"),
+        ("host", "192.168.1.5:7700"),
+        ("host", ""),
+        ("origin", "https://evil.example"),
+        ("origin", "null"),
+    ] {
+        let code = ask(&open, name, value).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{name}: {value}");
+        assert_eq!(
+            ask(&closed, name, value).await,
+            StatusCode::OK,
+            "{name}: {value}"
+        );
+    }
+}
+
+/// Clients branch on `kind`, so every error has one, also those that never
+/// reach a handler.
+#[tokio::test]
+async fn every_error_is_json_with_a_kind() {
+    let h = harness_with_config(DaemonConfig {
+        max_object_bytes: 1 << 20,
+        ..DaemonConfig::default()
+    });
+    assert_eq!(
+        put(&h, &h.alice, "small", b"1234").await,
+        StatusCode::CREATED
+    );
+    let big = vec![0; (1 << 20) + 1];
+    let quota = vec![0; ALICE_QUOTA as usize + 1];
+    let json = |body: &str| (Some("application/json"), body.as_bytes().to_vec());
+    for (method, path, (content_type, body), code, kind) in [
+        ("GET", "/v1/nothing", (None, vec![]), 404, "not_found"),
+        (
+            "PATCH",
+            "/v1/objects",
+            (None, vec![]),
+            405,
+            "method_not_allowed",
+        ),
+        (
+            "POST",
+            "/v1/uploads/sessions",
+            json("{"),
+            400,
+            "bad_request",
+        ),
+        (
+            "POST",
+            "/v1/uploads/sessions",
+            json("{}"),
+            400,
+            "bad_request",
+        ),
+        (
+            "POST",
+            "/v1/uploads/sessions",
+            (None, b"{}".to_vec()),
+            415,
+            "unsupported_media_type",
+        ),
+        (
+            "GET",
+            "/v1/objects?limit=many",
+            (None, vec![]),
+            400,
+            "bad_request",
+        ),
+        (
+            "GET",
+            "/v1/objects?tag=pets",
+            (None, vec![]),
+            503,
+            "embedder_disabled",
+        ),
+        ("PUT", "/v1/objects/big", (None, big), 413, "too_large"),
+        (
+            "PUT",
+            "/v1/objects/big",
+            (None, quota),
+            413,
+            "quota_exceeded",
+        ),
+    ] {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", h.alice))
+            .header("content-length", body.len());
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        let request = request.body(Body::from(body)).unwrap();
+        let (status, answer) = send(&h.app, request).await;
+        assert_eq!(status.as_u16(), code, "{method} {path}: {answer}");
+        assert_eq!(answer["kind"], kind, "{method} {path}");
+        assert!(!answer["error"].as_str().unwrap().is_empty());
+    }
+
+    let request = Request::get("/v1/objects/small")
+        .header("authorization", format!("Bearer {}", h.alice))
+        .header("range", "bytes=9-")
+        .body(Body::empty())
+        .unwrap();
+    let response = h.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(response.headers()["content-range"], "bytes */4");
+    assert_eq!(response.headers()["content-type"], "application/json");
 }

@@ -1,4 +1,5 @@
-//! Zero-knowledge at-rest and convergent chunk encryption for LocalGarage.
+//! Encryption of chunks at rest. It is convergent: the same bytes under the
+//! same key give the same ciphertext, so they are stored once.
 //!
 //! Provides authenticated encryption using **AEAD ChaCha20-Poly1305** combined with
 //! deterministic convergent nonce derivation via **BLAKE3 keyed hashing**.
@@ -140,6 +141,19 @@ impl CryptoSuite {
     /// Retrieve reference to master key.
     pub fn master_key(&self) -> &MasterKey {
         &self.master_key
+    }
+
+    /// A value that identifies this key without revealing it.
+    ///
+    /// Recorded in the journal when a vault is first encrypted, so that a
+    /// mistyped passphrase is noticed at startup rather than after files have
+    /// been written that the right one cannot read. It gives someone holding
+    /// the disk nothing new: any encrypted chunk already tells them whether a
+    /// guessed passphrase is right.
+    pub fn key_check(&self) -> String {
+        let mut hasher = blake3::Hasher::new_keyed(self.master_key.as_bytes());
+        hasher.update(b"LocalGarage.VaultKeyCheck.v1");
+        hasher.finalize().to_hex().to_string()
     }
 
     /// Deterministically derive a 96-bit (12-byte) convergent nonce from (master_key, plain_chunk).

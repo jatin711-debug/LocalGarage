@@ -20,6 +20,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use crate::durability::Durability;
 use crate::hash::{Blake3, Blake3Hasher};
@@ -49,6 +50,10 @@ pub struct BlobStore<D: Durability> {
     staging: PathBuf,
     durability: D,
     direct_seq: AtomicU64,
+    /// Whether the names of `blobs/ab` and of every directory in it are
+    /// durable, by the first byte of the hash. False until this process has
+    /// seen to it: an earlier one may have died before it could.
+    shards: [Mutex<bool>; 256],
 }
 
 impl<D: Durability> BlobStore<D> {
@@ -65,6 +70,7 @@ impl<D: Durability> BlobStore<D> {
             staging: staging.to_path_buf(),
             durability,
             direct_seq: AtomicU64::new(0),
+            shards: [const { Mutex::new(false) }; 256],
         })
     }
 
@@ -205,6 +211,7 @@ impl<D: Durability> BlobStore<D> {
             match self.verify(&sealed.hash)? {
                 Verification::Ok { len } if len == sealed.len => {
                     std::fs::remove_file(&sealed.path).map_err(|e| Error::io(&sealed.path, e))?;
+                    self.flush_name(&sealed.hash)?;
                     return Ok(false);
                 }
                 Verification::Ok { .. } | Verification::Corrupt { .. } | Verification::Missing => {
@@ -215,26 +222,47 @@ impl<D: Durability> BlobStore<D> {
             }
         }
 
-        if let Some(parent) = target.parent() {
-            // New fanout directories are flushed into their parents here; the
-            // sync below only covers the blob's own entry.
-            self.durability
-                .create_dir_all(parent)
-                .map_err(|e| Error::io(parent, e))?;
-        }
-
+        let parent = self.fan_out_dir(&sealed.hash)?;
         self.durability
             .atomic_replace(&sealed.path, &target)
             .map_err(|e| Error::io(&sealed.path, e))?;
-
-        if let Some(parent) = target.parent() {
-            self.durability
-                .sync_dir(parent)
-                .map_err(|e| Error::io(parent, e))?;
-        }
+        self.sync_dir(&parent)?;
 
         crate::failpoint!("blob.after_link");
         Ok(true)
+    }
+
+    /// The directory a blob goes into. Its name is durable when this returns,
+    /// and so are the names of the directories above it.
+    fn fan_out_dir(&self, hash: &Blake3) -> Result<PathBuf> {
+        let hex = hash.to_hex();
+        let shard = self.root.join(&hex[0..2]);
+        let dir = shard.join(&hex[2..4]);
+
+        // Held until the directories are flushed, so nobody can find one that
+        // exists but is not durable yet.
+        let mut durable = self.shards[usize::from(hash.as_bytes()[0])]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *durable && dir.is_dir() {
+            return Ok(dir);
+        }
+        let shard_durable = std::mem::replace(&mut *durable, false);
+        std::fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
+        self.sync_dir(&shard)?;
+        if !shard_durable {
+            self.sync_dir(&self.root)?;
+        }
+        *durable = true;
+        Ok(dir)
+    }
+
+    /// Make the name of a blob found in the store durable. Finding it proves
+    /// nothing: whoever linked it may not have flushed the directory yet, or
+    /// may have died before it could.
+    fn flush_name(&self, hash: &Blake3) -> Result<()> {
+        let dir = self.fan_out_dir(hash)?;
+        self.sync_dir(&dir)
     }
 
     /// Store one chunk whose address the caller computed from these exact
@@ -243,7 +271,8 @@ impl<D: Durability> BlobStore<D> {
     /// A resident copy is reused only after it verifies: a loose blob is
     /// rehashed here, and `packed` must verify a packed copy before answering
     /// `true`. Reusing a verified resident skips the staging write and its
-    /// fsync entirely, which is the common case for deduplicated uploads.
+    /// fsync, which is the common case for deduplicated uploads; its name is
+    /// still flushed, because nothing says its writer got that far.
     /// Otherwise the bytes are staged, synced, and linked exactly as before,
     /// so the chunk is durable before any commit can reference it.
     ///
@@ -257,7 +286,10 @@ impl<D: Durability> BlobStore<D> {
         packed: &dyn Fn(&Blake3) -> Result<bool>,
     ) -> Result<bool> {
         match self.verify(&hash)? {
-            Verification::Ok { len } if len == bytes.len() as u64 => return Ok(false),
+            Verification::Ok { len } if len == bytes.len() as u64 => {
+                self.flush_name(&hash)?;
+                return Ok(false);
+            }
             Verification::Ok { .. } | Verification::Corrupt { .. } => {
                 // A corrupt or wrong-length resident is replaced below.
             }
@@ -415,11 +447,24 @@ impl<D: Durability> BlobStore<D> {
     ///
     /// The pack directory lives beside the fan-out and has its own format and
     /// verification; its files are neither loose blobs nor strays.
-    pub fn walk<F>(&self, mut visit: F) -> Result<()>
+    pub fn walk<F>(&self, visit: F) -> Result<()>
     where
         F: FnMut(LooseEntry) -> Result<()>,
     {
-        for level1 in read_dir_sorted(&self.root)? {
+        self.walk_from(0, visit)
+    }
+
+    /// [`BlobStore::walk`], beginning at the fan-out directory for hashes that
+    /// start with `start` and wrapping around to the ones before it.
+    pub(crate) fn walk_from<F>(&self, start: u8, mut visit: F) -> Result<()>
+    where
+        F: FnMut(LooseEntry) -> Result<()>,
+    {
+        let mut dirs = read_dir_sorted(&self.root)?;
+        let first = self.root.join(format!("{start:02x}"));
+        let split = dirs.partition_point(|dir| *dir < first);
+        dirs.rotate_left(split);
+        for level1 in dirs {
             if !level1.is_dir() {
                 visit(LooseEntry::Stray(level1))?;
                 continue;

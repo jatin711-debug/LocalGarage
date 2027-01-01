@@ -13,7 +13,12 @@ const LOGIN_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const MUTATION_WINDOW: Duration = Duration::from_secs(10 * 60);
 const MAX_KEYS: usize = 4096;
 const GLOBAL_LOGIN_WINDOW: u64 = 60;
+/// Failures per minute, over all names, from which on the daemon considers
+/// itself under attack.
 const GLOBAL_LOGIN_FAILURES: u32 = 128;
+/// Failures in a row that put a name on hold, normally and under attack.
+const NAME_FAILURES: u32 = 10;
+const NAME_FAILURES_UNDER_ATTACK: u32 = 3;
 
 #[derive(Debug, Clone, Copy)]
 struct LoginWindow {
@@ -30,8 +35,28 @@ struct RequestWindow {
 
 #[derive(Default)]
 struct LoginLimits {
-    by_name: HashMap<String, LoginWindow>,
+    accounts: HashMap<String, LoginWindow>,
+    /// Names nobody has an account under. They are put on hold like the others,
+    /// or the difference would tell which accounts exist, but anybody can think
+    /// up more without end: only the last [`MAX_KEYS`] are remembered, and they
+    /// must not push out an account.
+    made_up: HashMap<String, LoginWindow>,
     global: RequestWindow,
+}
+
+impl LoginLimits {
+    fn window(&self, username: &str) -> Option<&LoginWindow> {
+        self.accounts
+            .get(username)
+            .or_else(|| self.made_up.get(username))
+    }
+}
+
+impl LoginWindow {
+    fn ends_at(&self) -> u64 {
+        self.cooldown_until
+            .unwrap_or(self.started_at.saturating_add(LOGIN_WINDOW.as_secs()))
+    }
 }
 
 #[derive(Default)]
@@ -41,22 +66,28 @@ pub struct RateLimiter {
 }
 
 impl RateLimiter {
+    /// Seconds until a sign-in under this name may be tried, or `None` for now.
+    ///
+    /// Guessing at many names at once makes each of them more sensitive but
+    /// never locks out one that nobody has guessed at: an attacker must not be
+    /// able to keep everybody from signing in.
     pub fn allow_login(&self, username: &str) -> Option<u64> {
         let now = now_secs();
         let limits = self.logins.lock();
-        let global_until = limits.global.started_at.saturating_add(GLOBAL_LOGIN_WINDOW);
-        let account_until = limits
-            .by_name
-            .get(username)
-            .and_then(|entry| entry.cooldown_until);
-        let until = account_until
+        let window = limits.window(username)?;
+        let attack_ends = limits.global.started_at.saturating_add(GLOBAL_LOGIN_WINDOW);
+        let attacked = limits.global.requests >= GLOBAL_LOGIN_FAILURES && window.ends_at() > now;
+        let sensitive = attacked && window.failures >= NAME_FAILURES_UNDER_ATTACK;
+        let until = window
+            .cooldown_until
             .into_iter()
-            .chain((limits.global.requests >= GLOBAL_LOGIN_FAILURES).then_some(global_until))
+            .chain(sensitive.then_some(attack_ends))
             .max()?;
         (until > now).then(|| until - now)
     }
 
-    pub fn record_login_failure(&self, username: &str) {
+    /// `known` says whether there is an account by this name.
+    pub fn record_login_failure(&self, username: &str, known: bool) {
         let now = now_secs();
         let mut limits = self.logins.lock();
         if limits.global.started_at.saturating_add(GLOBAL_LOGIN_WINDOW) <= now {
@@ -66,34 +97,31 @@ impl RateLimiter {
             };
         }
         limits.global.requests = limits.global.requests.saturating_add(1);
-        // Allocate only on failure. At the cap keep all live windows and
-        // charge the shared budget for any new name already in flight.
-        limits.by_name.retain(|_, window| {
-            window
-                .cooldown_until
-                .unwrap_or(window.started_at.saturating_add(LOGIN_WINDOW.as_secs()))
-                > now
-        });
-        if limits.by_name.len() >= MAX_KEYS && !limits.by_name.contains_key(username) {
-            limits.global.requests = GLOBAL_LOGIN_FAILURES;
-            return;
+        let names = if known {
+            &mut limits.accounts
+        } else {
+            &mut limits.made_up
+        };
+        names.retain(|_, window| window.ends_at() > now);
+        if !known && names.len() >= MAX_KEYS && !names.contains_key(username) {
+            let oldest = names.iter().min_by_key(|(_, window)| window.started_at);
+            if let Some(oldest) = oldest.map(|(name, _)| name.clone()) {
+                names.remove(&oldest);
+            }
         }
-        let entry = limits
-            .by_name
-            .entry(username.to_string())
-            .or_insert(LoginWindow {
-                started_at: now,
-                failures: 0,
-                cooldown_until: None,
-            });
+        let entry = names.entry(username.to_string()).or_insert(LoginWindow {
+            started_at: now,
+            failures: 0,
+            cooldown_until: None,
+        });
         entry.failures = entry.failures.saturating_add(1);
-        if entry.failures >= 10 {
+        if entry.failures >= NAME_FAILURES {
             entry.cooldown_until = Some(now.saturating_add(LOGIN_COOLDOWN.as_secs()));
         }
     }
 
     pub fn record_login_success(&self, username: &str) {
-        self.logins.lock().by_name.remove(username);
+        self.logins.lock().accounts.remove(username);
     }
 
     /// Return the number of seconds to wait when the administrator mutation
@@ -160,7 +188,7 @@ mod tests {
         let limiter = RateLimiter::default();
         for _ in 0..10 {
             assert!(limiter.allow_login("alice").is_none());
-            limiter.record_login_failure("alice");
+            limiter.record_login_failure("alice", true);
         }
         assert!(limiter.allow_login("alice").is_some());
         limiter.record_login_success("alice");
@@ -178,24 +206,36 @@ mod tests {
     }
 
     #[test]
-    fn new_names_cannot_evict_live_login_windows() {
+    fn guessing_at_many_names_locks_out_nobody_else() {
         let limiter = RateLimiter::default();
         for _ in 0..10 {
-            limiter.record_login_failure("alice");
+            limiter.record_login_failure("alice", true);
         }
+        limiter.record_login_failure("bob", true);
+        for _ in 0..3 {
+            limiter.record_login_failure("carol", true);
+        }
+        assert!(limiter.allow_login("carol").is_none(), "nothing going on");
         for n in 0..=super::MAX_KEYS {
-            assert!(limiter.allow_login(&n.to_string()).is_none());
+            limiter.record_login_failure(&format!("made-up-{n}"), false);
         }
-        assert_eq!(limiter.logins.lock().by_name.len(), 1);
-        for n in 0..=super::MAX_KEYS {
-            limiter.record_login_failure(&n.to_string());
+
+        assert!(limiter.allow_login("alice").is_some(), "still on hold");
+        assert!(limiter.allow_login("carol").is_some(), "more sensitive now");
+        assert!(limiter.allow_login("bob").is_none(), "one typo");
+        assert!(limiter.allow_login("dave").is_none(), "never guessed at");
+        let limits = limiter.logins.lock();
+        assert_eq!(limits.accounts.len(), 3);
+        assert_eq!(limits.made_up.len(), super::MAX_KEYS);
+    }
+
+    #[test]
+    fn a_name_without_an_account_is_put_on_hold_like_any_other() {
+        let limiter = RateLimiter::default();
+        for _ in 0..10 {
+            assert!(limiter.allow_login("nobody").is_none());
+            limiter.record_login_failure("nobody", false);
         }
-        assert!(limiter.allow_login("new-name").is_some());
-        let mut limits = limiter.logins.lock();
-        assert_eq!(limits.by_name.len(), super::MAX_KEYS);
-        limits.global.started_at = 0;
-        drop(limits);
-        assert!(limiter.allow_login("alice").is_some());
-        assert!(limiter.allow_login("new-name").is_none());
+        assert!(limiter.allow_login("nobody").is_some());
     }
 }

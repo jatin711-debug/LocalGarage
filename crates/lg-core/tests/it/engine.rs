@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use lg_core::durability::PlatformDurability;
-use lg_core::engine::{init, Engine, EngineConfig, TRASH_RETENTION};
+use lg_core::engine::{init, Engine, EngineConfig, OLD_VERSION_RETENTION, TRASH_RETENTION};
 use lg_core::index::ListCursor;
 use lg_core::journal::{self, INLINE_MAX};
 use lg_core::{Blake3, Error};
@@ -1495,9 +1495,10 @@ fn compaction_does_not_leak_chunk_refcounts() {
 /// The index only applies records after their journal sync. If the journal on
 /// disk ends before the index cursor, acknowledged history has vanished: the
 /// engine must refuse to open rather than hand those LSNs to new records.
-/// Rebuilding the index is the explicit way to accept the shorter journal.
+/// A plain rebuild refuses too, because it would throw away the only evidence;
+/// a salvage is the explicit way to accept the shorter journal.
 #[test]
-fn an_index_ahead_of_the_journal_refuses_to_open_until_rebuilt() {
+fn an_index_ahead_of_the_journal_refuses_to_open_until_salvaged() {
     let tmp = tempfile::tempdir().unwrap();
     init(tmp.path()).unwrap();
     let first_len;
@@ -1539,15 +1540,165 @@ fn an_index_ahead_of_the_journal_refuses_to_open_until_rebuilt() {
         Ok(_) => panic!("an index ahead of the journal must not open"),
     }
 
-    let (engine, _) = Engine::<PlatformDurability, lg_core::chunk::FixedChunker>::rebuild_index(
+    let refused = Engine::<PlatformDurability, lg_core::chunk::FixedChunker>::rebuild_index(
         tmp.path(),
         PlatformDurability,
         config(),
+    );
+    assert!(matches!(refused, Err(Error::IndexAhead { .. })));
+    assert!(tmp.path().join("index.db").exists(), "the evidence is kept");
+
+    let (engine, _) = Engine::<PlatformDurability, lg_core::chunk::FixedChunker>::rebuild_index(
+        tmp.path(),
+        PlatformDurability,
+        salvage_config(),
     )
     .unwrap();
     assert_eq!(read(&engine, "kept").as_deref(), Some(&b"first"[..]));
     assert_eq!(read(&engine, "lost"), None);
     assert_eq!(engine.next_lsn(), 1);
+}
+
+fn salvage_config() -> EngineConfig {
+    let mut config = config();
+    config.journal.replay_policy = journal::ReplayPolicy::SalvagePrefix;
+    config
+}
+
+/// One flipped bit in the newest segment used to cut every acknowledged write
+/// after it out of the journal before the engine noticed the index had already
+/// applied them. Neither opening nor rebuilding may touch the journal now.
+#[test]
+fn rot_in_the_tail_segment_never_costs_acknowledged_history_silently() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    {
+        let mut engine = open(tmp.path());
+        for i in 0..50 {
+            engine
+                .put(&format!("doc{i}"), format!("body {i}").as_bytes())
+                .unwrap();
+        }
+    }
+    let segment = journal::list_segments(&tmp.path().join("journal"))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .path;
+    let good = std::fs::read(&segment).unwrap();
+    let mut rotten = good.clone();
+    let in_first_record = journal::SEGMENT_HEADER_LEN + journal::frame::FRAME_HEADER_LEN + 3;
+    rotten[in_first_record] ^= 0x04;
+    std::fs::write(&segment, &rotten).unwrap();
+
+    for rebuild in [false, true] {
+        let result = if rebuild {
+            Engine::rebuild_index(tmp.path(), PlatformDurability, config()).map(|_| ())
+        } else {
+            Engine::open(tmp.path(), PlatformDurability, config()).map(|_| ())
+        };
+        assert!(
+            matches!(
+                result,
+                Err(Error::Journal(
+                    lg_core::error::JournalIntegrity::DamagedTail { lsn: 0, .. }
+                ))
+            ),
+            "rebuild: {rebuild}, got {result:?}"
+        );
+        assert_eq!(std::fs::read(&segment).unwrap(), rotten);
+    }
+
+    // With the journal restored, every object is there: nothing was lost.
+    std::fs::write(&segment, &good).unwrap();
+    {
+        let engine = open(tmp.path());
+        assert_eq!(engine.list("", None, 1_000).unwrap().len(), 50);
+    }
+
+    // Accepting the loss keeps the cut history beside the journal.
+    std::fs::write(&segment, &rotten).unwrap();
+    let (engine, recovery) =
+        Engine::rebuild_index(tmp.path(), PlatformDurability, salvage_config()).unwrap();
+    assert!(engine.list("", None, 1_000).unwrap().is_empty());
+    let kept = journal::list_orphans(&tmp.path().join("journal")).unwrap();
+    assert_eq!(kept, recovery.journal.set_aside);
+    assert_eq!(
+        std::fs::read(&kept[0]).unwrap(),
+        &rotten[journal::SEGMENT_HEADER_LEN..]
+    );
+}
+
+/// A salvage leaves the payloads of the history it set aside unreferenced.
+/// Collecting them would finish off exactly what the set-aside files are kept
+/// to recover, so garbage collection waits until the operator moves them.
+#[test]
+fn garbage_collection_waits_while_journal_history_is_set_aside() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    {
+        let mut engine = open(tmp.path());
+        engine.put("first", &big(1)[..]).unwrap();
+        engine.roll_journal().unwrap();
+        engine.put("second", &big(2)[..]).unwrap();
+    }
+    let journal_dir = tmp.path().join("journal");
+    let segments = journal::list_segments(&journal_dir).unwrap();
+    let mut bytes = std::fs::read(&segments[0].path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&segments[0].path, &bytes).unwrap();
+
+    let (mut engine, _) =
+        Engine::rebuild_index(tmp.path(), PlatformDurability, salvage_config()).unwrap();
+    assert!(engine.head("second").unwrap().is_none());
+    let blobs = engine.scrub().unwrap().blobs_checked;
+    assert!(blobs > 0);
+    for apply in [false, true] {
+        let result = if apply {
+            engine.collect_garbage(u64::MAX)
+        } else {
+            engine.preview_garbage(u64::MAX)
+        };
+        assert!(
+            matches!(result, Err(Error::JournalSetAside { ref files, .. }) if !files.is_empty())
+        );
+    }
+    assert_eq!(engine.scrub().unwrap().blobs_checked, blobs);
+
+    for file in engine.journal_set_aside().unwrap() {
+        std::fs::rename(&file, tmp.path().join(file.file_name().unwrap())).unwrap();
+    }
+    assert!(engine.collect_garbage(u64::MAX).unwrap().blobs_removed > 0);
+}
+
+/// A rebuild that is going to refuse must do so before it removes the index.
+#[test]
+fn a_refused_rebuild_keeps_the_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    {
+        let mut engine = open(tmp.path());
+        engine.put("a", &b"one"[..]).unwrap();
+        engine.roll_journal().unwrap();
+        engine.put("b", &b"two"[..]).unwrap();
+    }
+    let first = journal::list_segments(&tmp.path().join("journal")).unwrap()[0]
+        .path
+        .clone();
+    let mut bytes = std::fs::read(&first).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&first, &bytes).unwrap();
+
+    let result = Engine::rebuild_index(tmp.path(), PlatformDurability, config()).map(|_| ());
+    assert!(matches!(
+        result,
+        Err(Error::Journal(
+            lg_core::error::JournalIntegrity::DamagedHistory { .. }
+        ))
+    ));
+    assert!(tmp.path().join("index.db").exists());
 }
 
 /// Rebuilding must take the data directory lock before it removes anything:
@@ -2084,29 +2235,148 @@ fn a_backup_refuses_a_segment_shorter_than_its_captured_length() {
     );
 }
 
+/// A scrub of a large library takes days. While it reads, writes, packing,
+/// collection and compaction all have to go on, and files they move or remove
+/// under it must not be reported as damage.
 #[test]
-fn a_detached_scrub_lets_writes_continue_and_defers_maintenance() {
+fn a_running_scrub_holds_nothing_up_and_raises_no_false_alarm() {
+    use lg_core::engine::Pace;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let (_tmp, mut engine) = fresh();
-    engine.put("before", &big(4)[..]).unwrap();
+    for i in 0..40u8 {
+        engine.put(&format!("old{i}"), &big(i)[..]).unwrap();
+    }
     engine.pack_small_blobs(u64::MAX).unwrap();
-    engine.put("loose", &big(5)[..]).unwrap();
+    for i in 40..80u8 {
+        engine.put(&format!("old{i}"), &big(i)[..]).unwrap();
+    }
+
+    let round = |engine: &mut TestEngine, n: u32| {
+        let doomed = format!("old{}", n % 80);
+        if engine.delete(&doomed).unwrap() {
+            engine.purge_with_lsn(&doomed).unwrap();
+        }
+        engine
+            .put(&format!("new{n}"), &big(n as u8 ^ 0x55)[..])
+            .unwrap();
+        engine.pack_small_blobs(u64::MAX).unwrap();
+        engine.collect_garbage(u64::MAX).unwrap();
+        engine.roll_journal().unwrap();
+        engine.compact(0).unwrap();
+    };
+    let started = std::time::Instant::now();
+    round(&mut engine, 0);
+    // Long enough for several rounds, however slow this disk is.
+    let scrub_time = (started.elapsed() * 10).max(Duration::from_millis(500));
 
     let scrubber = engine.scrubber();
-    // The engine is free: writes proceed while the scrub is outstanding, and
-    // nothing may move a file underneath it.
-    engine.put("during", &big(6)[..]).unwrap();
-    assert!(matches!(
-        engine.collect_garbage(u64::MAX),
-        Err(Error::MaintenanceHeld { .. })
-    ));
-    let report = scrubber.run().unwrap();
-    assert!(report.is_clean(), "{report:?}");
-    assert!(report.packed_blobs_checked >= 1, "{report:?}");
-    assert!(report.blobs_checked >= 2, "{report:?}");
-    assert_eq!(report, engine.scrub().unwrap());
+    let engine = std::sync::Mutex::new(engine);
+    let surveyed = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let scrub = scope.spawn(|| {
+            let bytes = 80.0 * big(0).len() as f64;
+            let rate = (bytes / scrub_time.as_secs_f64()) as u64;
+            let pace = Pace::new(Some(rate), Default::default());
+            scrubber.run(pace, || {
+                surveyed.store(true, Ordering::SeqCst);
+                engine.lock().unwrap().hold_maintenance()
+            })
+        });
+        let mut rounds = 0u32;
+        while !surveyed.load(Ordering::SeqCst) {
+            // Nothing holds maintenance off until the survey is over, and
+            // that cannot happen while this thread has the engine.
+            round(&mut engine.lock().unwrap(), rounds + 1);
+            rounds += 1;
+        }
+        assert!(rounds > 3, "only {rounds} rounds ran beside the scrub");
+        let report = scrub.join().unwrap().unwrap();
+        assert!(report.is_clean(), "{report:?}");
+    });
+    let engine = engine.into_inner().unwrap();
+    assert!(!engine.maintenance_held(), "the hold ends with the scrub");
+    assert!(engine.scrub().unwrap().is_clean());
+}
 
-    drop(scrubber);
-    engine.collect_garbage(u64::MAX).unwrap();
+#[test]
+fn a_detached_scrub_reports_the_same_damage_as_a_direct_one() {
+    let (tmp, mut engine) = fresh();
+    for i in 0..6u8 {
+        engine.put(&format!("file{i}"), &big(i)[..]).unwrap();
+    }
+    engine.roll_journal().unwrap();
+    engine.put("after", &b"roll"[..]).unwrap();
+    let mut blobs = Vec::new();
+    rusqlite::Connection::open(tmp.path().join("index.db"))
+        .unwrap()
+        .prepare("SELECT hash FROM version_chunks ORDER BY hash")
+        .unwrap()
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .for_each(|hash| {
+            let hex: String = hash.unwrap().iter().map(|b| format!("{b:02x}")).collect();
+            blobs.push(
+                tmp.path()
+                    .join(format!("blobs/{}/{}/{hex}", &hex[..2], &hex[2..4])),
+            );
+        });
+    std::fs::remove_file(&blobs[0]).unwrap();
+    let mut rotten = std::fs::read(&blobs[1]).unwrap();
+    rotten[5] ^= 1;
+    std::fs::write(&blobs[1], rotten).unwrap();
+    let segment = journal::list_segments(&tmp.path().join("journal")).unwrap()[0]
+        .path
+        .clone();
+    let mut bytes = std::fs::read(&segment).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&segment, bytes).unwrap();
+
+    let report = engine
+        .scrubber()
+        .run(lg_core::engine::Pace::unlimited(), || {
+            engine.hold_maintenance()
+        })
+        .unwrap();
+    assert_eq!(report, engine.scrub().unwrap());
+    assert_eq!(report.missing.len(), 1);
+    assert_eq!(report.corrupt.len(), 1);
+    assert_eq!(report.journal_damage, [segment]);
+}
+
+#[test]
+fn a_scrub_keeps_its_pace_and_stops_when_asked() {
+    use lg_core::engine::Pace;
+    use std::time::{Duration, Instant};
+
+    let (_tmp, mut engine) = fresh();
+    for i in 0..10u8 {
+        engine.put(&format!("file{i}"), &big(i)[..]).unwrap();
+    }
+    let bytes = engine.scrub().unwrap().bytes_checked;
+    let started = Instant::now();
+    engine
+        .scrubber()
+        .run(Pace::new(Some(bytes * 3), Default::default()), || {
+            engine.hold_maintenance()
+        })
+        .unwrap();
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(300), "too fast: {took:?}");
+
+    // At this rate the pass would take the better part of a day.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pace = Pace::new(Some(1), stop.clone());
+    let scrubber = engine.scrubber();
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        let scrub = scope.spawn(|| scrubber.run(pace, || unreachable!("it never gets that far")));
+        std::thread::sleep(Duration::from_millis(50));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(scrub.join().unwrap(), Err(Error::ScrubStopped)));
+    });
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
@@ -2120,6 +2390,7 @@ fn compaction_keeps_the_newest_bytes_it_is_asked_to() {
         older_than_ms: 0,
         floor_lsn: None,
         retain_newest_bytes: u64::MAX,
+        ..Default::default()
     };
     let stats = engine.compact_with_policy(keep_everything).unwrap();
     assert_eq!(stats.segments_compacted, 0, "{stats:?}");
@@ -2131,6 +2402,61 @@ fn compaction_keeps_the_newest_bytes_it_is_asked_to() {
     let stats = engine.compact_with_policy(keep_nothing).unwrap();
     assert!(stats.segments_compacted > 0, "{stats:?}");
     assert_eq!(read(&engine, "same-name").as_deref(), Some(&[2u8; 64][..]));
+}
+
+#[test]
+fn compaction_leaves_history_alone_that_it_could_only_copy() {
+    let (_tmp, mut engine) = fresh();
+    let policy = lg_core::engine::RetentionPolicy {
+        min_dead_percent: 25,
+        ..Default::default()
+    };
+    for segment in 0..4u8 {
+        for i in 0..20u8 {
+            engine.put(&format!("{segment}/{i}"), &[i][..]).unwrap();
+        }
+        engine.roll_journal().unwrap();
+    }
+    let stats = engine.compact_with_policy(policy).unwrap();
+    assert_eq!(stats.segments_compacted, 0, "all of it is live: {stats:?}");
+
+    // Half of the second segment is dead, enough to rewrite the first two but
+    // not all four.
+    for i in 0..11u8 {
+        engine.delete(&format!("1/{i}")).unwrap();
+        engine.purge_with_lsn(&format!("1/{i}")).unwrap();
+    }
+    let stats = engine
+        .compact_with_policy(lg_core::engine::RetentionPolicy {
+            max_segments: 1,
+            ..policy
+        })
+        .unwrap();
+    assert_eq!(stats.segments_compacted, 1, "one at a time: {stats:?}");
+    let stats = engine.compact_with_policy(policy).unwrap();
+    assert!((1..3).contains(&stats.segments_compacted), "{stats:?}");
+    engine.roll_journal().unwrap();
+
+    // The copies are all live, so the next pass has nothing to do but the
+    // segment holding the deletes and purges.
+    let mut passes = 0;
+    while engine
+        .compact_with_policy(policy)
+        .unwrap()
+        .segments_compacted
+        > 0
+    {
+        engine.roll_journal().unwrap();
+        passes += 1;
+        assert!(passes < 3, "it keeps rewriting live history");
+    }
+    for segment in 0..4u8 {
+        for i in 0..20u8 {
+            let gone = segment == 1 && i < 11;
+            let got = read(&engine, &format!("{segment}/{i}"));
+            assert_eq!(got, (!gone).then(|| vec![i]), "{segment}/{i}");
+        }
+    }
 }
 
 // ---- replay from any boundary ----
@@ -2681,4 +3007,300 @@ fn an_index_from_an_older_version_is_put_in_date_order() {
             assert_eq!(newest(&engine.reader(), "users/a/", 1), expected, "{older}");
         }
     }
+}
+
+// ---- overwritten versions ----
+
+/// `(version, superseded at, bytes beyond the next version)`, as stored.
+type OldRow = (String, i64, i64, i64);
+
+fn old_rows(root: &Path) -> Vec<OldRow> {
+    rusqlite::Connection::open(root.join("index.db"))
+        .unwrap()
+        .prepare(
+            "SELECT name, version, superseded_at, extra_bytes FROM old_versions
+             ORDER BY name, version",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn read_version(engine: &TestEngine, name: &str, version: u64) -> Option<Vec<u8>> {
+    let plan = engine.reader().read_plan_of(name, version).unwrap()?;
+    let mut out = Vec::new();
+    engine.blob_reader().stream(&plan, &mut out).unwrap();
+    Some(out)
+}
+
+#[test]
+fn an_overwritten_version_can_be_read_and_made_current_again() {
+    let (tmp, mut engine) = fresh();
+    for seed in [1, 2, 2, 3] {
+        engine.put("doc", &big(seed)[..]).unwrap();
+    }
+    engine.put("other", &big(9)[..]).unwrap();
+
+    let old = engine.reader().old_versions("doc", None, 10).unwrap();
+    let versions: Vec<u64> = old.iter().map(|old| old.version.version).collect();
+    assert_eq!(versions, [3, 2, 1]);
+    for old in &old {
+        assert!(old.superseded_at_unix_ms >= old.version.created_at_unix_ms);
+    }
+    assert_eq!(read_version(&engine, "doc", 1).unwrap(), big(1));
+    assert_eq!(read_version(&engine, "doc", 4).unwrap(), big(3), "the head");
+    assert_eq!(read_version(&engine, "doc", 5), None);
+    // Saving the same content again adds nothing, so only one of the two
+    // versions holding it counts.
+    let size = big(1).len() as u64;
+    assert_eq!(engine.reader().old_version_usage("").unwrap(), 2 * size);
+    assert_eq!(engine.index().logical_usage("").unwrap(), 2 * size);
+
+    let restored = engine.restore_version("doc", 1).unwrap().unwrap();
+    assert_eq!(restored.version, 5);
+    assert_eq!(read(&engine, "doc").unwrap(), big(1));
+    assert_eq!(read_version(&engine, "doc", 4).unwrap(), big(3), "undoable");
+    assert!(engine.restore_version("doc", 5).unwrap().is_none());
+    assert!(engine.restore_version("doc", 9).unwrap().is_none());
+    assert!(engine.restore_version("nothing", 1).unwrap().is_none());
+
+    // The retry key belongs to the upload that used it, not to a restore.
+    engine.put_idempotent("keyed", "key", &big(5)[..]).unwrap();
+    engine.put("keyed", &big(6)[..]).unwrap();
+    engine.restore_version("keyed", 1).unwrap().unwrap();
+    let again = engine.idempotent_commit("keyed", "key").unwrap().unwrap();
+    assert_eq!(again.version, 1);
+
+    let rows = old_rows(tmp.path());
+    drop(engine);
+    wipe_index(tmp.path());
+    let engine = open(tmp.path());
+    assert_eq!(old_rows(tmp.path()), rows);
+    assert_eq!(read_version(&engine, "doc", 2).unwrap(), big(2));
+}
+
+/// The disk a replaced version used comes back 30 days after it was replaced,
+/// and nothing anybody can still reach goes with it.
+#[test]
+fn overwritten_versions_expire_and_their_space_is_reclaimed() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    let with_grace = || EngineConfig {
+        gc_grace: EngineConfig::default().gc_grace,
+        ..config()
+    };
+    let (mut engine, _) = Engine::open(tmp.path(), PlatformDurability, with_grace()).unwrap();
+    engine.put("doc", &big(1)[..]).unwrap();
+    engine.put("doc", &big(2)[..]).unwrap();
+    engine.put("doc", &big(3)[..]).unwrap();
+    engine.put("copy", &big(2)[..]).unwrap(); // the same bytes as version 2
+    engine.put("trashed", &big(1)[..]).unwrap(); // the same bytes as version 1
+    let replaced = engine.reader().old_versions("doc", None, 1).unwrap()[0].superseded_at_unix_ms;
+    let expiry = replaced + OLD_VERSION_RETENTION.as_millis() as u64;
+    let first = engine.reader().old_versions("doc", Some(2), 1).unwrap()[0].superseded_at_unix_ms;
+
+    assert_eq!(engine.purge_expired_with_lsn(first).unwrap(), None);
+    std::thread::sleep(Duration::from_millis(5));
+    engine.delete("trashed").unwrap();
+    engine.purge_expired_with_lsn(expiry).unwrap().unwrap();
+    assert_eq!(engine.purge_expired_with_lsn(expiry).unwrap(), None);
+    assert!(engine
+        .reader()
+        .old_versions("doc", None, 9)
+        .unwrap()
+        .is_empty());
+
+    assert_eq!(
+        engine.collect_garbage(expiry).unwrap().blobs_removed,
+        0,
+        "every chunk is still reachable, one of them only through Trash"
+    );
+    engine.restore_with_lsn("trashed").unwrap().unwrap();
+    engine.delete("trashed").unwrap();
+    engine.purge_with_lsn("trashed").unwrap().unwrap();
+    engine.delete("copy").unwrap();
+    let later = expiry + 2 * TRASH_RETENTION.as_millis() as u64;
+    engine.purge_expired_with_lsn(later).unwrap();
+    assert_eq!(engine.collect_garbage(later).unwrap().blobs_removed, 2);
+    assert_eq!(read(&engine, "doc").unwrap(), big(3));
+
+    // Nothing else holds these, so the grace period that ran while they were
+    // kept is all there is to wait for.
+    engine.put("lone", &big(7)[..]).unwrap();
+    engine.put("lone", &big(8)[..]).unwrap();
+    let replaced = engine.reader().old_versions("lone", None, 1).unwrap()[0].superseded_at_unix_ms;
+    let expiry = replaced + OLD_VERSION_RETENTION.as_millis() as u64;
+    engine.purge_expired_with_lsn(expiry).unwrap().unwrap();
+    assert_eq!(engine.collect_garbage(expiry).unwrap().blobs_removed, 1);
+
+    drop(engine);
+    wipe_index(tmp.path());
+    let engine = open(tmp.path());
+    assert_eq!(read(&engine, "doc").unwrap(), big(3));
+    assert_eq!(read(&engine, "lone").unwrap(), big(8));
+    assert!(old_rows(tmp.path()).is_empty());
+    assert!(engine.scrub().unwrap().is_clean());
+}
+
+#[test]
+fn old_versions_give_way_longest_replaced_first() {
+    let (_tmp, mut engine) = fresh();
+    let size = big(0).len() as u64;
+    for round in 0..3u8 {
+        for name in ["u/a", "u/b", "v/a"] {
+            engine
+                .put(name, &big(round * 16 + name.as_bytes()[2])[..])
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let left = |engine: &TestEngine, name: &str| -> Vec<u64> {
+        let old = engine.reader().old_versions(name, None, 9).unwrap();
+        old.iter().map(|old| old.version.version).collect()
+    };
+    assert_eq!(engine.trim_old_versions("u/", 4 * size).unwrap(), None);
+    while engine.trim_old_versions("u/", 2 * size).unwrap().is_some() {}
+    assert_eq!(left(&engine, "u/a"), [2]);
+    assert_eq!(left(&engine, "u/b"), [2]);
+    assert_eq!(
+        left(&engine, "v/a"),
+        [2, 1],
+        "another owner's are untouched"
+    );
+    while engine.trim_old_versions("u/", 0).unwrap().is_some() {}
+    assert!(left(&engine, "u/a").is_empty() && left(&engine, "u/b").is_empty());
+    assert!(read(&engine, "u/a").is_some(), "the current version stays");
+
+    assert!(engine.purge_old_versions("v/a", Some(3)).unwrap().is_none());
+    assert!(engine.purge_old_versions("v/a", Some(1)).unwrap().is_some());
+    assert_eq!(left(&engine, "v/a"), [2]);
+    assert!(engine.purge_old_versions("v/a", None).unwrap().is_some());
+    assert!(left(&engine, "v/a").is_empty());
+}
+
+/// The table is kept up to date a version at a time. Whatever order things
+/// happen in, it must say what computing it from nothing would.
+#[test]
+fn old_versions_are_the_same_after_any_history_and_a_rebuild() {
+    let (tmp, mut engine) = fresh();
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    for step in 0..400 {
+        let name = format!("n{}", random(4));
+        match random(12) {
+            0..=5 => {
+                engine.put(&name, &big(random(5) as u8)[..]).unwrap();
+            }
+            6 => {
+                engine.delete(&name).unwrap();
+            }
+            7 => {
+                engine.restore_with_lsn(&name).unwrap();
+            }
+            8 => {
+                let version = random(9) + 1;
+                engine.restore_version(&name, version).unwrap();
+            }
+            9 => {
+                let version = random(9) + 1;
+                engine.purge_old_versions(&name, Some(version)).unwrap();
+            }
+            10 => {
+                engine.purge_with_lsn(&name).unwrap();
+            }
+            _ => {
+                engine.roll_journal().unwrap();
+                engine.compact(0).unwrap();
+            }
+        }
+        if step % 20 == 19 {
+            let rows = old_rows(tmp.path());
+            let heads = engine.index().list_details("", None, 99).unwrap().len();
+            drop(engine);
+            wipe_index(tmp.path());
+            engine = open(tmp.path());
+            assert_eq!(old_rows(tmp.path()), rows, "step {step}");
+            assert_eq!(
+                engine.index().list_details("", None, 99).unwrap().len(),
+                heads
+            );
+        }
+    }
+    engine.collect_garbage(u64::MAX).unwrap();
+    assert!(engine.scrub().unwrap().is_clean());
+}
+
+/// An index from before this table existed, or one an older version wrote to
+/// for a while, is brought up to date when it is opened.
+#[test]
+fn an_older_index_learns_its_overwritten_versions() {
+    let (tmp, mut engine) = fresh();
+    for seed in [1, 2, 3] {
+        engine.put("doc", &big(seed)[..]).unwrap();
+    }
+    let rows = old_rows(tmp.path());
+    assert_eq!(rows.len(), 2);
+    drop(engine);
+    let conn = rusqlite::Connection::open(tmp.path().join("index.db")).unwrap();
+    conn.execute_batch("DROP TABLE old_versions; PRAGMA user_version = 4;")
+        .unwrap();
+    drop(conn);
+    drop(open(tmp.path()));
+    assert_eq!(old_rows(tmp.path()), rows);
+}
+
+#[test]
+fn an_object_with_too_many_chunks_is_refused_while_it_arrives() {
+    use lg_core::chunk::{ChunkEngine, FixedChunker};
+    use lg_core::durability::NoSyncDurability;
+    use lg_core::journal::{Body, ChunkRef, ObjectCommit, Record, MAX_OBJECT_CHUNKS};
+
+    // The most that is accepted still fits in a record, with the longest name.
+    let commit = Record::ObjectCommit(ObjectCommit {
+        object_id: lg_core::journal::ObjectId([7; 16]),
+        name: "n".repeat(1100),
+        version: u64::MAX,
+        size: u64::from(MAX_OBJECT_CHUNKS) * u64::from(u32::MAX),
+        content_hash: Blake3::of(b""),
+        body: Body::Chunked(vec![
+            ChunkRef {
+                hash: Blake3::of(b""),
+                len: u32::MAX,
+            };
+            MAX_OBJECT_CHUNKS as usize
+        ]),
+        user_meta: vec![("key".repeat(300), "value".repeat(1000))],
+        created_at_unix_ms: u64::MAX,
+        crypto_scheme: 0,
+    });
+    assert!(commit.encode().unwrap().len() <= journal::MAX_RECORD_LEN);
+
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    let chunks = ChunkEngine::new(FixedChunker::new(8), 4);
+    let (mut engine, _) =
+        Engine::open_with_chunker(tmp.path(), NoSyncDurability, chunks, config()).unwrap();
+    let most = vec![0u8; MAX_OBJECT_CHUNKS as usize * 8];
+    engine.put("most", &most[..]).unwrap();
+    let more = [&most[..], b"x"].concat();
+    assert!(matches!(
+        engine.put("more", &more[..]),
+        Err(Error::TooManyChunks { .. })
+    ));
+    assert!(engine.head("more").unwrap().is_none());
+
+    let session = engine.create_upload_session("more").unwrap();
+    assert!(matches!(
+        engine.stage_upload_chunk(&session, MAX_OBJECT_CHUNKS, &b"x"[..]),
+        Err(Error::TooManyChunks { .. })
+    ));
 }

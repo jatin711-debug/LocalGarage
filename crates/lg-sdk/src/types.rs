@@ -99,8 +99,21 @@ pub struct SessionStatus {
     pub name: String,
     pub bytes: u64,
     pub chunk_count: usize,
+    /// The chunks that have arrived. Empty from a daemon older than v0.12.
+    #[serde(default)]
+    pub chunks: Vec<SessionChunk>,
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
+}
+
+/// A chunk that has arrived in an upload session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionChunk {
+    pub seq: u32,
+    /// The hash staging it returned.
+    pub hash: String,
+    /// Bytes sent.
+    pub len: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

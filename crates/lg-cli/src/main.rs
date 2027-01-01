@@ -4,15 +4,21 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use lg_core::durability::PlatformDurability;
 use lg_core::engine::{Engine, EngineConfig};
-use lg_daemon::auth::{mint, mint_replication, TokenStore};
+use lg_daemon::auth::TokenStore;
 use lg_daemon::tls::{ensure_node_certificate, TlsConfig};
 use lg_daemon::{serve, AppState, DaemonConfig};
 use lg_sdk::Client;
+
+mod service;
+mod tokens;
+mod versions;
+
+use tokens::TokenCommands;
 
 #[derive(Parser)]
 #[command(
@@ -73,19 +79,23 @@ struct ServeArgs {
     /// credential from `lg token mint --replication-push`.
     #[arg(long, conflicts_with_all = ["follow", "sync_replication_to"])]
     accept_sync_replication: bool,
-    /// Passphrase for zero-knowledge at-rest ChaCha20-Poly1305 encryption.
+    /// Passphrase for encrypting file contents on the disk. Others on this
+    /// machine can see it here; prefer LG_PASSPHRASE or --key-file.
     #[arg(long)]
     passphrase: Option<String>,
     /// Path to 32-byte binary or 64-char hex key file for at-rest encryption.
     #[arg(long)]
     key_file: Option<PathBuf>,
-    /// Skip directory mutual exclusion locking (for exotic filesystems or sandbox debugging).
-    #[arg(long)]
-    skip_lock: bool,
     /// Root directory for verified backup bundles (default: <PATH>/backups).
     #[arg(long)]
     backup_root: Option<PathBuf>,
-    /// Optional external HTTP embedder URL (or LG_EMBEDDER_URL), e.g. http://127.0.0.1:11434 or http://127.0.0.1:8080/v1/embeddings.
+    /// Hours between two background integrity scrubs (0 turns them off).
+    #[arg(long, default_value_t = lg_daemon::scrub::DEFAULT_INTERVAL.as_secs() / 3600)]
+    scrub_interval_hours: u64,
+    /// How fast the background scrub may read, in MB/s (0 removes the limit).
+    #[arg(long, default_value_t = lg_daemon::scrub::DEFAULT_BYTES_PER_SECOND / 1_000_000)]
+    scrub_rate: u64,
+    /// Experimental: external HTTP embedder URL (or LG_EMBEDDER_URL), e.g. http://127.0.0.1:11434 or http://127.0.0.1:8080/v1/embeddings.
     #[arg(long)]
     embedder_url: Option<String>,
     /// Model name sent to the external HTTP embedder (or LG_EMBEDDER_MODEL).
@@ -100,7 +110,7 @@ struct ServeArgs {
     /// Explicitly allow persisting plaintext-derived embeddings in index.db on encrypted vaults.
     #[arg(long)]
     embedder_allow_encrypted: bool,
-    /// Optional external HTTP face server URL (or LG_FACES_URL), e.g. http://127.0.0.1:8081/v1/faces.
+    /// Experimental: external HTTP face server URL (or LG_FACES_URL), e.g. http://127.0.0.1:8081/v1/faces.
     #[arg(long)]
     faces_url: Option<String>,
     /// Model name sent to the face server and stored with its results (or LG_FACES_MODEL).
@@ -138,13 +148,13 @@ enum Commands {
     },
     /// Start the LocalGarage storage daemon.
     Serve(Box<ServeArgs>),
-    /// Discover LocalGarage storage nodes on the local area network.
+    /// Find LocalGarage nodes on the local network (experimental).
     Discover {
         /// Timeout in seconds to listen for node discovery beacons (default: 2s).
         #[arg(long, default_value = "2")]
         timeout: u64,
     },
-    /// Promote a follower node to an independent primary.
+    /// Promote a follower node to an independent primary (experimental).
     Promote {
         /// Path to the data directory.
         path: PathBuf,
@@ -169,7 +179,7 @@ enum Commands {
         #[command(subcommand)]
         cmd: TlsCommands,
     },
-    /// Manage WAN Peer-to-Peer (P2P) replication tickets and sync sessions.
+    /// Manage tickets for replication between nodes (experimental).
     P2p {
         #[command(subcommand)]
         cmd: P2pCommands,
@@ -187,7 +197,14 @@ enum Commands {
     /// Verify a completed backup bundle without opening a vault.
     VerifyBackup { bundle: PathBuf },
     /// Restore a verified backup into a new or empty directory.
-    Restore { bundle: PathBuf, target: PathBuf },
+    Restore {
+        bundle: PathBuf,
+        target: PathBuf,
+        /// Restore even if the bundle lacks payloads some files need. Those
+        /// files are named, and fail to read until they are uploaded again.
+        #[arg(long)]
+        allow_damaged: bool,
+    },
     /// Inspect local data directory status, LSN, and health.
     Status {
         /// Path to the data directory.
@@ -203,10 +220,11 @@ enum Commands {
     RebuildIndex {
         /// Path to the data directory.
         path: PathBuf,
-        /// If an older, closed journal segment is damaged, keep only the
-        /// history before the damage and set every later segment aside.
-        /// This discards acknowledged writes; use it only when no backup or
-        /// replica can restore the journal.
+        /// If acknowledged history in the journal is damaged or missing, keep
+        /// only the history before the damage and set the rest aside as
+        /// `*.orphan`. This discards acknowledged writes; use it only when no
+        /// backup can restore the journal. Without it, a rebuild that would
+        /// lose acknowledged writes is refused.
         #[arg(long)]
         salvage_journal: bool,
     },
@@ -240,7 +258,7 @@ enum Commands {
         #[arg(long, default_value = "262144")]
         max_size: u64,
     },
-    /// Mount a remote LocalGarage endpoint as a virtual filesystem.
+    /// Mount a node as a network folder (experimental).
     Mount {
         /// Endpoint URL (e.g. http://127.0.0.1:7700 or https://127.0.0.1:7700).
         endpoint: String,
@@ -265,7 +283,7 @@ enum Commands {
         endpoint: String,
         /// Object name on the node (e.g. models/llama.bin).
         name: String,
-        /// Local file to upload.
+        /// Local file to upload, or - to read standard input.
         file: PathBuf,
         /// Bearer authentication token.
         #[arg(long)]
@@ -285,6 +303,9 @@ enum Commands {
         name: String,
         /// Destination local file path.
         out: PathBuf,
+        /// Download this older version, as numbered by `lg versions list`.
+        #[arg(long = "object-version", value_name = "NUMBER")]
+        object_version: Option<u64>,
         /// Bearer authentication token.
         #[arg(long)]
         token: Option<String>,
@@ -294,6 +315,11 @@ enum Commands {
         /// Path to custom CA certificate PEM file.
         #[arg(long)]
         ca_cert: Option<PathBuf>,
+    },
+    /// List, restore or remove earlier versions of an overwritten object.
+    Versions {
+        #[command(subcommand)]
+        cmd: versions::VersionCommands,
     },
     /// Delete an object from a LocalGarage node.
     Delete {
@@ -379,7 +405,7 @@ enum Commands {
         #[arg(long, default_value_t = 100)]
         limit: usize,
         #[arg(long)]
-        token: String,
+        token: Option<String>,
         #[arg(long)]
         insecure: bool,
         #[arg(long)]
@@ -389,51 +415,8 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ServiceCommands {
-    /// Generate a service unit configuration.
-    Generate {
-        /// Path to the data directory.
-        path: PathBuf,
-        /// Address to bind HTTP server to.
-        #[arg(long, default_value = "127.0.0.1:7700")]
-        bind: SocketAddr,
-        /// Enable TLS in the service definition.
-        #[arg(long)]
-        tls: bool,
-        /// Target service manager: systemd, launchd, or windows.
-        #[arg(long, default_value = "systemd")]
-        target: String,
-    },
-}
-
-#[derive(Subcommand)]
-enum TokenCommands {
-    /// Mint a new bearer token and persist its hash in the journal.
-    Mint {
-        /// Path to the data directory.
-        path: PathBuf,
-        /// Human-readable label for this token.
-        label: String,
-        /// Skip directory mutual exclusion locking.
-        #[arg(long)]
-        skip_lock: bool,
-        /// Mint a credential accepted only by replication control-plane routes.
-        #[arg(long)]
-        replication: bool,
-        /// Mint a credential a synchronous-replication primary uses to push
-        /// history into this node (started with --accept-sync-replication).
-        #[arg(long, conflicts_with = "replication")]
-        replication_push: bool,
-    },
-    /// List active token labels.
-    List {
-        /// Path to the data directory.
-        path: PathBuf,
-        /// Skip directory mutual exclusion locking.
-        #[arg(long)]
-        skip_lock: bool,
-    },
-    /// Revoke a token by its operator-visible label.
-    Revoke { path: PathBuf, label: String },
+    /// Print what starts the daemon with the system, and how to install it.
+    Generate(service::GenerateArgs),
 }
 
 #[derive(Subcommand)]
@@ -442,8 +425,14 @@ enum BackupCommands {
     Start {
         endpoint: String,
         name: String,
+        /// Back up even if some files can no longer be read in full. Without
+        /// this the job fails and names them.
         #[arg(long)]
-        token: String,
+        allow_damaged: bool,
+        /// Administrator bearer token. Prefer LG_TOKEN, which other users
+        /// of this machine cannot see.
+        #[arg(long)]
+        token: Option<String>,
         #[arg(long)]
         insecure: bool,
         #[arg(long)]
@@ -453,8 +442,10 @@ enum BackupCommands {
     Status {
         endpoint: String,
         job_id: String,
+        /// Administrator bearer token. Prefer LG_TOKEN, which other users
+        /// of this machine cannot see.
         #[arg(long)]
-        token: String,
+        token: Option<String>,
         #[arg(long)]
         insecure: bool,
         #[arg(long)]
@@ -477,11 +468,11 @@ enum UserCommands {
     },
     /// List local accounts.
     List { path: PathBuf },
-    /// Disable an account without deleting its journal history.
+    /// Disable an account: it cannot sign in, and its files stay.
     Disable { path: PathBuf, username: String },
     /// Re-enable a disabled account.
     Enable { path: PathBuf, username: String },
-    /// Tombstone an account while preserving its journal ownership history.
+    /// Delete an account: its password is forgotten, and its files stay.
     Delete { path: PathBuf, username: String },
     /// Replace an account password, reading the new value from stdin.
     ResetPassword {
@@ -558,6 +549,22 @@ enum DropCommands {
         #[arg(long)]
         ca_cert: Option<PathBuf>,
     },
+    /// Stop a Magic Drop link from accepting files. What was received stays.
+    Revoke {
+        /// Remote node endpoint URL.
+        endpoint: String,
+        /// The link's token id, as shown by `lg drop list`.
+        id: String,
+        /// Bearer authentication token for the node.
+        #[arg(long)]
+        token: Option<String>,
+        /// Trust self-signed TLS certificates without validation.
+        #[arg(long)]
+        insecure: bool,
+        /// Path to custom CA certificate PEM file.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+    },
     /// List active Magic Drop upload links.
     List {
         /// Remote node endpoint URL.
@@ -596,11 +603,62 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Err(e) = runtime.block_on(run(cli)) {
+    let result = runtime.block_on(run(cli));
+    // A backup being copied, or a read from a terminal, is not worth waiting
+    // for: whatever has to survive is durable already.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+    if let Err(e) = result {
         eprintln!("error: {e}");
+        if let Some(lg_core::Error::DataDirLocked { .. }) = e.downcast_ref() {
+            eprintln!(
+                "The node is running. Stop it first, or use a command that talks to it: \
+                 `lg token` and `lg drop` take its URL, and the dashboard manages accounts."
+            );
+        }
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// The vault key from, in order, a passphrase, a key file, or the environment.
+fn load_master_key(
+    passphrase: Option<String>,
+    key_file: Option<PathBuf>,
+    salt: Option<&[u8]>,
+) -> Result<Option<lg_core::crypto::MasterKey>, Box<dyn std::error::Error>> {
+    use lg_core::crypto::MasterKey;
+
+    // 64 hex digits are the key itself; any other text is a passphrase.
+    let from_text = |text: &str| -> lg_core::Result<MasterKey> {
+        let text = text.trim();
+        if text.len() == 64 {
+            MasterKey::from_hex(text)
+        } else {
+            MasterKey::from_passphrase(text, salt)
+        }
+    };
+    if let Some(passphrase) = passphrase.or_else(|| std::env::var("LG_PASSPHRASE").ok()) {
+        return Ok(Some(MasterKey::from_passphrase(&passphrase, salt)?));
+    }
+    if let Some(path) = key_file.or_else(|| std::env::var("LG_KEY_FILE").ok().map(PathBuf::from)) {
+        let content = std::fs::read(&path)
+            .map_err(|e| format!("Failed to read key file {}: {e}", path.display()))?;
+        if let Ok(text) = std::str::from_utf8(&content) {
+            return Ok(Some(from_text(text)?));
+        }
+        let raw: [u8; 32] = content.try_into().map_err(|content: Vec<u8>| {
+            format!(
+                "Key file {} must hold 64 hex digits, a passphrase, or exactly 32 raw bytes (got {} bytes)",
+                path.display(),
+                content.len()
+            )
+        })?;
+        return Ok(Some(MasterKey::from_raw(raw)));
+    }
+    match std::env::var("LG_ENCRYPTION_KEY") {
+        Ok(text) => Ok(Some(from_text(&text)?)),
+        Err(_) => Ok(None),
     }
 }
 
@@ -639,14 +697,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             admin_password_stdin,
             allow_unsafe_filesystem,
         } => {
-            let username =
-                admin_username.ok_or("--admin-username is required for a fresh v0.7 vault")?;
+            let username = admin_username.ok_or("--admin-username is required for a new vault")?;
             if !admin_password_stdin {
                 return Err(
                     "--admin-password-stdin is required for the initial administrator".into(),
                 );
             }
             let password = read_stdin_password()?;
+            // Before anything is created: a vault without an administrator is of
+            // no use, and the next attempt would find it in the way.
+            lg_daemon::auth::check_new_account(&username, &password)?;
             let node_id = init(
                 &path,
                 lg_core::engine::InitOptions {
@@ -680,8 +740,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 accept_sync_replication,
                 passphrase,
                 key_file,
-                skip_lock,
                 backup_root,
+                scrub_interval_hours,
+                scrub_rate,
                 embedder_url,
                 embedder_model,
                 embedder_dim,
@@ -693,60 +754,26 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 faces_api_key,
                 faces_allow_encrypted,
             } = *serve_args;
-            if skip_lock {
-                std::env::set_var("LG_SKIP_LOCK", "1");
-            }
-            let salt = lg_core::engine::Layout::new(&path)
-                .load_salt()
-                .ok()
-                .flatten();
-            if salt.is_none()
-                && (passphrase.is_some()
-                    || key_file.is_some()
-                    || std::env::var("LG_PASSPHRASE").is_ok()
-                    || std::env::var("LG_ENCRYPTION_KEY").is_ok())
-            {
+            let salt = lg_core::engine::Layout::new(&path).load_salt()?;
+            let master_key = load_master_key(passphrase, key_file, salt.as_deref())?;
+            if master_key.is_some() && salt.is_none() {
                 tracing::warn!(
                     "Vault has no unique SALT file (legacy format); falling back to default global salt"
                 );
             }
 
-            let master_key =
-                if let Some(p) = passphrase.or_else(|| std::env::var("LG_PASSPHRASE").ok()) {
-                    Some(lg_core::crypto::MasterKey::from_passphrase(
-                        &p,
-                        salt.as_deref(),
-                    )?)
-                } else if let Some(kf) =
-                    key_file.or_else(|| std::env::var("LG_KEY_FILE").ok().map(PathBuf::from))
-                {
-                    let content = std::fs::read_to_string(&kf)
-                        .map_err(|e| format!("Failed to read key file {}: {e}", kf.display()))?;
-                    let trimmed = content.trim();
-                    if trimmed.len() == 64 {
-                        Some(lg_core::crypto::MasterKey::from_hex(trimmed)?)
-                    } else {
-                        Some(lg_core::crypto::MasterKey::from_passphrase(
-                            trimmed,
-                            salt.as_deref(),
-                        )?)
-                    }
-                } else if let Ok(env_key) = std::env::var("LG_ENCRYPTION_KEY") {
-                    let trimmed = env_key.trim();
-                    if trimmed.len() == 64 {
-                        Some(lg_core::crypto::MasterKey::from_hex(trimmed)?)
-                    } else {
-                        Some(lg_core::crypto::MasterKey::from_passphrase(
-                            trimmed,
-                            salt.as_deref(),
-                        )?)
-                    }
-                } else {
-                    None
-                };
-
-            let (engine, recovery) =
+            let (mut engine, recovery) =
                 Engine::open(&path, PlatformDurability, EngineConfig::default())?;
+            // Before anything is served: a wrong or missing key must stop the
+            // start, not surface as files nobody can read later.
+            let replica = (follow.is_some() || accept_sync_replication)
+                && !lg_daemon::replication::promoted_here(&engine);
+            let crypto = master_key.clone().map(lg_core::crypto::CryptoSuite::new);
+            if replica {
+                engine.unlock_replica(crypto)?;
+            } else {
+                engine.unlock(crypto)?;
+            }
             if recovery.was_dirty() {
                 tracing::warn!(
                     records_applied = recovery.records_applied,
@@ -755,6 +782,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     truncated = recovery.journal.truncation.is_some(),
                     index_rebuilt = recovery.index_rebuilt,
                     "recovered from an unclean shutdown"
+                );
+            }
+            let set_aside = engine.journal_set_aside()?;
+            if !set_aside.is_empty() {
+                tracing::warn!(
+                    files = ?set_aside,
+                    "journal history was set aside and may hold acknowledged writes; garbage collection is off until these files are moved out of the data directory"
                 );
             }
             // An existing data directory keeps working wherever it is, but
@@ -922,6 +956,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 accept_sync_replication,
                 encryption_key: master_key,
                 backup_root,
+                scrub_interval: (scrub_interval_hours > 0)
+                    .then(|| Duration::from_secs(scrub_interval_hours.saturating_mul(3600))),
+                scrub_bytes_per_second: (scrub_rate > 0)
+                    .then(|| scrub_rate.saturating_mul(1_000_000)),
                 embedder,
                 faces,
                 ..DaemonConfig::default()
@@ -934,7 +972,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("Data directory: {}", path.display());
             if is_enc {
                 println!(
-                    "🔐 Zero-Knowledge At-Rest Encryption: ACTIVE (ChaCha20-Poly1305 / Argon2id)"
+                    "🔐 File contents are encrypted on the disk (ChaCha20-Poly1305 / Argon2id)"
                 );
             }
             if state.search().is_active() {
@@ -1007,144 +1045,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
             Ok(())
         }
-        Commands::Service { cmd } => match cmd {
-            ServiceCommands::Generate {
-                path,
-                bind,
-                tls,
-                target,
-            } => {
-                let abs_path = std::fs::canonicalize(&path).unwrap_or(path);
-                let tls_flag = if tls { " --tls" } else { "" };
-
-                match target.to_lowercase().as_str() {
-                    "systemd" | "linux" => {
-                        println!(
-                            r#"# /etc/systemd/system/localgarage.service
-[Unit]
-Description=LocalGarage Storage Daemon
-After=network.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/lg serve {} --bind {}{}
-Restart=always
-RestartSec=5s
-LimitNOFILE=65536
-
-[Install]
-WantedBy=multi-user.target"#,
-                            abs_path.display(),
-                            bind,
-                            tls_flag
-                        );
-                    }
-                    "launchd" | "macos" => {
-                        let tls_xml = if tls {
-                            "        <string>--tls</string>\n"
-                        } else {
-                            ""
-                        };
-                        println!(
-                            r#"<!-- ~/Library/LaunchAgents/com.localgarage.daemon.plist -->
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.localgarage.daemon</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/usr/local/bin/lg</string>
-        <string>serve</string>
-        <string>{}</string>
-        <string>--bind</string>
-        <string>{}</string>
-{}    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-</dict>
-</plist>"#,
-                            abs_path.display(),
-                            bind,
-                            tls_xml
-                        );
-                    }
-                    "windows" | "win" => {
-                        println!(
-                            r#"# Run in PowerShell as Administrator to install LocalGarage Service:
-New-Service -Name "LocalGarage" `
-            -BinaryPathName "C:\Program Files\LocalGarage\lg.exe serve {} --bind {}{}" `
-            -DisplayName "LocalGarage Storage Service" `
-            -StartupType Automatic
-
-# Start service:
-Start-Service -Name "LocalGarage""#,
-                            abs_path.display(),
-                            bind,
-                            tls_flag
-                        );
-                    }
-                    other => {
-                        return Err(format!(
-                            "unsupported service target '{other}'; must be 'systemd', 'launchd', or 'windows'"
-                        )
-                        .into());
-                    }
-                }
-                Ok(())
-            }
-        },
-        Commands::Token { cmd } => match cmd {
-            TokenCommands::Mint {
-                path,
-                label,
-                skip_lock,
-                replication,
-                replication_push,
-            } => {
-                if skip_lock {
-                    std::env::set_var("LG_SKIP_LOCK", "1");
-                }
-                let (mut engine, _) =
-                    Engine::open(&path, PlatformDurability, EngineConfig::default())?;
-                let minted = if replication_push {
-                    lg_daemon::auth::mint_replication_push(&mut engine, &label)?
-                } else if replication {
-                    mint_replication(&mut engine, &label)?
-                } else {
-                    mint(&mut engine, &label)?
-                };
-                println!("Token minted successfully!");
-                println!("Label:  {}", minted.label);
-                println!("Token:  {}", minted.secret);
-                println!(
-                    "\nStore this token securely; only its cryptographic hash is saved in the journal."
-                );
-                Ok(())
-            }
-            TokenCommands::List { path, skip_lock } => {
-                if skip_lock {
-                    std::env::set_var("LG_SKIP_LOCK", "1");
-                }
-                let (engine, _) = Engine::open(&path, PlatformDurability, EngineConfig::default())?;
-                let tokens = TokenStore::load(&engine)?;
-                println!("Active tokens ({}):", tokens.len());
-                for label in tokens.labels() {
-                    println!("  - {label}");
-                }
-                Ok(())
-            }
-            TokenCommands::Revoke { path, label } => {
-                let (mut engine, _) =
-                    Engine::open(&path, PlatformDurability, EngineConfig::default())?;
-                lg_daemon::auth::revoke_token_by_label(&mut engine, &label, None)?;
-                println!("Token revoked: {label}");
-                Ok(())
-            }
-        },
+        Commands::Service {
+            cmd: ServiceCommands::Generate(args),
+        } => {
+            println!("{}", service::generate(&args)?);
+            Ok(())
+        }
+        Commands::Token { cmd } => tokens::run(cmd).await,
         Commands::User { cmd } => match cmd {
             UserCommands::Create {
                 path,
@@ -1187,6 +1094,8 @@ Start-Service -Name "LocalGarage""#,
                         account.id,
                         if account.enabled {
                             "enabled"
+                        } else if account.deleted {
+                            "deleted"
                         } else {
                             "disabled"
                         },
@@ -1367,6 +1276,20 @@ Start-Service -Name "LocalGarage""#,
                     println!("========================================================================\n");
                     Ok(())
                 }
+                DropCommands::Revoke {
+                    endpoint,
+                    id,
+                    token,
+                    insecure,
+                    ca_cert,
+                } => {
+                    let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
+                    if !client.revoke_drop_token(&id).await? {
+                        return Err(format!("no such Magic Drop link: {id}").into());
+                    }
+                    println!("Magic Drop link revoked: {id}");
+                    Ok(())
+                }
                 DropCommands::List {
                     endpoint,
                     token,
@@ -1424,12 +1347,13 @@ Start-Service -Name "LocalGarage""#,
             BackupCommands::Start {
                 endpoint,
                 name,
+                allow_damaged,
                 token,
                 insecure,
                 ca_cert,
             } => {
-                let client = create_client(&endpoint, Some(token), insecure, ca_cert.as_ref())?;
-                let job = client.start_backup(&name).await?;
+                let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
+                let job = client.start_backup_with(&name, allow_damaged).await?;
                 println!(
                     "Backup job started: {}",
                     job["job_id"].as_str().unwrap_or("unknown")
@@ -1443,7 +1367,7 @@ Start-Service -Name "LocalGarage""#,
                 insecure,
                 ca_cert,
             } => {
-                let client = create_client(&endpoint, Some(token), insecure, ca_cert.as_ref())?;
+                let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
                 let job = client.backup_status(&job_id).await?;
                 println!("{job}");
                 Ok(())
@@ -1459,11 +1383,26 @@ Start-Service -Name "LocalGarage""#,
             println!("Encrypted:  {}", manifest.encrypted);
             Ok(())
         }
-        Commands::Restore { bundle, target } => {
-            let manifest = lg_core::backup::restore(&bundle, &target, PlatformDurability)?;
+        Commands::Restore {
+            bundle,
+            target,
+            allow_damaged,
+        } => {
+            let on_damage = if allow_damaged {
+                lg_core::backup::OnDamage::Accept
+            } else {
+                lg_core::backup::OnDamage::Refuse
+            };
+            let (manifest, damage) =
+                lg_core::backup::restore_with(&bundle, &target, PlatformDurability, on_damage)?;
             let (mut engine, _) =
                 Engine::open(&target, PlatformDurability, EngineConfig::default())?;
-            let scrub = engine.scrub()?;
+            let mut scrub = engine.scrub()?;
+            // Losses named and accepted above are not news.
+            scrub.missing.retain(|hash| {
+                let hash = hash.to_hex();
+                !damage.missing.contains(&hash) && !damage.damaged.contains(&hash)
+            });
             if !scrub.is_clean() {
                 if let Ok(event) = lg_daemon::auth::security_event(
                     None,
@@ -1485,6 +1424,12 @@ Start-Service -Name "LocalGarage""#,
             )?;
             engine.commit_security_event(event)?;
             println!("Restore verified into {}", target.display());
+            if !damage.is_empty() {
+                println!("WARNING: restored without {damage}");
+                for name in &damage.objects {
+                    println!("  unreadable: {name}");
+                }
+            }
             println!("Source node: {}", manifest.source_node_id);
             println!("Cutoff LSN: {}", manifest.cutoff_lsn);
             Ok(())
@@ -1538,7 +1483,14 @@ Start-Service -Name "LocalGarage""#,
                     "Physical used/free:   {} / {} bytes",
                     snapshot.physical_used_bytes, snapshot.physical_available_bytes
                 );
-                println!("Payload corruption:   {}", snapshot.corrupt_payloads);
+                println!(
+                    "Payloads:             {} corrupt, {} missing, {} stray",
+                    snapshot.corrupt_payloads, snapshot.missing_payloads, snapshot.stray_payloads
+                );
+                println!(
+                    "Damaged journal:      {} segments",
+                    snapshot.damaged_journal_segments
+                );
                 println!("Durability:           {}", snapshot.durability);
                 println!(
                     "Filesystem:           {} ({})",
@@ -1547,6 +1499,10 @@ Start-Service -Name "LocalGarage""#,
                 for warning in &snapshot.filesystem_warnings {
                     println!("  warning: {warning}");
                 }
+            }
+            // Scripts and monitoring rely on the exit status, not the text.
+            if snapshot.status != "healthy" {
+                return Err("diagnostics found problems; see the report above".into());
             }
             Ok(())
         }
@@ -1561,8 +1517,8 @@ Start-Service -Name "LocalGarage""#,
             let mut config = EngineConfig::default();
             if salvage_journal {
                 println!(
-                    "WARNING: salvaging the journal. History after any damaged segment is set aside \
-                     (renamed *.orphan) and acknowledged writes in it will be lost."
+                    "WARNING: salvaging the journal. History after any damage is set aside \
+                     (kept as *.orphan) and acknowledged writes in it will be lost."
                 );
                 config.journal.replay_policy = lg_core::journal::ReplayPolicy::SalvagePrefix;
             }
@@ -1574,7 +1530,7 @@ Start-Service -Name "LocalGarage""#,
                     truncation.offset,
                     truncation.reason
                 );
-                for path in &recovery.journal.superseded {
+                for path in &recovery.journal.set_aside {
                     println!("Set aside:           {}", path.display());
                 }
             }
@@ -1608,6 +1564,10 @@ Start-Service -Name "LocalGarage""#,
             let report = engine.scrub()?;
             println!("Blobs checked: {}", report.blobs_checked);
             println!("Bytes checked: {}", report.bytes_checked);
+            println!(
+                "Journal:       {} closed segments",
+                report.journal_segments_checked
+            );
             if report.is_clean() {
                 println!("Integrity: 100% HEALTHY (0 corrupt blobs)");
                 Ok(())
@@ -1619,6 +1579,16 @@ Start-Service -Name "LocalGarage""#,
                 }
                 if !report.packed_corrupt.is_empty() {
                     println!("Corrupt packed blobs: {}", report.packed_corrupt.len());
+                }
+                if !report.journal_damage.is_empty() {
+                    println!(
+                        "Damaged journal segments ({}), copy the whole data directory elsewhere \
+                         before doing anything else:",
+                        report.journal_damage.len()
+                    );
+                    for path in &report.journal_damage {
+                        println!("  - {}", path.display());
+                    }
                 }
                 if !report.strays.is_empty() {
                     println!("Stray payloads: {}", report.strays.len());
@@ -1649,6 +1619,8 @@ Start-Service -Name "LocalGarage""#,
                 .unwrap_or_default()
                 .as_millis() as u64;
             if apply {
+                // What is past its 30 days goes first, as in the daemon.
+                while engine.purge_expired_with_lsn(now)?.is_some() {}
                 let stats = engine.collect_garbage(now)?;
                 println!("Garbage collection completed.");
                 println!("Chunks claimed:        {}", stats.chunks_claimed);
@@ -1815,8 +1787,24 @@ Start-Service -Name "LocalGarage""#,
             ca_cert,
         } => {
             let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
-            let source = tokio::fs::File::open(&file).await?;
-            let len = source.metadata().await?.len();
+            let from_stdin = file == std::path::Path::new("-");
+            let known = if from_stdin {
+                None
+            } else {
+                // A pipe and the files under /proc say that they are empty.
+                let source = tokio::fs::File::open(&file).await?;
+                let metadata = source.metadata().await?;
+                if metadata.is_file() && metadata.len() > 0 {
+                    Some((source, metadata.len()))
+                } else {
+                    let (meta, local) = put_unsized(&client, &name, source).await?;
+                    return report_upload(&meta, &local, &file);
+                }
+            };
+            let Some((source, len)) = known else {
+                let (meta, local) = put_unsized(&client, &name, tokio::io::stdin()).await?;
+                return report_upload(&meta, &local, &file);
+            };
             let pb = byte_progress_bar(len);
             pb.set_message("Uploading...");
             // Stream the file with its length declared (bounded-quota
@@ -1839,40 +1827,25 @@ Start-Service -Name "LocalGarage""#,
                 }
             };
             pb.finish_with_message("Upload complete!");
-            if let Ok(local) = digest_rx.await {
-                if !local.eq_ignore_ascii_case(&meta.content_hash) {
-                    return Err(format!(
-                        "version {} of '{}' was committed with hash {}, but the bytes read from {} hash to {local}",
-                        meta.version,
-                        meta.name,
-                        meta.content_hash,
-                        file.display()
-                    )
-                    .into());
-                }
-            }
-            println!("\n✅ Uploaded successfully!");
-            println!("Object ID:     {}", meta.object_id);
-            println!("Name:          {}", meta.name);
-            println!("Version:       {}", meta.version);
-            println!("Size (bytes):  {}", meta.size);
-            println!("BLAKE3 Hash:   {}", meta.content_hash);
-            println!("LSN:           {}", meta.lsn);
-            if meta.deduplicated {
-                println!("Deduplicated:  Yes");
-            }
-            Ok(())
+            // The digest is missing only when there was nothing to read.
+            let local = digest_rx.await;
+            let local = local.unwrap_or_else(|_| meta.content_hash.clone());
+            report_upload(&meta, &local, &file)
         }
         Commands::Get {
             endpoint,
             name,
             out,
+            object_version,
             token,
             insecure,
             ca_cert,
         } => {
             let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
-            let mut download = client.get_object_stream(&name).await?;
+            let mut download = match object_version {
+                Some(version) => client.get_version_stream(&name, version).await?,
+                None => client.get_object_stream(&name).await?,
+            };
             let pb = match download.content_length() {
                 Some(len) => byte_progress_bar(len),
                 None => {
@@ -1899,6 +1872,7 @@ Start-Service -Name "LocalGarage""#,
                 }
             }
         }
+        Commands::Versions { cmd } => versions::run(cmd).await,
         Commands::Delete {
             endpoint,
             name,
@@ -1990,7 +1964,7 @@ Start-Service -Name "LocalGarage""#,
             insecure,
             ca_cert,
         } => {
-            let client = create_client(&endpoint, Some(token), insecure, ca_cert.as_ref())?;
+            let client = create_client(&endpoint, token, insecure, ca_cert.as_ref())?;
             let audit = client.audit(after, limit).await?;
             println!("{audit}");
             Ok(())
@@ -2039,6 +2013,93 @@ fn byte_progress_bar(len: u64) -> indicatif::ProgressBar {
 /// Read size for streamed uploads. Each read is one blocking file operation,
 /// so it is kept large.
 const UPLOAD_READ_CHUNK: usize = 1024 * 1024;
+
+/// Chunks of [`put_unsized`] on their way at the same time.
+const UNSIZED_IN_FLIGHT: usize = 3;
+
+/// Upload everything `source` gives until it ends, without knowing beforehand
+/// how much that is. Returns the BLAKE3 digest of what was read as well.
+///
+/// Accounts with a quota have to declare the length of an upload, so anything
+/// that is not over after one chunk goes through an upload session, whose
+/// chunks each have a length.
+async fn put_unsized(
+    client: &lg_sdk::Client,
+    name: &str,
+    mut source: impl tokio::io::AsyncRead + Unpin,
+) -> Result<(lg_sdk::ObjectMeta, String), Box<dyn std::error::Error>> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut hasher = lg_core::Blake3Hasher::new();
+    let mut next = async || -> std::io::Result<lg_sdk::Bytes> {
+        let mut chunk = Vec::with_capacity(64 * 1024);
+        let limit = lg_sdk::SESSION_CHUNK_MAX as u64;
+        (&mut source).take(limit).read_to_end(&mut chunk).await?;
+        hasher.update(&chunk);
+        Ok(chunk.into())
+    };
+
+    let first = next().await?;
+    if first.len() < lg_sdk::SESSION_CHUNK_MAX {
+        let meta = client.put(name, first).await?;
+        return Ok((meta, hasher.finish().to_hex()));
+    }
+    let session = client.create_upload_session(name).await?;
+    let staged = async {
+        let mut sending = tokio::task::JoinSet::new();
+        let (mut seq, mut chunk) = (0u32, first);
+        while !chunk.is_empty() {
+            if sending.len() == UNSIZED_IN_FLIGHT {
+                sending.join_next().await.transpose()?.transpose()?;
+            }
+            let (client, session) = (client.clone(), session.clone());
+            sending.spawn(async move { client.stage_chunk(&session, seq, chunk).await });
+            seq += 1;
+            chunk = next().await?;
+        }
+        while let Some(sent) = sending.join_next().await {
+            sent??;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(client.commit_upload_session(&session).await?)
+    };
+    match staged.await {
+        Ok(meta) => Ok((meta, hasher.finish().to_hex())),
+        Err(error) => {
+            // Nobody knows the session, so nobody could go on with it.
+            let _ = client.abort_upload_session(&session).await;
+            Err(error)
+        }
+    }
+}
+
+/// Say what was uploaded, once it is certain to be what was read.
+fn report_upload(
+    meta: &lg_sdk::ObjectMeta,
+    local: &str,
+    file: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !local.eq_ignore_ascii_case(&meta.content_hash) {
+        return Err(format!(
+            "version {} of '{}' was committed with hash {}, but the bytes read from {} hash to {local}",
+            meta.version,
+            meta.name,
+            meta.content_hash,
+            file.display()
+        )
+        .into());
+    }
+    println!("\n✅ Uploaded successfully!");
+    println!("Object ID:     {}", meta.object_id);
+    println!("Name:          {}", meta.name);
+    println!("Version:       {}", meta.version);
+    println!("Size (bytes):  {}", meta.size);
+    println!("BLAKE3 Hash:   {}", meta.content_hash);
+    println!("LSN:           {}", meta.lsn);
+    if meta.deduplicated {
+        println!("Deduplicated:  Yes");
+    }
+    Ok(())
+}
 
 /// State for [`file_upload_stream`].
 struct UploadSource {
@@ -2347,7 +2408,9 @@ mod tests {
             ..EngineConfig::default()
         };
         let (mut engine, _) = Engine::open(&root, PlatformDurability, config).unwrap();
-        let admin = mint(&mut engine, "primary").unwrap().secret;
+        let admin = lg_daemon::auth::mint(&mut engine, "primary")
+            .unwrap()
+            .secret;
         let account = create_account(
             &mut engine,
             "quota",

@@ -66,6 +66,17 @@ pub enum FrameOutcome {
     Corrupt(&'static str),
 }
 
+/// Cheap test for whether a whole frame could start here, for scanning bytes
+/// whose framing is lost. Only a matching checksum makes it a record.
+pub(crate) fn looks_like_record(bytes: &[u8]) -> bool {
+    let Some(header) = bytes.first_chunk::<FRAME_HEADER_LEN>() else {
+        return false;
+    };
+    let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    // No version has ever written a flag, and no record has an empty payload.
+    len > 0 && len <= MAX_RECORD_LEN && len <= bytes.len() - FRAME_HEADER_LEN && header[9] == 0
+}
+
 pub fn read_frame(reader: &mut impl Read, scratch: &mut Vec<u8>) -> io::Result<FrameOutcome> {
     let mut header = [0u8; FRAME_HEADER_LEN];
     if !read_full_or_eof(reader, &mut header)? {

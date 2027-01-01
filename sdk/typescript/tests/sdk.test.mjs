@@ -78,6 +78,19 @@ async function runTests() {
     const downloadedStr = new TextDecoder().decode(downloaded);
     assert.strictEqual(downloadedStr, testData);
 
+    // What an overwrite replaced can be read and brought back.
+    await client.put("docs/versions & more.txt", "first");
+    await client.put("docs/versions & more.txt", "second");
+    const page = await client.listVersions("docs/versions & more.txt");
+    assert.deepStrictEqual(page.versions.map((row) => row.version), [2, 1]);
+    assert.strictEqual(
+      new TextDecoder().decode(await client.getVersion("docs/versions & more.txt", 1)),
+      "first",
+    );
+    assert.strictEqual((await client.restoreVersion("docs/versions & more.txt", 1)).version, 3);
+    await client.purgeVersions("docs/versions & more.txt");
+    assert.strictEqual((await client.listVersions("docs/versions & more.txt")).versions.length, 1);
+
     const head = await client.head("docs/ts_greeting.txt");
     assert.ok(head);
     assert.strictEqual(head.size, testData.length);

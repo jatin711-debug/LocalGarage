@@ -1,13 +1,14 @@
 # LocalGarage architecture
 
-> **v0.7.2 · durable local storage, multi-user ownership, media views, operations hardening, and safe deletion workflows**
-
 This is the implementation-oriented tour of LocalGarage. It explains how the
 workspace is assembled, where data is authoritative, how a request moves
 through the daemon, and what happens when a process or machine fails.
 
 `DESIGN.md` is the locked architecture. If this guide and `DESIGN.md` ever
-disagree, the locked design wins and this guide needs correction.
+disagree, the locked design wins and this guide needs correction. The API is
+specified in [`API.md`](API.md), and [`COMPATIBILITY.md`](COMPATIBILITY.md) says
+what stays the same and which parts are experimental: replication, mounting, and
+everything with AI.
 
 ## A one-minute tour
 
@@ -19,7 +20,7 @@ the two web applications are all views or clients of that same engine.
 
 ```mermaid
 flowchart LR
-    C["Clients\nCLI · SDK · WebDAV · browser · TUI"] -->|authenticated HTTPS| D["lgd\nAxum daemon"]
+    C["Clients\nCLI · SDK · WebDAV · browser · TUI"] -->|authenticated HTTPS| D["lg serve\nAxum daemon"]
 
     subgraph N["One LocalGarage node"]
         D --> A["Auth and ownership"]
@@ -139,7 +140,7 @@ flowchart TB
 | `journal/` | Account, token, object, deletion, quota, config, and checkpoint records | **Authoritative logical history** | Losing it is fatal; replay must never silently invent it |
 | `blobs/` | Immutable loose chunks and packed chunks addressed by BLAKE3 | Payload authority | Missing/corrupt bytes are reported and repaired from a verified peer when possible |
 | `index.db` | Owner-scoped object rows, accounts, tokens, quota usage, cursors, media metadata, tombstones, node-local sessions | Derived materialized view | Delete and rebuild from the journal; only in-flight sessions are lost |
-| `cache/` | Thumbnails and other regenerated media artifacts | Derived cache | Evict, delete, or regenerate; encrypted vaults never leave plaintext thumbnail files |
+| `cache/` | Thumbnails and other regenerated media artifacts, deleted with the last copy of their photo | Derived cache | Evict, delete, or regenerate; encrypted vaults never leave plaintext thumbnail files |
 | `staging/` | Resumable upload chunks before commit | Transient | Sweep on boot; abandoned work is not an acknowledged object |
 
 > **The delete test:** stop the daemon, delete `index.db` and everything under
@@ -445,6 +446,9 @@ reference. This protects concurrent writers, replay, and crash recovery.
 
 ## Replication and followers
 
+> Experimental: not part of the promises for 1.0, which is a single node. A
+> follower is not a replacement for a backup.
+
 Replication is strict log shipping plus verified blob transfer, not a best-effort
 event stream.
 
@@ -509,8 +513,9 @@ This makes a lagging follower noisy and recoverable rather than deceptively
 ### Identity boundary
 
 Accounts are journaled. Passwords are stored as Argon2id verifiers, never as
-plaintext. API tokens are opaque, user-scoped, and carry explicit scopes such
-as SDK, WebDAV, administration, or replication.
+plaintext. API tokens are opaque. One that belongs to an account may do what the
+account may do; a node token is an administrator without an account; replication
+has two kinds of its own, which open nothing else.
 
 ```mermaid
 flowchart LR
@@ -553,7 +558,9 @@ discover another user’s object.
 
 Quota is counted in logical plaintext bytes per owner. Physical usage is a
 node-wide metric after deduplication. Identical content uploaded by two users
-can share physical chunks while consuming quota for both users.
+can share physical chunks while consuming quota for both users. Overwritten
+versions, kept for 30 days, share the quota with live files but give way to
+them, oldest first. Files in Trash do not count.
 
 ```mermaid
 flowchart LR
@@ -586,8 +593,12 @@ stateDiagram-v2
     Disabled --> ActiveMember: admin re-enables user
     ActiveMember --> Deleted: admin deletes user
     Disabled --> Deleted: admin deletes user
+    Deleted --> Disabled: admin sets a new password
     ActiveAdmin --> ActiveAdmin: quota/user administration
 ```
+
+Deleting an account forgets its password and revokes its tokens, but keeps the
+record and the files: ownership has to stay reconstructable from the journal.
 
 An administrator cannot disable or delete the account used for the current
 admin session. The UI should disable that action, and the daemon remains the
@@ -620,7 +631,9 @@ sequenceDiagram
 ```
 
 Resumable chunks use the same fixed bounded chunk policy as streaming uploads.
-The session stores ciphertext hashes and lengths, but commit derives the
+`GET` on a session lists the chunks that have arrived, so a client that lost the
+connection sends only what is missing. The session stores ciphertext hashes and
+lengths, but commit derives the
 plaintext size and content hash before producing object metadata. Wrong-key or
 tampered ciphertext errors abort the record; they cannot create a partial
 object. Encrypted thumbnail artifacts are encrypted cache files, never
@@ -628,31 +641,29 @@ plaintext copies of the original.
 
 ## HTTP API shape
 
-The daemon is the single policy boundary. Both web clients and all SDKs use the
+Requests, fields and errors are specified in [`API.md`](API.md). The daemon is
+the single policy boundary. Both web clients and all SDKs use the
 same API, so a UI improvement does not create a second authorization model.
 
 | Route family | Purpose | Key policy |
 | --- | --- | --- |
 | `/v1/auth/*` | Login, logout, current user, password change | Browser CSRF/session rules; bearer clients use tokens |
-| `/v1/objects/*` | List, create, read, range, HEAD, delete | Owner-scoped; verified reads; admin global view is explicit |
-| `/v1/library` | Photos, videos, files, search, facets, cursor pagination | Server-side filters; never download the entire catalog |
+| `/v1/objects/*` | List, create, read, range, HEAD, delete; writes may depend on `If-Match` and `If-None-Match` | Owner-scoped; verified reads; admin global view is explicit |
 | `/v1/uploads/*` | Bounded resumable sessions | Session owner is checked on every operation |
-| `/v1/thumbnails/*` | Thumbnail metadata and bytes | Owner check plus cache/original integrity check |
+| `/v1/thumbnails/*` | Thumbnails; 415 for images none can be made of | Owner check plus cache/original integrity check |
 | `/v1/system/*` | Pack, scrub, GC, compact, metrics, capacity | Admin scope; mutation disabled on followers |
 | replication routes | Strict record/chunk synchronization | Dedicated replication scope; exact LSN continuity |
 | WebDAV methods | Filesystem-like client access | Username + user-scoped token; same owner checks |
 
 ### Library query behavior
 
-`/v1/library` is a view over object rows, not a separate media store. It
-supports kind (`photo`, `video`, `audio`, `document`, `archive`, `code`,
-`other`), debounced normalized-name search, path prefix, capture/upload date
-ranges, MIME, size bounds, sort order, cursor pagination, and optional facets.
+`GET /v1/objects` is a view over object rows, not a separate media store. It
+filters by kind (`photo`, `video`, `audio`, `document`, `archive`, `code`,
+`other`), name, prefix, upload date, MIME type and size, and sorts by name or by
+the day a photo was taken.
 
-Keyset pagination uses a stable tuple such as `(sort_value, object_id)` so a
-large library remains responsive while new uploads arrive. Covering indexes
-keep the common owner/kind/date/name queries inside SQLite without loading all
-metadata into the daemon or browser.
+Pages continue after a stable key, `(name)` or `(date, name)`, so a large library
+stays responsive while new uploads arrive, and the daemon reads it page by page, never all at once.
 
 ## Media catalog and filesystem performance
 
@@ -699,7 +710,10 @@ deferred.
 
 - Hash fanout and packs reduce inode pressure for large libraries.
 - SQLite queries use keyset pagination and owner/kind/date/name indexes.
-- HTTP handlers stream ranges; they do not buffer full objects.
+- HTTP handlers stream ranges; they do not buffer full objects. All downloads
+  together hold at most 32 verified chunks, however many clients there are and
+  however slowly they read. Other limits are listed in DESIGN.md under "One
+  client cannot take the daemon away from the others".
 - Blocking file I/O, hashing, decoding, and thumbnails run through
   `spawn_blocking` with bounded worker concurrency.
 - The daemon uses a process-local Moka cache for generated thumbnails. It is
@@ -723,7 +737,7 @@ because Termux and a desktop browser have different resource budgets.
 flowchart LR
     BROWSER["Browser"] --> EMBED["/app\nembedded Preact bundle"]
     BROWSER --> DESKTOP["PC dashboard\nReact + Vite + shadcn-style primitives"]
-    EMBED --> DAEMON["127.0.0.1:7700\nlgd API"]
+    EMBED --> DAEMON["127.0.0.1:7700\nLocalGarage API"]
     DESKTOP --> BUN["Bun production server\n127.0.0.1:3001"]
     BUN -->|proxy /v1/*| DAEMON
     EMBED --> API["same auth, library, upload, quota API"]
@@ -774,7 +788,7 @@ flowchart TD
     STATE --> FILTER["Cached object filter"]
     FILTER --> RENDER
     ACTION["Admin/operator action"] --> CLIENT["Bounded reqwest client"]
-    CLIENT --> DAEMON["Authenticated lgd API"]
+    CLIENT --> DAEMON["Authenticated LocalGarage API"]
     DAEMON --> REFRESH
     RENDER --> SCREEN["Terminal"]
     RENDER -. never performs .-> BLOCKING["Network or filesystem blocking"]
@@ -797,7 +811,7 @@ P2P tickets require HTTPS and certificate fingerprint pinning.
 flowchart LR
     subgraph Host["Windows · Linux · macOS · Termux"]
         LAUNCH["start-localgarage.*\nMakefile / bootstrap scripts"] --> INIT["init data directory\nbootstrap admin"]
-        INIT --> LGD["lgd\nloopback 127.0.0.1:7700"]
+        INIT --> LGD["lg serve\nloopback 127.0.0.1:7700"]
         LGD --> EMBED["embedded /app"]
         BUN["optional Bun desktop server\n127.0.0.1:3001"] --> LGD
     end
@@ -806,8 +820,8 @@ flowchart LR
 ```
 
 The authenticated launcher initializes the data directory if necessary, reads
-or creates bootstrap credentials, mints a user-scoped admin token for local
-use, and starts the daemon. It never persists a plaintext secret. On a PC,
+or creates bootstrap credentials, mints one administrator token when it creates a
+vault, and starts the daemon. It never persists a plaintext secret. On a PC,
 Bun can serve the enhanced desktop bundle; on Termux or a minimal host, the
 embedded `/app` remains the fallback. `make serve` assumes an existing vault;
 `make clean` must not delete data; an explicit confirmation is required for a
@@ -819,7 +833,7 @@ purge.
 flowchart LR
     CF["Cloudflare edge\nTLS, WAF, rate limits"] --> DHOST["storage.example.com"]
     CF --> UIHOST["dashboard.example.com"]
-    DHOST --> DORIGIN["127.0.0.1:7700\nlgd API / WebDAV"]
+    DHOST --> DORIGIN["127.0.0.1:7700\nLocalGarage API / WebDAV"]
     UIHOST --> UIORIGIN["127.0.0.1:3001\nBun desktop server"]
     UIORIGIN --> DORIGIN
     DORIGIN --> VAULT["LocalGarage data directory"]
@@ -858,10 +872,10 @@ diagnostics report `filesystem_type`, `filesystem_class`, and
 ### Index rebuild
 
 ```text
-stop lgd
+stop the daemon
 remove index.db
 remove everything under staging/
-start lgd
+start the daemon
 → validate journal
 → replay records from LSN 0
 → reconstruct accounts, objects, owners, quotas, tombstones
@@ -874,8 +888,9 @@ start lgd
 1. The verified reader detects the mismatch before sending the body.
 2. The daemon returns an explicit corruption/missing-data error.
 3. Scrub reports the chunk and pack location if applicable.
-4. A verified peer repair may install a loose override and invalidate stale
-   pack-index state.
+4. Restore the object from a backup by uploading it again: the same bytes get the
+   same chunks, and the damaged ones are replaced. With a second node
+   (experimental), a verified peer repair does this by itself.
 5. The original logical metadata remains intact; repair never silently changes
    ownership or object names.
 
@@ -954,7 +969,7 @@ flowchart TB
 
 ```powershell
 cargo test --workspace --no-fail-fast
-cargo test -p lg-testkit --release
+cargo test -p lg-testkit --profile crash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
@@ -980,8 +995,9 @@ LocalGarage intentionally does not become:
 - a Pingora replacement for Axum;
 - a second content-addressing scheme based on bao/bao-tree;
 - a cloud identity provider or public registration service;
-- an ffmpeg distribution, server-side video transcoder, face-recognition
-  system, location map, or AI tagging engine;
+- an ffmpeg distribution, server-side video transcoder, or location map;
+- a machine-learning runtime: finding faces and searching by meaning are left to
+  a separate, optional server that the daemon asks over HTTP;
 - a physical `users/alice` and `users/bob` blob tree.
 
 These boundaries keep the journal/blob/index invariants testable and keep the
@@ -1022,13 +1038,15 @@ without a complete, versioned manifest is never restorable.
 lg serve <DATA_DIR> --backup-root <BACKUP_ROOT>
 lg backup start <ENDPOINT> <NAME> --token <ADMIN_TOKEN>
 lg backup status <ENDPOINT> <JOB_ID> --token <ADMIN_TOKEN>
-lg backup verify <BUNDLE_DIR>
+lg verify-backup <BUNDLE_DIR>
 lg restore <BUNDLE_DIR> <EMPTY_TARGET_DIR>
 lg doctor <DATA_DIR> [--json]
 ```
 
 Verification checks the manifest version, every file size, every BLAKE3 hash,
-the aggregate byte count, and safe relative paths before restore. Restore never
+the aggregate byte count, safe relative paths, and that every chunk a retained
+version needs is in the bundle. Creating a backup fails on a damaged or missing
+payload and names the files, unless `--allow-damaged` accepts that. Restore never
 copies `index.db` or `staging/`; it copies journal/blob payloads, opens the new
 directory, replays from LSN zero, and scrubs before reporting success. The
 destination must be new or empty. Encrypted bundles remain ciphertext-only;
@@ -1051,14 +1069,14 @@ flowchart LR
     COMMIT --> AUDIT["SQLite audit projection"]
     AUDIT --> API["GET /v1/admin/audit\nkeyset by LSN, max 200"]
     COMMIT --> METRICS["Low-cardinality counters"]
-    DIAG["GET /v1/system/diagnostics"] --> SCRUB["Loose + packed verification"]
+    DIAG["GET /v1/system/diagnostics"] --> SCRUB["Last completed scrub"]
     SCRUB --> HEALTH["Sanitized health state"]
 ```
 
 `GET /v1/health` stays unauthenticated and intentionally small. Detailed
 diagnostics and audit history require administrator authorization. Diagnostics
-use a five-second process-local derived cache by default; administrators can
-request `GET /v1/system/diagnostics?fresh=1` for an immediate scan. They report
+report the last completed scrub; `?fresh=true` runs a full one first, which reads
+all stored data. They report
 journal/index cursors, recovery state, payload integrity, missing live chunks,
 quotas, physical capacity, sessions, staging bytes, replication state,
 backup placement warning, durability implementation, and lock status without
@@ -1066,9 +1084,9 @@ revealing secrets or arbitrary host paths.
 
 Account disable, delete, password reset, and revoke-all immediately remove
 browser sessions and user tokens. An administrator cannot disable or delete
-itself, and the last enabled administrator is protected. Login failures are
-limited to ten per username per fifteen minutes followed by a five-minute
-cooldown; password and administrator mutations are limited to thirty per
+itself, and the last enabled administrator is protected. Limits on failed
+sign-ins are in DESIGN.md, "One client cannot take the daemon away from the
+others"; password and administrator mutations are limited to thirty per
 account per ten minutes. Counters are deliberately process-local and are not
 part of the journal.
 
@@ -1088,7 +1106,7 @@ part of the journal.
 | Owner scope | Authenticated account filter applied before object resolution |
 | Continuation LSN | Follower’s next required journal position |
 | Resync floor | Earliest LSN still available for incremental replication |
-| Embedded UI | Low-memory Preact app served by `lgd` at `/app` |
+| Embedded UI | Low-memory Preact app served by the daemon at `/app` |
 | Desktop UI | React/Vite bundle served by Bun and proxying the same daemon API |
 
 ## Change checklist

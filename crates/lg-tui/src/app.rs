@@ -62,6 +62,9 @@ pub struct DiagnosticSnapshot {
     pub physical_available_bytes: u64,
     pub corrupt_payloads: u64,
     pub stray_payloads: u64,
+    /// `None` until a first scrub has finished.
+    #[serde(default)]
+    pub last_scrub_unix_ms: Option<u64>,
     pub durability: String,
 }
 
@@ -195,7 +198,6 @@ pub struct LauncherForm {
     pub data_dir: String,
     pub port: String,
     pub encryption: bool,
-    pub passphrase: String,
     pub tls: bool,
     pub allow_anonymous: bool,
     pub auto_remote: bool,
@@ -209,7 +211,6 @@ impl Default for LauncherForm {
             data_dir: "./my-storage".to_string(),
             port: "7700".to_string(),
             encryption: false,
-            passphrase: "vault-secret-passphrase".to_string(),
             tls: true,
             allow_anonymous: false,
             auto_remote: false,
@@ -679,7 +680,9 @@ impl App {
             cmd.push_str(&format!(" --bind 127.0.0.1:{}", self.launcher.port));
         }
         if self.launcher.encryption {
-            cmd.push_str(&format!(" --passphrase \"{}\"", self.launcher.passphrase));
+            // Not a passphrase: everybody on the machine can read the
+            // arguments of a program, and here it would be on the screen too.
+            cmd.push_str(" --key-file <KEY_FILE>");
         }
         if self.launcher.allow_anonymous {
             cmd.push_str(" --allow-anonymous");
@@ -883,13 +886,13 @@ pub const CLI_DOCS: &[CliDocItem] = &[
             ("--allow-anonymous", "Permit unauthenticated read/write requests without bearer tokens"),
             ("--tls", "Enable HTTPS encryption with automatic self-signed certificates"),
             ("--auto-remote", "Inspect UPnP/STUN connectivity and print a safe LAN URI"),
-            ("--passphrase <PASS>", "Passphrase for zero-knowledge ChaCha20-Poly1305 at-rest encryption"),
-            ("--key-file <PATH>", "Path to 32-byte raw/hex key file for at-rest encryption"),
+            ("--passphrase <PASS>", "Passphrase for at-rest encryption. Others on the machine can read it here; LG_PASSPHRASE or --key-file hide it"),
+            ("--key-file <PATH>", "File with the key for at-rest encryption: 64 hex digits, a passphrase, or 32 raw bytes"),
             ("--sync-replication-to <URL>", "Target replica URL for zero-RPO synchronous 2-node replication"),
         ],
         examples: &[
             "lg serve ./my-storage --bind 127.0.0.1:7700 --allow-anonymous",
-            "lg serve ./my-storage --passphrase 'super-secret-vault-key'",
+            "lg serve ./my-storage --key-file /etc/localgarage/vault.key",
             "lg serve ./my-storage --tls --auto-remote",
             "lg serve ./primary-data --sync-replication-to http://192.168.1.50:7700",
         ],
@@ -989,15 +992,15 @@ pub const CLI_DOCS: &[CliDocItem] = &[
     CliDocItem {
         name: "token",
         summary: "Mint and manage cryptographic bearer access tokens",
-        syntax: "lg token <SUBCOMMAND> <DATA_DIR> [ARGS]",
-        description: "Mints, lists, or revokes node bearer tokens. Only a token's hash is kept, in the journal; the secret is shown once. These commands open the data directory, so run them with the daemon stopped.",
+        syntax: "lg token <SUBCOMMAND> <URL|DATA_DIR> [ARGS]",
+        description: "Mints, lists, or revokes node bearer tokens. Only a token's hash is kept, in the journal; the secret is shown once. Give the URL of a running node, or the data directory of a stopped one.",
         flags: &[
-            ("mint <PATH> <LABEL>", "Mint a new token with a label (--replication, --replication-push for replication credentials)"),
-            ("list <PATH>", "List active token labels"),
-            ("revoke <PATH> <LABEL>", "Revoke a token by its label"),
+            ("mint <TARGET> <LABEL>", "Mint a new token with a label (--user for one account, --replication, --replication-push)"),
+            ("list <TARGET>", "List tokens without their secrets"),
+            ("revoke <TARGET> <LABEL|ID>", "Revoke a token; on a running node it stops working at once"),
         ],
         examples: &[
-            "lg token mint ./my-storage \"backup-agent\"",
+            "lg token mint http://127.0.0.1:7700 \"backup-agent\"",
             "lg token list ./my-storage",
         ],
     },

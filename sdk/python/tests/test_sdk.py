@@ -84,6 +84,19 @@ class TestLocalGaragePythonSDK(unittest.TestCase):
         metrics = self.client.metrics()
         self.assertIn("lg_requests_total", metrics)
 
+    def test_earlier_versions(self):
+        name = "versions/plan & notes.txt"
+        self.client.put(name, b"first draft")
+        self.client.put(name, b"second")
+        page = self.client.list_versions(name)
+        self.assertEqual([v["version"] for v in page["versions"]], [2, 1])
+        self.assertEqual(self.client.get_version(name, 1), b"first draft")
+        self.assertEqual(self.client.restore_version(name, 1)["version"], 3)
+        self.assertEqual(self.client.get(name), b"first draft")
+        self.assertTrue(self.client.purge_versions(name))
+        self.assertFalse(self.client.purge_versions(name, 1))
+        self.assertEqual(len(self.client.list_versions(name)["versions"]), 1)
+
     def test_02_put_get_roundtrip(self):
         data = b"Hello from Python SDK testing suite!"
         meta = self.client.put("docs/test.txt", data)

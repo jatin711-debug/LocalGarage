@@ -174,6 +174,17 @@ fn parse_fingerprint(value: &str) -> Result<[u8; 32], Box<dyn std::error::Error 
 /// promotion naming this node's own identity changes how it starts.
 pub const PROMOTED_NODE_KEY: &str = "replication.promoted_node";
 
+/// Whether this data directory was durably promoted to a primary, which
+/// outlives the replica flags it may still be started with.
+pub fn promoted_here(engine: &crate::DaemonEngine) -> bool {
+    let node_id = engine.node_id().to_string();
+    engine
+        .config(PROMOTED_NODE_KEY)
+        .ok()
+        .flatten()
+        .is_some_and(|node| node == node_id)
+}
+
 /// A follower not heard from for this long no longer holds back journal
 /// compaction. Without an expiry, one decommissioned follower would pin the
 /// journal forever.
@@ -280,13 +291,6 @@ pub fn retention_floor(checkpoint_lsn: Option<u64>, follower_lsn: Option<u64>) -
         (Some(checkpoint), Some(follower)) => Some(checkpoint.min(follower)),
         (checkpoint, follower) => checkpoint.or(follower),
     }
-}
-
-fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
-        .unwrap_or(0)
 }
 
 /// Run engine work on the blocking pool: the engine lock can be held for a
@@ -441,7 +445,7 @@ pub async fn run_replication_loop(
             }
             status.source_next_lsn = batch.source_next_lsn;
             status.applied_next_lsn = Some(local_lsn);
-            status.last_contact_unix_ms = Some(now_unix_ms());
+            status.last_contact_unix_ms = Some(crate::now_unix_ms());
         });
 
         if batch.records.is_empty() {

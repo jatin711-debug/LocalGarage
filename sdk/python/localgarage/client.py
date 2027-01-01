@@ -1,4 +1,4 @@
-"""Dependency-free Python client for the LocalGarage v0.11.2 API.
+"""Dependency-free Python client for the LocalGarage API.
 
 The client intentionally uses only the Python standard library so it can run on
 desktop Python, Termux, and small maintenance scripts. Object downloads are
@@ -11,16 +11,18 @@ from __future__ import annotations
 import concurrent.futures
 import http.client
 import json
+import os
 import queue
 import socket
 import ssl
+import stat
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Union
+from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Mapping, Optional, Tuple, Union
 import uuid
 
 
@@ -29,9 +31,11 @@ _UNSET = object()
 
 # Error kinds after which re-sending the same write with the same idempotency
 # key is safe and expected to succeed: the node is catching its index up from
-# the journal (``index_behind``, ``index_stale``) or a staged chunk was
-# relocated under the upload (``upload_raced``).
-RETRYABLE_WRITE_KINDS = frozenset({"index_behind", "index_stale", "upload_raced"})
+# the journal (``index_behind``, ``index_stale``), a staged chunk was relocated
+# under the upload (``upload_raced``), or it has too much to do (``busy``).
+RETRYABLE_WRITE_KINDS = frozenset(
+    {"index_behind", "index_stale", "upload_raced", "busy"}
+)
 
 
 class LocalGarageError(RuntimeError):
@@ -148,6 +152,7 @@ class AdminUser:
     quota_bytes: Optional[int]
     usage_bytes: int
     must_change_password: bool
+    deleted: bool = False
 
 
 @dataclass
@@ -178,6 +183,9 @@ class SessionStatus:
     chunk_count: int
     created_at_unix_ms: int
     updated_at_unix_ms: int
+    #: The chunks that have arrived, as ``{"seq", "hash", "len"}``. Empty from a
+    #: daemon older than v0.12.
+    chunks: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -201,6 +209,35 @@ class DropToken:
     expires_at_unix_ms: int
     max_bytes: Optional[int]
     bytes_uploaded: int
+
+
+def _known(cls: Any, value: Mapping[str, Any]) -> Any:
+    """Build a dataclass from a JSON object, leaving out fields that a newer
+    daemon sends and this version does not know."""
+    fields = cls.__dataclass_fields__
+    return cls(**{key: value[key] for key in value if key in fields})
+
+
+class _FilePart:
+    """The next ``size`` bytes of a file as a request body.
+
+    The size is declared before the file is read. Sending more, because the file
+    has grown meanwhile, would be taken for the next request on the connection;
+    less would leave the daemon waiting.
+    """
+
+    def __init__(self, stream: BinaryIO, size: int) -> None:
+        self._stream = stream
+        self._left = size
+
+    def read(self, amount: int = -1) -> bytes:
+        if amount < 0 or amount > self._left:
+            amount = self._left
+        data = self._stream.read(amount)
+        if amount and not data:
+            raise OSError("the file became shorter while it was being sent")
+        self._left -= len(data)
+        return data
 
 
 def _object_meta(value: Mapping[str, Any]) -> ObjectMeta:
@@ -235,10 +272,24 @@ class _PooledHTTPResponse:
         self.headers = response.headers
 
     def read(self, amt: Optional[int] = None) -> bytes:
-        return self._response.read(amt)
+        try:
+            return self._response.read(amt)
+        except (http.client.HTTPException, OSError) as error:
+            raise self._broken(error) from error
 
     def readinto(self, b: bytearray) -> int:
-        return self._response.readinto(b)
+        try:
+            return self._response.readinto(b)
+        except (http.client.HTTPException, OSError) as error:
+            raise self._broken(error) from error
+
+    @staticmethod
+    def _broken(error: Exception) -> LocalGarageError:
+        if isinstance(error, http.client.IncompleteRead):
+            return LocalGarageError(
+                f"truncated download: {error}", kind="truncated_download"
+            )
+        return LocalGarageError(str(error), kind="transport_error")
 
     def close(self) -> None:
         conn = self._conn
@@ -402,7 +453,11 @@ class LocalGarageClient:
         clean = name.lstrip("/")
         if not clean or "\\" in clean:
             raise ValueError("object names must be non-empty and use '/' separators")
-        return "/".join(urllib.parse.quote(part, safe="") for part in clean.split("/"))
+        parts = clean.split("/")
+        # A proxy may resolve these, and the request would reach something else.
+        if "." in parts or ".." in parts:
+            raise ValueError("object names may not contain '.' or '..' path segments")
+        return "/".join(urllib.parse.quote(part, safe="") for part in parts)
 
     @staticmethod
     def _component(value: str) -> str:
@@ -435,7 +490,14 @@ class LocalGarageClient:
         replayable_body = body is None or isinstance(body, (bytes, bytearray, memoryview))
 
         for attempt in range(2):
-            conn, reused = self._acquire_connection()
+            # An idle connection may have been closed by the daemon, which shows
+            # only when it is used. Without a way to send the body again, that
+            # must not happen.
+            if replayable_body:
+                conn, reused = self._acquire_connection()
+            else:
+                conn, reused = self._new_connection(), False
+            cut_short = False
             try:
                 if conn.sock is None:
                     conn.connect()
@@ -443,8 +505,16 @@ class LocalGarageClient:
                         conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     except OSError:
                         pass
-                conn.request(method, target, body=body, headers=headers)
+                try:
+                    conn.request(method, target, body=body, headers=headers)
+                except (BrokenPipeError, ConnectionResetError):
+                    # A daemon that refuses an upload says why and hangs up
+                    # without reading the rest. The answer may have arrived.
+                    if body is None:
+                        raise
+                    cut_short = True
                 response = conn.getresponse()
+                response.will_close = response.will_close or cut_short
             except (
                 http.client.RemoteDisconnected,
                 http.client.BadStatusLine,
@@ -522,7 +592,7 @@ class LocalGarageClient:
 
     def health(self) -> NodeHealth:
         """Return the unauthenticated sanitized node health snapshot."""
-        return NodeHealth(**self._json("GET", "/v1/health"))
+        return _known(NodeHealth, self._json("GET", "/v1/health"))
 
     def metrics(self) -> str:
         """Fetch Prometheus exposition text. Needs an administrator token."""
@@ -543,7 +613,7 @@ class LocalGarageClient:
                 self._session_cookie = cookie.split(";", 1)[0]
             value = json.loads(response.read().decode("utf-8"))
         self._csrf_token = value.get("csrf_token")
-        return LoginResponse(**value)
+        return _known(LoginResponse, value)
 
     def logout(self) -> None:
         """Revoke the current browser session."""
@@ -557,7 +627,7 @@ class LocalGarageClient:
         value = self._json("GET", "/v1/auth/me")
         if value.get("csrf_token"):
             self._csrf_token = value["csrf_token"]
-        return LoginResponse(**value)
+        return _known(LoginResponse, value)
 
     def reset_password(self, password: str) -> LoginResponse:
         """Complete the one-time password flow using the browser session."""
@@ -566,7 +636,7 @@ class LocalGarageClient:
         )
         if value.get("csrf_token"):
             self._csrf_token = value["csrf_token"]
-        return LoginResponse(**value)
+        return _known(LoginResponse, value)
 
     #: Re-sends of a write after a retryable failure (see
     #: ``RETRYABLE_WRITE_KINDS``) before the error is raised to the caller.
@@ -613,18 +683,25 @@ class LocalGarageClient:
     def put_file(
         self, name: str, path: Union[str, Path], idempotency_key: Optional[str] = None
     ) -> ObjectMeta:
-        """Stream a local file with constant memory and a declared Content-Length."""
+        """Stream a local file with constant memory and a declared Content-Length.
+
+        A pipe or device, which has no length to declare, goes through an upload
+        session instead, without an idempotency key.
+        """
         file_path = Path(path)
-        size = file_path.stat().st_size
         key = idempotency_key or uuid.uuid4().hex
         attempt = 0
         with file_path.open("rb") as stream:
+            status = os.fstat(stream.fileno())
+            size = status.st_size
+            if not stat.S_ISREG(status.st_mode):
+                return self._upload_stream(name, stream, SESSION_CHUNK_MAX, 4)
             while True:
                 stream.seek(0)
                 request = self._request(
                     "PUT",
                     f"/v1/objects/{self._object_path(name)}",
-                    data=stream,
+                    data=_FilePart(stream, size) if size else b"",
                     headers={
                         "Content-Type": "application/octet-stream",
                         "Content-Length": str(size),
@@ -785,6 +862,66 @@ class LocalGarageClient:
                 return False
             raise
 
+    def list_versions(
+        self, name: str, *, before: Optional[int] = None, limit: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """List an object's current version and the ones it replaced.
+
+        ``versions`` is newest first. Pass the page's ``next_before`` as
+        ``before`` for the next page; it is ``None`` on the last one.
+        """
+        query: Dict[str, Any] = {"name": name}
+        if before is not None:
+            query["before"] = before
+        if limit is not None:
+            query["limit"] = limit
+        return self._json("GET", f"/v1/versions?{urllib.parse.urlencode(query)}")
+
+    def get_version(self, name: str, version: int) -> bytes:
+        """Download and length-check one version of an object."""
+        path = f"/v1/objects/{self._object_path(name)}?version={int(version)}"
+        with self._open(self._request("GET", path)) as response:
+            body = response.read()
+            expected = response.headers.get("Content-Length")
+        if expected is not None and len(body) != int(expected):
+            raise LocalGarageError(
+                f"truncated download: expected {expected} bytes, got {len(body)}",
+                kind="truncated_download",
+            )
+        return body
+
+    def restore_version(self, name: str, version: int) -> Dict[str, Any]:
+        """Make an older version current again.
+
+        It becomes a new version, so the one it replaces can be brought back
+        the same way.
+        """
+        return self._json(
+            "POST",
+            "/v1/versions/restore",
+            {"name": name, "version": version},
+            mutating=True,
+        )
+
+    def purge_versions(self, name: str, version: Optional[int] = None) -> bool:
+        """Remove one older version for good, or all of them.
+
+        The current version stays. Returns ``False`` if there was none to
+        remove.
+        """
+        try:
+            self._json(
+                "POST",
+                "/v1/versions/purge",
+                {"name": name, "version": version},
+                mutating=True,
+            )
+            return True
+        except LocalGarageError as error:
+            if error.status == 404:
+                return False
+            raise
+
     def list_objects(
         self,
         *,
@@ -816,12 +953,7 @@ class LocalGarageClient:
             {key: value for key, value in values.items() if value is not None and value != ""}
         )
         value = self._json("GET", f"/v1/objects{'?' + query if query else ''}")
-        # The server may send fields this version does not know yet.
-        known = ListedObject.__dataclass_fields__
-        objects = [
-            ListedObject(**{key: item[key] for key in item if key in known})
-            for item in value.get("objects", [])
-        ]
+        objects = [_known(ListedObject, item) for item in value.get("objects", [])]
         return ListResponse(value.get("names", []), objects, value.get("next_after"))
 
     def list(
@@ -840,7 +972,7 @@ class LocalGarageClient:
         value = self._json(
             "GET", f"/v1/uploads/sessions/{self._component(session_id)}"
         )
-        return SessionStatus(**value)
+        return _known(SessionStatus, value)
 
     def stage_chunk(
         self, session_id: str, seq: int, data: Union[bytes, bytearray, memoryview]
@@ -864,9 +996,14 @@ class LocalGarageClient:
                 with self._open(request) as response:
                     return json.loads(response.read().decode("utf-8"))
             except LocalGarageError as error:
-                if error.kind not in RETRYABLE_WRITE_KINDS or attempt >= self.write_retries:
+                # Staging a chunk again replaces it, so it can be repeated
+                # without an answer too.
+                lost = error.kind == "transport_error"
+                if not lost and error.kind not in RETRYABLE_WRITE_KINDS:
                     raise
-                time.sleep(_retry_delay(error, attempt))
+                if attempt >= self.write_retries:
+                    raise
+                time.sleep(2.0**attempt if lost else _retry_delay(error, attempt))
                 attempt += 1
 
     def upload_resumable(
@@ -876,46 +1013,35 @@ class LocalGarageClient:
         *,
         chunk_size: int = SESSION_CHUNK_MAX,
         concurrency: int = 4,
+        session_id: Optional[str] = None,
+        on_session: Optional[Callable[[str], None]] = None,
     ) -> ObjectMeta:
         """Upload a bounded-chunk resumable object and commit it atomically.
+
+        ``on_session`` is called with the id of the upload session before
+        anything is sent. With it the session outlives a failed upload, and
+        ``session_id`` goes on with it later: only what is missing is sent. Name,
+        data and ``chunk_size`` have to be the same as before. The daemon drops
+        sessions nobody has touched for a day. Without it a failed upload is
+        given up.
 
         Empty input is sent as a plain PUT: an upload session must stage at
         least one chunk before the daemon will commit it.
         """
-        if not 1 <= chunk_size <= SESSION_CHUNK_MAX:
-            raise ValueError(f"chunk_size must be between 1 and {SESSION_CHUNK_MAX}")
-        workers = max(1, min(8, int(concurrency)))
+        self._check_chunk_size(chunk_size)
         payload = memoryview(data).cast("B")
         if len(payload) == 0:
             return self.put(name, b"")
-        session_id = self.create_upload_session(name)
-        offsets = list(range(0, len(payload), chunk_size))
-        try:
-            if workers <= 1 or len(offsets) <= 1:
-                for seq, offset in enumerate(offsets):
-                    self.stage_chunk(session_id, seq, payload[offset : offset + chunk_size])
-            else:
-                with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=min(workers, len(offsets))
-                ) as pool:
-                    futures = [
-                        pool.submit(
-                            self.stage_chunk,
-                            session_id,
-                            seq,
-                            payload[offset : offset + chunk_size],
-                        )
-                        for seq, offset in enumerate(offsets)
-                    ]
-                    for fut in futures:
-                        fut.result()
-            return self.commit_upload_session(session_id)
-        except Exception:
-            try:
-                self.abort_upload_session(session_id)
-            except Exception:
-                pass
-            raise
+        session, arrived = self._open_session(
+            name, len(payload), chunk_size, session_id, on_session
+        )
+        chunks = (
+            (seq, payload[offset : offset + chunk_size])
+            for seq, offset in enumerate(range(0, len(payload), chunk_size))
+            if seq not in arrived
+        )
+        resumable = session_id is not None or on_session is not None
+        return self._upload_chunks(session, chunks, concurrency, resumable)
 
     def upload_file_resumable(
         self,
@@ -924,59 +1050,119 @@ class LocalGarageClient:
         *,
         chunk_size: int = SESSION_CHUNK_MAX,
         concurrency: int = 4,
+        session_id: Optional[str] = None,
+        on_session: Optional[Callable[[str], None]] = None,
     ) -> ObjectMeta:
         """Upload a local file with bounded memory through upload sessions.
 
+        ``session_id`` and ``on_session`` work as in :meth:`upload_resumable`.
         An empty file is sent as a plain PUT: an upload session must stage at
         least one chunk before the daemon will commit it.
         """
+        self._check_chunk_size(chunk_size)
+        with Path(path).open("rb") as stream:
+            status = os.fstat(stream.fileno())
+            resumable = session_id is not None or on_session is not None
+            if not stat.S_ISREG(status.st_mode) or status.st_size == 0:
+                if resumable and not stat.S_ISREG(status.st_mode):
+                    raise ValueError("only the upload of an ordinary file can be resumed")
+                return self._upload_stream(name, stream, chunk_size, concurrency)
+            size = status.st_size
+            session, arrived = self._open_session(
+                name, size, chunk_size, session_id, on_session
+            )
+
+            def chunks() -> Iterator[Tuple[int, bytes]]:
+                for seq, offset in enumerate(range(0, size, chunk_size)):
+                    if seq in arrived:
+                        continue
+                    stream.seek(offset)
+                    data = stream.read(min(chunk_size, size - offset))
+                    if len(data) != min(chunk_size, size - offset):
+                        raise OSError("the file became shorter while it was being sent")
+                    yield seq, data
+
+            return self._upload_chunks(session, chunks(), concurrency, resumable)
+
+    @staticmethod
+    def _check_chunk_size(chunk_size: int) -> None:
         if not 1 <= chunk_size <= SESSION_CHUNK_MAX:
             raise ValueError(f"chunk_size must be between 1 and {SESSION_CHUNK_MAX}")
-        workers = max(1, min(8, int(concurrency)))
-        file_path = Path(path)
-        with file_path.open("rb") as stream:
-            first = stream.read(chunk_size)
-            if not first:
-                return self.put(name, b"")
+
+    def _open_session(
+        self,
+        name: str,
+        size: int,
+        chunk_size: int,
+        session_id: Optional[str],
+        on_session: Optional[Callable[[str], None]],
+    ) -> Tuple[str, set]:
+        """A new session, or the given one and the positions it has already."""
+        arrived = set()
+        if session_id is None:
             session_id = self.create_upload_session(name)
-            try:
-                if workers <= 1:
-                    seq = 0
-                    chunk = first
-                    while chunk:
-                        self.stage_chunk(session_id, seq, chunk)
-                        seq += 1
-                        chunk = stream.read(chunk_size)
-                else:
-                    # Keep at most `workers` chunks in flight so memory stays bounded.
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                        in_flight: List[concurrent.futures.Future[Any]] = [
-                            pool.submit(self.stage_chunk, session_id, 0, first)
-                        ]
-                        seq = 1
-                        while True:
-                            chunk = stream.read(chunk_size)
-                            if not chunk:
-                                break
-                            while len(in_flight) >= workers:
-                                done, pending = concurrent.futures.wait(
-                                    in_flight,
-                                    return_when=concurrent.futures.FIRST_COMPLETED,
-                                )
-                                for fut in done:
-                                    fut.result()
-                                in_flight = list(pending)
-                            in_flight.append(pool.submit(self.stage_chunk, session_id, seq, chunk))
-                            seq += 1
-                        for fut in in_flight:
-                            fut.result()
-                return self.commit_upload_session(session_id)
-            except Exception:
+        else:
+            status = self.get_upload_session(session_id)
+            for chunk in status.chunks:
+                expected = min(chunk_size, size - chunk["seq"] * chunk_size)
+                if chunk["len"] != expected:
+                    raise ValueError("the upload session belongs to a different upload")
+                arrived.add(chunk["seq"])
+            if status.name != name:
+                raise ValueError("the upload session belongs to a different upload")
+        if on_session is not None:
+            on_session(session_id)
+        return session_id, arrived
+
+    def _upload_stream(
+        self, name: str, stream: BinaryIO, chunk_size: int, concurrency: int
+    ) -> ObjectMeta:
+        """Upload what ``stream`` gives until it ends."""
+        first = stream.read(chunk_size)
+        if not first:
+            return self.put(name, b"")
+
+        def chunks() -> Iterator[Tuple[int, bytes]]:
+            seq, data = 0, first
+            while data:
+                yield seq, data
+                seq, data = seq + 1, stream.read(chunk_size)
+
+        session_id = self.create_upload_session(name)
+        return self._upload_chunks(session_id, chunks(), concurrency, False)
+
+    def _upload_chunks(
+        self,
+        session_id: str,
+        chunks: Iterator[Tuple[int, Union[bytes, memoryview]]],
+        concurrency: int,
+        resumable: bool,
+    ) -> ObjectMeta:
+        """Stage chunks with at most ``concurrency`` of them in memory, then
+        commit."""
+        workers = max(1, min(8, int(concurrency)))
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                in_flight: set = set()
+                for seq, data in chunks:
+                    in_flight.add(pool.submit(self.stage_chunk, session_id, seq, data))
+                    if len(in_flight) >= workers:
+                        done, in_flight = concurrent.futures.wait(
+                            in_flight,
+                            return_when=concurrent.futures.FIRST_COMPLETED,
+                        )
+                        for staged in done:
+                            staged.result()
+                for staged in in_flight:
+                    staged.result()
+            return self.commit_upload_session(session_id)
+        except BaseException:
+            if not resumable:
                 try:
                     self.abort_upload_session(session_id)
                 except Exception:
                     pass
-                raise
+            raise
 
     def commit_upload_session(self, session_id: str) -> ObjectMeta:
         value = self._json(
@@ -1001,7 +1187,7 @@ class LocalGarageClient:
             raise
 
     def users(self) -> List[AdminUser]:
-        return [AdminUser(**item) for item in self._json("GET", "/v1/admin/users")]
+        return [_known(AdminUser, item) for item in self._json("GET", "/v1/admin/users")]
 
     def create_user(
         self,
@@ -1038,7 +1224,7 @@ class LocalGarageClient:
             body,
             mutating=True,
         )
-        return AdminUser(**value)
+        return _known(AdminUser, value)
 
     def delete_user(self, username: str) -> Dict[str, Any]:
         return self._json(
@@ -1068,7 +1254,7 @@ class LocalGarageClient:
         )
         value = self._json("GET", f"/v1/admin/audit?{query}")
         return AuditPage(
-            [AuditEvent(**item) for item in value["events"]], value.get("next_after")
+            [_known(AuditEvent, item) for item in value["events"]], value.get("next_after")
         )
 
     def diagnostics(self, *, fresh: bool = False) -> Dict[str, Any]:
@@ -1079,8 +1265,9 @@ class LocalGarageClient:
         return self._json("POST", "/v1/system/backups", {"name": name}, mutating=True)
 
     def backup_status(self, job_id: str) -> BackupJob:
-        return BackupJob(
-            **self._json("GET", f"/v1/system/backups/{self._component(job_id)}")
+        return _known(
+            BackupJob,
+            self._json("GET", f"/v1/system/backups/{self._component(job_id)}"),
         )
 
     def compact(
@@ -1102,9 +1289,7 @@ class LocalGarageClient:
     def scrub(self) -> Dict[str, Any]:
         return self._json("POST", "/v1/system/scrub", mutating=True)
 
-    def gc(
-        self, now_unix_ms: Optional[int] = None, apply: bool = False
-    ) -> Dict[str, Any]:
+    def gc(self, *, apply: bool = False) -> Dict[str, Any]:
         """Preview garbage collection, or collect with ``apply=True``.
 
         A preview (``dry_run`` in the result) reports what a collection would
@@ -1113,7 +1298,7 @@ class LocalGarageClient:
         return self._json(
             "POST",
             "/v1/system/gc",
-            {"now_unix_ms": now_unix_ms, "apply": apply},
+            {"apply": apply},
             mutating=True,
         )
 
@@ -1178,7 +1363,7 @@ class LocalGarageClient:
             },
             mutating=True,
         )
-        return DropToken(**value)
+        return _known(DropToken, value)
 
     def list_drop_tokens(self) -> List[DropToken]:
-        return [DropToken(**item) for item in self._json("GET", "/v1/drop-tokens")]
+        return [_known(DropToken, item) for item in self._json("GET", "/v1/drop-tokens")]

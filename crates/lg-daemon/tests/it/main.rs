@@ -3,6 +3,7 @@
 
 mod api;
 mod authz;
+mod contract;
 mod drop_test;
 mod faces;
 mod hardening;
@@ -11,4 +12,5 @@ mod p2p;
 mod photo_dates;
 mod replication;
 mod semantic_search;
+mod slow_clients;
 mod tls_test;

@@ -768,23 +768,114 @@ pub(crate) fn read_verified_prefix_blocking(
     Ok(Some(out))
 }
 
-/// Decode a photo, and say how to turn it upright. Resize before applying the
-/// orientation: it is cheaper on the small image.
+/// Decode a photo, make it smaller with `shrink`, and turn it upright, in that
+/// order: turning is cheaper on the small image.
+///
+/// A file of a few kilobytes can claim to be a hundred million pixels, so what
+/// all decoding together may use is limited. Blocks until there is room; an
+/// image that could never fit is an [`image::ImageError::Limits`].
 pub(crate) fn decode_photo(
     bytes: &[u8],
-) -> image::ImageResult<(image::DynamicImage, image::metadata::Orientation)> {
-    let mut decoder = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()?
-        .into_decoder()?;
-    // Same allocation guard as `ImageReader::decode`, which cannot report the
-    // orientation.
-    let mut limits = image::Limits::default();
-    limits.reserve(decoder.total_bytes())?;
-    decoder.set_limits(limits)?;
+    shrink: impl FnOnce(image::DynamicImage) -> image::DynamicImage,
+) -> image::ImageResult<image::DynamicImage> {
+    static MEMORY: DecodeMemory = DecodeMemory::new(DECODE_MEMORY);
+
+    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let format = reader.format();
+    let mut decoder = reader.into_decoder()?;
+    let needed = decoder
+        .total_bytes()
+        .saturating_mul(decode_overhead(format, bytes));
+    let _memory = MEMORY.claim(needed)?;
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
-    Ok((image::DynamicImage::from_decoder(decoder)?, orientation))
+    let mut small = shrink(image::DynamicImage::from_decoder(decoder)?);
+    small.apply_orientation(orientation);
+    Ok(small)
+}
+
+/// Memory for decoded images, over everything that decodes them. Enough for a
+/// photo of 170 megapixels.
+const DECODE_MEMORY: u64 = 512 * 1024 * 1024;
+
+/// How many times the size of the decoded image decoding it takes. Measured:
+/// a progressive JPEG is kept as coefficients until its last scan, and a WebP
+/// as a second picture in other colours.
+fn decode_overhead(format: Option<image::ImageFormat>, bytes: &[u8]) -> u64 {
+    match format {
+        Some(image::ImageFormat::Png) => 1,
+        Some(image::ImageFormat::Jpeg) if is_baseline_jpeg(bytes) => 1,
+        _ => 3,
+    }
+}
+
+/// Whether the first frame header of a JPEG says it is decoded in one go.
+fn is_baseline_jpeg(bytes: &[u8]) -> bool {
+    let mut at = 2;
+    while let Some(&[0xff, marker, high, low]) = bytes.get(at..at + 4) {
+        match marker {
+            0xc0 | 0xc1 => return true,
+            // The other frame headers. C4, C8 and CC are not among them.
+            0xc2 | 0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return false,
+            // Padding before a marker.
+            0xff => at += 1,
+            _ => at += 2 + usize::from(u16::from_be_bytes([high, low])),
+        }
+    }
+    false
+}
+
+/// Memory shared by whoever claims some of it, first come, first served.
+struct DecodeMemory {
+    limit: u64,
+    turn: SyncMutex<()>,
+    used: SyncMutex<u64>,
+    freed: parking_lot::Condvar,
+}
+
+struct Claimed<'a> {
+    memory: &'a DecodeMemory,
+    bytes: u64,
+}
+
+impl DecodeMemory {
+    const fn new(limit: u64) -> Self {
+        DecodeMemory {
+            limit,
+            turn: parking_lot::const_mutex(()),
+            used: parking_lot::const_mutex(0),
+            freed: parking_lot::Condvar::new(),
+        }
+    }
+
+    fn claim(&self, bytes: u64) -> image::ImageResult<Claimed<'_>> {
+        if bytes > self.limit {
+            return Err(image::ImageError::Limits(
+                image::error::LimitError::from_kind(
+                    image::error::LimitErrorKind::InsufficientMemory,
+                ),
+            ));
+        }
+        // Without turns, small images could keep a large one waiting for ever.
+        let _turn = self.turn.lock();
+        let mut used = self.used.lock();
+        while *used + bytes > self.limit {
+            self.freed.wait(&mut used);
+        }
+        *used += bytes;
+        Ok(Claimed {
+            memory: self,
+            bytes,
+        })
+    }
+}
+
+impl Drop for Claimed<'_> {
+    fn drop(&mut self) {
+        *self.memory.used.lock() -= self.bytes;
+        self.memory.freed.notify_one();
+    }
 }
 
 /// Decode an image, turn it upright, and re-encode it as a JPEG whose longest
@@ -794,14 +885,14 @@ pub(crate) fn decode_photo(
 /// see only pixels, so a photo sent without applying the tag is sideways.
 pub(crate) async fn upright_jpeg(bytes: Vec<u8>, max_edge: u32) -> Option<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
-        let (img, orientation) = decode_photo(&bytes).ok()?;
-        let mut resized = if img.width() > max_edge || img.height() > max_edge {
-            img.resize(max_edge, max_edge, FilterType::Triangle)
-        } else {
-            img
-        };
-        resized.apply_orientation(orientation);
-        let rgb = resized.to_rgb8();
+        let small = decode_photo(&bytes, |img| {
+            if img.width() > max_edge || img.height() > max_edge {
+                img.resize(max_edge, max_edge, FilterType::Triangle)
+            } else {
+                img
+            }
+        });
+        let rgb = small.ok()?.to_rgb8();
         let mut out = Cursor::new(Vec::with_capacity(32 * 1024));
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
         enc.encode_image(&rgb).ok()?;
@@ -1076,8 +1167,71 @@ mod tests {
         assert!(img.get_pixel(8, 4)[0] > 200, "red on top");
         assert!(img.get_pixel(8, 28)[2] > 200, "blue at the bottom");
         assert!(upright_jpeg(b"not an image".to_vec(), 32).await.is_none());
-        let (_, orientation) = decode_photo(&sideways_jpeg()).unwrap();
-        assert_eq!(orientation, image::metadata::Orientation::Rotate90);
+    }
+
+    /// The header of a PNG of this size, and no pixels.
+    fn png_claiming(width: u32, height: u32) -> Vec<u8> {
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        png[16..20].copy_from_slice(&width.to_be_bytes());
+        png[20..24].copy_from_slice(&height.to_be_bytes());
+        let crc = png[12..29].iter().fold(u32::MAX, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                (crc >> 1) ^ (0xedb8_8320 * (crc & 1))
+            })
+        });
+        png[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        png
+    }
+
+    #[test]
+    fn a_small_file_cannot_claim_the_memory_of_a_huge_image() {
+        let none = |_| unreachable!("it has no pixels");
+        let error = decode_photo(&png_claiming(20_000, 20_000), none).unwrap_err();
+        assert!(matches!(error, image::ImageError::Limits(_)), "{error:?}");
+        let error = decode_photo(&png_claiming(40, 40), none).unwrap_err();
+        assert!(matches!(error, image::ImageError::Decoding(_)), "{error:?}");
+
+        // A phone's largest mode still fits, a progressive one that size not.
+        let jpeg = sideways_jpeg();
+        assert!(is_baseline_jpeg(&jpeg));
+        let header = jpeg.windows(2).position(|two| two == [0xff, 0xc0]).unwrap();
+        let mut progressive = jpeg.clone();
+        progressive[header + 1] = 0xc2;
+        let jpg = Some(image::ImageFormat::Jpeg);
+        assert_eq!(decode_overhead(jpg, &jpeg), 1);
+        assert_eq!(decode_overhead(jpg, &progressive), 3);
+    }
+
+    #[test]
+    fn decoding_waits_for_memory_in_turn() {
+        let memory = DecodeMemory::new(100);
+        assert!(memory.claim(101).is_err());
+        let first = memory.claim(60).unwrap();
+        let (told, order) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let (large, small) = (told.clone(), told.clone());
+            let memory = &memory;
+            scope.spawn(move || {
+                let _all = memory.claim(100).unwrap();
+                large.send("large").unwrap();
+            });
+            while memory.turn.try_lock().is_some() {
+                std::thread::yield_now();
+            }
+            // There is room for this one, but it came later.
+            scope.spawn(move || {
+                let _some = memory.claim(10).unwrap();
+                small.send("small").unwrap();
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(order.try_recv().is_err());
+            drop(first);
+        });
+        assert_eq!(order.iter().take(2).collect::<Vec<_>>(), ["large", "small"]);
+        assert_eq!(*memory.used.lock(), 0);
     }
 
     const GEMMA2: &str = "google/embeddinggemma-2";

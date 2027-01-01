@@ -41,6 +41,12 @@ pub struct ChunkRef {
     pub len: u32,
 }
 
+/// The most chunks one object may have, about 109 GiB in 4 MiB chunks. Its
+/// commit record has to fit in [`MAX_RECORD_LEN`](super::MAX_RECORD_LEN) with
+/// room left for the name and the user's metadata. Checked while an upload is
+/// arriving: finding out at the commit would be after all of it was stored.
+pub const MAX_OBJECT_CHUNKS: u32 = 27_900;
+
 /// Where the bytes of an object version live.
 ///
 /// Chunk offsets are deliberately absent: they are implied by order and length.

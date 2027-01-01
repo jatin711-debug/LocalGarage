@@ -12,10 +12,16 @@ LocalGarage is easiest to understand as a small storage operating system:
 
 - [Architecture guide](ARCHITECTURE.md) — the complete runtime map, data flow,
   failure behavior, and deployment model.
+- [Updating](UPGRADING.md) — how to update, check a download, and go back.
+- [API](API.md) — the contract for everything that talks to the daemon.
+- [What stays the same](COMPATIBILITY.md) — promises for vaults, API and commands,
+  and the list of what is experimental.
 - [Locked design](../DESIGN.md) — the normative architecture and decisions.
 - [Agent guide](../AGENTS.md) — repository invariants and contribution rules.
-- [Production hardening plan](PRODUCTION_HARDENING_PLAN.md) — phased release
-  blockers, scalability work, SDK/frontend quality, and release gates.
+- [Production hardening plan](PRODUCTION_HARDENING_PLAN.md) — what is left for 1.0,
+  and what was done to get there.
+- [Threat model](THREAT_MODEL.md) — what can be attacked, and what is known to be
+  open.
 - [Web clients](../web/README.md) — embedded Preact and PC React/Vite/Bun
   workflows.
 - [`lg-tui`](../crates/lg-tui/README.md) — operator console behavior and secure

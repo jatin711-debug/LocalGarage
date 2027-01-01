@@ -1,5 +1,5 @@
 /**
- * Official TypeScript/JavaScript client for LocalGarage v0.11.2.
+ * Official TypeScript/JavaScript client for LocalGarage.
  *
  * The daemon is the authority for authentication, ownership, quota, and
  * integrity. This client only wraps HTTP and validates response boundaries; it
@@ -93,11 +93,21 @@ export interface ListOptions {
   limit?: number;
 }
 
+export interface SessionChunk {
+  seq: number;
+  /** The hash staging the chunk returned. */
+  hash: string;
+  /** Bytes sent. */
+  len: number;
+}
+
 export interface SessionStatus {
   session_id: string;
   name: string;
   bytes: number;
   chunk_count: number;
+  /** The chunks that have arrived; missing from a daemon older than v0.12. */
+  chunks?: SessionChunk[];
   created_at_unix_ms: number;
   updated_at_unix_ms: number;
 }
@@ -114,6 +124,8 @@ export interface AdminUser {
   username: string;
   role: string;
   enabled: boolean;
+  /** Turned off, and without a password until an administrator sets one. */
+  deleted?: boolean;
   quota_bytes?: number | null;
   usage_bytes: number;
   must_change_password: boolean;
@@ -177,6 +189,10 @@ export interface DiagnosticSnapshot {
   corrupt_payloads: number;
   missing_payloads: number;
   stray_payloads: number;
+  /** Closed journal segments the last scrub could not read to their end. */
+  damaged_journal_segments: number;
+  /** When the scrub behind these counts finished; null if none has yet. */
+  last_scrub_unix_ms: number | null;
   active_sessions: number;
   staging_entries: number;
   encrypted: boolean;
@@ -234,18 +250,31 @@ export interface ResumableUploadOptions {
   concurrency?: number;
   signal?: AbortSignal;
   onProgress?: (uploadedBytes: number, totalBytes: number) => void;
+  /**
+   * Called with the id of the upload session before anything is sent. With it
+   * the session outlives a failed upload, so that `sessionId` can go on with it
+   * later; the daemon drops sessions nobody has touched for a day. Without it a
+   * failed upload is given up.
+   */
+  onSession?: (sessionId: string) => void;
+  /**
+   * Go on with this session: only the chunks that are missing are sent. Name,
+   * data and `chunkSize` have to be the same as before.
+   */
+  sessionId?: string;
 }
 
 /**
  * Error kinds after which re-sending the same write with the same idempotency
  * key is safe and expected to succeed: the node is catching its index up from
- * the journal (`index_behind`, `index_stale`) or a staged chunk moved under
- * the upload (`upload_raced`).
+ * the journal (`index_behind`, `index_stale`), a staged chunk moved under
+ * the upload (`upload_raced`), or it has too much to do (`busy`).
  */
 export const RETRYABLE_WRITE_KINDS: ReadonlySet<string> = new Set([
   "index_behind",
   "index_stale",
   "upload_raced",
+  "busy",
 ]);
 
 /** Re-sends of a buffered write after a retryable failure before it is thrown. */
@@ -320,6 +349,25 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 
 type JsonRecord = Record<string, unknown>;
 
+export interface ObjectVersionInfo {
+  version: number;
+  size: number;
+  content_hash: string;
+  created_at_unix_ms: number;
+  current: boolean;
+  /** When the next version replaced this one; null for the current one. */
+  superseded_at_unix_ms: number | null;
+  /** When it is removed, unless the account's quota needs the room before. */
+  expires_at_unix_ms: number | null;
+}
+
+export interface VersionsPage {
+  name: string;
+  versions: ObjectVersionInfo[];
+  /** Pass as `before` for the next page; null on the last one. */
+  next_before: number | null;
+}
+
 export class LocalGarageClient {
   private readonly endpoint: string;
   private token?: string;
@@ -384,7 +432,13 @@ export class LocalGarageClient {
     if (!clean || clean.includes("\\")) {
       throw new Error("object names must be non-empty and use '/' separators");
     }
-    return clean.split("/").map((part) => encodeURIComponent(part)).join("/");
+    const parts = clean.split("/");
+    // `fetch` resolves these before sending, and the request would reach
+    // something else: deleting "../trash" would empty the Trash.
+    if (parts.some((part) => part === "." || part === "..")) {
+      throw new Error("object names may not contain '.' or '..' path segments");
+    }
+    return parts.map((part) => encodeURIComponent(part)).join("/");
   }
 
   private component(value: string): string {
@@ -614,6 +668,38 @@ export class LocalGarageClient {
     return bytes;
   }
 
+  /** The current version of an object and the ones it replaced, newest first. */
+  async listVersions(name: string, options: { before?: number; limit?: number } = {}): Promise<VersionsPage> {
+    const query = new URLSearchParams({ name });
+    if (options.before !== undefined) query.set("before", String(options.before));
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    return this.json<VersionsPage>(`/v1/versions?${query}`);
+  }
+
+  /** Download one version of an object. */
+  async getVersion(name: string, version: number): Promise<Uint8Array> {
+    const response = await this.request(`/v1/objects/${this.objectPath(name)}?version=${version}`);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const expected = response.headers.get("Content-Length");
+    if (expected !== null && bytes.byteLength !== Number(expected)) {
+      throw new LocalGarageError("truncated download", response.status, "truncated_download");
+    }
+    return bytes;
+  }
+
+  /**
+   * Make an older version current again. It becomes a new version, so the one
+   * it replaces can be brought back the same way.
+   */
+  async restoreVersion(name: string, version: number): Promise<ObjectMeta> {
+    return this.json<ObjectMeta>("/v1/versions/restore", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, version }) }, true);
+  }
+
+  /** Remove one older version for good, or all of them. The current one stays. */
+  async purgeVersions(name: string, version?: number): Promise<void> {
+    await this.request("/v1/versions/purge", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, version }) }, true);
+  }
+
   async getRange(name: string, start: number, end?: number): Promise<Uint8Array> {
     const response = await this.getResponse(name, { start, end });
     if (response.status !== 206) {
@@ -717,21 +803,24 @@ export class LocalGarageClient {
           true,
         );
       } catch (error) {
-        if (
-          !(error instanceof LocalGarageError) ||
-          !RETRYABLE_WRITE_KINDS.has(error.kind) ||
-          attempt >= WRITE_RETRIES
-        ) {
-          throw error;
-        }
-        await sleepAbortable(writeRetryDelay(error, attempt), signal);
+        // Staging a chunk again replaces it, so it can be repeated without an
+        // answer too. `fetch` throws a TypeError when there is no connection.
+        const again = error instanceof LocalGarageError
+          ? RETRYABLE_WRITE_KINDS.has(error.kind)
+          : error instanceof TypeError;
+        if (!again || attempt >= WRITE_RETRIES) throw error;
+        const delay = error instanceof LocalGarageError
+          ? writeRetryDelay(error, attempt)
+          : 1000 * 2 ** attempt;
+        await sleepAbortable(delay, signal);
       }
     }
   }
 
   /**
    * Upload through a resumable session in bounded chunks, then commit the
-   * object atomically.
+   * object atomically. A chunk that does not get through is sent again a few
+   * times; see `onSession` and `sessionId` for going on after that.
    *
    * A Blob is sliced per request, so only the active in-flight chunks are read
    * into memory at a time. Empty input is sent as a plain PUT, because the
@@ -755,9 +844,25 @@ export class LocalGarageClient {
       options.onProgress?.(0, 0);
       return meta;
     }
-    const sessionId = await this.createUploadSession(name, options.signal);
     const totalChunks = Math.ceil(total / chunkSize);
+    const lengthOf = (seq: number) => Math.min(chunkSize, total - seq * chunkSize);
+    const arrived = new Set<number>();
     let uploadedBytes = 0;
+    if (options.sessionId !== undefined) {
+      const status = await this.getUploadSession(options.sessionId);
+      const chunks = status.chunks ?? [];
+      if (status.name !== name || chunks.some((chunk) => chunk.len !== lengthOf(chunk.seq))) {
+        throw new Error("the upload session belongs to a different upload");
+      }
+      for (const chunk of chunks) {
+        arrived.add(chunk.seq);
+        uploadedBytes += chunk.len;
+      }
+      options.onProgress?.(uploadedBytes, total);
+    }
+    const sessionId = options.sessionId ?? await this.createUploadSession(name, options.signal);
+    options.onSession?.(sessionId);
+    const resumable = options.onSession !== undefined || options.sessionId !== undefined;
     let nextSeq = 0;
     try {
       const workerCount = Math.min(concurrency, totalChunks);
@@ -766,8 +871,9 @@ export class LocalGarageClient {
           if (options.signal?.aborted) throw new DOMException("Upload cancelled", "AbortError");
           const seq = nextSeq++;
           if (seq >= totalChunks) return;
+          if (arrived.has(seq)) continue;
           const offset = seq * chunkSize;
-          const end = Math.min(offset + chunkSize, total);
+          const end = offset + lengthOf(seq);
           // Blob.slice is lazy and subarray is a view: neither copies the input.
           const chunk = source instanceof Blob ? source.slice(offset, end) : source.subarray(offset, end);
           await this.stageChunk(sessionId, seq, chunk, options.signal);
@@ -779,7 +885,10 @@ export class LocalGarageClient {
       // Await here so a failed commit still aborts the session below.
       return await this.commitUploadSession(sessionId, options.signal);
     } catch (error) {
-      try { await this.abortUploadSession(sessionId); } catch { /* preserve upload error */ }
+      nextSeq = totalChunks; // the other workers stop
+      if (!resumable) {
+        try { await this.abortUploadSession(sessionId); } catch { /* preserve upload error */ }
+      }
       throw error;
     }
   }
@@ -886,8 +995,8 @@ export class LocalGarageClient {
    * Preview garbage collection, or collect with `apply`. A preview (`dry_run`
    * in the result) reports what a collection would remove and changes nothing.
    */
-  async gc(nowUnixMs?: number, apply = false): Promise<JsonRecord> {
-    return this.json<JsonRecord>("/v1/system/gc", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ now_unix_ms: nowUnixMs, apply }) }, true);
+  async gc({ apply = false }: { apply?: boolean } = {}): Promise<JsonRecord> {
+    return this.json<JsonRecord>("/v1/system/gc", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ apply }) }, true);
   }
 
   async promote(): Promise<JsonRecord> {

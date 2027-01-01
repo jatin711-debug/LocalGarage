@@ -3,6 +3,7 @@
 
 mod blob;
 mod chunk;
+mod compat;
 mod crypto_scheme;
 mod engine;
 mod filesystem;

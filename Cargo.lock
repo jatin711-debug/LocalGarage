@@ -1488,7 +1488,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "lg-cli"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "axum",
  "clap",
@@ -1507,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "lg-core"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "argon2",
  "blake3",
@@ -1527,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "lg-daemon"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "argon2",
  "axum",
@@ -1539,6 +1539,7 @@ dependencies = [
  "hyper-util",
  "image",
  "lg-core",
+ "libc",
  "moka",
  "parking_lot",
  "rcgen",
@@ -1555,12 +1556,11 @@ dependencies = [
  "tower",
  "tower-http 0.7.0",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
 name = "lg-sdk"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "axum",
  "base64",
@@ -1584,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "lg-testkit"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "lg-core",
  "rusqlite",
@@ -1593,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "lg-tui"
-version = "0.11.2"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "arboard",

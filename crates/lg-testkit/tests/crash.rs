@@ -17,6 +17,10 @@ use std::sync::{Condvar, Mutex};
 use lg_core::engine::init;
 use lg_testkit::{verify, verify_and_reuse, Verdict};
 
+#[cfg(unix)]
+#[path = "crash/power.rs"]
+mod power;
+
 /// Crash cases running at once, over all tests of this binary. Each one is its
 /// own process on its own directory, and spends most of its time in fsync.
 static RUNNING: Mutex<usize> = Mutex::new(0);
@@ -104,7 +108,11 @@ fn run_workload(failpoints: &str) -> Case {
 }
 
 fn check(case: &Case, context: &str) -> Verdict {
-    let verdict = verify_and_reuse(&case.root, &case.ack)
+    check_store(&case.root, &case.ack, context)
+}
+
+fn check_store(root: &Path, ack: &Path, context: &str) -> Verdict {
+    let verdict = verify_and_reuse(root, ack)
         .unwrap_or_else(|e| panic!("{context}: the store could not even be opened: {e}"));
 
     assert!(
@@ -116,21 +124,25 @@ fn check(case: &Case, context: &str) -> Verdict {
     // The index and staging tree are derived/transient. Rebuild after every
     // crash case so a test cannot pass merely because recovery reused a stale
     // SQLite view.
-    let index = case.root.join("index.db");
+    let index = root.join("index.db");
     std::fs::remove_file(&index).expect("remove the derived index before testing replay");
-    let _ = std::fs::remove_file(case.root.join("index.db-wal"));
-    let _ = std::fs::remove_file(case.root.join("index.db-shm"));
-    let staging = case.root.join("staging");
+    let _ = std::fs::remove_file(root.join("index.db-wal"));
+    let _ = std::fs::remove_file(root.join("index.db-shm"));
+    let staging = root.join("staging");
     if staging.exists() {
         std::fs::remove_dir_all(&staging).unwrap_or_else(|e| {
             panic!("{context}: failed to remove staging for rebuild test: {e}")
         });
     }
-    let rebuilt = lg_testkit::verify::verify(&case.root, &case.ack)
+    let rebuilt = lg_testkit::verify::verify(root, ack)
         .unwrap_or_else(|e| panic!("{context}: rebuild verification failed: {e}"));
     assert_eq!(
         verdict.account_usage, rebuilt.account_usage,
         "{context}: account usage changed on rebuild"
+    );
+    assert_eq!(
+        verdict.old_versions, rebuilt.old_versions,
+        "{context}: overwritten versions changed on rebuild"
     );
     assert!(
         rebuilt.is_clean(),
@@ -179,6 +191,12 @@ const GC_FAILPOINTS: &[&str] = &[
     "gc.before_unlink",
     "gc.after_unlink",
 ];
+
+/// Reached only when opening a journal with a damaged tail.
+const TAIL_REPAIR_FAILPOINTS: &[&str] = &["journal.after_tail_kept"];
+
+/// Reached only when salvaging a journal damaged before its tail.
+const SALVAGE_FAILPOINTS: &[&str] = &["journal.after_segment_set_aside"];
 
 /// Reached only by the compaction workload; the main workload never compacts.
 const COMPACTION_FAILPOINTS: &[&str] = &[
@@ -256,17 +274,21 @@ fn group_commit_failpoints_never_acknowledge_before_the_shared_fsync() {
 }
 
 fn run_compaction_workload(failpoints: &str) -> Case {
+    run_mode("--compaction", failpoints)
+}
+
+fn run_mode(mode: &str, failpoints: &str) -> Case {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("data");
     let ack = tmp.path().join("acks.log");
     init(&root).unwrap();
     let status = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
-        .arg("--compaction")
+        .arg(mode)
         .arg(&root)
         .arg(&ack)
         .env("LG_FAILPOINTS", failpoints)
         .status()
-        .expect("the compaction victim should spawn");
+        .expect("the victim should spawn");
     Case {
         _tmp: tmp,
         root,
@@ -276,8 +298,8 @@ fn run_compaction_workload(failpoints: &str) -> Case {
 }
 
 /// Copy-forward reorders each object's history. A kill at every compaction
-/// boundary, in each of the three passes, must leave the acknowledged state
-/// intact both on recovery and after rebuilding the index from the journal.
+/// boundary, in each of the three passes and in the ones that take a segment at
+/// a time, must leave the acknowledged state intact both on recovery and after rebuilding the index from the journal.
 #[test]
 fn compaction_failpoints_survive_being_killed_and_rebuilt() {
     let clean = run_compaction_workload("");
@@ -289,7 +311,7 @@ fn compaction_failpoints_survive_being_killed_and_rebuilt() {
     assert_eq!(verdict.attempts, verdict.completed);
     assert!(verdict.objects_in_store > 0);
 
-    run_cases(&specs(COMPACTION_FAILPOINTS, &[1, 2, 3]), |spec| {
+    run_cases(&specs(COMPACTION_FAILPOINTS, &[1, 2, 3, 4, 5, 6]), |spec| {
         let case = run_compaction_workload(spec);
         assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
         check(&case, spec);
@@ -310,6 +332,46 @@ fn compaction_failpoints_survive_being_killed_and_rebuilt() {
         assert!(!case.child_exited_cleanly, "{spec}: failpoint must fire");
         check(&case, spec);
     });
+}
+
+/// Old versions are removed by two records each, and their chunks are shared
+/// with versions that stay. A kill anywhere in overwriting, going back,
+/// trimming, expiring, collecting or compacting must leave every current file
+/// whole, and every old version either readable or gone.
+#[test]
+fn old_versions_survive_a_kill_or_are_gone_for_good() {
+    let clean = run_mode("--versions", "");
+    assert!(clean.child_exited_cleanly, "the workload must succeed");
+    check(&clean, "versions clean run");
+
+    let mut cases = Vec::new();
+    // Every append and every index transaction of the second round, which is
+    // the first to have everything in it, and a spread over the rest.
+    for hit in (1..30).step_by(7).chain(30..76) {
+        cases.push(format!("journal.after_append=abort:{hit}"));
+    }
+    for hit in (1..44).step_by(2) {
+        cases.push(format!("journal.after_sync=abort:{hit}"));
+        cases.push(format!("index.before_apply=abort:{hit}"));
+    }
+    cases.extend(specs(COMPACTION_FAILPOINTS, &[1, 2, 3]));
+    cases.extend(specs(
+        &[
+            "gc.after_orphan_discovery",
+            "gc.before_unlink",
+            "gc.after_unlink",
+        ],
+        &[1, 2, 3],
+    ));
+    let silent: Vec<_> = run_cases(&cases, |spec| {
+        let case = run_mode("--versions", spec);
+        check(&case, spec);
+        case.child_exited_cleanly.then(|| spec.clone())
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(silent.is_empty(), "never reached: {silent:?}");
 }
 
 /// People's names and corrections are config records. A kill at any journal,
@@ -519,7 +581,13 @@ fn run_replica_workload(failpoints: &str) -> ReplicaCase {
     init(&replica_root).unwrap();
 
     // 1. Seed the primary with deterministic workload
-    lg_testkit::workload::run(&primary_root, &primary_ack, 20).unwrap();
+    lg_testkit::workload::run(
+        &lg_testkit::disk::Disk::Real,
+        &primary_root,
+        &primary_ack,
+        20,
+    )
+    .unwrap();
 
     // 2. Spawn victim child replicating from primary into replica under armed failpoints
     let status = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
@@ -548,7 +616,9 @@ fn every_failpoint_survives_being_killed() {
             || BACKUP_FAILPOINTS.contains(point)
             || GC_FAILPOINTS.contains(point)
             || COMPACTION_FAILPOINTS.contains(point)
-            || GROUP_FAILPOINTS.contains(point))
+            || GROUP_FAILPOINTS.contains(point)
+            || TAIL_REPAIR_FAILPOINTS.contains(point)
+            || SALVAGE_FAILPOINTS.contains(point))
     });
     let deaths = run_cases(&specs(&points, &[1, 4, 17]), |spec| {
         let case = run_workload(spec);
@@ -847,6 +917,229 @@ fn repeated_crashes_on_the_same_data_directory_stay_consistent() {
     }
 }
 
+/// Start the ordinary workload on an existing store and report whether it ran
+/// to completion.
+fn restart(case: &Case, failpoints: &str) -> bool {
+    Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+        .arg(&case.root)
+        .arg(case.ack.with_extension("restart"))
+        .arg("3")
+        .env("LG_FAILPOINTS", failpoints)
+        .status()
+        .expect("the victim binary should spawn")
+        .success()
+}
+
+fn tail_segment(case: &Case) -> PathBuf {
+    lg_core::journal::list_segments(&case.root.join("journal"))
+        .unwrap()
+        .pop()
+        .expect("the workload leaves a journal")
+        .path
+}
+
+/// A node that crashed mid-append and then crashes again while repairing the
+/// tail must still recover everything it acknowledged.
+#[test]
+fn a_crash_while_repairing_a_torn_tail_loses_nothing() {
+    for spec in TAIL_REPAIR_FAILPOINTS.iter().map(|p| format!("{p}=abort")) {
+        let case = run_workload("engine.after_commit_point=abort:30");
+        assert!(!case.child_exited_cleanly);
+        let segment = tail_segment(&case);
+        let mut bytes = std::fs::read(&segment).unwrap();
+        bytes.extend_from_slice(&[0x40, 0, 0, 0, 9, 9, 9, 9, 1, 0, 7, 7]);
+        std::fs::write(&segment, &bytes).unwrap();
+
+        assert!(!restart(&case, &spec), "{spec}: failpoint must fire");
+        assert_eq!(
+            std::fs::read(&segment).unwrap(),
+            bytes,
+            "{spec}: the copy is made before the segment is cut"
+        );
+        check(&case, &spec);
+    }
+}
+
+/// A flipped bit in acknowledged history of the tail segment, met by a
+/// restarting process: it must refuse to start and change nothing, so that
+/// repairing the medium brings every acknowledged object back.
+#[test]
+fn rotten_acknowledged_history_survives_a_restart() {
+    let case = run_workload("");
+    assert!(case.child_exited_cleanly);
+    check(&case, "baseline must be clean first");
+
+    let segment = tail_segment(&case);
+    let good = std::fs::read(&segment).unwrap();
+    let records = lg_core::journal::SEGMENT_HEADER_LEN..good.len();
+    for at in records.step_by(good.len() / 23) {
+        let mut rotten = good.clone();
+        rotten[at] ^= 0x20;
+        std::fs::write(&segment, &rotten).unwrap();
+        assert!(!restart(&case, ""), "byte {at}: rot must stop the start");
+        assert_eq!(
+            std::fs::read(&segment).unwrap(),
+            rotten,
+            "byte {at}: a refused start changed the journal"
+        );
+    }
+    std::fs::write(&segment, &good).unwrap();
+    check(&case, "after the medium was repaired");
+}
+
+/// Salvaging a damaged journal and collecting garbage right after, killed at
+/// every boundary and then started again, must never delete a payload that the
+/// history set aside still names.
+#[test]
+fn salvage_and_collection_keep_every_payload_of_history_set_aside() {
+    fn blobs(root: &Path) -> std::collections::BTreeSet<PathBuf> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut dirs = vec![root.join("blobs")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    out.insert(path);
+                }
+            }
+        }
+        out
+    }
+    let salvage = |root: &Path, failpoints: &str| {
+        Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+            .arg("--salvage")
+            .arg(root)
+            .env("LG_FAILPOINTS", failpoints)
+            .status()
+            .expect("the salvage victim should spawn")
+            .success()
+    };
+    let run = |spec: &&str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        init(&root).unwrap();
+        {
+            let mut engine = lg_testkit::workload::open(&root).unwrap();
+            for n in 0..5u8 {
+                engine
+                    .put(&format!("file{n}"), &vec![n; 20_000][..])
+                    .unwrap();
+                engine.roll_journal().unwrap();
+            }
+        }
+        let segments = lg_core::journal::list_segments(&root.join("journal")).unwrap();
+        let damaged = &segments[1].path;
+        let mut bytes = std::fs::read(damaged).unwrap();
+        bytes[lg_core::journal::SEGMENT_HEADER_LEN + 12] ^= 1;
+        std::fs::write(damaged, &bytes).unwrap();
+        let before = blobs(&root);
+
+        let completed = salvage(&root, spec);
+        assert_eq!(completed, spec.is_empty(), "{spec}: unexpected exit");
+        assert_eq!(blobs(&root), before, "{spec}: first attempt");
+        assert!(salvage(&root, ""), "{spec}: the retry must finish");
+        assert_eq!(blobs(&root), before, "{spec}: retry");
+        assert!(
+            !lg_core::journal::list_orphans(&root.join("journal"))
+                .unwrap()
+                .is_empty(),
+            "{spec}: the damaged history is kept"
+        );
+    };
+    run_cases(
+        &[
+            "",
+            "journal.after_segment_set_aside=abort",
+            "journal.after_segment_set_aside=abort:2",
+            "journal.after_tail_kept=abort",
+        ],
+        run,
+    );
+}
+
+/// A kill at any point while a vault is first encrypted must leave it bound to
+/// its key from the first encrypted object on: never readable under no key,
+/// never writable under another one.
+#[test]
+fn a_kill_while_encrypting_a_vault_never_leaves_its_key_unrecorded() {
+    use lg_core::Error;
+    use lg_testkit::workload::{
+        open, vault_body, vault_key, VAULT_OBJECTS, VAULT_PASSPHRASE, WRONG_PASSPHRASE,
+    };
+
+    let run = |spec: &str| -> usize {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        let ack = tmp.path().join("acks.log");
+        init(&root).unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_lg-crash-victim"))
+            .arg("--vault")
+            .arg(&root)
+            .arg(&ack)
+            .env("LG_FAILPOINTS", spec)
+            .status()
+            .expect("the vault victim should spawn");
+        assert_eq!(status.success(), spec.is_empty(), "{spec}: unexpected exit");
+        let acked = std::fs::read_to_string(&ack).unwrap().lines().count();
+
+        for rebuild in [false, true] {
+            if rebuild {
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = std::fs::remove_file(root.join(format!("index.db{suffix}")));
+                }
+            }
+            let mut engine = open(&root).unwrap();
+            let stored = engine.list("vault/", None, 100).unwrap();
+            assert!(
+                stored.len() >= acked,
+                "{spec}: an acknowledged object is gone"
+            );
+            if !stored.is_empty() {
+                assert!(
+                    matches!(
+                        engine.unlock(Some(vault_key(WRONG_PASSPHRASE).unwrap())),
+                        Err(Error::VaultKeyMismatch)
+                    ),
+                    "{spec}: another key was accepted (rebuild: {rebuild})"
+                );
+                assert!(
+                    matches!(engine.unlock(None), Err(Error::VaultLocked)),
+                    "{spec}: no key was accepted (rebuild: {rebuild})"
+                );
+            }
+            engine
+                .unlock(Some(vault_key(VAULT_PASSPHRASE).unwrap()))
+                .unwrap();
+            for name in stored {
+                let n: u32 = name["vault/".len()..].parse().unwrap();
+                let mut out = Vec::new();
+                engine.get(&name, &mut out).unwrap();
+                assert_eq!(out, vault_body(n), "{spec}: {name}");
+            }
+        }
+        acked
+    };
+
+    assert_eq!(run(""), VAULT_OBJECTS as usize);
+    let killed = specs(
+        &[
+            "journal.before_append",
+            "journal.after_append",
+            "journal.after_sync",
+            "index.before_apply",
+            "index.after_apply",
+        ],
+        &[1, 2, 4],
+    );
+    let acked = run_cases(&killed, |spec| run(spec));
+    assert!(
+        acked.contains(&0) && acked.iter().any(|n| *n >= 2),
+        "{acked:?}"
+    );
+}
+
 /// Longer deterministic restart coverage for nightly and release validation.
 /// The normal PR suite keeps its bounded matrix; this case deliberately
 /// reuses the same vault across many failpoint/rebuild cycles.
@@ -905,6 +1198,8 @@ fn the_harness_declares_a_failpoint_for_every_durability_boundary() {
         "journal.after_append",
         "journal.after_sync",
         "journal.after_roll",
+        "journal.after_tail_kept",
+        "journal.after_segment_set_aside",
         "blob.after_stage_write",
         "blob.after_seal",
         "blob.after_link",

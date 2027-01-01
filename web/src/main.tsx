@@ -6,6 +6,9 @@ import type { IconName } from "./components/ui";
 import type { AdminUser, LibraryObject, SearchMode, SearchStatus, SessionUser, TrashObject } from "./shared/types";
 import { DATE_RETRIES, DATE_RETRY_MS, groupObjectsByTimeline, timelineTimestamp } from "./shared/timeline";
 import { nextSearchMode, objectApiUrl, runPool, SEARCH_MODE_LABELS, SMART_TAG_META, thumbnailApiUrl, uploadSingleFile } from "./shared/helpers";
+import { checkSessionKept, endsSession, randomId, responseError, SESSION_ENDED } from "./shared/http";
+import { restoreVersionInit, VERSIONS_NOTE, versionTime, versionsUrl } from "./shared/versions";
+import type { FileVersion, VersionsResponse } from "./shared/versions";
 import { appendTrashPage, bulkTrashDescription, bulkTrashTitle, nextTrashCursor, trashCountLabel, trashPageUrl } from "./shared/trash";
 import type { PeopleResponse } from "./shared/people";
 import { PeopleScreen, PersonBar, PhotoWithFaces } from "./components/people";
@@ -33,6 +36,10 @@ type DiagnosticSnapshot = {
   corrupt_payloads: number;
   missing_payloads: number;
   stray_payloads: number;
+  /** Closed journal segments the last scrub could not read to their end. */
+  damaged_journal_segments: number;
+  /** When the scrub behind these counts finished; null if none has yet. */
+  last_scrub_unix_ms: number | null;
   durability: string;
 };
 
@@ -71,6 +78,9 @@ function isAbortError(cause: unknown): boolean {
   return cause instanceof DOMException && cause.name === "AbortError";
 }
 
+/** Set by `Root`, which shows the sign-in page. */
+let onSessionEnded = () => {};
+
 async function request(path: string, init?: RequestInit): Promise<any> {
   const method = (init?.method || "GET").toUpperCase();
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -78,12 +88,8 @@ async function request(path: string, init?: RequestInit): Promise<any> {
   if (method !== "GET" && method !== "HEAD" && csrfToken) headers["X-CSRF-Token"] = csrfToken;
   const response = await fetch(path, { credentials: "same-origin", ...init, headers });
   if (!response.ok) {
-    let message = response.status + " " + response.statusText;
-    try {
-      const body = await response.json();
-      message = body.error || body.message || body.code || message;
-    } catch (_) {}
-    throw new Error(message);
+    if (endsSession(path, response.status)) onSessionEnded();
+    throw await responseError(response);
   }
   return response.status === 204 ? null : response.json();
 }
@@ -280,7 +286,7 @@ function LoginFrame(props: { children: ComponentChildren }) {
   </main>;
 }
 
-function Login(props: { onLogin: (user: User) => void }) {
+function Login(props: { notice: string; onLogin: (user: User) => void }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -295,6 +301,7 @@ function Login(props: { onLogin: (user: User) => void }) {
         body: JSON.stringify({ username, password }),
       });
       csrfToken = result.csrf_token || "";
+      await checkSessionKept(request);
       props.onLogin({
         account_id: result.account_id,
         username: result.username,
@@ -318,6 +325,7 @@ function Login(props: { onLogin: (user: User) => void }) {
   return (
     <LoginFrame>
         <h2>Sign in to LocalGarage</h2>
+        {props.notice && !error && <p class="muted" role="status">{props.notice}</p>}
         <form onSubmit={submit}>
           <label>Username<Input value={username} onInput={(e) => setUsername((e.target as HTMLInputElement).value)} required /></label>
           <label>Password<Input type="password" value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} required /></label>
@@ -409,6 +417,46 @@ function TrashScreen(props: {
   </div>;
 }
 
+/** What the file contained before it was overwritten. */
+function Versions(props: { name: string; restored: () => void }) {
+  const [rows, setRows] = useState<FileVersion[] | null>(null);
+  const [next, setNext] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function run(action: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    try {
+      await action();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load earlier versions");
+    }
+    setBusy(false);
+  }
+  const load = (before: number | null) => run(async () => {
+    const page: VersionsResponse = await request(versionsUrl(props.name, before));
+    setRows((shown) => [...(before === null ? [] : shown ?? []), ...page.versions.filter((row) => !row.current)]);
+    setNext(page.next_before);
+  });
+  useEffect(() => { void load(null); }, [props.name]);
+
+  return <section class="versions" aria-label="Earlier versions">
+    <p class="muted">{VERSIONS_NOTE}</p>
+    {error && <div class="error-banner">{error}</div>}
+    {rows === null ? !error && <p class="muted">Loading…</p> : !rows.length && <p class="muted">There are no earlier versions.</p>}
+    {rows?.map((row) => <div class="version-row" key={row.version}>
+      <span>{versionTime(row.created_at_unix_ms)}<small>{bytes(row.size)}, kept until {formatDate(row.expires_at_unix_ms ?? 0)}</small></span>
+      <a class="ui-button ui-button-outline ui-button-sm" href={`${objectApiUrl(props.name)}?version=${row.version}`} download>Download</a>
+      <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(async () => {
+        await request("/v1/versions/restore", restoreVersionInit(props.name, row.version));
+        props.restored();
+      })}>Restore</Button>
+    </div>)}
+    {next !== null && <Button size="sm" variant="outline" disabled={busy} onClick={() => void load(next)}>Show more</Button>}
+  </section>;
+}
+
 function Preview(props: {
   row: Row;
   index: number;
@@ -417,9 +465,11 @@ function Preview(props: {
   onNext: () => void;
   close: () => void;
   deleted: (result: CleanupResult) => void;
+  restored: () => void;
   people: PeopleResponse | null;
   peopleChanged: () => void;
 }) {
+  const [versionsOpen, setVersionsOpen] = useState(false);
   const url = objectApiUrl(props.row.name);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -468,8 +518,9 @@ function Preview(props: {
               {[props.total > 1 && `${props.index + 1} of ${props.total}`, bytes(props.row.size), formatDate(timelineTimestamp(props.row)), ...props.row.tags ?? []].filter(Boolean).join(", ")}
             </small>
           </div>
-          <div class="preview-actions"><a class="ui-button ui-button-default ui-button-sm" href={url} download>Download</a><Button size="sm" variant="destructive" disabled={busy} onClick={() => setConfirmOpen(true)}>{busy ? "Moving…" : "Delete"}</Button></div>
+          <div class="preview-actions">{props.row.version > 1 && <Button size="sm" variant="outline" aria-expanded={versionsOpen} onClick={() => setVersionsOpen(!versionsOpen)}>Earlier versions</Button>}<a class="ui-button ui-button-default ui-button-sm" href={url} download>Download</a><Button size="sm" variant="destructive" disabled={busy} onClick={() => setConfirmOpen(true)}>{busy ? "Moving…" : "Delete"}</Button></div>
         </footer>
+        {versionsOpen && <Versions key={props.row.name} name={props.row.name} restored={props.restored} />}
       </section>
       <AlertDialog open={confirmOpen} title="Move file to Trash?" description={`“${props.row.name}” will be recoverable for 30 days before automatic purge.`} confirmLabel="Move to Trash" busy={busy} onConfirm={() => void deleteObject()} onCancel={() => setConfirmOpen(false)} />
     </div>
@@ -623,16 +674,16 @@ function Admin(props: { close: () => void; currentUser: User; onSearchRefresh?: 
         </section>}
         <section class="admin-section">
           <div class="section-heading"><div><h3>Node diagnostics</h3><p class="muted">Authoritative health and capacity from the daemon.</p></div><Button size="sm" variant="outline" onClick={() => void inspectDiagnostics()}>Refresh</Button></div>
-          {diagnostic && <div class="diagnostics-grid"><div class="stat">Health<strong>{diagnostic.status}</strong></div><div class="stat">Journal<strong>LSN {diagnostic.next_lsn}</strong><small>{diagnostic.journal_segments} segments, {bytes(diagnostic.journal_bytes)}, recovery {diagnostic.recovery_state}</small></div><div class="stat">Capacity<strong>{bytes(diagnostic.physical_used_bytes)} used</strong><small>{bytes(diagnostic.physical_available_bytes)} free / {bytes(diagnostic.physical_capacity_bytes)} total</small></div><div class="stat">Integrity<strong>{diagnostic.corrupt_payloads ? diagnostic.corrupt_payloads + " corrupt" : "clean"}</strong><small>{diagnostic.stray_payloads} stray, {diagnostic.missing_payloads} missing, {diagnostic.durability}</small></div></div>}
+          {diagnostic && <div class="diagnostics-grid"><div class="stat">Health<strong>{diagnostic.status}</strong></div><div class="stat">Journal<strong>LSN {diagnostic.next_lsn}</strong><small>{diagnostic.journal_segments} segments, {bytes(diagnostic.journal_bytes)}, recovery {diagnostic.recovery_state}</small></div><div class="stat">Capacity<strong>{bytes(diagnostic.physical_used_bytes)} used</strong><small>{bytes(diagnostic.physical_available_bytes)} free / {bytes(diagnostic.physical_capacity_bytes)} total</small></div><div class="stat">Integrity<strong>{diagnostic.corrupt_payloads ? diagnostic.corrupt_payloads + " corrupt" : diagnostic.last_scrub_unix_ms ? "clean" : "not checked yet"}</strong><small>{diagnostic.stray_payloads} stray, {diagnostic.missing_payloads} missing, {diagnostic.durability}</small></div></div>}
         </section>
         {error && <div class="error-banner">{error}</div>}
         <div class="user-table">
           <div class="user-row user-heading"><span>User</span><span>Usage / remaining</span><span>Quota</span><span>State</span><span /></div>
           {users.map((user) => <div class="user-row" key={user.id}>
-            <div><strong>{user.username}</strong><small>{user.role}{user.must_change_password ? ", password reset pending" : ""}{user.username === props.currentUser.username ? ", current account" : ""}</small></div>
+            <div><strong>{user.username}</strong><small>{user.role}{user.deleted ? ", deleted" : user.must_change_password ? ", password reset pending" : ""}{user.username === props.currentUser.username ? ", current account" : ""}</small></div>
             <div class="usage-cell"><strong>{bytes(user.usage_bytes)}</strong><small>{user.quota_bytes === null ? "Unlimited" : `${bytes(remainingBytes(user.usage_bytes, user.quota_bytes) ?? 0)} remaining`}</small><div class="storage-progress"><span style={{ width: `${usagePercent(user.usage_bytes, user.quota_bytes)}%` }} /></div></div>
             <Input class="quota-input" type="number" min="0" step="0.01" value={quotaInputs[user.username] ?? ""} placeholder="Unlimited" onInput={(e) => setQuotaInputs({ ...quotaInputs, [user.username]: (e.target as HTMLInputElement).value })} />
-            <Button size="sm" disabled={user.username === props.currentUser.username} title={user.username === props.currentUser.username ? "You cannot disable the account you are using" : undefined} variant={user.enabled ? "outline" : "default"} onClick={() => void toggle(user)}>{user.username === props.currentUser.username ? "Current" : user.enabled ? "Disable" : "Enable"}</Button>
+            <Button size="sm" disabled={user.deleted || user.username === props.currentUser.username} title={user.username === props.currentUser.username ? "You cannot disable the account you are using" : undefined} variant={user.enabled ? "outline" : "default"} onClick={() => void toggle(user)}>{user.username === props.currentUser.username ? "Current" : user.enabled ? "Disable" : "Enable"}</Button>
             <Button size="sm" variant="ghost" onClick={() => void save(user)}>Save</Button>
           </div>)}
         </div>
@@ -1084,7 +1135,7 @@ function Library(props: { user: User; logout: () => void }) {
     setUploadFading(false);
     const queue = files.map((file) => ({
       file,
-      id: `${file.name}-${crypto.randomUUID()}`,
+      id: `${file.name}-${randomId()}`,
     }));
     setUploadItems((items) => [
       ...queue.map(({ file, id }) => ({ id, name: file.name, progress: 0, state: "uploading" as const })),
@@ -1183,7 +1234,7 @@ function Library(props: { user: User; logout: () => void }) {
     </main>
     {dragging && <div class="drop-overlay" aria-hidden="true"><Icon name="upload" /><h2>Drop files to upload</h2></div>}
     <MobileNav sections={sections} active={kind} onNavigate={navigate} trashOpen={trashOpen} onTrash={() => setTrashOpen(true)} adminOpen={admin} isAdmin={props.user.role === "admin"} onAdmin={() => setAdmin(true)} peopleActive={peopleActive} onPeople={people?.active ? openPeople : undefined} storage={storageSummary} />
-    {selected && <Preview row={selected} index={Math.max(0, selectedIndex)} total={rows.length} onPrev={() => setSelected(rows[(selectedIndex - 1 + rows.length) % rows.length] || null)} onNext={() => setSelected(rows[(selectedIndex + 1) % rows.length] || null)} close={() => setSelected(null)} people={people} peopleChanged={() => { void refreshPeople(); if (personId) void loadPage(page, pageCursors[page - 1] ?? null); }} deleted={(result) => { setSelected(null); void refreshPeople(); setCleanupResult(result); setPage(1); setPageCursors([null]); void loadPage(1, null); void refreshStorage(); if (trashOpen) void loadTrash(); }} />}
+    {selected && <Preview row={selected} index={Math.max(0, selectedIndex)} total={rows.length} onPrev={() => setSelected(rows[(selectedIndex - 1 + rows.length) % rows.length] || null)} onNext={() => setSelected(rows[(selectedIndex + 1) % rows.length] || null)} close={() => setSelected(null)} people={people} peopleChanged={() => { void refreshPeople(); if (personId) void loadPage(page, pageCursors[page - 1] ?? null); }} restored={() => { setSelected(null); void loadPage(page, pageCursors[page - 1] ?? null); void refreshStorage(); }} deleted={(result) => { setSelected(null); void refreshPeople(); setCleanupResult(result); setPage(1); setPageCursors([null]); void loadPage(1, null); void refreshStorage(); if (trashOpen) void loadTrash(); }} />}
     {trashOpen && <TrashScreen rows={trashRows} loading={trashLoading} hasMore={trashNextAfter !== null} loadingMore={trashLoadingMore} loadMore={() => void loadMoreTrash()} error={trashError} close={() => setTrashOpen(false)} restore={restoreTrash} purge={(row) => void purgeTrash(row)} restoreAll={() => void restoreAllTrash()} purgeAll={() => void purgeTrash()} />}
     {admin && <Admin close={() => setAdmin(false)} currentUser={props.user} onSearchRefresh={() => void refreshSearchStatus()} />}
     <AlertDialog open={deleteDialogOpen} title={`Move ${selectedNames.length} file${selectedNames.length === 1 ? "" : "s"} to Trash?`} description={<span>These files will be recoverable for 30 days. <strong>{bytes(selectedSize)}</strong> of logical quota will be released.</span>} confirmLabel="Move to Trash" onConfirm={() => void deleteSelected()} onCancel={() => setDeleteDialogOpen(false)} />
@@ -1206,16 +1257,23 @@ function Pagination(props: { page: number; hasPrevious: boolean; hasNext: boolea
 function Root() {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
+  const [notice, setNotice] = useState("");
+  const show = (next: User | null, why = "") => {
+    if (!next) csrfToken = "";
+    setNotice(why);
+    setUser(next);
+  };
   useEffect(() => {
+    onSessionEnded = () => show(null, SESSION_ENDED);
     void request("/v1/auth/me").then((result) => {
       csrfToken = result.csrf_token || "";
       setUser(result);
     }).catch(() => setUser(null)).finally(() => setLoading(false));
   }, []);
   if (loading) return <div class="boot"><Logo />Connecting…</div>;
-  if (!user) return <Login onLogin={setUser} />;
-  if (user.must_change_password) return <PasswordReset user={user} onComplete={setUser} logout={() => { csrfToken = ""; setUser(null); }} />;
-  return <Library user={user} logout={() => { csrfToken = ""; setUser(null); }} />;
+  if (!user) return <Login notice={notice} onLogin={show} />;
+  if (user.must_change_password) return <PasswordReset user={user} onComplete={show} logout={() => show(null)} />;
+  return <Library user={user} logout={() => show(null)} />;
 }
 
 render(<Root />, document.getElementById("app")!);

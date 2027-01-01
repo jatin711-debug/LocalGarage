@@ -17,6 +17,9 @@ import type {
 import { DATE_RETRIES, DATE_RETRY_MS, groupObjectsByTimeline, timelineTimestamp } from "../src/shared/timeline";
 import type { TimelineBucket } from "../src/shared/timeline";
 import { objectApiUrl, runPool, SMART_TAG_META, thumbnailApiUrl, uploadSingleFile } from "../src/shared/helpers";
+import { checkSessionKept, endsSession, randomId, responseError, SESSION_ENDED } from "../src/shared/http";
+import { restoreVersionInit, VERSIONS_NOTE, versionTime, versionsUrl } from "../src/shared/versions";
+import type { FileVersion, VersionsResponse } from "../src/shared/versions";
 import { appendTrashPage, bulkTrashDescription, bulkTrashTitle, nextTrashCursor, trashCountLabel, trashPageUrl } from "../src/shared/trash";
 import type { PeopleResponse } from "../src/shared/people";
 import { PeopleScreen, PersonBar, PhotoWithFaces } from "./people";
@@ -55,6 +58,10 @@ type DiagnosticSnapshot = {
   corrupt_payloads: number;
   missing_payloads: number;
   stray_payloads: number;
+  /** Closed journal segments the last scrub could not read to their end. */
+  damaged_journal_segments: number;
+  /** When the scrub behind these counts finished; null if none has yet. */
+  last_scrub_unix_ms: number | null;
   durability: string;
   role: string;
 };
@@ -74,6 +81,9 @@ type DeleteProgressState = {
   totalBytes: number;
 };
 
+/** Set by `App`, which shows the sign-in page. */
+let onSessionEnded = () => {};
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = (init.method || "GET").toUpperCase();
   const headers = new Headers(init.headers);
@@ -87,18 +97,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers,
   });
   if (!response.ok) {
-    let message = `${response.status} ${response.statusText}`;
-    try {
-      const body = (await response.json()) as {
-        error?: string;
-        message?: string;
-        code?: string;
-      };
-      message = body.error || body.message || body.code || message;
-    } catch (_) {
-      // Preserve the HTTP status when an error response is not JSON.
-    }
-    throw new Error(message);
+    if (endsSession(path, response.status)) onSessionEnded();
+    throw await responseError(response);
   }
   return response.status === 204 ? (null as T) : ((await response.json()) as T);
 }
@@ -301,7 +301,7 @@ function AuthFrame({ children }: { children: ReactNode }) {
   );
 }
 
-function Login({ onLogin }: { onLogin: (user: SessionUser) => void }) {
+function Login({ notice, onLogin }: { notice: string; onLogin: (user: SessionUser) => void }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -316,6 +316,7 @@ function Login({ onLogin }: { onLogin: (user: SessionUser) => void }) {
         body: JSON.stringify({ username, password }),
       });
       csrfToken = result.csrf_token || "";
+      await checkSessionKept(request);
       onLogin(result);
     } catch (cause) {
       setError(errMsg(cause, "Could not sign in"));
@@ -329,6 +330,7 @@ function Login({ onLogin }: { onLogin: (user: SessionUser) => void }) {
         <header>
           <Logo />
           <h2>Sign in to LocalGarage</h2>
+          {notice && !error && <p className="muted" role="status">{notice}</p>}
         </header>
         <label className="field">
           Username
@@ -443,6 +445,51 @@ function UploadTray({
   );
 }
 
+/** What the file contained before it was overwritten. */
+function Versions({ name, onRestored }: { name: string; onRestored: () => void }) {
+  const [rows, setRows] = useState<FileVersion[] | null>(null);
+  const [next, setNext] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function run(action: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    try {
+      await action();
+    } catch (cause) {
+      setError(errMsg(cause, "Could not load earlier versions"));
+    }
+    setBusy(false);
+  }
+  const load = (before: number | null) => run(async () => {
+    const page = await request<VersionsResponse>(versionsUrl(name, before));
+    setRows((shown) => [...(before === null ? [] : shown ?? []), ...page.versions.filter((row) => !row.current)]);
+    setNext(page.next_before);
+  });
+  useEffect(() => { void load(null); }, [name]);
+
+  return (
+    <section className="versions">
+      <h3>Earlier versions</h3>
+      <p className="quiet">{VERSIONS_NOTE}</p>
+      {error && <p className="form-error" role="alert">{error}</p>}
+      {rows === null ? !error && <p className="quiet">Loading…</p> : !rows.length && <p className="quiet">There are no earlier versions.</p>}
+      {rows?.map((row) => (
+        <div className="version-row" key={row.version}>
+          <span>{versionTime(row.created_at_unix_ms)}<small>{formatBytes(row.size)}, kept until {formatDate(row.expires_at_unix_ms ?? 0)}</small></span>
+          <a className="button button-outline button-sm" href={`${objectUrl(name)}?version=${row.version}`} download>Download</a>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(async () => {
+            await request("/v1/versions/restore", restoreVersionInit(name, row.version));
+            onRestored();
+          })}>Restore</Button>
+        </div>
+      ))}
+      {next !== null && <Button size="sm" variant="outline" disabled={busy} onClick={() => void load(next)}>Show more</Button>}
+    </section>
+  );
+}
+
 function Preview({
   row,
   index,
@@ -451,6 +498,7 @@ function Preview({
   onNext,
   onClose,
   onDeleted,
+  onRestored,
   people,
   onPeopleChanged,
 }: {
@@ -461,6 +509,7 @@ function Preview({
   onNext: () => void;
   onClose: () => void;
   onDeleted: (result: CleanupResult) => void;
+  onRestored: () => void;
   people: PeopleResponse | null;
   onPeopleChanged: () => void;
 }) {
@@ -497,6 +546,7 @@ function Preview({
     </>
   );
   const details = (
+    <>
     <section>
       <h3>Details</h3>
       <dl className="facts">
@@ -509,6 +559,8 @@ function Preview({
       </dl>
       {error && <p className="form-error" role="alert">{error}</p>}
     </section>
+    {row.version > 1 && <Versions key={row.name} name={row.name} onRestored={onRestored} />}
+    </>
   );
   return (
     <Modal label={row.name} className="viewer" onClose={onClose}>
@@ -781,7 +833,7 @@ function AdminScreen({
             <tbody>
               {users.map((account) => {
                 const self = account.username === user.username;
-                const state = [account.role === "admin" ? "Administrator" : "Member", self && "you", !account.enabled && "turned off", account.must_change_password && "has not set a password yet"].filter(Boolean).join(", ");
+                const state = [account.role === "admin" ? "Administrator" : "Member", self && "you", account.deleted ? "deleted" : !account.enabled && "turned off", !account.deleted && account.must_change_password && "has not set a password yet"].filter(Boolean).join(", ");
                 return (
                   <tr key={account.id}>
                     <td><strong>{account.username}</strong><small>{state}</small></td>
@@ -800,7 +852,7 @@ function AdminScreen({
                     <td>
                       <div className="account-actions">
                         <Button size="sm" variant="outline" onClick={() => void save(account)}>Save limit</Button>
-                        {!self && <Button size="sm" variant="ghost" onClick={() => void toggle(account)}>{account.enabled ? "Turn off" : "Turn on"}</Button>}
+                        {!self && !account.deleted && <Button size="sm" variant="ghost" onClick={() => void toggle(account)}>{account.enabled ? "Turn off" : "Turn on"}</Button>}
                       </div>
                     </td>
                   </tr>
@@ -852,7 +904,7 @@ function AdminScreen({
           {diagnostic && (
             <dl className="figures">
               <div><dt>Status</dt><dd>{diagnostic.status}</dd><small>recovery {diagnostic.recovery_state}</small></div>
-              <div><dt>Stored files</dt><dd>{diagnostic.corrupt_payloads ? `${diagnostic.corrupt_payloads} damaged` : "No damage found"}</dd><small>{diagnostic.missing_payloads} missing, {diagnostic.stray_payloads} unused</small></div>
+              <div><dt>Stored files</dt><dd>{diagnostic.corrupt_payloads ? `${diagnostic.corrupt_payloads} damaged` : diagnostic.last_scrub_unix_ms ? "No damage found" : "Not checked yet"}</dd><small>{diagnostic.missing_payloads} missing, {diagnostic.stray_payloads} unused</small></div>
               <div><dt>Disk</dt><dd>{formatBytes(diagnostic.physical_used_bytes)} used</dd><small>{formatBytes(diagnostic.physical_available_bytes)} free</small></div>
               <div><dt>Journal</dt><dd>{formatBytes(diagnostic.journal_bytes)}</dd><small>{plural(diagnostic.journal_segments, "segment")}, entry {diagnostic.next_lsn}</small></div>
             </dl>
@@ -1191,7 +1243,7 @@ function Library({
     setUploadPanelOpen(true);
     const queue = files.map((file) => ({
       file,
-      id: `${file.name}-${crypto.randomUUID()}`,
+      id: `${file.name}-${randomId()}`,
     }));
     setUploadItems((items) =>
       [
@@ -1538,6 +1590,11 @@ function Library({
             void refreshPeople();
             if (personId) void loadPage(page, pageCursors[page - 1] ?? null);
           }}
+          onRestored={() => {
+            setSelected(null);
+            void loadPage(page, pageCursors[page - 1] ?? null);
+            void onUserRefresh();
+          }}
           onDeleted={(result) => {
             setSelected(null);
             void refreshPeople();
@@ -1630,12 +1687,18 @@ const FileCard = memo(function FileCard({ row, look, selecting, selected, onOpen
 function App() {
   const [user, setUser] = useState<SessionUser | null>(null);
   const [loading, setLoading] = useState(true);
+  const [notice, setNotice] = useState("");
   async function refreshUser() {
     const result = await request<SessionUser>("/v1/auth/me");
     csrfToken = result.csrf_token || csrfToken;
     setUser(result);
   }
   useEffect(() => {
+    onSessionEnded = () => {
+      csrfToken = "";
+      setNotice(SESSION_ENDED);
+      setUser(null);
+    };
     void refreshUser()
       .catch(() => setUser(null))
       .finally(() => setLoading(false));
@@ -1645,6 +1708,7 @@ function App() {
       await request("/v1/auth/logout", { method: "POST" });
     } finally {
       csrfToken = "";
+      setNotice("");
       setUser(null);
     }
   }
@@ -1655,7 +1719,7 @@ function App() {
         Opening LocalGarage…
       </div>
     );
-  if (!user) return <Login onLogin={setUser} />;
+  if (!user) return <Login notice={notice} onLogin={setUser} />;
   if (user.must_change_password)
     return <PasswordReset user={user} onComplete={setUser} onLogout={logout} />;
   return (

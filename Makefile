@@ -1,4 +1,4 @@
-# LocalGarage v0.7.2 deployment automation.
+# LocalGarage deployment automation.
 #
 # Safe defaults:
 #   - authentication is always enabled;
@@ -102,7 +102,7 @@ endif
 all: help
 
 help:
-	@echo "LocalGarage v0.7.2 deployment ($(PLATFORM))"
+	@echo "LocalGarage deployment ($(PLATFORM))"
 	@echo ""
 	@echo "  make build       Build the Rust release binaries"
 	@echo "  make web-typecheck  Typecheck the web clients with Bun or Deno"

@@ -16,7 +16,7 @@ use std::io::{ErrorKind, Read, Write};
 use crate::blob::BlobStore;
 use crate::durability::Durability;
 use crate::hash::{Blake3, Blake3Hasher};
-use crate::journal::{Body, ChunkRef, INLINE_MAX};
+use crate::journal::{Body, ChunkRef, INLINE_MAX, MAX_OBJECT_CHUNKS};
 use crate::{Error, Result};
 
 /// Fixed chunk size. Changing this re-chunks every object ever written, so it is
@@ -235,6 +235,11 @@ impl<C: Chunker> ChunkEngine<C> {
             while let Some(len) = self.chunker.next_chunk_len(&buffered[offset..], at_eof) {
                 if len == 0 {
                     break;
+                }
+                if seq >= MAX_OBJECT_CHUNKS {
+                    return Err(Error::TooManyChunks {
+                        max: MAX_OBJECT_CHUNKS,
+                    });
                 }
 
                 let hash;

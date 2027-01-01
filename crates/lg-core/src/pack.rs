@@ -410,6 +410,26 @@ pub fn scan_pack_dir_report(packs_dir: &Path, skip: &dyn Fn(&str) -> bool) -> Re
     Ok(all)
 }
 
+/// Flush pack files found on disk. Whoever wrote them may have died before doing
+/// so, and a pack the index knows is relied on to hold the only copy.
+pub(crate) fn flush_packs<D: Durability>(
+    packs_dir: &Path,
+    pack_ids: &std::collections::BTreeSet<&str>,
+    durability: &D,
+) -> Result<()> {
+    for pack_id in pack_ids {
+        let path = packs_dir.join(format!("{pack_id}.pack"));
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|file| durability.sync_file(&file))
+            .map_err(|e| Error::io(&path, e))?;
+    }
+    durability
+        .sync_dir(packs_dir)
+        .map_err(|e| Error::io(packs_dir, e))
+}
+
 /// Scan `blobs/packs/*.pack` to recover all pack index records on index rebuild.
 pub fn scan_pack_dir(packs_dir: &Path) -> Result<Vec<(Blake3, String, u64, u32)>> {
     Ok(scan_pack_dir_report(packs_dir, &|_| false)?.entries)

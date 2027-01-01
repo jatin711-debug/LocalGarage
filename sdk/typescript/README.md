@@ -1,6 +1,6 @@
 # `@localgarage/client`
 
-Typed browser, Bun, and Node client for the LocalGarage v0.11.2 API.
+Typed browser, Bun, and Node client for the LocalGarage [API](../../docs/API.md).
 
 ```ts
 import { LocalGarageClient } from "@localgarage/client";
@@ -24,9 +24,13 @@ Errors are thrown as `LocalGarageError`. Branch on `error.kind` and
 `error.status`; rate-limited errors expose `error.retryAfter`.
 
 Every `put` carries an idempotency key (generated unless you pass one) and is
-re-sent up to `WRITE_RETRIES` (3) times after `index_behind`, `index_stale`, or
+re-sent up to `WRITE_RETRIES` (3) times after `index_behind`, `index_stale`, `busy`, or
 `upload_raced`, so a write the node committed is applied once. When retries
 run out, `error.committed` says whether the write is nevertheless durable.
+
+`uploadResumable` can go on after a lost connection or a reload of the page: keep the
+id that `onSession` gives you, and pass it as `sessionId`. Only the chunks that are
+missing are sent.
 
 For browser sessions, use the default `credentials: "include"` behavior and
 keep the daemon's CSRF token handling enabled. Bearer tokens remain the

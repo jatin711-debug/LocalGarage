@@ -1,7 +1,14 @@
 # LocalGarage System Architecture
-**Status:** v0.7.2 trust and operations hardening plus safe deletion workflows. This document describes the locked architecture for LocalGarage.
+This document describes the locked architecture for LocalGarage.
 Anything not written here is not decided. Anything written here changes only by
 editing this file first.
+
+**1.0 is a single node.** What has to be right for it is the vault, the daemon,
+the API and the clients. Replication, P2P, mounting and the AI features exist,
+are off by default, and are *experimental*: they keep working, but nothing may
+depend on them, and a change that makes them nicer never makes the single node
+worse. [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) lists them and says what
+stays the same within 1.x; [docs/API.md](docs/API.md) is the API contract.
 
 ---
 
@@ -11,8 +18,8 @@ A single-binary daemon that turns an ordinary machine — Windows PC, Linux box,
 macOS, NAS, Raspberry Pi — into a durable network storage endpoint.
 
 ```
-lg init D:\Storage --quota 500G
-lg serve
+lg init D:\Storage
+lg serve D:\Storage --bind 192.168.1.20:7700 --tls
 → https://192.168.1.20:7700
 ```
 
@@ -113,6 +120,37 @@ content-addressed chunks are therefore never unlinked merely because one
 user’s trash entry was purged. A rebuild reconstructs the exact live/trash
 state by replaying object commit, delete, restore, and purge records.
 
+### Overwritten versions
+
+Writing to a name that exists never changes the version that was there: it
+becomes an **old version**, which its owner can read, restore or purge for the
+same 30 days (`OLD_VERSION_RETENTION`), counted from when it was replaced.
+Without that, what an overwrite replaced stayed on disk with nobody able to see
+it, count it or remove it.
+
+- **No new record kinds.** Nothing is journaled when a version becomes old:
+  which version is live, and when each one stopped being so, follows from the
+  commits. Expiry and purging append a single-version `ObjectDelete` carrying
+  that time as its deletion time, then an `ObjectPurge`, in one batch. Restoring
+  appends an `ObjectCommit` of the same manifest as the next version, after
+  verifying its payload, so it can itself be undone. Builds from before this
+  feature replay all of it correctly.
+- **Derived.** The `old_versions` table is rebuilt from the journal. A delete
+  moves only the live version to Trash; the older ones keep their own dates.
+- **A quota covers both.** Live files and old versions together stay within an
+  account's quota, and the old versions give way, oldest first, once a write has
+  been acknowledged. They therefore never cause an upload to be refused, and an
+  account without a quota keeps the full 30 days. `usage_bytes` is live files
+  only; `old_version_bytes` reports the rest. Trash does not count toward the
+  quota.
+- **Space comes back later.** Purging releases the references; the chunks then
+  wait out the GC grace period, which counts from when the version was replaced.
+
+`GET /v1/versions?name=` lists versions, `GET /v1/objects/{name}?version=N`
+reads one, and `POST /v1/versions/restore` and `/purge` act on them.
+
+### Garbage collection
+
 GC excludes chunks referenced by retained manifests or active upload sessions,
 regardless of the configured grace period. Loose and packed blobs left by
 aborted uploads or crashes are discovered from disk only after their payload
@@ -120,7 +158,9 @@ file's last modification is older than the grace cutoff. Candidates remain
 transient and are rechecked against all references inside the GC transaction;
 no orphan timestamps or reference rows are persisted in the derived index.
 An unavailable timestamp conservatively keeps the payload. Collection is
-refused when the index is behind the journal. Rebuild reconstructs logical
+refused when the index is behind the journal, and while the journal has
+segments that were set aside (`*.orphan`): they may hold acknowledged history,
+and its payloads look unreferenced to an index built without it. Rebuild reconstructs logical
 references from the journal before physical candidates can be reclaimed.
 The daemon also refuses writer-backed operations against a stale index until
 restart replays the durable history. This pre-admission error is distinct from
@@ -199,7 +239,7 @@ an index failure after a successful journal commit.
 ║  └──────────────────────────────────────────────────────────────────┘  ║
 ║                                                                        ║
 ║  ┌──────────────────────────────────────────────────────────────────┐  ║
-║  │ REPLICATION            v0.1 absent · v0.2 mDNS + journal ship    │  ║
+║  │ REPLICATION            experimental · journal shipping           │  ║
 ║  │ retention floor = min(checkpoint, slowest follower ack), 24h min │  ║
 ║  │ follower past the floor does a full resync                       │  ║
 ║  │ later: iroh for QUIC · NAT traversal · off-LAN nodes             │  ║
@@ -257,24 +297,38 @@ The administrator-only maintenance routes are explicit control-plane operations:
 |---|---|---|
 | `POST /v1/system/pack` | Pack eligible loose chunks after durable creation and index update. | Reject (`read_only_replica`) |
 | `POST /v1/system/scrub` | Verify loose and packed payload CRC/BLAKE3 integrity; read-only. | Allowed |
-| `POST /v1/system/gc` | Preview by default; with `"apply": true`, reclaim expired tombstones and compact dead pack entries. | Reject |
+| `POST /v1/system/gc` | Preview by default; with `"apply": true`, purge Trash and old versions past their 30 days, then reclaim expired tombstones and compact dead pack entries. Uses the server's clock only. A preview changes nothing, so it does not count what the purge would release. | Reject |
 | `POST /v1/system/compact` | Copy-forward journal records and reclaim old segments. | Reject |
 
 The response from scrub is a complete report, not a boolean. Clients must
 surface authorization failures, follower rejection, and durability errors rather
 than treating a failed operation as a successful no-op.
 
-Scrub, and the diagnostics snapshot that embeds one, hold the engine only to set
-up: they take a maintenance hold and read through a reader connection, so writes
-continue while every payload is hashed. Nothing can move or remove a file during
-the pass, and a referenced chunk is always durable before its manifest commits,
-so a report is never wrong about damage or loss; it may miss what was written
-after it began. Pack, GC, and compaction answer `409 maintenance_deferred` while
-a scrub or backup holds maintenance; periodic workers retry on their next tick.
+A scrub reads every payload and every closed journal segment. On a large library
+that takes days, so it must not hold anything else up. The **survey** takes no
+lock and no maintenance hold: it reads through its own connection, paced at the
+configured rate, and only notes *suspects*: a payload that failed to verify, or
+a referenced chunk that was not where the index said. GC, packing and compaction
+may move files underneath it, so a suspect proves nothing yet. The short
+**confirmation** then looks at each suspect again under a maintenance hold, where
+nothing can move, and only what is still wrong is reported. A report is
+therefore never wrong about damage or loss; it may miss what was written after
+it began. Each pass starts at a random shard, so a machine that is never on long
+enough to finish one still gets all its data read in time.
 
-## v0.7.2 trust and operations hardening plus safe deletion workflows
+The background scrub runs weekly at 10 MB/s, counted from the last *completed*
+pass, which is kept in `cache/last-scrub.json` across restarts. An operator's
+`POST /v1/system/scrub` and `lg scrub` run at full speed. Diagnostics report the
+last completed scrub and when it finished; they never start one unless asked for
+with `?fresh=1`.
 
-The v0.7.2 operational layer adds verified directory backups, new-target-only
+Pack, GC, and compaction answer `409 maintenance_deferred` while a backup or a
+scrub confirmation holds maintenance; periodic workers try again a minute later
+rather than waiting for their next tick.
+
+## Backups, audit and diagnostics
+
+This layer adds verified directory backups, new-target-only
 restore, journal-authoritative security events, bounded rate limiting, and a
 shared sanitized diagnostics snapshot. These features do not change the core
 authority model:
@@ -302,7 +356,16 @@ starts after the bundle is published; it can never move or remove a file the
 copy has listed. Before publishing, every captured journal segment must have
 been copied at exactly its captured length, and the copied journal must replay
 with no damaged frame and end at the cutoff. Restore verification repeats the
-replay check against the bundle's own `node_id`. The
+replay check against the bundle's own `node_id`.
+
+Every payload is compared with its hash while it is copied, and every chunk that
+a retained version needs must be in the bundle. If something is damaged or
+missing, the job fails and names the files: a backup that hides a loss is worse
+than none, because it replaces the last good one. `--allow-damaged` is the
+explicit way to save what can still be read; the manifest then lists the
+damage, and verify and restore report it again.
+
+The
 bundle contains journal segments through the durable cutoff, payload files,
 node identity, and `SALT` when present. It excludes `index.db`, staging, keys,
 and plaintext. A temporary bundle without a complete manifest is not a
@@ -324,13 +387,9 @@ immediate in memory and durable for user tokens. Self-disable/delete and
 last-enabled-admin disable/delete are rejected before mutation. Login and
 admin/password mutation rate limits are process-local, return `429` with
 `Retry-After`, and are intentionally not journaled.
-Login failures accumulate by normalized username. Ten failures within 15
-minutes put that name in cooldown for five minutes. A process-wide budget of
-128 failed checks per minute also bounds attempts across names. An active
-cooldown retains its place when the table is full. The budget is shared on
-purpose: a client that keeps failing at that rate holds every password
-sign-in in cooldown, while existing sessions and bearer tokens keep working.
-Edge rate limits are the answer to that, not a larger budget.
+Login failures accumulate by normalized username; the limits are in the table
+under "One client cannot take the daemon away from the others". Existing
+sessions and bearer tokens keep working while a name is on hold.
 
 `/v1/health` remains unauthenticated but exposes only sanitized node health;
 passwords, bearer secrets, keys, request bodies, and arbitrary host paths are
@@ -383,7 +442,8 @@ but never promises more physical space than the device has. Member responses
 remain owner-scoped and do not expose node-wide capacity or usage telemetry.
 
 Quota admission and the resulting write share the daemon's writer lock.
-Replacing a live name credits its current plaintext size; single and bulk
+Replacing a live name credits its current plaintext size (the replaced version
+is then trimmed to fit, see "Overwritten versions"); single and bulk
 Trash restores check their resulting live usage before journaling. Resumable
 uploads count plaintext bytes across all staged chunks, including replacement
 of a sequence, and recheck quota and object limits at commit. Commit verifies
@@ -432,6 +492,33 @@ Browser session cookies carry `Secure` by default, including when the public
 HTTPS origin forwards to a plain HTTP daemon. Operators serving a browser over
 plain HTTP on a trusted LAN can opt in with `--allow-insecure-cookies`.
 
+### One client cannot take the daemon away from the others
+
+A client may be slow, paused or hostile. What it holds meanwhile is bounded, and
+what everybody needs is never waited for behind it.
+
+| What | Bound |
+|---|---|
+| Connections | 1024 over HTTP and HTTPS together. 10 s for the TLS handshake, 60 s for the request header. A client that leaves data unread for 15 minutes is dropped. |
+| Downloads | 32 verified chunks (128 MiB) in memory over all downloads. A client that stops reading gives its chunk back after 3 s, at once if somebody waits for it, and the chunk is read and verified again when it goes on. Waiting for one takes at most 20 s. |
+| Uploads | 64 at a time: 32 for one account, 16 for all Drop links together, 8 for one. Waiting for a slot takes at most 60 s. The next 64 KiB may take a client 120 s, not counting time spent on the disk. |
+| Decoding photos | 512 MiB for all of it together, in the order asked for. What an image needs is known from its header, and one that needs more is refused. |
+| Sign-ins | Two password checks at a time. Ten failures put a name on hold for five minutes; during a wave of guessing (128 failures a minute) three do for the rest of the minute. A name nobody has guessed at is never put on hold. |
+
+When a wait is over the answer is `503 busy` with `Retry-After`; nothing has
+happened to the object and the request can simply be sent again.
+
+A download whose first chunk does not verify is answered with an error. Damage
+further in can only end the connection before `Content-Length` is reached; no
+byte of a damaged chunk is sent in either case. `Range` is honoured with
+`If-Range` only for the exact `ETag`: a resumed download never joins the parts
+of two versions.
+
+**Stopping.** `SIGTERM`, `SIGINT` and their Windows counterparts refuse new
+connections and let requests in progress finish for up to 30 s. Clients that are
+not reading are not waited for. None of this is needed for safety, as a commit
+is durable before it is acknowledged; it spares clients a failed request.
+
 ### Deployment contract
 
 The checked-in `scripts/bootstrap.sh` and `scripts/bootstrap.ps1` are the
@@ -453,7 +540,7 @@ the explicit `make purge-data CONFIRM=DELETE` guard. `BACKUP_ROOT` is passed
 through the Makefile and platform bootstrap scripts to `lg serve --backup-root`;
 when omitted, verified backup bundles are stored under `<DATA_DIR>/backups`.
 The Makefile also exposes `doctor`, `backup-verify`, `restore`, `crash-test`,
-and `soak-test` wrappers for the v0.7.2 operational workflows.
+and `soak-test` wrappers for the operational workflows.
 
 ```
 WRITE                                            touches
@@ -549,8 +636,9 @@ commit and either waits or, when no batch is running, leads one:
    affect the rest.
 4. `finish_group`: one journal fsync, **the commit point for every record in
    the batch**, then commit the index transaction.
-5. Only then settle each commit's result; the next leader takes whatever
-   queued meanwhile.
+5. Only then settle each commit's result. The leader's own commit is in the
+   first batch; whatever queued meanwhile is led by another thread, so that no
+   client waits for the commits of others that came later.
 
 Failure handling follows from where the commit point is:
 
@@ -684,9 +772,10 @@ for each segment with last_lsn >= last_applied_lsn:
     verify header, node_id, format_version
     for each frame:
         len implausible, or short read, or crc mismatch
-            in the tail segment
-                → truncate segment at last good offset, stop replay entirely
-            in any closed segment
+            in the tail segment, at or after last_applied_lsn + 1
+                → keep a copy of the cut bytes, truncate the segment at the
+                  last good offset, stop replay entirely
+            in the tail segment below that, or in any closed segment
                 → refuse to open; change nothing on disk
         lsn <= last_applied_lsn → skip
         unknown optional kind → advance last_applied_lsn only
@@ -714,33 +803,41 @@ Rules that matter more than they look:
    Keeping the valid prefix anyway is an explicit operator decision:
    `lg rebuild-index --salvage-journal`, which sets later segments aside as
    `*.orphan` rather than deleting them.
-5. **An index ahead of the journal is missing history.** The index only
-   applies records after their journal sync, so a cursor beyond the recovered
-   journal means synced records vanished. Opening anyway would reuse those
-   LSNs. The engine refuses; `rebuild-index` is the explicit way to accept the
-   shorter journal.
-6. **A writer that saw an I/O error stops.** After a failed append, roll, or
+5. **The index is the witness to what was acknowledged.** It only applies
+   records after their journal sync, so:
+   - damage in the *tail* segment below the index cursor is rot, not a torn
+     append. Replay refuses before it cuts anything;
+   - a cursor beyond the recovered journal means synced records vanished.
+     Opening anyway would reuse those LSNs, so the engine refuses;
+   - `rebuild-index` checks the journal against the old index before removing
+     it, and refuses on either. `--salvage-journal` is the explicit way to go
+     on without the missing history.
+6. **Recovery keeps every byte it cuts.** A torn tail is copied beside the
+   journal as `*.torn` (the newest 8 are kept) before the segment is cut. If
+   an intact record is found in the cut bytes, or whole segments are set
+   aside, they may be acknowledged history and are kept as `*.orphan`.
+7. **A writer that saw an I/O error stops.** After a failed append, roll, or
    fsync the on-disk tail is unknown, and after a failed fsync the kernel may
    report a later one as successful for pages it dropped. Every later append
    and sync is refused (`journal_unusable`) until reopen, where replay repairs
    the tail.
-7. **The cursor moves one record at a time.** The index applies only the
+8. **The cursor moves one record at a time.** The index applies only the
    record right after its cursor; a later one is refused (`IndexGap`), because
    moving the cursor past an unmaterialized record would hide it from every
    later replay. Only an index that has applied nothing starts wherever the
    retained journal starts.
-8. **A failed apply is caught up, not waited out.** An index apply can fail
+9. **A failed apply is caught up, not waited out.** An index apply can fail
    after the journal fsync: the record is history and the cursor stays behind
    it. Before the next write, admission, or maintenance step, the engine
    replays the records the index lacks from the journal, the same way opening
    does. Nothing is appended behind a stale index; if the catch-up fails too,
    the operation is refused (`index_stale`) and nothing is committed.
-9. **An index older than the journal is rebuilt.** If the index cursor is
-   older than the first record the journal still holds, the records it lacks
-   were compacted away and replay cannot catch it up. Opening rebuilds the
-   index from the journal and reports it. Checkpoints (below) make this
-   unreachable unless the device ignored a flush or an old `index.db` was put
-   back by hand.
+10. **An index older than the journal is rebuilt.** If the index cursor is
+    older than the first record the journal still holds, the records it lacks
+    were compacted away and replay cannot catch it up. Opening rebuilds the
+    index from the journal and reports it. Checkpoints (below) make this
+    unreachable unless the device ignored a flush or an old `index.db` was put
+    back by hand.
 
 `rebuild-index` is the same code path with `last_applied_lsn = 0`. It is allowed
 to drop in-flight sessions and then sweep their staging directories — nothing was
@@ -781,6 +878,15 @@ compacted journal identical:
    index apply failed after the journal fsync is durable but invisible there.
    Compaction first replays it from the journal (replay rule 8) and refuses if
    it cannot.
+
+**Only history worth dropping is rewritten.** Everything live in a compacted
+segment is written again, so compacting a journal that is all live costs its
+whole size and gains nothing, every time. Periodic compaction takes the longest
+run of oldest segments of which at least a quarter of the records is dead. The
+live ones are counted in the index, by LSN, without reading a segment; records
+with no LSN there (configuration, audit events, quota usage) count as live. It
+takes one segment at a time and lets go of the engine in between. `lg compact`
+compacts whatever the other limits allow.
 
 No record format changes: the explicit delete is an ordinary `ObjectDelete`.
 Journals compacted by v0.7.2 and earlier may already hold copies ordered after
@@ -835,7 +941,7 @@ them changes the replication protocol.
 | Durability | Platform trait from commit one | Unix fsync-and-rename; Windows `FlushFileBuffers` + `MOVEFILE_WRITE_THROUGH` |
 | Identity | `node_id` in the journal record format from migration one | Free now, expensive later |
 | Client | SDK, CLI, WebDAV, and the web clients share the daemon API | No S3 compatibility |
-| Resumable uploads | tus-style (`HEAD` returns offset, `PATCH` appends) | Do not invent a protocol; clients exist in every language |
+| Resumable uploads | Sessions of numbered chunks, committed as one object | Chunks arrive in parallel and in any order, and one that is sent again replaces itself. Was planned as tus-style, which appends to one offset |
 
 ### Why standalone chunk hashes, not BLAKE3 subtree hashes
 
@@ -880,11 +986,30 @@ A `Durability` trait, implemented per platform, from the first commit.
 | Atomic replace | `rename` | `MoveFileExW(MOVEFILE_REPLACE_EXISTING \| MOVEFILE_WRITE_THROUGH)` |
 
 Syncing a directory makes the entries *in* it durable, not the directory's own
-entry in its parent. Every durable directory the engine creates (the blob
-fan-out, the pack directory, the data directory and its layout at `init`, backup
-bundle trees) is created through `Durability::create_dir_all`, which flushes each
-newly created directory into its parent before returning. A fan-out directory
-that already existed costs one `stat`.
+entry in its parent. Every durable directory the engine creates (the pack
+directory, the data directory and its layout at `init`, backup bundle trees) is
+created through `Durability::create_dir_all`, which flushes each newly created
+directory into its parent before returning. The blob fan-out is created under a
+lock per first byte of the hash, so no writer can use a directory that another
+one has created but not flushed yet.
+
+**What is found on disk is not known to be durable.** A process can be killed
+between a write and its flush; the page cache keeps the bytes, so the next
+process reads them back as if nothing had happened, and a power cut can still
+take them away. Anything about to be relied on is therefore flushed by whoever
+finds it:
+
+- on open, the journal tail and its directory, before a record is applied to the
+  index; the data directory and `blobs/`; and every pack the index does not know;
+- the first time a process uses `blobs/ab`, that directory and `blobs/` itself;
+- on every deduplicated write, the directory holding the existing blob.
+
+The harness has two halves. Failpoints kill a real process, which finds errors in
+the order of operations but none in flushing. `lg-testkit`'s `power` module
+records what was actually flushed and, at every flush, builds the disk a power
+cut would leave: only what was flushed, or that plus a random part of the rest,
+with the index current, rolled back or gone. Leaving out any one kind of flush
+fails the suite.
 
 `init` writes `SALT` and then `node_id`, each to a temporary file that is flushed
 and renamed into place, with the directory flushed after each. `node_id` marks a
@@ -908,8 +1033,7 @@ Filesystem capability probe at `init`:
   covers mapped drives and UNC shares). There is no override.
 - **Refuse** FAT32/exFAT (non-atomic rename-over-existing, no hardlinks) —
   common on Pi SD cards and cheap NAS boxes — unless the operator accepts the
-  risk with `lg init --allow-unsafe-filesystem` (`lgd init <dir>
-  --allow-unsafe-filesystem`).
+  risk with `lg init --allow-unsafe-filesystem`.
 - Anything the probe does not recognise (FUSE, 9p, Android `sdcardfs`, an
   unlisted type, a platform without a probe) is accepted and reported, never
   refused: a wrong refusal would leave an operator with no way to start.
@@ -953,15 +1077,20 @@ Filesystem capability probe at `init`:
 
 ## Roadmap
 
-**v0.1 — trustworthy single node.** `init` / `serve` / `status` / `fsck` /
-`scrub` / `rebuild-index` / `gc`. One volume, one tenant, bearer tokens hashed at
+What is left for 1.0 and what comes after is in
+[docs/PRODUCTION_HARDENING_PLAN.md](docs/PRODUCTION_HARDENING_PLAN.md). This is
+how the project got here.
+
+**v0.1 — trustworthy single node.** `init` / `serve` / `status` / `scrub` /
+`rebuild-index` / `gc`. One volume, one tenant, bearer tokens hashed at
 rest, TLS with a generated CA plus fingerprint pinning. PUT (streaming) / GET
 (ranged) / HEAD / DELETE / LIST (prefix + cursor). Resumable uploads. Versioning
 and retention. Quotas, free-space floor, scrubber, health, metrics. Rust SDK and
-CLI. Single static binary with Windows Service / systemd / launchd installers.
+CLI. Single binary, with definitions for systemd, launchd and the Windows task
+scheduler (`lg service generate`).
 **And the crash-injection harness.**
 
-**v0.2 — second node.** mDNS discovery, journal shipping, chunk pull by hash,
+**v0.2 — second node.** LAN discovery, journal shipping, chunk pull by hash,
 repair from peer. Async replication to a follower — not consensus. Reads from
 either node, writes to primary, manual failover.
 
@@ -973,7 +1102,7 @@ either node, writes to primary, manual failover.
   port mapping remains planned and must not report success until an
   `AddPortMapping` request has completed and the TCP endpoint is verified.
 - Rich interactive Terminal UI dashboard (`lg-tui`).
-- Zero-Knowledge At-Rest Encryption (ChaCha20-Poly1305 AEAD + Argon2id KDF).
+- Encryption of file contents at rest (ChaCha20-Poly1305 AEAD + Argon2id KDF).
 
 **v0.6 — operator and production hardening.** The storage hardening pass is
 implemented and verified, including strict contiguous replication, packed-blob
@@ -1012,21 +1141,24 @@ heterogeneous links this project targets.
 | Retention floor | max(24h, 1 GiB) | **The replication protocol** |
 | Follower position expiry | 7 days | How long an offline follower can rejoin incrementally before it needs a full resync |
 | GC grace period | > max upload duration; ships at 30 days, the Trash retention (`gc_grace` defaults to `TRASH_RETENTION`) | Correctness of the resurrect rule |
+| Chunks per object | 27,900 (about 109 GiB at 4 MiB) | Nothing to lower; raising it means a larger `MAX_RECORD_LEN`, which older builds refuse to read |
 | Session TTL | 24 h | Client resume expectations |
 | Free-space floor | max(1 GiB, 2%) | Nothing; safe to tune |
-| Scrub rate | 10 MB/s default | Nothing; safe to tune |
+| Scrub rate | 10 MB/s, weekly | Nothing; safe to tune (`--scrub-rate`, `--scrub-interval-hours`) |
 
 ---
 
 ## Subsystems and Active Implementations
 
-### 1. Zero-Knowledge At-Rest Encryption
+### 1. Encryption of File Contents at Rest
 - **Scheme**: ChaCha20-Poly1305 with Argon2id passphrase key derivation.
 - **Per-Vault Unique Salt**: Generated as 16 random bytes during `lg init` and stored in `<data_root>/SALT`.
 - **Convergent Encryption**: Nonces are deterministically derived from `BLAKE3_keyed(master_key, plaintext)[..12]`. This preserves cross-object deduplication for identical plaintext chunks under the same master key without leaking content to blind replica nodes.
 - **Security Considerations**:
   - *Confirmation-of-File*: Any party who has read access to the encrypted blob store and already possesses candidate plaintext can verify whether that plaintext exists in the vault. This is an inherent property of all content-addressed convergent encryption schemes (restic, Tahoe-LAFS) and is the explicit trade-off for deduplication.
+  - *What is not hidden*: names, sizes, times, accounts, and the BLAKE3 hash of every object's plaintext are in the journal in the clear. Whoever can read the vault can tell whether it holds a file they already have. File contents are hidden.
   - *Record Scheme Flag*: Object commit records carry `crypto_scheme: 1`, enabling exact manifest length checks and distinct `Error::WrongKey` authentication reporting.
+- **Key check**: the first time a vault is given a key, a keyed check value of it is committed to the journal. From then on a start with another key or with none is refused, and every upload checks it again under the writer lock. A mistyped passphrase used to be accepted and made new files unreadable with the right one. A vault encrypted before this existed has no check value; its key must decrypt a stored object first.
 
 ### 2. Self-Describing Small-Blob Packfiles (`blobs/packs/`)
 - **Layout**: `[4-byte magic b"LPK1"][32-byte BLAKE3][4-byte u32 LE len][N bytes payload][4-byte CRC32C]`.
@@ -1041,8 +1173,9 @@ heterogeneous links this project targets.
   lifetime and checks the listener authority before accepting Basic or Digest
   authentication. The Windows client passes the password directly to the network
   provider. Manual clients enter it at their WebDAV credential prompt.
-- **Streaming Range Reads**: Dynamic 16 MiB window streaming with `206 Partial Content` allowing instant media playback in Windows Media Player and VLC without full-file RAM buffering. The window bounds how much one response covers, never how much it buffers: bytes stream through as the daemon verifies them, and `Content-Range` comes from the daemon's live response rather than the cached listing.
-- **MOVE and COPY**: Files and whole folders, with `Overwrite` honoured (`F` and an existing destination is `412`; a replaced destination is `204`, a new one `201`). Folders are name prefixes, so a transfer copies object by object and is not atomic: a failure leaves every source in place, and a MOVE removes its sources only after every copy committed. With `Overwrite: T` objects at the destination that the transfer did not write are removed after the copy, reaching the state RFC 4918 describes without deleting the destination before the copy is known to have succeeded.
+- **Range Reads**: `Range` and `If-Range` are passed on to the daemon as the client sent them, and bytes stream through as the daemon verifies them, never buffered as a whole. Status, `Content-Range` and `ETag` come from the daemon's live response rather than the cached listing. Ranges used to be cut to 16 MiB, which made clients that resume a download keep only a part of it.
+- **MOVE and COPY**: Files and whole folders, with `Overwrite` honoured (`F` and an existing destination is `412`; a replaced destination is `204`, a new one `201`). Folders are name prefixes, so a transfer copies object by object and is not atomic: a failure leaves every source in place, and a MOVE removes its sources only after every copy committed. With `Overwrite: T` objects at the destination that the transfer did not write are removed after the copy, reaching the state RFC 4918 describes without deleting the destination before the copy is known to have succeeded. A transfer onto a folder that contains its own source is refused (`403`): replacing that folder would remove the source's neighbours.
+- **DELETE of a folder** moves everything below it to Trash, object by object.
 - **Timestamps**: `getlastmodified` (RFC 7231 date) and `creationdate` (RFC 3339) are the version's commit time; folders, which exist only as prefixes, report the listing time.
 - **Windows WebClient Registry Notice**: WebDAV on Windows defaults to 50 MB; `lg mount` automatically inspects `FileSizeLimitInBytes` and guides operators to configure 4 GB limits.
 

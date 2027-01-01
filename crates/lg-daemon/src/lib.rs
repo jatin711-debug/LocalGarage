@@ -25,6 +25,7 @@ pub mod body;
 pub mod cache;
 pub mod diagnostics;
 pub mod discovery;
+mod download;
 pub mod drop_ui;
 pub mod faces;
 pub mod group;
@@ -37,8 +38,14 @@ pub mod rate_limit;
 pub mod replication;
 pub mod retry;
 pub mod routes;
+pub mod scrub;
 pub mod search;
+mod server;
+pub mod thumbnails;
 pub mod tls;
+pub mod tokens;
+mod uploads;
+pub mod versions;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -47,7 +54,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use parking_lot::{Mutex, RwLock};
 
 use lg_core::chunk::FixedChunker;
@@ -86,8 +93,11 @@ pub struct DaemonConfig {
     /// Serve without credentials. Only ever appropriate for tests and for a
     /// first run before any token has been minted.
     pub allow_anonymous: bool,
-    /// Interval between automatic background scrub passes. Set to None to disable.
+    /// Time between automatic background scrub passes. Set to None to disable.
     pub scrub_interval: Option<Duration>,
+    /// How fast the background scrub may read, in bytes per second. `None`
+    /// reads as fast as the disk allows.
+    pub scrub_bytes_per_second: Option<u64>,
     /// Interval between automatic GC passes. Set to None to disable.
     pub gc_interval: Option<Duration>,
     /// Interval between sweeping idle upload sessions. Set to None to disable.
@@ -107,7 +117,7 @@ pub struct DaemonConfig {
     /// minted for pushing (`lg token mint --replication-push`) may deliver
     /// records or chunks. Every other node refuses pushed records.
     pub accept_sync_replication: bool,
-    /// Optional cryptographic master key for zero-knowledge at-rest encryption.
+    /// Optional master key for encrypting file contents at rest.
     pub encryption_key: Option<lg_core::crypto::MasterKey>,
     /// Destination root for verified backup bundles.
     pub backup_root: std::path::PathBuf,
@@ -123,7 +133,8 @@ impl Default for DaemonConfig {
             bind: ([127, 0, 0, 1], 7700).into(),
             max_object_bytes: 64 * 1024 * 1024 * 1024,
             allow_anonymous: false,
-            scrub_interval: Some(Duration::from_secs(3600)),
+            scrub_interval: Some(scrub::DEFAULT_INTERVAL),
+            scrub_bytes_per_second: Some(scrub::DEFAULT_BYTES_PER_SECOND),
             gc_interval: Some(Duration::from_secs(3600)),
             session_sweep_interval: Some(Duration::from_secs(600)),
             compaction_interval: Some(Duration::from_secs(6 * 3600)),
@@ -165,10 +176,13 @@ pub struct AppState {
     data_root: std::path::PathBuf,
     started: Instant,
     thumbnail_permits: Arc<tokio::sync::Semaphore>,
-    upload_permits: Arc<tokio::sync::Semaphore>,
+    uploads: Arc<uploads::Uploads>,
+    downloads: download::Downloads,
     search: Arc<search::SearchService>,
     faces: Arc<faces::FaceService>,
     photo_dates: Arc<photo_dates::PhotoDates>,
+    /// Set on shutdown, for long work on blocking threads to notice.
+    stopping: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppState {
@@ -185,6 +199,9 @@ impl AppState {
         let backup_root = config.backup_root.clone();
         let metrics = Arc::new(Metrics::default());
         let cache = Arc::new(cache::CacheManager::new(metrics.clone()));
+        if let Some(completed) = scrub::load_last(&data_root) {
+            cache.store_last_scrub(completed);
+        }
         let replication = Arc::new(replication::ReplicationTracker::default());
         let search = Arc::new(search::SearchService::new(
             config.embedder.clone(),
@@ -207,12 +224,7 @@ impl AppState {
         // A durable promotion of this node outlives the flags it was started
         // with: following again would splice the old primary's history onto
         // writes this node accepted as primary.
-        let promoted_here = engine
-            .config(replication::PROMOTED_NODE_KEY)
-            .ok()
-            .flatten()
-            .is_some_and(|node| node == node_id_str);
-        if promoted_here {
+        if replication::promoted_here(&engine) {
             if config.follow.is_some() || config.accept_sync_replication {
                 tracing::warn!(
                     "this node was promoted to primary; ignoring its replica configuration"
@@ -241,11 +253,18 @@ impl AppState {
             data_root,
             started: Instant::now(),
             thumbnail_permits: Arc::new(tokio::sync::Semaphore::new(4)),
-            upload_permits: Arc::new(tokio::sync::Semaphore::new(64)),
+            uploads: Arc::default(),
+            downloads: download::Downloads::default(),
             search,
             faces,
             photo_dates: Arc::new(photo_dates::PhotoDates::new(vault_encrypted)),
+            stopping: Arc::default(),
         }
+    }
+
+    /// Set once the daemon is shutting down.
+    pub fn stopping(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.stopping.clone()
     }
 
     pub fn search(&self) -> &Arc<search::SearchService> {
@@ -310,8 +329,13 @@ impl AppState {
     }
 
     /// Bounded concurrency limiter for active streaming upload tasks.
-    pub fn upload_permits(&self) -> &Arc<tokio::sync::Semaphore> {
-        &self.upload_permits
+    pub fn downloads(&self) -> &download::Downloads {
+        &self.downloads
+    }
+
+    /// Uploads in progress and who they belong to.
+    pub(crate) fn uploads(&self) -> &uploads::Uploads {
+        &self.uploads
     }
 
     /// Single-flight gate and last confirmed follower `next_lsn` for
@@ -495,17 +519,6 @@ impl AppState {
         }
     }
 
-    /// Authorize a blob read for either an ordinary client or a replication
-    /// worker. Replication needs to fetch verified payloads before applying
-    /// metadata, but its credential must not gain access to mutation routes.
-    pub fn authorize_blob_read(&self, header: Option<&str>) -> Result<(), ApiError> {
-        if self.config.allow_anonymous {
-            return Ok(());
-        }
-        self.authorize(header)
-            .or_else(|_| self.authorize_replication(header))
-    }
-
     fn authorize_with(&self, header: Option<&str>, replication: bool) -> Result<(), ApiError> {
         if self.config.allow_anonymous {
             return Ok(());
@@ -558,7 +571,7 @@ fn parse_session_cookie(cookie: &str) -> Option<&str> {
 /// without binding a socket.
 pub fn router(state: AppState) -> axum::Router {
     use axum::extract::DefaultBodyLimit;
-    use axum::routing::{get, patch, post, put};
+    use axum::routing::{delete, get, patch, post, put};
     use tower_http::limit::RequestBodyLimitLayer;
 
     // Bounded conversion at the transport interface; see `max_object_bytes`.
@@ -590,6 +603,8 @@ pub fn router(state: AppState) -> axum::Router {
             "/v1/admin/users/{username}/tokens/revoke",
             post(routes::revoke_user_tokens),
         )
+        .route("/v1/admin/tokens", get(tokens::list).post(tokens::mint))
+        .route("/v1/admin/tokens/{id}", delete(tokens::revoke))
         .route("/v1/admin/audit", get(routes::audit))
         .route("/v1/health", get(routes::health))
         .route("/v1/metrics", get(routes::metrics))
@@ -628,6 +643,12 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/v1/trash/restore", post(routes::restore_trash))
         .route("/v1/trash/restore-all", post(routes::restore_all_trash))
         .route("/v1/trash/purge", post(routes::purge_trash))
+        .route(
+            "/v1/versions",
+            get(versions::list).delete(versions::purge_all),
+        )
+        .route("/v1/versions/restore", post(versions::restore))
+        .route("/v1/versions/purge", post(versions::purge))
         .route("/v1/thumbnails/{*name}", get(routes::thumbnail))
         .route(
             "/v1/objects/{*name}",
@@ -662,9 +683,61 @@ pub fn router(state: AppState) -> axum::Router {
             "/v1/drop-tokens",
             get(routes::list_drop_tokens).post(routes::create_drop_token),
         )
-        .layer(middleware::from_fn(security_headers))
+        .route("/v1/drop-tokens/{id}", delete(tokens::revoke_drop))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            anonymous_is_local,
+        ))
         .layer(RequestBodyLimitLayer::new(max))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+/// Without authentication, listening on a loopback address is all that protects
+/// a node. A web page that somebody on this machine visits gets around that: it
+/// can send requests to the node, and with a name that resolves to 127.0.0.1 it
+/// can read the answers. So can a tunnel that was pointed here. Browsers and
+/// tunnels say which name was asked for, and it must be one of this machine's.
+async fn anonymous_is_local(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if state.config.allow_anonymous {
+        let text = |name| {
+            let value = request.headers().get(name)?;
+            Some(value.to_str().unwrap_or_default())
+        };
+        let host = request
+            .uri()
+            .host()
+            .or_else(|| text(axum::http::header::HOST));
+        let origin = text(axum::http::header::ORIGIN);
+        if !host.is_none_or(is_local_host) || !origin.is_none_or(is_local_host) {
+            return ApiError::new(
+                axum::http::StatusCode::FORBIDDEN,
+                "anonymous_is_local",
+                "this node has no sign-in and can only be used from this machine, as localhost",
+            )
+            .into_response();
+        }
+    }
+    next.run(request).await
+}
+
+/// Whether `host`, `host:port` or `scheme://host:port` is this machine.
+fn is_local_host(authority: &str) -> bool {
+    let authority = authority
+        .split_once("://")
+        .map_or(authority, |(_, rest)| rest);
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Apply response protections at the daemon boundary.
@@ -674,7 +747,11 @@ pub fn router(state: AppState) -> axum::Router {
 /// the private thumbnail cache, by setting `Cache-Control` itself.
 async fn security_headers(request: Request, next: Next) -> Response {
     let is_api = request.uri().path() == "/v1" || request.uri().path().starts_with("/v1/");
+    let has_body = request.method() != axum::http::Method::HEAD;
     let mut response = next.run(request).await;
+    if is_api && has_body {
+        response = api_error::in_json(response).await;
+    }
     let headers = response.headers_mut();
 
     insert_header_if_absent(headers, "x-content-type-options", "nosniff");
@@ -699,8 +776,86 @@ fn insert_header_if_absent(headers: &mut HeaderMap, name: &'static str, value: &
     }
 }
 
+pub(crate) fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Purge everything past its retention, letting others have the engine between
+/// two batches. Returns the last LSN committed, if any.
+pub(crate) fn purge_expired(
+    engine: &Mutex<DaemonEngine>,
+    now_ms: u64,
+) -> lg_core::Result<Option<lg_core::Lsn>> {
+    let mut last = None;
+    while let Some(lsn) = {
+        let mut guard = engine.lock();
+        guard.ensure_index_current()?;
+        guard.purge_expired_with_lsn(now_ms)?
+    } {
+        last = Some(lsn);
+    }
+    Ok(last)
+}
+
+/// How much of the oldest history must be dead before it is rewritten. Every
+/// pass then drops at least a quarter of the records it reads.
+const COMPACTION_MIN_DEAD_PERCENT: u8 = 25;
+
+/// One pass of periodic compaction, a segment at a time so that requests get the
+/// engine in between.
+fn compact_journal(
+    engine: &Mutex<DaemonEngine>,
+    follower_lsn: Option<lg_core::Lsn>,
+) -> lg_core::Result<lg_core::engine::CompactionStats> {
+    let mut total = lg_core::engine::CompactionStats::default();
+    loop {
+        let mut guard = engine.lock();
+        let checkpoint_lsn = guard.index().checkpoint_lsn().unwrap_or(None);
+        // DESIGN.md "Compaction and retention": keep what the slowest follower
+        // and the checkpoint need, and never less than the newest 24 hours or
+        // 1 GiB.
+        let stats = guard.compact_with_policy(lg_core::engine::RetentionPolicy {
+            older_than_ms: replication::RETENTION_MIN_AGE.as_millis() as u64,
+            floor_lsn: replication::retention_floor(checkpoint_lsn, follower_lsn),
+            retain_newest_bytes: replication::RETENTION_MIN_BYTES,
+            min_dead_percent: COMPACTION_MIN_DEAD_PERCENT,
+            max_segments: 1,
+        })?;
+        drop(guard);
+        total.segments_examined = total.segments_examined.max(stats.segments_examined);
+        total.segments_compacted += stats.segments_compacted;
+        total.records_copied += stats.records_copied;
+        total.bytes_reclaimed += stats.bytes_reclaimed;
+        // The copies are too new to be compacted again, so this ends by itself;
+        // the bound is for a clock that jumps.
+        if stats.segments_compacted == 0 || total.segments_compacted >= total.segments_examined {
+            return Ok(total);
+        }
+    }
+}
+
+/// Wait before collection or compaction tries again when a backup or scrub
+/// held it off.
+const MAINTENANCE_RETRY: Duration = Duration::from_secs(60);
+
+/// Have the allocator give chunk-sized buffers back to the system when they are
+/// freed. glibc stops doing so once it has seen a few, and keeps up to one set
+/// per thread: several hundred megabytes after a busy minute, for good.
+fn return_freed_buffers() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: takes two integers and only changes how malloc behaves from here
+    // on. Should it fail, everything works as before.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1024 * 1024);
+    }
+}
+
 /// Bind and serve until the process is asked to stop.
 pub async fn serve(state: AppState) -> std::io::Result<()> {
+    return_freed_buffers();
     let bind = state.config.bind;
     if state.config.allow_anonymous && !bind.ip().is_loopback() {
         return Err(std::io::Error::new(
@@ -710,7 +865,6 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
     }
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let local = listener.local_addr()?;
-    tracing::info!(endpoint = %format!("http://{local}"), node = %state.node_id(), "serving");
     if state.config.tls.is_none()
         && !state.config.allow_insecure_cookies
         && !local.ip().is_loopback()
@@ -725,7 +879,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
         );
     }
 
-    let (shutdown_tx, mut shutdown_rx1) = tokio::sync::broadcast::channel::<()>(1);
+    let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
     let mut shutdown_rx2 = shutdown_tx.subscribe();
     let mut shutdown_rx3 = shutdown_tx.subscribe();
     let mut shutdown_rx_comp = shutdown_tx.subscribe();
@@ -744,9 +898,12 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
         role: state.role().to_string(),
         tls: state.config.tls.is_some(),
     };
-    tokio::spawn(async move {
-        crate::discovery::run_discovery_responder(node_info, shutdown_rx_disc).await;
-    });
+    // Nobody else can reach a node on a loopback address.
+    if !local.ip().is_loopback() {
+        tokio::spawn(async move {
+            crate::discovery::run_discovery_responder(node_info, shutdown_rx_disc).await;
+        });
+    }
 
     // Background Replication Worker (Follower mode)
     if let Some(follow_cfg) = state
@@ -763,62 +920,11 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
 
     // Background Scrubber Worker
     if let Some(interval) = state.config.scrub_interval {
-        let state_worker = state.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        let engine = state_worker.engine();
-                        let res = tokio::task::spawn_blocking(move || {
-                            let scrubber = engine.lock().scrubber();
-                            scrubber.run().map_err(|e| e.to_string())
-                        }).await;
-                        match res {
-                            Ok(Ok(report)) => {
-                                state_worker.cache().store_last_scrub(report.clone());
-                                if report.is_clean() {
-                                    tracing::debug!(blobs = report.blobs_checked, "periodic scrub: clean");
-                                } else {
-                                    tracing::error!(corrupt = ?report.corrupt, strays = ?report.strays, "periodic scrub: damaged blobs found");
-                                    // Automatic Peer Self-Healing
-                                    if let Some(follow_cfg) = state_worker.config.follow.as_ref().filter(|_| state_worker.is_replica()) {
-                                        if let Ok(c) = crate::replication::create_replication_client(follow_cfg) {
-                                            for corrupt_hash in &report.corrupt {
-                                                let blob_url = format!("{}/v1/blobs/{}", follow_cfg.primary_url.trim_end_matches('/'), corrupt_hash.to_hex());
-                                                let mut req = c.get(&blob_url);
-                                                if let Some(token) = &follow_cfg.token {
-                                                    req = req.header("Authorization", format!("Bearer {token}"));
-                                                }
-                                                if let Ok(resp) = req.send().await {
-                                                    if resp.status().is_success() {
-                                                        if let Ok(bytes) = resp.bytes().await {
-                                                            let eng = state_worker.engine();
-                                                            let hash = *corrupt_hash;
-                                                            let _ = tokio::task::spawn_blocking(move || {
-                                                                let mut g = eng.lock();
-                                                                if let Ok(()) = g.repair_blob(&hash, &bytes) {
-                                                                    tracing::info!(hash = %hash.to_hex(), "self-healing: successfully repaired damaged blob from peer!");
-                                                                }
-                                                            }).await;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(Err(e)) => tracing::warn!("periodic scrub error: {e}"),
-                            Err(e) => tracing::warn!("periodic scrub task panicked: {e}"),
-                        }
-                    }
-                    _ = shutdown_rx1.recv() => break,
-                }
-            }
-        });
+        tokio::spawn(scrub::worker(
+            state.clone(),
+            interval,
+            shutdown_tx.subscribe(),
+        ));
     }
 
     // Background GC Worker
@@ -831,22 +937,18 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        if state_worker.backups().is_active() || state_worker.is_replica() {
+                        if state_worker.is_replica() {
                             continue;
                         }
                         let engine = state_worker.engine();
                         let res = tokio::task::spawn_blocking(move || {
-                            let mut guard = engine.lock();
-                            let now = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as u64;
-                            let purge_lsn = guard.purge_expired_with_lsn(now).map_err(|e| e.to_string())?;
-                            // A backup that started after the check above
-                            // holds collection off; the next tick retries.
-                            let stats = match guard.collect_garbage(now) {
-                                Ok(stats) => stats,
-                                Err(lg_core::Error::MaintenanceHeld { .. }) => Default::default(),
+                            let now = now_unix_ms();
+                            let purge_lsn = purge_expired(&engine, now).map_err(|e| e.to_string())?;
+                            // A backup, or a scrub confirming what it found,
+                            // holds collection off for a while.
+                            let stats = match engine.lock().collect_garbage(now) {
+                                Ok(stats) => Some(stats),
+                                Err(lg_core::Error::MaintenanceHeld { .. }) => None,
                                 Err(e) => return Err(e.to_string()),
                             };
                             Ok::<_, String>((purge_lsn, stats))
@@ -858,6 +960,12 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                                         tracing::warn!(?error, "periodic trash purge replication failed");
                                     }
                                 }
+                                let Some(stats) = stats else {
+                                    // Waiting a whole interval could meet the
+                                    // next hold, and the one after that.
+                                    ticker.reset_after(MAINTENANCE_RETRY.min(interval));
+                                    continue;
+                                };
                                 if stats.chunks_claimed > 0 || stats.blobs_removed > 0 {
                                     tracing::info!(claimed = stats.chunks_claimed, removed = stats.blobs_removed, "periodic gc: reclaimed space");
                                 }
@@ -915,26 +1023,18 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                 loop {
                     tokio::select! {
                         _ = ticker.tick() => {
-                            if state_worker.backups().is_active() || state_worker.is_replica() {
+                            if state_worker.is_replica() {
                                 continue;
                             }
                             let engine = state_worker.engine();
                             let follower_lsn = state_worker.replication().slowest_follower_lsn();
                             let res = tokio::task::spawn_blocking(move || {
-                                let mut guard = engine.lock();
-                                let checkpoint_lsn = guard.index().checkpoint_lsn().unwrap_or(None);
-                                // DESIGN.md "Compaction and retention": keep what the
-                                // slowest follower and the checkpoint need, and never
-                                // less than the newest 24 hours or 1 GiB.
-                                guard.compact_with_policy(lg_core::engine::RetentionPolicy {
-                                    older_than_ms: crate::replication::RETENTION_MIN_AGE.as_millis() as u64,
-                                    floor_lsn: crate::replication::retention_floor(checkpoint_lsn, follower_lsn),
-                                    retain_newest_bytes: crate::replication::RETENTION_MIN_BYTES,
-                                })
+                                compact_journal(&engine, follower_lsn)
                             }).await;
                             match res {
                                 Ok(Err(lg_core::Error::MaintenanceHeld { .. })) => {
                                     tracing::debug!("periodic compaction deferred by a running backup");
+                                    ticker.reset_after(MAINTENANCE_RETRY.min(interval));
                                 }
                                 Ok(Ok(stats)) => {
                                     if stats.segments_compacted > 0 {
@@ -1056,8 +1156,8 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
         });
     }
 
-    // Face vectors must not outlive their photo. This runs on replicas too, and
-    // when no face server is configured, because old rows may still exist.
+    // Nothing derived from a photo may outlive it. This runs on replicas too,
+    // and when no face server is configured, because old rows may still exist.
     if let Some(interval) = state.config.gc_interval {
         let state_worker = state.clone();
         let mut shutdown_rx_prune = shutdown_tx.subscribe();
@@ -1082,96 +1182,38 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                     Ok(Err(error)) => tracing::warn!(%error, "photo date pruning failed"),
                     Err(error) => tracing::warn!(%error, "photo date pruning task failed"),
                 }
+                let state = state_worker.clone();
+                match tokio::task::spawn_blocking(move || thumbnails::prune(&state)).await {
+                    Ok(Ok(0)) => {}
+                    Ok(Ok(files)) => tracing::info!(files, "pruned thumbnails of removed photos"),
+                    Ok(Err(error)) => tracing::warn!(%error, "thumbnail pruning failed"),
+                    Err(error) => tracing::warn!(%error, "thumbnail pruning task failed"),
+                }
             }
         });
     }
 
-    let mut shutdown_rx_main = shutdown_tx.subscribe();
-    let shutdown_tx_signal = shutdown_tx.clone();
-    let shutdown_future = async move {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("shutdown requested");
-        let _ = shutdown_tx_signal.send(());
+    let tls = match &state.config.tls {
+        Some(tls) => Some(tls::load_server_config(&tls.cert_path, &tls.key_path)?),
+        None => None,
     };
-
-    if let Some(tls_cfg) = &state.config.tls {
-        let server_config = tls::load_server_config(&tls_cfg.cert_path, &tls_cfg.key_path)?;
-        let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
-        let app = router(state.clone());
-        let conn_limit = Arc::new(tokio::sync::Semaphore::new(1024));
-        let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-
-        tokio::pin!(shutdown_future);
-
-        tracing::info!(endpoint = %format!("https://{local}"), node = %state.node_id(), "serving HTTPS");
-
-        loop {
-            tokio::select! {
-                res = listener.accept() => {
-                    let (stream, _remote_addr) = match res {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            tracing::warn!("accept error: {e}");
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                            continue;
-                        }
-                    };
-                    let _ = stream.set_nodelay(true);
-                    let permit = match conn_limit.clone().acquire_owned().await {
-                        Ok(permit) => permit,
-                        Err(_) => break,
-                    };
-                    let acceptor = acceptor.clone();
-                    let app = app.clone();
-                    let watcher = graceful.watcher();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
-                            Ok(Ok(tls_stream)) => {
-                                let io = hyper_util::rt::TokioIo::new(tls_stream);
-                                let service = hyper_util::service::TowerToHyperService::new(app);
-                                let mut builder = hyper_util::server::conn::auto::Builder::new(
-                                    hyper_util::rt::TokioExecutor::new(),
-                                );
-                                builder
-                                    .http1()
-                                    .timer(hyper_util::rt::TokioTimer::new())
-                                    .header_read_timeout(Duration::from_secs(30));
-                                builder
-                                    .http2()
-                                    .timer(hyper_util::rt::TokioTimer::new())
-                                    .adaptive_window(true)
-                                    .keep_alive_interval(Some(Duration::from_secs(30)))
-                                    .keep_alive_timeout(Duration::from_secs(20));
-                                let conn = builder.serve_connection_with_upgrades(io, service);
-                                if let Err(e) = watcher.watch(conn).await {
-                                    tracing::debug!("tls connection error: {e}");
-                                }
-                            }
-                            Ok(Err(e)) => {
-                                tracing::debug!("tls handshake error: {e}");
-                            }
-                            Err(_) => {
-                                tracing::debug!("tls handshake timed out");
-                            }
-                        }
-                    });
-                }
-                _ = &mut shutdown_future => break,
-                _ = shutdown_rx_main.recv() => break,
-            }
-        }
-        tokio::select! {
-            _ = graceful.shutdown() => {}
-            _ = tokio::time::sleep(Duration::from_secs(30)) => {
-                tracing::warn!("TLS graceful shutdown timed out after 30s");
-            }
-        }
-        Ok(())
-    } else {
-        tracing::info!(endpoint = %format!("http://{local}"), node = %state.node_id(), "serving HTTP");
-        axum::serve(listener, router(state))
-            .with_graceful_shutdown(shutdown_future)
-            .await
-    }
+    tracing::info!(endpoint = %format!("{proto}://{local}"), node = %state.node_id(), "serving");
+    let stopping = state.stopping();
+    let told = stopping.clone();
+    let stop = async move {
+        server::stop_requested().await;
+        tracing::info!("shutdown requested");
+        told.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = shutdown_tx.send(());
+    };
+    server::run(
+        listener,
+        tls.map(tokio_rustls::TlsAcceptor::from),
+        router(state),
+        stopping,
+        stop,
+        server::SHUTDOWN_TIMEOUT,
+    )
+    .await;
+    Ok(())
 }

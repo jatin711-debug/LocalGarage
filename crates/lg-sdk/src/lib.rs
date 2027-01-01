@@ -55,6 +55,8 @@ fn precompute_auth_header(token: Option<&str>) -> Option<HeaderValue> {
 pub struct Client {
     endpoint: String,
     auth_header: Option<HeaderValue>,
+    /// Cookie and CSRF token of a signed-in session, instead of a bearer token.
+    session: Option<(HeaderValue, HeaderValue)>,
     http: HttpClient,
 }
 
@@ -65,6 +67,7 @@ impl Client {
         Ok(Client {
             endpoint,
             auth_header: None,
+            session: None,
             http: default_http_builder().build()?,
         })
     }
@@ -76,6 +79,7 @@ impl Client {
         Ok(Client {
             endpoint,
             auth_header: precompute_auth_header(Some(&token)),
+            session: None,
             http: default_http_builder().build()?,
         })
     }
@@ -94,6 +98,7 @@ impl Client {
         Ok(Client {
             endpoint,
             auth_header: precompute_auth_header(token.as_deref()),
+            session: None,
             http,
         })
     }
@@ -110,6 +115,7 @@ impl Client {
         Ok(Client {
             endpoint,
             auth_header: precompute_auth_header(token.as_deref()),
+            session: None,
             http,
         })
     }
@@ -127,6 +133,7 @@ impl Client {
         Ok(Client {
             endpoint,
             auth_header: precompute_auth_header(token.as_deref()),
+            session: None,
             http,
         })
     }
@@ -166,6 +173,7 @@ impl Client {
         Ok(Client {
             endpoint,
             auth_header: precompute_auth_header(token.as_deref()),
+            session: None,
             http,
         })
     }
@@ -200,6 +208,21 @@ impl Client {
         &self.endpoint
     }
 
+    /// Whether requests go through a network without encryption, where anybody
+    /// on the way can read them.
+    pub fn is_exposed(&self) -> bool {
+        let Ok(url) = reqwest::Url::parse(&self.endpoint) else {
+            return true;
+        };
+        let host = url.host_str().unwrap_or_default();
+        let this_machine = host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        url.scheme() != "https" && !this_machine
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.endpoint)
     }
@@ -219,7 +242,75 @@ impl Client {
         if let Some(val) = &self.auth_header {
             headers.insert(AUTHORIZATION, val.clone());
         }
+        if let Some((cookie, csrf)) = &self.session {
+            headers.insert(reqwest::header::COOKIE, cookie.clone());
+            headers.insert("x-csrf-token", csrf.clone());
+        }
         headers
+    }
+
+    /// Sign in with an account's password. The returned client acts as that
+    /// account until [`Client::sign_out`], for 12 hours at most.
+    ///
+    /// Programs should use a bearer token instead; this is for a person at a
+    /// terminal, and for obtaining the first token.
+    ///
+    /// The password is sent as it is. Ask [`Client::is_exposed`] first whether
+    /// others can read it on the way.
+    pub async fn sign_in(&self, username: &str, password: &str) -> Result<Client> {
+        #[derive(serde::Deserialize)]
+        struct Login {
+            csrf_token: String,
+            must_change_password: bool,
+        }
+        let res = self
+            .http
+            .post(self.url("/v1/auth/login"))
+            .json(&serde_json::json!({ "username": username, "password": password }))
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(api_error(res, "sign_in_failed").await);
+        }
+        let cookie = res
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .and_then(|value| HeaderValue::from_str(value).ok());
+        let login: Login = res.json().await?;
+        if login.must_change_password {
+            return Err(Error::Configuration(
+                "the account still has a temporary password; change it in the dashboard first"
+                    .to_string(),
+            ));
+        }
+        let session = cookie.zip(HeaderValue::from_str(&login.csrf_token).ok());
+        if session.is_none() {
+            return Err(Error::Configuration(
+                "the node answered the sign-in without a session".to_string(),
+            ));
+        }
+        Ok(Client {
+            endpoint: self.endpoint.clone(),
+            auth_header: None,
+            session,
+            http: self.http.clone(),
+        })
+    }
+
+    /// End the session of a client returned by [`Client::sign_in`].
+    pub async fn sign_out(self) -> Result<()> {
+        let res = self
+            .http
+            .post(self.url("/v1/auth/logout"))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(api_error(res, "sign_out_failed").await);
+        }
+        Ok(())
     }
 
     /// Put an object from an in-memory buffer.
@@ -346,6 +437,80 @@ impl Client {
         handle_error(res.status(), name, res).await
     }
 
+    /// The current version of an object and the ones it replaced, newest
+    /// first. Pass the page's `next_before` as `before` for the next page.
+    pub async fn list_versions(
+        &self,
+        name: &str,
+        before: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<VersionsResponse> {
+        let mut req = self
+            .http
+            .get(self.url("/v1/versions"))
+            .headers(self.auth_headers())
+            .query(&[("name", name)]);
+        if let Some(before) = before {
+            req = req.query(&[("before", before)]);
+        }
+        if let Some(limit) = limit {
+            req = req.query(&[("limit", limit)]);
+        }
+        let res = req.send().await?;
+        if !res.status().is_success() {
+            return Err(api_error(res, "error").await);
+        }
+        Ok(res.json().await?)
+    }
+
+    /// [`Client::get_object_stream`] for one version of an object.
+    pub async fn get_version_stream(&self, name: &str, version: u64) -> Result<ObjectDownload> {
+        let res = self
+            .http
+            .get(self.object_url(name)?)
+            .query(&[("version", version)])
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(api_error(res, "error").await);
+        }
+        Ok(ObjectDownload::new(res))
+    }
+
+    /// Make an older version current again. It is committed as a new version,
+    /// so the one it replaces can be brought back the same way.
+    pub async fn restore_version(&self, name: &str, version: u64) -> Result<ObjectMeta> {
+        let res = self
+            .http
+            .post(self.url("/v1/versions/restore"))
+            .headers(self.auth_headers())
+            .json(&json!({ "name": name, "version": version }))
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(api_error(res, "error").await);
+        }
+        Ok(res.json().await?)
+    }
+
+    /// Permanently remove one older version of an object, or all of them. The
+    /// current version stays. `false` if there was nothing to remove.
+    pub async fn purge_versions(&self, name: &str, version: Option<u64>) -> Result<bool> {
+        let res = self
+            .http
+            .post(self.url("/v1/versions/purge"))
+            .headers(self.auth_headers())
+            .json(&json!({ "name": name, "version": version }))
+            .send()
+            .await?;
+        match res.status() {
+            StatusCode::NO_CONTENT => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
+            _ => Err(api_error(res, "error").await),
+        }
+    }
+
     async fn send_object_get(
         &self,
         name: &str,
@@ -360,6 +525,26 @@ impl Client {
         }
         let res = req.send().await?;
         check_object_response(name, res).await
+    }
+
+    /// Pass a reader's `Range` and `If-Range` on as they are. Whether it gets a
+    /// part or everything is the daemon's answer.
+    pub(crate) async fn get_object_as_asked(
+        &self,
+        name: &str,
+        asked: &HeaderMap,
+    ) -> Result<ObjectDownload> {
+        let mut req = self
+            .http
+            .get(self.object_url(name)?)
+            .headers(self.auth_headers());
+        for header in [RANGE, reqwest::header::IF_RANGE] {
+            if let Some(value) = asked.get(&header) {
+                req = req.header(header, value);
+            }
+        }
+        let res = check_object_response(name, req.send().await?).await?;
+        Ok(ObjectDownload::new(res))
     }
 
     /// Download an object as a non-blocking byte stream.
@@ -720,11 +905,21 @@ impl Client {
 
     /// Start an administrator-authorized asynchronous backup job.
     pub async fn start_backup(&self, name: &str) -> Result<serde_json::Value> {
+        self.start_backup_with(name, false).await
+    }
+
+    /// [`Self::start_backup`], choosing whether to go on without payloads the
+    /// node has already lost. Their names are in the job's `damage` field.
+    pub async fn start_backup_with(
+        &self,
+        name: &str,
+        allow_damaged: bool,
+    ) -> Result<serde_json::Value> {
         let res = self
             .http
             .post(self.url("/v1/system/backups"))
             .headers(self.auth_headers())
-            .json(&json!({ "name": name }))
+            .json(&json!({ "name": name, "allow_damaged": allow_damaged }))
             .send()
             .await?;
         if !res.status().is_success() {
@@ -1003,6 +1198,131 @@ impl Client {
 
         Ok(res.json().await?)
     }
+
+    /// Stop a Magic Drop link from accepting files. Returns `false` if there
+    /// is no such link. Files that were already received stay.
+    pub async fn revoke_drop_token(&self, id: &str) -> Result<bool> {
+        self.delete_credential("/v1/drop-tokens", id).await
+    }
+
+    /// List every credential of the node, without secrets (administrators).
+    pub async fn list_tokens(&self) -> Result<Vec<TokenInfo>> {
+        #[derive(serde::Deserialize)]
+        struct Listing {
+            tokens: Vec<TokenInfo>,
+        }
+        let res = self
+            .http
+            .get(self.url("/v1/admin/tokens"))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(api_error(res, "error").await);
+        }
+        Ok(res.json::<Listing>().await?.tokens)
+    }
+
+    /// Mint a credential (administrators). `username` names the account that
+    /// a [`TokenKind::Account`] token acts for, and must be `None` otherwise.
+    ///
+    /// The secret is in the returned value and cannot be asked for again.
+    pub async fn mint_token(
+        &self,
+        kind: TokenKind,
+        label: &str,
+        username: Option<&str>,
+    ) -> Result<MintedToken> {
+        let res = self
+            .http
+            .post(self.url("/v1/admin/tokens"))
+            .headers(self.auth_headers())
+            .json(&serde_json::json!({ "kind": kind, "label": label, "username": username }))
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(api_error(res, "error").await);
+        }
+        Ok(res.json().await?)
+    }
+
+    /// Revoke the credential with this id (administrators). It has stopped
+    /// working when this returns. `false` if there is no such credential.
+    pub async fn revoke_token(&self, id: &str) -> Result<bool> {
+        self.delete_credential("/v1/admin/tokens", id).await
+    }
+
+    async fn delete_credential(&self, collection: &str, id: &str) -> Result<bool> {
+        let res = self
+            .http
+            .delete(self.url(&format!("{collection}/{}", encode_path_segment(id))))
+            .headers(self.auth_headers())
+            .send()
+            .await?;
+        match res.status() {
+            status if status.is_success() => Ok(true),
+            reqwest::StatusCode::NOT_FOUND => Ok(false),
+            _ => Err(api_error(res, "error").await),
+        }
+    }
+}
+
+/// One page of an object's versions.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VersionsResponse {
+    pub name: String,
+    pub versions: Vec<VersionInfo>,
+    /// `None` on the last page.
+    pub next_before: Option<u64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VersionInfo {
+    pub version: u64,
+    pub size: u64,
+    pub content_hash: String,
+    pub created_at_unix_ms: u64,
+    pub current: bool,
+    /// When the next version replaced this one; `None` for the current one.
+    pub superseded_at_unix_ms: Option<u64>,
+    /// When it is removed, unless the account's quota needs the room before.
+    pub expires_at_unix_ms: Option<u64>,
+}
+
+/// What a bearer credential may be used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenKind {
+    /// Acts for one account, with that account's role.
+    Account,
+    /// Acts for the node itself: a full administrator without an account.
+    Node,
+    /// Reads replication history and payloads, nothing else.
+    Replication,
+    /// Delivers replicated history to a node that accepts it.
+    ReplicationPush,
+}
+
+/// A credential as administrators see it, without its secret.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TokenInfo {
+    /// Names exactly one credential: `tok_…`, or `<kind>:<label>`.
+    pub id: String,
+    pub kind: TokenKind,
+    pub label: String,
+    /// The account an account token acts for.
+    pub username: Option<String>,
+    pub scopes: Vec<String>,
+    /// False once revoked, or while its account is disabled.
+    pub enabled: bool,
+}
+
+/// A credential that was just created, with its secret.
+#[derive(Clone, serde::Deserialize)]
+pub struct MintedToken {
+    #[serde(flatten)]
+    pub info: TokenInfo,
+    pub token: String,
 }
 
 /// Metadata describing an ephemeral Magic Drop capability token.
@@ -1454,6 +1774,31 @@ mod tests {
         assert_eq!(url, "https://storage.local:7700");
         assert_eq!(tok, None);
         assert!(tls);
+    }
+
+    #[test]
+    fn only_https_and_this_machine_are_private() {
+        let exposed = |endpoint: &str| Client::new(endpoint).unwrap().is_exposed();
+        for private in [
+            "https://nas.example",
+            "http://localhost:7700",
+            "http://LOCALHOST:7700",
+            "http://127.0.0.1:7700",
+            "http://127.8.8.8",
+            "http://[::1]:7700",
+        ] {
+            assert!(!exposed(private), "{private}");
+        }
+        for open in [
+            "http://192.168.1.50:7700",
+            "http://nas.local:7700",
+            "http://[fe80::1]:7700",
+            "http://localhost.example:7700",
+            "http://127.0.0.1@nas.example:7700",
+            "http://localhost:80@nas.example",
+        ] {
+            assert!(exposed(open), "{open}");
+        }
     }
 
     #[test]

@@ -89,6 +89,10 @@ pub enum Error {
     #[error("object size {size} exceeds the {max} byte upload limit")]
     ObjectTooLarge { size: u64, max: u64 },
 
+    /// The commit record lists every chunk and must fit in one journal record.
+    #[error("an object can have at most {max} chunks; upload it in larger ones")]
+    TooManyChunks { max: u32 },
+
     #[error("error on the object stream: {0}")]
     Stream(#[source] std::io::Error),
 
@@ -100,6 +104,16 @@ pub enum Error {
 
     #[error("encryption key is required to decrypt this object")]
     KeyRequired,
+
+    /// The vault records an encryption key and none was given. Nothing was
+    /// written: new data would have been stored in the clear.
+    #[error("this vault is encrypted and was started without its key; start it with the original passphrase or key file")]
+    VaultLocked,
+
+    /// The key given is not the one the vault was encrypted with. Nothing was
+    /// written: new data would have been unreadable with the right key.
+    #[error("the passphrase or key does not match the one this vault was encrypted with")]
+    VaultKeyMismatch,
 
     #[error("manifest names chunk {hash} as {expected} bytes but the stored blob is {actual}")]
     ChunkLenMismatch {
@@ -164,7 +178,7 @@ pub enum Error {
     #[error("the index has applied up to lsn {cursor} but was given lsn {lsn}; the records in between were never materialized")]
     IndexGap { cursor: u64, lsn: u64 },
 
-    #[error("the index has applied history up to lsn {index_next} but the journal ends at {journal_next}; durable history is missing from the journal. Restore it from a backup or replica, or run rebuild-index to accept the shorter journal")]
+    #[error("the index has applied history up to lsn {index_next} but the journal ends at {journal_next}; durable history is missing from the journal. Nothing was changed. Restore the journal from a backup, or accept the shorter journal with `rebuild-index --salvage-journal`")]
     IndexAhead { index_next: u64, journal_next: u64 },
 
     #[error("the journal writer stopped after an I/O failure ({detail}); nothing further can be committed until the data directory is reopened")]
@@ -175,6 +189,17 @@ pub enum Error {
 
     #[error("{operation} is deferred while a backup or scrub reads the data directory")]
     MaintenanceHeld { operation: &'static str },
+
+    /// Journal history was set aside by a salvage or a repair. The payloads it
+    /// names are unreferenced by what is left, so a collection would delete
+    /// the only copies a later recovery could use.
+    #[error("garbage collection is off while {} journal file(s) that may hold acknowledged history are set aside in {}: collecting now would delete payloads they name. Recover from them, then move the *.orphan files out of the data directory", .files.len(), .dir.display())]
+    JournalSetAside { dir: PathBuf, files: Vec<PathBuf> },
+
+    /// A scrub was asked to stop before it finished. Nothing was changed, and
+    /// nothing can be concluded from the part that was read.
+    #[error("the scrub was stopped before it finished")]
+    ScrubStopped,
 
     #[error("{operation} cannot run inside a group commit")]
     InsideGroup { operation: &'static str },
@@ -187,6 +212,13 @@ pub enum Error {
 
     #[error("upload session {session_id} has invalid chunk sequence: {detail}")]
     InvalidSessionSequence { session_id: String, detail: String },
+
+    /// A backup lacks payloads that objects in it need, because the source had
+    /// already lost them. Nothing was published or restored.
+    #[error("the backup would not hold every file intact: {damage}. Scrub the vault and upload those files again, or accept the loss explicitly")]
+    BackupDamaged {
+        damage: Box<crate::backup::PayloadDamage>,
+    },
 
     #[error(transparent)]
     Journal(#[from] JournalIntegrity),
@@ -224,13 +256,27 @@ pub enum JournalIntegrity {
     },
 
     #[error(
-        "{path} is damaged at byte {offset} ({reason}) and {later_segments} later segment(s) hold acknowledged history; refusing to truncate. Restore the journal from a backup or replica, or salvage the valid prefix explicitly"
+        "{path} is damaged at byte {offset} ({reason}) and {later_segments} later segment(s) hold acknowledged history; refusing to truncate. Restore the journal from a backup, or keep only the history before the damage with `rebuild-index --salvage-journal`"
     )]
     DamagedHistory {
         path: PathBuf,
         offset: u64,
         reason: &'static str,
         later_segments: usize,
+    },
+
+    /// The newest segment is damaged at a record the index has already
+    /// applied. The index only applies synced records, so this is not a torn
+    /// append: acknowledged history has rotted. Nothing on disk was changed.
+    #[error(
+        "{path} is damaged at byte {offset} ({reason}): lsn {lsn} can no longer be read, but the index applied history up to {index_next}, so acknowledged writes would be lost. Nothing was changed. Restore the journal from a backup, or keep only the history before the damage with `rebuild-index --salvage-journal`"
+    )]
+    DamagedTail {
+        path: PathBuf,
+        offset: u64,
+        reason: &'static str,
+        lsn: u64,
+        index_next: u64,
     },
 
     #[error("{path} is named for lsn {name_lsn} but its header says {header_lsn}")]

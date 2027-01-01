@@ -14,7 +14,6 @@ use lg_core::journal::SecurityEvent;
 use lg_core::{Blake3, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Config key prefix under which token hashes are stored.
 pub const TOKEN_PREFIX: &str = "auth.token.";
@@ -34,6 +33,9 @@ pub const ACCOUNT_PREFIX: &str = "auth.account.";
 /// Journaled user-scoped API credentials.
 pub const USER_TOKEN_PREFIX: &str = "auth.user-token.";
 
+/// Labels are typed by people and shown in lists.
+const MAX_LABEL_CHARS: usize = 100;
+
 const SESSION_TTL_MS: u64 = 12 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -46,6 +48,10 @@ pub struct Account {
     pub quota_bytes: Option<u64>,
     #[serde(default)]
     pub must_change_password: bool,
+    /// Deleted, not only turned off: its password is gone. Setting a new one
+    /// makes it an account that is turned off. Its files are still there.
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,6 +61,60 @@ pub struct UserToken {
     pub account_id: String,
     pub hash: String,
     pub scopes: Vec<String>,
+    pub enabled: bool,
+}
+
+/// What a bearer credential may be used for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenKind {
+    /// Acts for one account, with that account's role.
+    #[default]
+    Account,
+    /// Acts for the node itself: a full administrator without an account.
+    Node,
+    /// Reads replication history and payloads, nothing else.
+    Replication,
+    /// Delivers replicated history to a node that accepts it.
+    ReplicationPush,
+}
+
+impl TokenKind {
+    /// Where credentials identified by their label live, and the name their
+    /// audit events carry. Account tokens have ids of their own.
+    fn labelled(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            TokenKind::Account => None,
+            TokenKind::Node => Some((TOKEN_PREFIX, "token")),
+            TokenKind::Replication => Some((REPLICATION_TOKEN_PREFIX, "replication_token")),
+            TokenKind::ReplicationPush => {
+                Some((REPLICATION_PUSH_TOKEN_PREFIX, "replication_push_token"))
+            }
+        }
+    }
+
+    /// The prefix of such a credential's id, e.g. `node` in `node:laptop`.
+    fn id_prefix(self) -> &'static str {
+        match self {
+            TokenKind::Account => "tok",
+            TokenKind::Node => "node",
+            TokenKind::Replication => "replication",
+            TokenKind::ReplicationPush => "replication_push",
+        }
+    }
+}
+
+/// A credential as administrators see it. The secret is not kept anywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenInfo {
+    /// Names exactly one credential: `tok_…`, or `<kind>:<label>`.
+    pub id: String,
+    pub kind: TokenKind,
+    pub label: String,
+    /// The account an account token acts for.
+    pub username: Option<String>,
+    pub scopes: Vec<String>,
+    /// False once revoked, or while its account is disabled.
     pub enabled: bool,
 }
 
@@ -108,7 +168,7 @@ fn make_security_event(
         target_token_id: target_token_id.map(str::to_string),
         action: action.to_string(),
         result: "success".to_string(),
-        created_at_unix_ms: now_ms(),
+        created_at_unix_ms: crate::now_unix_ms(),
         correlation_id: format!("op_{}", &random_secret()?[..16]),
         detail: detail.to_string(),
     })
@@ -221,8 +281,11 @@ where
     Ok(())
 }
 
-/// Maximum number of active node-local browser sessions held in memory.
+/// Maximum number of active node-local browser sessions held in memory, and how
+/// many of them one account may have, so that nobody signs others out by signing
+/// in over and over. The oldest one ends.
 const MAX_ACTIVE_SESSIONS: usize = 4096;
+const MAX_SESSIONS_PER_ACCOUNT: usize = 64;
 
 pub struct TokenStore {
     /// Legacy node tokens keyed by BLAKE3 digest of the secret -> label.
@@ -367,6 +430,45 @@ impl TokenStore {
             .collect()
     }
 
+    /// Every credential, sorted by kind and label.
+    pub fn token_infos(&self) -> Vec<TokenInfo> {
+        let labelled = |kind: TokenKind, labels: &HashMap<Blake3, String>| {
+            labels
+                .values()
+                .map(|label| TokenInfo {
+                    id: format!("{}:{label}", kind.id_prefix()),
+                    kind,
+                    label: label.clone(),
+                    username: None,
+                    scopes: Vec::new(),
+                    enabled: true,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut infos = labelled(TokenKind::Node, &self.tokens_by_hash);
+        infos.extend(labelled(
+            TokenKind::Replication,
+            &self.replication_pull_by_hash,
+        ));
+        infos.extend(labelled(
+            TokenKind::ReplicationPush,
+            &self.replication_push_by_hash,
+        ));
+        infos.extend(self.user_tokens.iter().map(|token| {
+            let account = self.account_by_id(&token.account_id);
+            TokenInfo {
+                id: token.id.clone(),
+                kind: TokenKind::Account,
+                label: token.label.clone(),
+                username: account.map(|account| account.username.clone()),
+                scopes: token.scopes.clone(),
+                enabled: token.enabled && account.is_some_and(|account| account.enabled),
+            }
+        }));
+        infos.sort_by(|a, b| (a.kind as u8, &a.label, &a.id).cmp(&(b.kind as u8, &b.label, &b.id)));
+        infos
+    }
+
     /// Returns the label of the matching token, if any.
     pub fn verify(&self, presented: &str) -> Option<&str> {
         let presented = Blake3::of(presented.as_bytes());
@@ -484,7 +586,7 @@ impl TokenStore {
     /// Adopt freshly loaded durable credentials, keeping node-local sessions
     /// and reservations, and revoking sessions whose account no longer
     /// permits them.
-    fn replace_credentials(&mut self, fresh: TokenStore) {
+    pub(crate) fn replace_credentials(&mut self, fresh: TokenStore) {
         let stale_accounts: Vec<String> = self
             .accounts
             .iter()
@@ -559,23 +661,28 @@ impl TokenStore {
             .ok_or_else(|| lg_core::Error::Encode("sessions require an account".to_string()))?;
         let session_secret = random_secret()?;
         let csrf = random_secret()?;
-        let now = now_ms();
+        let now = crate::now_unix_ms();
         let expires_at_unix_ms = now.saturating_add(SESSION_TTL_MS);
         // Expired sessions are refused on lookup; they are dropped here, in
         // amortized batches, rather than on every request.
         if self.sessions.len() >= SESSION_PRUNE_THRESHOLD {
             self.sessions.retain(|_, s| s.expires_at_unix_ms > now);
         }
-        while self.sessions.len() >= MAX_ACTIVE_SESSIONS {
-            let Some(oldest_key) = self
+        let own = self
+            .sessions
+            .values()
+            .filter(|s| s.account_id == account_id);
+        let crowded = own.count() >= MAX_SESSIONS_PER_ACCOUNT;
+        if crowded || self.sessions.len() >= MAX_ACTIVE_SESSIONS {
+            let oldest = self
                 .sessions
                 .iter()
+                .filter(|(_, s)| !crowded || s.account_id == account_id)
                 .min_by_key(|(_, s)| s.expires_at_unix_ms)
-                .map(|(k, _)| *k)
-            else {
-                break;
-            };
-            self.sessions.remove(&oldest_key);
+                .map(|(k, _)| *k);
+            if let Some(oldest) = oldest {
+                self.sessions.remove(&oldest);
+            }
         }
         let id_hash = Blake3::of(session_secret.as_bytes());
         self.sessions.insert(
@@ -594,7 +701,7 @@ impl TokenStore {
     pub fn session_principal(&self, session_secret: &str) -> Option<(Principal, String)> {
         let hash = Blake3::of(session_secret.as_bytes());
         let session = self.sessions.get(&hash)?;
-        if session.expires_at_unix_ms <= now_ms() {
+        if session.expires_at_unix_ms <= crate::now_unix_ms() {
             return None;
         }
         let account = self.account_by_id(&session.account_id)?;
@@ -694,7 +801,7 @@ impl TokenStore {
         let Some(token) = self.get_drop_token(id) else {
             return Err("drop token not found");
         };
-        let now = now_ms();
+        let now = crate::now_unix_ms();
         if token.is_expired(now) {
             return Err("drop token has expired");
         }
@@ -745,38 +852,7 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
-    mint_with_actor(engine, label, None)
-}
-
-/// Mint a node token and record the administrative actor in the audit trail.
-pub fn mint_with_actor<D, C>(
-    engine: &mut Engine<D, C>,
-    label: &str,
-    actor_account_id: Option<&str>,
-) -> Result<MintedToken>
-where
-    D: lg_core::durability::Durability + Clone,
-    C: lg_core::chunk::Chunker,
-{
-    let secret = random_secret()?;
-    let hash = Blake3::of(secret.as_bytes());
-    let event = make_security_event(
-        actor_account_id,
-        None,
-        None,
-        "token.minted",
-        "node token minted",
-    )?;
-    commit_config_with_event(
-        engine,
-        format!("{TOKEN_PREFIX}{label}"),
-        hash.to_hex(),
-        event,
-    )?;
-    Ok(MintedToken {
-        label: label.to_string(),
-        secret,
-    })
+    mint_labelled(engine, TokenKind::Node, label, None)
 }
 
 /// Mint a credential that lets a synchronous-replication primary push history
@@ -787,25 +863,7 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
-    let secret = random_secret()?;
-    let hash = Blake3::of(secret.as_bytes());
-    let event = make_security_event(
-        None,
-        None,
-        None,
-        "replication_push_token.minted",
-        "replication push token minted",
-    )?;
-    commit_config_with_event(
-        engine,
-        format!("{REPLICATION_PUSH_TOKEN_PREFIX}{label}"),
-        hash.to_hex(),
-        event,
-    )?;
-    Ok(MintedToken {
-        label: label.to_string(),
-        secret,
-    })
+    mint_labelled(engine, TokenKind::ReplicationPush, label, None)
 }
 
 /// Mint a token restricted to replication control-plane endpoints.
@@ -814,13 +872,68 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
-    mint_replication_with_actor(engine, label, None)
+    mint_labelled(engine, TokenKind::Replication, label, None)
 }
 
-/// Mint a replication token and record the administrative actor in the audit
-/// trail.
-pub fn mint_replication_with_actor<D, C>(
+/// Mint any kind of credential and attribute it to an administrator. The
+/// secret is returned once, next to what was recorded.
+pub fn mint_token<D, C>(
     engine: &mut Engine<D, C>,
+    kind: TokenKind,
+    label: &str,
+    username: Option<&str>,
+    actor_account_id: Option<&str>,
+) -> Result<(TokenInfo, String)>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
+    let invalid = |message: &str| lg_core::Error::InvalidInput(message.to_string());
+    let label = label.trim();
+    if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS {
+        return Err(invalid("a token label must have 1 to 100 characters"));
+    }
+    if label.chars().any(char::is_control) {
+        return Err(invalid("a token label must not contain control characters"));
+    }
+    let (id, secret) = match (kind, username) {
+        (TokenKind::Account, Some(username)) => {
+            let store = TokenStore::load(engine)?;
+            let account = store
+                .account_by_username(&normalize_username(username)?)
+                .ok_or_else(|| {
+                    lg_core::Error::NotFound(format!("account not found: {username}"))
+                })?;
+            mint_account_token(
+                engine,
+                account,
+                label,
+                vec!["objects:read".to_string(), "objects:write".to_string()],
+                actor_account_id,
+            )?
+        }
+        (TokenKind::Account, None) => {
+            return Err(invalid("name the account the token is for"));
+        }
+        (_, Some(_)) => {
+            return Err(invalid("only an account token belongs to an account"));
+        }
+        (_, None) => {
+            let minted = mint_labelled(engine, kind, label, actor_account_id)?;
+            (format!("{}:{label}", kind.id_prefix()), minted.secret)
+        }
+    };
+    let info = TokenStore::load(engine)?
+        .token_infos()
+        .into_iter()
+        .find(|info| info.id == id)
+        .ok_or_else(|| lg_core::Error::NotFound(format!("token not found: {id}")))?;
+    Ok((info, secret))
+}
+
+fn mint_labelled<D, C>(
+    engine: &mut Engine<D, C>,
+    kind: TokenKind,
     label: &str,
     actor_account_id: Option<&str>,
 ) -> Result<MintedToken>
@@ -828,21 +941,29 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
+    let Some((prefix, name)) = kind.labelled() else {
+        return Err(lg_core::Error::InvalidInput(
+            "an account token needs an account".to_string(),
+        ));
+    };
+    let key = format!("{prefix}{label}");
+    // The label is the identity. Replacing it would silently cut off whoever
+    // holds the credential that has it now.
+    if engine.config(&key)?.is_some_and(|hash| !hash.is_empty()) {
+        return Err(lg_core::Error::InvalidInput(format!(
+            "a token labelled {label:?} already exists; revoke it first or choose another label"
+        )));
+    }
     let secret = random_secret()?;
     let hash = Blake3::of(secret.as_bytes());
     let event = make_security_event(
         actor_account_id,
         None,
         None,
-        "replication_token.minted",
-        "replication token minted",
+        &format!("{name}.minted"),
+        "token minted",
     )?;
-    commit_config_with_event(
-        engine,
-        format!("{REPLICATION_TOKEN_PREFIX}{label}"),
-        hash.to_hex(),
-        event,
-    )?;
+    commit_config_with_event(engine, key, hash.to_hex(), event)?;
     Ok(MintedToken {
         label: label.to_string(),
         secret,
@@ -945,12 +1066,24 @@ pub fn generate_temporary_password() -> Result<String> {
 /// Validate password length and compute its Argon2id verifier off the engine
 /// lock. Pass the resulting encoded hash into the `*_with_hash` account helpers.
 pub fn hash_password_for_storage(password: &str) -> Result<String> {
+    check_password(password)?;
+    hash_password(password)
+}
+
+fn check_password(password: &str) -> Result<()> {
     if password.len() < 12 {
         return Err(lg_core::Error::InvalidInput(
             "password must be at least 12 bytes".to_string(),
         ));
     }
-    hash_password(password)
+    Ok(())
+}
+
+/// Whether an account could be created with this name and password, as far as
+/// that can be said without looking at the others.
+pub fn check_new_account(username: &str, password: &str) -> Result<()> {
+    normalize_username(username)?;
+    check_password(password)
 }
 
 /// Create an account with a one-time password and an attributed audit event.
@@ -1073,6 +1206,7 @@ where
         enabled: true,
         quota_bytes,
         must_change_password,
+        deleted: false,
     };
     let value = serde_json::to_string(&account)
         .map_err(|e| lg_core::Error::Encode(format!("failed to serialize account: {e}")))?;
@@ -1102,17 +1236,21 @@ where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
 {
-    mint_user_token_with_actor(engine, account, label, scopes, None)
+    let (_, secret) = mint_account_token(engine, account, label, scopes, None)?;
+    Ok(MintedToken {
+        label: label.to_string(),
+        secret,
+    })
 }
 
-/// Mint a user-scoped token and attribute the operation to an administrator.
-pub fn mint_user_token_with_actor<D, C>(
+/// Returns the new token's id and its secret.
+fn mint_account_token<D, C>(
     engine: &mut Engine<D, C>,
     account: &Account,
     label: &str,
     scopes: Vec<String>,
     actor_account_id: Option<&str>,
-) -> Result<MintedToken>
+) -> Result<(String, String)>
 where
     D: lg_core::durability::Durability + Clone,
     C: lg_core::chunk::Chunker,
@@ -1137,10 +1275,7 @@ where
         "user token minted",
     )?;
     commit_config_with_event(engine, format!("{USER_TOKEN_PREFIX}{id}"), value, event)?;
-    Ok(MintedToken {
-        label: label.to_string(),
-        secret,
-    })
+    Ok((id, secret))
 }
 
 pub fn set_account_enabled<D, C>(
@@ -1195,10 +1330,10 @@ where
     Ok(count)
 }
 
-/// Revoke a token selected by its operator-visible label.
-pub fn revoke_token_by_label<D, C>(
+/// Revoke the credential with this id.
+pub fn revoke_token<D, C>(
     engine: &mut Engine<D, C>,
-    label: &str,
+    id: &str,
     actor_account_id: Option<&str>,
 ) -> Result<()>
 where
@@ -1206,11 +1341,7 @@ where
     C: lg_core::chunk::Chunker,
 {
     let store = TokenStore::load(engine)?;
-    if let Some(token) = store
-        .user_tokens()
-        .iter()
-        .find(|token| token.label == label && token.enabled)
-    {
+    if let Some(token) = store.user_tokens().iter().find(|token| token.id == id) {
         let mut revoked = token.clone();
         revoked.enabled = false;
         let value = serde_json::to_string(&revoked).map_err(|e| {
@@ -1221,39 +1352,72 @@ where
             Some(&token.account_id),
             Some(&token.id),
             "user_token.revoked",
-            "user token revoked by label",
+            "user token revoked",
         )?;
-        commit_config_with_event(
-            engine,
-            format!("{USER_TOKEN_PREFIX}{}", token.id),
-            value,
-            event,
-        )?;
-        return Ok(());
+        return commit_config_with_event(engine, format!("{USER_TOKEN_PREFIX}{id}"), value, event);
     }
-    for (prefix, action) in [
-        (TOKEN_PREFIX, "token.revoked"),
-        (REPLICATION_TOKEN_PREFIX, "replication_token.revoked"),
-        (
-            REPLICATION_PUSH_TOKEN_PREFIX,
-            "replication_push_token.revoked",
-        ),
-    ] {
-        if engine.config(&format!("{prefix}{label}"))?.is_some() {
-            let event = make_security_event(
-                actor_account_id,
-                None,
-                None,
-                action,
-                "token revoked by label",
-            )?;
-            commit_config_with_event(engine, format!("{prefix}{label}"), String::new(), event)?;
-            return Ok(());
-        }
+    let found = store.token_infos().into_iter().find(|info| info.id == id);
+    let Some((info, (prefix, name))) =
+        found.and_then(|info| info.kind.labelled().map(|place| (info, place)))
+    else {
+        return Err(lg_core::Error::NotFound(format!("token not found: {id}")));
+    };
+    let event = make_security_event(
+        actor_account_id,
+        None,
+        None,
+        &format!("{name}.revoked"),
+        "token revoked",
+    )?;
+    commit_config_with_event(
+        engine,
+        format!("{prefix}{}", info.label),
+        String::new(),
+        event,
+    )
+}
+
+/// Find the one credential a person means by `name`: its id, or its label if
+/// no other working credential has the same one.
+pub fn find_token<'a>(tokens: &'a [TokenInfo], name: &str) -> Result<&'a TokenInfo> {
+    if let Some(token) = tokens.iter().find(|token| token.id == name) {
+        return Ok(token);
     }
-    Err(lg_core::Error::NotFound(format!(
-        "token not found: {label}"
-    )))
+    let mut matching = tokens
+        .iter()
+        .filter(|token| token.label == name && token.enabled);
+    match (matching.next(), matching.next()) {
+        (Some(token), None) => Ok(token),
+        (None, _) => Err(lg_core::Error::NotFound(format!("token not found: {name}"))),
+        (Some(first), Some(second)) => Err(lg_core::Error::InvalidInput(format!(
+            "several tokens are labelled {name:?}, among them {} and {}; name one by its id",
+            first.id, second.id
+        ))),
+    }
+}
+
+/// Stop a Drop link from accepting anything more.
+pub fn revoke_drop_token<D, C>(
+    engine: &mut Engine<D, C>,
+    id: &str,
+    actor_account_id: Option<&str>,
+) -> Result<()>
+where
+    D: lg_core::durability::Durability + Clone,
+    C: lg_core::chunk::Chunker,
+{
+    let key = format!("{DROP_TOKEN_PREFIX}{id}");
+    if engine.config(&key)?.is_none_or(|value| value.is_empty()) {
+        return Err(lg_core::Error::NotFound("drop token not found".to_string()));
+    }
+    let event = make_security_event(
+        actor_account_id,
+        None,
+        None,
+        "drop_token.revoked",
+        "drop link revoked",
+    )?;
+    commit_config_with_event(engine, key, String::new(), event)
 }
 
 pub fn set_account_enabled_with_actor<D, C>(
@@ -1269,8 +1433,8 @@ where
     update_account_with_actor(engine, username, Some(enabled), None, actor_account_id)
 }
 
-/// Tombstone an account and revoke its user-scoped tokens in the same journal
-/// commit. The account record remains durable so ownership and audit history
+/// Mark an account as deleted, forget its password and revoke its user-scoped
+/// tokens in the same journal commit. The account record remains durable so ownership and audit history
 /// remain reconstructable after an index rebuild.
 pub fn delete_account_with_actor<D, C>(
     engine: &mut Engine<D, C>,
@@ -1289,6 +1453,8 @@ where
         .ok_or_else(|| lg_core::Error::NotFound(format!("account not found: {normalized}")))?;
     let updated = Account {
         enabled: false,
+        deleted: true,
+        password_hash: String::new(),
         ..account
     };
     let value = serde_json::to_string(&updated)
@@ -1350,6 +1516,11 @@ where
         .account_by_username(&normalized)
         .cloned()
         .ok_or_else(|| lg_core::Error::NotFound(format!("account not found: {normalized}")))?;
+    if account.deleted && enabled == Some(true) {
+        return Err(lg_core::Error::InvalidInput(format!(
+            "{normalized} was deleted; give the account a new password first"
+        )));
+    }
     let updated = Account {
         enabled: enabled.unwrap_or(account.enabled),
         quota_bytes: quota_bytes.unwrap_or(account.quota_bytes),
@@ -1449,6 +1620,7 @@ where
     let updated = Account {
         password_hash,
         must_change_password,
+        deleted: false,
         ..account
     };
     let value = serde_json::to_string(&updated)
@@ -1567,11 +1739,24 @@ pub fn normalize_username(username: &str) -> Result<String> {
     Ok(normalized)
 }
 
+/// The parameters behind `argon2id$v1$`. Written out rather than taken from the
+/// library: if its defaults changed, nobody could sign in any more. Stronger
+/// ones need a `v2`.
+fn password_argon2() -> Result<argon2::Argon2<'static>> {
+    let params = argon2::Params::new(19 * 1024, 2, 1, None)
+        .map_err(|e| lg_core::Error::Crypto(format!("Argon2id parameters: {e}")))?;
+    Ok(argon2::Argon2::new(
+        argon2::Algorithm::Argon2id,
+        argon2::Version::V0x13,
+        params,
+    ))
+}
+
 fn hash_password(password: &str) -> Result<String> {
     let mut salt = [0u8; 16];
     getrandom_fill(&mut salt)?;
     let mut digest = [0u8; 32];
-    argon2::Argon2::default()
+    password_argon2()?
         .hash_password_into(password.as_bytes(), &salt, &mut digest)
         .map_err(|e| lg_core::Error::Crypto(format!("Argon2id password hashing failed: {e}")))?;
     Ok(format!(
@@ -1592,6 +1777,12 @@ pub struct PasswordCheck {
 }
 
 impl PasswordCheck {
+    /// Whether there is an enabled account by the name that was given. Not for
+    /// the client to learn.
+    pub fn is_for_an_account(&self) -> bool {
+        self.principal.is_some()
+    }
+
     /// Run Argon2. Expensive by design: call it off the async executor and
     /// without holding the token store lock.
     pub fn verify(&self, password: &str) -> Option<Principal> {
@@ -1614,11 +1805,9 @@ fn dummy_password_hash() -> &'static str {
     DUMMY.get_or_init(|| {
         let salt = [0x5a_u8; 16];
         let mut digest = [0u8; 32];
-        let _ = argon2::Argon2::default().hash_password_into(
-            b"localgarage-unknown-account",
-            &salt,
-            &mut digest,
-        );
+        let _ = password_argon2().map(|argon2| {
+            argon2.hash_password_into(b"localgarage-unknown-account", &salt, &mut digest)
+        });
         format!("argon2id$v1${}${}", hex_encode(&salt), hex_encode(&digest))
     })
 }
@@ -1635,13 +1824,11 @@ fn verify_password_hash(encoded: &str, password: &str) -> bool {
         return false;
     };
     let mut actual = vec![0u8; expected.len()];
-    if argon2::Argon2::default()
-        .hash_password_into(password.as_bytes(), &salt, &mut actual)
-        .is_err()
-    {
-        return false;
-    }
-    constant_time_eq(&actual, &expected)
+    password_argon2().is_ok_and(|argon2| {
+        argon2
+            .hash_password_into(password.as_bytes(), &salt, &mut actual)
+            .is_ok()
+    }) && constant_time_eq(&actual, &expected)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -1649,20 +1836,14 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_bytes(value: &str) -> Option<Vec<u8>> {
-    if !value.len().is_multiple_of(2) {
+    // Slicing below is by bytes, and would panic in the middle of a character.
+    if !value.len().is_multiple_of(2) || !value.is_ascii() {
         return None;
     }
     (0..value.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&value[i..i + 2], 16).ok())
         .collect()
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 /// Normalise an administrator-chosen Drop prefix.
@@ -1726,11 +1907,13 @@ where
     }
     let rand = random_secret()?;
     let id = format!("drp_{}", &rand[..16]);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let expires_at_unix_ms = now_ms + (expires_in_secs * 1000);
+    let now_ms = crate::now_unix_ms();
+    let expires_at_unix_ms = expires_in_secs
+        .checked_mul(1000)
+        .and_then(|lifetime| now_ms.checked_add(lifetime))
+        .ok_or_else(|| {
+            lg_core::Error::InvalidInput("the drop link's lifetime is too long".to_string())
+        })?;
 
     let token = DropToken {
         id: id.clone(),
@@ -1744,7 +1927,14 @@ where
 
     let serialized = serde_json::to_string(&token)
         .map_err(|e| lg_core::Error::Encode(format!("failed to serialize drop token: {e}")))?;
-    engine.set_config(&format!("{DROP_TOKEN_PREFIX}{id}"), &serialized)?;
+    // The id is the capability itself, so the event must not name it.
+    let event = make_security_event(None, None, None, "drop_token.minted", "drop link created")?;
+    commit_config_with_event(
+        engine,
+        format!("{DROP_TOKEN_PREFIX}{id}"),
+        serialized,
+        event,
+    )?;
 
     Ok(token)
 }
@@ -1877,6 +2067,7 @@ mod tests {
             enabled,
             quota_bytes: None,
             must_change_password: false,
+            deleted: false,
         }
     }
 
@@ -1949,5 +2140,27 @@ mod tests {
         let (again, _, _) = store.create_session(&principal).unwrap();
         store.revoke_account_sessions("ana");
         assert!(store.session_principal(&again).is_none(), "revoked");
+    }
+
+    #[test]
+    fn signing_in_over_and_over_ends_only_ones_own_sessions() {
+        let mut store = store_with(vec![account("ana", "a", true), account("bob", "b", true)]);
+        let ana = store.password_check("ana").verify("a").unwrap();
+        let bob = store.password_check("bob").verify("b").unwrap();
+        let (kept, _, _) = store.create_session(&ana).unwrap();
+        for _ in 0..MAX_SESSIONS_PER_ACCOUNT * 2 {
+            store.create_session(&bob).unwrap();
+        }
+        assert!(store.session_principal(&kept).is_some());
+        assert_eq!(store.sessions.len(), 1 + MAX_SESSIONS_PER_ACCOUNT);
+    }
+
+    /// Passwords stored by any released version must keep working.
+    #[test]
+    fn stored_password_hashes_keep_their_meaning() {
+        let stored = "argon2id$v1$5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a$77f17e47ee6aeeb98e543b56e1cf2a63bb617fc8a271047757e4efa78986e5b9";
+        assert!(verify_password_hash(stored, "localgarage-unknown-account"));
+        assert!(!verify_password_hash(stored, "another"));
+        assert!(!verify_password_hash("argon2id$v1$a\u{e9}b$00", "x"));
     }
 }

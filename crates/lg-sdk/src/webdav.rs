@@ -343,60 +343,17 @@ async fn handle_get(state: &WebDavState, clean_path: &str, headers: &HeaderMap) 
         return (StatusCode::OK, format!("Directory: /{clean_path}")).into_response();
     }
 
-    let total_size = node.size();
     let mime = guess_mime_type(node.name());
 
-    // Check Range header
-    if let Some(range_val) = headers.get("Range").and_then(|v| v.to_str().ok()) {
-        if let Some((start, mut end)) = parse_range_header(range_val, total_size) {
-            // For open-ended or large streaming ranges, cap chunk window to 16 MiB
-            // so media players (Windows Media Player, VLC, QuickTime) start playing in 0.05s.
-            let max_chunk = 16 * 1024 * 1024;
-            if end - start + 1 > max_chunk {
-                end = (start + max_chunk - 1).min(total_size.saturating_sub(1));
-            }
-
-            // Streamed through, not buffered: the window bounds how much one
-            // request asks for, never how much memory it holds.
-            let download = match state
-                .vfs
-                .client()
-                .get_range_download(clean_path, start, end)
-                .await
-            {
-                Ok(download) => download,
-                Err(error) => return upstream_failure("Failed to stream range", &error),
-            };
-            // The live response is authoritative: the listing may predate a
-            // newer, shorter version.
-            let (first, last, total) = download.content_range().unwrap_or((start, end, total_size));
-            let mut resp_headers = HeaderMap::new();
-            resp_headers.insert(
-                "Content-Type",
-                HeaderValue::from_str(mime)
-                    .unwrap_or(HeaderValue::from_static("application/octet-stream")),
-            );
-            resp_headers.insert("Accept-Ranges", HeaderValue::from_static("bytes"));
-            if let Ok(value) = HeaderValue::from_str(&format!("bytes {first}-{last}/{total}")) {
-                resp_headers.insert("Content-Range", value);
-            }
-            if let Some(len) = download.content_length() {
-                resp_headers.insert("Content-Length", HeaderValue::from(len));
-            }
-            // A short upstream body ends this response with an error, so the
-            // client sees the truncation rather than a clean short range.
-            return (
-                StatusCode::PARTIAL_CONTENT,
-                resp_headers,
-                Body::from_stream(download.into_stream()),
-            )
-                .into_response();
-        }
-    }
-
-    // Full GET: stream through. The length comes from the live response, not
-    // the cached listing, which may predate a newer version.
-    let download = match state.vfs.client().get_object_stream(clean_path).await {
+    // The daemon decides what a range means. It knows the current version,
+    // which may be longer than the cached listing says, and it checks
+    // `If-Range` against it.
+    let download = match state
+        .vfs
+        .client()
+        .get_object_as_asked(clean_path, headers)
+        .await
+    {
         Ok(download) => download,
         Err(error) => return upstream_failure("Failed to read file", &error),
     };
@@ -409,14 +366,29 @@ async fn handle_get(state: &WebDavState, clean_path: &str, headers: &HeaderMap) 
     if let Some(len) = download.content_length() {
         resp_headers.insert("Content-Length", HeaderValue::from(len));
     }
-    // A short or failed upstream body ends this response with an error
-    // rather than a clean end, so the client sees the truncation.
+    if let Some(etag) = download.content_hash().and_then(etag_header) {
+        resp_headers.insert("ETag", etag);
+    }
+    let mut status = StatusCode::OK;
+    if let Some((first, last, total)) = download.content_range() {
+        status = StatusCode::PARTIAL_CONTENT;
+        if let Ok(value) = HeaderValue::from_str(&format!("bytes {first}-{last}/{total}")) {
+            resp_headers.insert("Content-Range", value);
+        }
+    }
+    // Streamed through, not buffered. A short or failed upstream body ends
+    // this response with an error rather than a clean end, so the client sees
+    // the truncation.
     (
-        StatusCode::OK,
+        status,
         resp_headers,
         Body::from_stream(download.into_stream()),
     )
         .into_response()
+}
+
+fn etag_header(content_hash: &str) -> Option<HeaderValue> {
+    HeaderValue::from_str(&format!("\"{content_hash}\"")).ok()
 }
 
 async fn handle_head(state: &WebDavState, clean_path: &str) -> Response {
@@ -436,6 +408,11 @@ async fn handle_head(state: &WebDavState, clean_path: &str) -> Response {
             resp_headers.insert("Accept-Ranges", HeaderValue::from_static("bytes"));
             if let Ok(value) = HeaderValue::from_str(&node.size().to_string()) {
                 resp_headers.insert("Content-Length", value);
+            }
+            if let VfsNode::File { meta, .. } = &node {
+                if let Some(etag) = etag_header(&meta.content_hash) {
+                    resp_headers.insert("ETag", etag);
+                }
             }
             (StatusCode::OK, resp_headers, ()).into_response()
         }
@@ -483,18 +460,44 @@ async fn handle_delete(state: &WebDavState, clean_path: &str, headers: &HeaderMa
     if clean_path.is_empty() {
         return (StatusCode::FORBIDDEN, "Cannot delete root directory").into_response();
     }
-    if !state.locks.permits(clean_path, &submitted_tokens(headers)) {
-        return locked_response(clean_path);
-    }
-
-    match state.vfs.remove(clean_path).await {
-        Ok(true) => {
-            state.locks.clear(clean_path);
-            (StatusCode::NO_CONTENT, ()).into_response()
+    let names = match resolve(state, clean_path).await {
+        Ok(Some((_, names))) => names,
+        Ok(None) => return (StatusCode::NOT_FOUND, "Object not found").into_response(),
+        Err(error) => return upstream_failure("Lookup failed", &error),
+    };
+    let tokens = submitted_tokens(headers);
+    for path in names.iter().map(String::as_str).chain([clean_path]) {
+        if !state.locks.permits(path, &tokens) {
+            return locked_response(path);
         }
-        Ok(false) => (StatusCode::NOT_FOUND, "Object not found").into_response(),
-        Err(error) => upstream_failure("Delete failed", &error),
     }
+    match remove_all(state, &names).await {
+        Ok(()) => {
+            state.locks.clear(clean_path);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        // What is gone is in Trash; deleting again takes care of the rest.
+        Err(error) => upstream_failure("Not everything could be deleted", &error),
+    }
+}
+
+/// Delete objects and drop their locks. One that has disappeared already counts
+/// as deleted.
+async fn remove_all(state: &WebDavState, names: &[String]) -> Result<(), Error> {
+    let mut removals = stream::iter(0..names.len())
+        .map(|index| {
+            let name = &names[index];
+            async move {
+                state.vfs.remove(name).await?;
+                state.locks.clear(name);
+                Ok::<(), Error>(())
+            }
+        })
+        .buffer_unordered(WEBDAV_TRANSFER_CONCURRENCY);
+    while let Some(removed) = removals.next().await {
+        removed?;
+    }
+    Ok(())
 }
 
 async fn handle_mkcol(state: &WebDavState, clean_path: &str, headers: &HeaderMap) -> Response {
@@ -645,6 +648,15 @@ async fn transfer(
         )
             .into_response();
     }
+    // Replacing the destination would remove the source with it, and everything
+    // next to the source.
+    if clean_path.starts_with(&format!("{dest_clean}/")) {
+        return (
+            StatusCode::FORBIDDEN,
+            "The source is inside the destination",
+        )
+            .into_response();
+    }
 
     let (source_is_folder, sources) = match resolve(state, clean_path).await {
         Ok(Some(found)) => found,
@@ -701,89 +713,34 @@ async fn transfer(
         }
     }
 
-    if pairs.len() <= 1 {
-        for (source, dest) in &pairs {
-            if let Err(failure) = copy_object(state, source, dest).await {
-                return failure.into_response();
-            }
-        }
-    } else {
-        let mut copies = stream::iter(0..pairs.len())
-            .map(|idx| {
-                let (source, dest) = &pairs[idx];
-                copy_object(state, source, dest)
-            })
-            .buffer_unordered(WEBDAV_TRANSFER_CONCURRENCY);
-        while let Some(res) = copies.next().await {
-            if let Err(failure) = res {
-                return failure.into_response();
-            }
+    let mut copies = stream::iter(0..pairs.len())
+        .map(|index| {
+            let (source, dest) = &pairs[index];
+            copy_object(state, source, dest)
+        })
+        .buffer_unordered(WEBDAV_TRANSFER_CONCURRENCY);
+    while let Some(copied) = copies.next().await {
+        if let Err(failure) = copied {
+            return failure.into_response();
         }
     }
+    drop(copies);
 
-    if stale.len() <= 1 {
-        for name in &stale {
-            if let Err(error) = state.vfs.remove(name).await {
-                return upstream_failure(
-                    "The destination was written but its old contents could not be removed",
-                    &error,
-                );
-            }
-            state.locks.clear(name);
-        }
-    } else {
-        let mut removals = stream::iter(0..stale.len())
-            .map(|idx| {
-                let name = &stale[idx];
-                async move {
-                    state.vfs.remove(name).await?;
-                    state.locks.clear(name);
-                    Ok::<(), Error>(())
-                }
-            })
-            .buffer_unordered(WEBDAV_TRANSFER_CONCURRENCY);
-        while let Some(res) = removals.next().await {
-            if let Err(error) = res {
-                return upstream_failure(
-                    "The destination was written but its old contents could not be removed",
-                    &error,
-                );
-            }
-        }
+    if let Err(error) = remove_all(state, &stale).await {
+        return upstream_failure(
+            "The destination was written but its old contents could not be removed",
+            &error,
+        );
     }
-
     if remove_source {
         // The destination is committed; the move is complete only once every
-        // source is gone. A source that has already disappeared counts.
-        if pairs.len() <= 1 {
-            for (source, _) in &pairs {
-                if let Err(error) = state.vfs.remove(source).await {
-                    return upstream_failure(
-                        "Destination was written but the source could not be removed",
-                        &error,
-                    );
-                }
-                state.locks.clear(source);
-            }
-        } else {
-            let mut removals = stream::iter(0..pairs.len())
-                .map(|idx| {
-                    let (source, _) = &pairs[idx];
-                    async move {
-                        state.vfs.remove(source).await?;
-                        state.locks.clear(source);
-                        Ok::<(), Error>(())
-                    }
-                })
-                .buffer_unordered(WEBDAV_TRANSFER_CONCURRENCY);
-            while let Some(res) = removals.next().await {
-                if let Err(error) = res {
-                    return upstream_failure(
-                        "Destination was written but the source could not be removed",
-                        &error,
-                    );
-                }
-            }
+        // source is gone.
+        let sources: Vec<String> = pairs.iter().map(|(source, _)| source.clone()).collect();
+        if let Err(error) = remove_all(state, &sources).await {
+            return upstream_failure(
+                "Destination was written but the source could not be removed",
+                &error,
+            );
         }
     }
 
@@ -1106,38 +1063,6 @@ async fn handle_unlock(state: &WebDavState, clean_path: &str, headers: &HeaderMa
             "Lock token does not match a lock on this resource",
         )
             .into_response()
-    }
-}
-
-fn parse_range_header(range_str: &str, total_size: u64) -> Option<(u64, u64)> {
-    if total_size == 0 {
-        return None;
-    }
-    let s = range_str.strip_prefix("bytes=")?;
-    // Take the first range if multiple comma-separated ranges are given
-    let s = s.split(',').next()?.trim();
-    let parts: Vec<&str> = s.split('-').collect();
-    if parts.len() != 2 {
-        return None;
-    }
-    if parts[0].is_empty() {
-        // Suffix range: bytes=-1048576 (last N bytes for video moov atom)
-        let suffix_len: u64 = parts[1].parse().ok()?;
-        let start = total_size.saturating_sub(suffix_len);
-        let end = total_size.saturating_sub(1);
-        Some((start, end))
-    } else {
-        let start: u64 = parts[0].parse().ok()?;
-        let end: u64 = if parts[1].is_empty() {
-            total_size.saturating_sub(1)
-        } else {
-            parts[1].parse().ok()?
-        };
-        if start <= end && start < total_size {
-            Some((start, end.min(total_size.saturating_sub(1))))
-        } else {
-            None
-        }
     }
 }
 

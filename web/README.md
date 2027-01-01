@@ -26,7 +26,7 @@ on Android.
 The development server proxies `/v1/*` to `LG_DAEMON_URL` (default
 `http://127.0.0.1:7700`) and serves the embedded-style `/app` routes locally.
 For a production bundle, run `bun run build`; the generated `app.js` and
-`app.css` are embedded into `lgd` at compile time.
+`app.css` are embedded into the daemon at compile time.
 
 Commit the rebuilt files with the source change. CI rebuilds them and fails if
 they differ, and the minified output changes between Bun versions, so build with

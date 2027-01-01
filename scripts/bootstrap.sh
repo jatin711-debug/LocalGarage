@@ -141,13 +141,13 @@ if [ "$mode" = setup ] || [ "$mode" = start ]; then
       --admin-username "$admin_username" --admin-password-stdin
     has_vault=1
     echo "Administrator password (save it now): $password"
+    echo "Minting a user-scoped administrator token..."
+    echo "Administrator API token (save it now): $(mint_admin_token)"
   else
     echo "Vault already initialized at $data_dir_abs; administrator password unchanged."
+    echo "For another administrator API token: make token"
   fi
 
-  echo "Minting a user-scoped administrator token..."
-  admin_token=$(mint_admin_token)
-  echo "Administrator API token (save it now): $admin_token"
   echo "Embedded dashboard: http://127.0.0.1:${bind_addr##*:}/app"
 fi
 

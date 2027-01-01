@@ -1,13 +1,15 @@
-# LocalGarage (`lg`) — v0.11.2
+# LocalGarage (`lg`) — v0.12.0
 
 [![Rust](https://img.shields.io/badge/rust-stable-brightgreen.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.11.2-blue.svg)](https://github.com/jatin711-debug/LocalGarage/releases)
+[![Release](https://img.shields.io/badge/version-v0.12.0-blue.svg)](https://github.com/jatin711-debug/LocalGarage/releases)
 
 > **A durable, content-addressed storage engine and private cloud in a single binary.**  
 > Turn any ordinary machine — Linux box, Windows PC, macOS, NAS, Raspberry Pi, or Android phone (Termux) — into a bitrot-proof, verifiable, searchable storage node for your LAN and personal devices.
 
-> ⚠️ **Early-stage software.** LocalGarage is a 0.x project: commands, the API and on-disk formats can still change between releases. It is tested hard against crashes and corruption, but one node is never a backup. Keep a separate copy of anything you cannot replace, and read [SECURITY.md](SECURITY.md) before exposing a node to the internet.
+> ⚠️ **Not 1.0 yet.** Commands and the API can still change between 0.x releases; [COMPATIBILITY.md](docs/COMPATIBILITY.md) says what will stay the same from 1.0 on, and that your vault stays readable. LocalGarage is tested hard against crashes, power cuts and corruption, but one node is never a backup. Keep a separate copy of anything you cannot replace, and read [SECURITY.md](SECURITY.md) before exposing a node to the internet.
+
+> 🧪 **Experimental** means what it says: useful, off unless you turn it on, less tested, and free to change or go away. It covers search by meaning, people in photos, a second node, and mounting as a folder. [The full list](docs/COMPATIBILITY.md#experimental).
 
 > 📚 **New here?** Explore the [architecture guide](docs/ARCHITECTURE.md), the [documentation index](docs/README.md), and the locked [system design](DESIGN.md).
 
@@ -30,12 +32,13 @@ Every file is split into content-addressed **BLAKE3** chunks, committed through 
 | Use Case | How LocalGarage Helps |
 |---|---|
 | **Private Family & Personal Cloud** | Multi-user local accounts (Argon2id), per-user logical quotas, on-demand photo thumbnails, full-resolution lightbox viewer, native HTTP Range video streaming, and a 30-day Trash bin. |
-| **Local AI Semantic Search & Smart Filters** | Connect an optional HTTP embedder such as [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) (via Ollama or any OpenAI-compatible `/v1/embeddings` endpoint) to search photos and documents by meaning (*"dog"*, *"receipts"*, *"passport"*, *"sunset"*) — even when files have opaque names like `IMG_4821.jpg` — plus one-click Smart Filter Chips. |
+| **Local AI Semantic Search & Smart Filters** (experimental) | Connect an optional HTTP embedder such as [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) (via Ollama or any OpenAI-compatible `/v1/embeddings` endpoint) to search photos and documents by meaning (*"dog"*, *"receipts"*, *"passport"*, *"sunset"*) — even when files have opaque names like `IMG_4821.jpg` — plus one-click Smart Filter Chips. |
 | **Photos on the Day You Took Them** | The timeline runs newest first across the whole library, using the date saved by the camera in JPEG, PNG and WebP photos. Works without any extra server; other files, and photos in encrypted vaults, use the upload date. |
-| **Find People in Your Photos** | Name a face once and see every photo that person is in. Faces are found by an optional server you run yourself, and names stay private to each account. |
+| **Find People in Your Photos** (experimental) | Name a face once and see every photo that person is in. Faces are found by an optional server you run yourself, and names stay private to each account. |
 | **Bitrot-Proof Homelab / Pi / Termux NAS** | Runs comfortably on Raspberry Pis and Android/Termux. Every read is BLAKE3-verified *before* a single byte reaches the client; background scrubbers detect disk corruption and packfiles prevent inode exhaustion on millions of small files. |
-| **Zero-RPO Two-Node & WAN Backups** | Mirror a primary to a local follower asynchronously or with **zero-RPO synchronous replication**, or sync across the internet with TLS-pinned `lg-ticket://` WAN P2P tickets. |
-| **Encrypted Vaults & Scoped Drop Links** | Optional zero-knowledge ChaCha20-Poly1305 at-rest encryption, shareable capped Drop upload links for receiving files safely, and loopback WebDAV mounting (`lg mount`) for desktop file explorers. |
+| **Verified Backups** | `lg backup` copies a running vault and compares every file with its hash. Overwritten and deleted files stay for 30 days. |
+| **A Second Node** (experimental) | Mirror a node to another one, asynchronously or before each write is acknowledged, in your network or across the internet with TLS-pinned `lg-ticket://` tickets. |
+| **Encrypted Vaults & Scoped Drop Links** | Optional encryption of file contents on the disk (ChaCha20-Poly1305; names, sizes and hashes stay readable), shareable capped Drop upload links for receiving files safely, and mounting as a folder on your desktop (`lg mount`, experimental). |
 | **Developer, Dataset & ML Artifact Store** | HTTP/2 + Range reads (`206 Partial Content`), idempotent retries, resumable multi-gigabyte uploads, and official **Rust**, **Python** (stdlib-only), and **TypeScript** SDKs. |
 
 ---
@@ -105,9 +108,22 @@ Every file is split into content-addressed **BLAKE3** chunks, committed through 
 
 ---
 
-## Quick Start (60 Seconds)
+## Quick Start
 
-### Option 1: One-Command Local Deployment
+### Option 1: Download
+
+Get the file for your system from the [releases page](https://github.com/jatin711-debug/LocalGarage/releases/latest): Linux (x86-64, and ARM64 such as a Raspberry Pi with a 64-bit system), Windows or macOS. Unpack it, and in that folder:
+
+```bash
+printf '%s\n' 'use-a-long-local-password' | ./lg init ./my-storage --admin-username admin --admin-password-stdin
+./lg serve ./my-storage
+```
+
+Open **`http://127.0.0.1:7700/app`** and sign in as `admin`. To start it with your computer, see what `lg service generate ./my-storage` prints.
+
+[UPGRADING.md](docs/UPGRADING.md) explains how to check a download, update, and go back.
+
+### Option 2: One Command, from Source
 
 On Linux, macOS, or Android/Termux:
 ```bash
@@ -132,7 +148,7 @@ make up DATA_DIR=./vault BACKUP_ROOT=/mnt/localgarage-backups
 make doctor DATA_DIR=./vault JSON=1
 ```
 
-### Option 2: Manual 3-Step Setup
+### Option 3: Step by Step, from Source
 
 Build from source (Rust 1.89+):
 ```bash
@@ -162,7 +178,7 @@ Open **`http://127.0.0.1:7700/app`** in your browser to sign in.
 
 ---
 
-## Optional Multimodal Semantic Search (`google/embeddinggemma-2`)
+## Semantic Search (experimental, `google/embeddinggemma-2`)
 
 LocalGarage keeps its single binary tiny and dependency-free by delegating embeddings to an **optional external HTTP embedder** — designed for multimodal models like [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2) running locally via Ollama, llama.cpp, vLLM, or any OpenAI-compatible `/v1/embeddings` server.
 
@@ -220,7 +236,7 @@ Once enabled:
   ```
 - If the embedder goes offline, queries gracefully fall back to lexical search without errors.
 
-### People (preview)
+### People (experimental)
 
 Pass `--faces-url` to have an external face server find the faces in JPEG, PNG and WebP photos. Name one face and LocalGarage recognizes that person in your other photos. In either dashboard, open a photo and choose a face under it to name it; **People** in the menu then lists everyone, and choosing someone shows only their photos, which you can search as usual.
 
@@ -320,29 +336,32 @@ Shortcuts: `1`–`5` or `Tab` to switch views, `j/k` to move, `/` to filter, `R`
 - `lg init <PATH> [--admin-username <USER>] [--admin-password-stdin] [--allow-unsafe-filesystem]` — Initialize a vault (refuses network mounts and, unless opted in, FAT32/exFAT).
 - `lg serve <PATH> [OPTIONS]` — Start the HTTP/2 + optional TLS daemon:
   - `--bind <ADDR>` (default `127.0.0.1:7700`), `--tls`, `--allow-insecure-cookies`, `--allow-anonymous`, `--backup-root <DIR>`, `--auto-remote`
-  - **Encryption**: `--passphrase <STR>` / `LG_PASSPHRASE`, `--key-file <FILE>` / `LG_ENCRYPTION_KEY`
-  - **Semantic Search**: `--embedder-url <URL>` / `LG_EMBEDDER_URL`, `--embedder-model <MODEL>` / `LG_EMBEDDER_MODEL`, `--embedder-dim <128|256|512|768>` / `LG_EMBEDDER_DIM`, `--embedder-api-key <KEY>` / `LG_EMBEDDER_API_KEY`, `--embedder-allow-encrypted`
-  - **People**: `--faces-url <URL>` / `LG_FACES_URL`, `--faces-model <MODEL>` / `LG_FACES_MODEL`, `--faces-match-threshold <0-1>` / `LG_FACES_MATCH_THRESHOLD`, `--faces-api-key <KEY>` / `LG_FACES_API_KEY`, `--faces-allow-encrypted`
-  - **Async Follower**: `--follow <URL> --follow-token <TOKEN> [--follow-ca-cert <PEM> | --follow-insecure]`
-  - **Sync Zero-RPO Replication**: `--sync-replication-to <URL> --sync-token <TOKEN>` (primary) and `--accept-sync-replication` (follower)
+  - **Integrity scrub**: `--scrub-interval-hours <N>` (default 168, `0` = off), `--scrub-rate <MB/s>` (default 10, `0` = unlimited)
+  - **Encryption**: `--passphrase <STR>` / `LG_PASSPHRASE`, `--key-file <FILE>` / `LG_KEY_FILE` (64 hex digits, a passphrase, or 32 raw bytes), or `LG_ENCRYPTION_KEY`. Once a vault is encrypted, the daemon refuses to start with a different key or with none
+  - **Semantic Search** (experimental): `--embedder-url <URL>` / `LG_EMBEDDER_URL`, `--embedder-model <MODEL>` / `LG_EMBEDDER_MODEL`, `--embedder-dim <128|256|512|768>` / `LG_EMBEDDER_DIM`, `--embedder-api-key <KEY>` / `LG_EMBEDDER_API_KEY`, `--embedder-allow-encrypted`
+  - **People** (experimental): `--faces-url <URL>` / `LG_FACES_URL`, `--faces-model <MODEL>` / `LG_FACES_MODEL`, `--faces-match-threshold <0-1>` / `LG_FACES_MATCH_THRESHOLD`, `--faces-api-key <KEY>` / `LG_FACES_API_KEY`, `--faces-allow-encrypted`
+  - **A second node, as a copy** (experimental): `--follow <URL> --follow-token <TOKEN> [--follow-ca-cert <PEM> | --follow-insecure]`
+  - **A second node, before each write is acknowledged** (experimental): `--sync-replication-to <URL> --sync-token <TOKEN>` (primary) and `--accept-sync-replication` (follower)
 - `lg status <PATH>` / `lg doctor <PATH> [--json]` — Inspect node health, LSN, index cursor, and payload integrity.
-- `lg promote <PATH>` — Promote a follower node to an independent writable primary.
+- `lg promote <PATH>` — Promote a follower node to an independent writable primary (experimental).
 
 ### Maintenance, Backup & Recovery
 - `lg pack <PATH> [--max-size <BYTES>]` — Pack small loose blobs (default ≤256 KiB) into `.pack` containers.
-- `lg scrub <PATH>` — Cryptographic BLAKE3 + CRC32C check across all loose, packed, and inline payloads.
-- `lg gc <PATH> [--apply]` — Preview (default) or reclaim unreferenced chunks past the 30-day grace period.
+- `lg scrub <PATH>` — Cryptographic BLAKE3 + CRC32C check across all loose, packed, and inline payloads, and the closed journal segments.
+- `lg versions list|restore|purge <URL> <NAME> [NUMBER]` — See what a file contained before it was overwritten, and bring it back. `lg get --object-version <NUMBER>` downloads one.
+- `lg gc <PATH> [--apply]` — Preview (default) or purge Trash and earlier versions past 30 days, then reclaim unreferenced chunks past the 30-day grace period.
 - `lg compact <PATH> [--older-than-secs <SECS>]` — Copy live journal records forward and drop old segments.
-- `lg rebuild-index <PATH>` — Rebuild `index.db` from LSN 0 by replaying the journal.
-- `lg backup start|status|verify` and `lg restore <BUNDLE_DIR> <EMPTY_TARGET_DIR>` — Verified online backups and full-scrub restores onto a clean target.
+- `lg rebuild-index <PATH>` — Rebuild `index.db` from LSN 0 by replaying the journal. Refuses if acknowledged history is damaged or missing; `--salvage-journal` accepts that loss and keeps the cut history as `*.orphan`.
+- `lg backup start|status`, `lg verify-backup <BUNDLE_DIR>` and `lg restore <BUNDLE_DIR> <EMPTY_TARGET_DIR>` — Verified online backups and full-scrub restores onto a clean target.
 
-### Accounts, Tokens, Data, WebDAV & P2P
+### Accounts, Tokens and Data
 - `lg user create|list|token|disable|enable|reset-password|delete` — Manage local accounts, quotas, and user-scoped tokens.
-- `lg token mint|list|revoke` — Mint service/replication tokens (`--replication`, `--replication-push`).
-- `lg put|get|list|delete|health|metrics|audit` — Fast streaming CLI client operations (reads `LG_TOKEN`).
-- `lg mount <ENDPOINT> <MOUNT_PATH> [--token <TOKEN>] [--read-only]` — Private loopback WebDAV bridge with per-mount credentials.
-- `lg p2p ticket <PATH>` / `lg p2p sync <PATH> <TICKET>` / `lg discover` — TLS-pinned WAN P2P sync and LAN UDP discovery.
-- `lg tls fingerprint <PATH>` / `lg service generate <PATH> --target systemd|launchd|windows`.
+- `lg token mint|list|revoke <URL|PATH>` — Manage bearer tokens on a running node (`--token`/`LG_TOKEN`, or `--admin-username <USER> --admin-password-stdin`, which needs HTTPS, this machine, or `--insecure`) or in the directory of a stopped one. `--user <NAME>` limits a token to one account; `--replication`, `--replication-push` mint replication credentials.
+- `lg put|get|list|delete|health|metrics|audit` — Fast streaming CLI client operations (reads `LG_TOKEN`). `lg put <URL> <NAME> -` stores what comes through a pipe.
+- `lg mount <ENDPOINT> <MOUNT_PATH> [--token <TOKEN>] [--read-only]` — Private loopback WebDAV bridge with per-mount credentials (experimental).
+- `lg p2p ticket <PATH>` / `lg p2p sync <PATH> <TICKET>` / `lg discover` — TLS-pinned WAN P2P sync and LAN UDP discovery (experimental).
+- `lg service generate <PATH> [--user <NAME>] [--key-file <FILE>] [--target systemd|launchd|windows]` — Print what starts the daemon with the system, and how to install it.
+- `lg tls fingerprint <PATH>`
 
 ---
 
@@ -365,9 +384,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Python (`sdk/python`)
 ```python
-from localgarage import Client
+from localgarage import LocalGarageClient
 
-with Client("http://127.0.0.1:7700", token="YOUR_TOKEN") as client:
+with LocalGarageClient("http://127.0.0.1:7700", token="YOUR_TOKEN") as client:
     client.put_file("photos/trip.jpg", "./trip.jpg")
     for chunk in client.iter_bytes("photos/trip.jpg"):
         process(chunk)
@@ -377,29 +396,23 @@ with Client("http://127.0.0.1:7700", token="YOUR_TOKEN") as client:
 ```ts
 import { LocalGarageClient } from "./sdk/typescript/src/index";
 
-const client = new LocalGarageClient({ baseUrl: "http://127.0.0.1:7700", token: "YOUR_TOKEN" });
-await client.put("notes/todo.txt", new TextEncoder().encode("Ship v0.11.2"));
+const client = new LocalGarageClient({ endpoint: "http://127.0.0.1:7700", token: "YOUR_TOKEN" });
+await client.put("notes/todo.txt", new TextEncoder().encode("Ship it"));
 const bytes = await client.get("notes/todo.txt");
 ```
 
 ---
 
-## REST API Overview
+## REST API
 
-Authenticate via `Authorization: Bearer <TOKEN>` or browser session cookie (`POST /v1/auth/login` + `X-CSRF-Token` on writes):
+**[docs/API.md](docs/API.md)** is the contract: every request, field and error that stays the same within 1.x. In short:
 
-- **Objects**: `PUT /v1/objects/{*name}` (supports `x-lg-idempotency-key`), `GET /v1/objects/{*name}` (supports `Range`), `HEAD /v1/objects/{*name}`, `DELETE /v1/objects/{*name}`, `GET /v1/objects?kind=&q=&mode=&tag=&person=&min_score=&prefix=&after=&limit=`.
-- **Semantic Search**: `GET /v1/search/status`, `POST /v1/search/reindex`.
-- **Face Detection**: `GET /v1/faces/objects/{*name}` (boxes only, never vectors), `GET /v1/faces/status` and `POST /v1/faces/rescan` (both admin only).
-- **People**: `GET|POST /v1/people`, `PATCH|DELETE /v1/people/{id}`, `POST /v1/people/{id}/confirm`, `POST /v1/people/{id}/reject`.
-- **Resumable Uploads**: `POST /v1/uploads/sessions`, `PUT /v1/uploads/sessions/{id}/chunks/{seq}`, `GET /v1/uploads/sessions/{id}`, `POST /v1/uploads/sessions/{id}/commit`, `DELETE /v1/uploads/sessions/{id}`.
-- **Trash**: `GET /v1/trash`, `POST /v1/trash/restore`, `POST /v1/trash/restore-all`, `POST /v1/trash/purge`, `DELETE /v1/trash`.
-- **System & Admin**: `GET /v1/health`, `GET /v1/metrics` (Prometheus format, admin only), `GET /v1/system/diagnostics`, `POST /v1/system/{pack,scrub,gc,compact,backups}`, `GET /v1/admin/{users,audit}`.
+```bash
+curl -H "Authorization: Bearer $LG_TOKEN" -T trip.jpg http://127.0.0.1:7700/v1/objects/photos/trip.jpg
+curl -H "Authorization: Bearer $LG_TOKEN" http://127.0.0.1:7700/v1/objects?prefix=photos/
+```
 
-Structured JSON errors (`{"error": "...", "kind": "<slug>"}`):
-- `503 index_behind` (`"committed": true`, `"durable_through_lsn"`) — write **is durable**; retry with the same `x-lg-idempotency-key`.
-- `503 index_stale` / `503 upload_raced` — nothing committed; safe to retry.
-- `409 maintenance_deferred`, `429 rate_limited`, `413 too_large`, `507 out_of_space` — refused, nothing committed.
+Every error is `{"error": "a sentence", "kind": "a_word"}`. A write is answered with success only after it is on the disk.
 
 ---
 
@@ -413,11 +426,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 # Full workspace tests (including restore drill)
 cargo test --workspace
 
-# Crash-injection failpoint suite (kills real child processes mid-write and checks Delete Test rebuilds)
+# Crash suite (kills real processes mid-write, and cuts the power at every flush)
 cargo test -p lg-testkit --profile crash
 
 # Extended deterministic restart soak (nightly/release)
 cargo test -p lg-testkit --profile crash --test crash -- --ignored --nocapture
+
+# Update a vault from an older version and take it back
+bash scripts/compat.sh <older lg> target/release/lg
 
 # Frontend & SDK suites
 (cd web && bun run typecheck && bun run build && bun run desktop:build && bun run bundle:check)

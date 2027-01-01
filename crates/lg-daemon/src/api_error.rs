@@ -18,11 +18,13 @@
 //! original result instead of writing twice. `index_stale` (nothing was
 //! committed; the index could not catch up) takes the same retry.
 
+use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use lg_core::Error;
 use serde_json::json;
+use std::io::ErrorKind;
 
 #[derive(Debug)]
 pub struct ApiError {
@@ -60,8 +62,35 @@ impl ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "not_found", message)
     }
 
-    pub fn payload_too_large(message: impl Into<String>) -> Self {
-        ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", message)
+    pub fn too_large(message: impl Into<String>) -> Self {
+        ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", message)
+    }
+
+    /// There is room on the node, but not for this account or Drop link.
+    pub fn quota_exceeded(message: impl Into<String>) -> Self {
+        ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "quota_exceeded", message)
+    }
+
+    /// Nothing more can be stored until the daemon opens the vault again.
+    pub fn journal_unusable(error: &Error) -> Self {
+        tracing::error!(%error, "the journal cannot be written; restart the daemon");
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "journal_unusable",
+            "this node could not write to its disk and accepts no more changes; \
+             make sure the disk has room, then restart it",
+        )
+    }
+
+    /// An upload that failed. Its size is limited by the smaller of `maximum`,
+    /// which holds for every object, and what is left of a quota.
+    pub fn of_upload(error: Error, maximum: u64) -> Self {
+        match error {
+            Error::ObjectTooLarge { max, .. } if max < maximum => ApiError::quota_exceeded(
+                "this does not fit in what is left of the account's storage limit",
+            ),
+            error => error.into(),
+        }
     }
 
     /// The engine lock was poisoned by a panic. In-memory writer state may no
@@ -83,6 +112,13 @@ impl ApiError {
             None => "mutations not permitted on follower replica".to_string(),
         };
         ApiError::new(StatusCode::FORBIDDEN, "read_only_replica", msg)
+    }
+
+    /// Everything this needs is in use right now.
+    pub fn busy(message: impl Into<String>) -> Self {
+        let mut error = ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy", message);
+        error.retry_after_secs = Some(5);
+        error
     }
 
     pub fn rate_limited(retry_after_secs: u64, message: impl Into<String>) -> Self {
@@ -113,6 +149,47 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Give an error that did not come from a handler, such as a path that does not
+/// exist or a body that is not the expected JSON, the same form as all others.
+pub(crate) async fn in_json(response: Response) -> Response {
+    let (status, kind) = match response.status() {
+        status if !status.is_client_error() && !status.is_server_error() => return response,
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+            (StatusCode::BAD_REQUEST, "bad_request")
+        }
+        status @ StatusCode::NOT_FOUND => (status, "not_found"),
+        status @ StatusCode::METHOD_NOT_ALLOWED => (status, "method_not_allowed"),
+        status @ StatusCode::PAYLOAD_TOO_LARGE => (status, "too_large"),
+        status @ StatusCode::UNSUPPORTED_MEDIA_TYPE => (status, "unsupported_media_type"),
+        status @ StatusCode::RANGE_NOT_SATISFIABLE => (status, "range_not_satisfiable"),
+        status if status.is_client_error() => (status, "bad_request"),
+        status => (status, "internal"),
+    };
+    let is_json = |value: &axum::http::HeaderValue| value.as_bytes() == b"application/json";
+    if response.headers().get(CONTENT_TYPE).is_some_and(is_json) {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let text = axum::body::to_bytes(body, 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let message = match String::from_utf8_lossy(&text).trim() {
+        "" => status
+            .canonical_reason()
+            .unwrap_or_default()
+            .to_ascii_lowercase(),
+        text => text.to_string(),
+    };
+    // `Allow`, `Content-Range` and the like stay.
+    let mut response = ApiError::new(status, kind, message).into_response();
+    for (name, value) in &parts.headers {
+        if name != CONTENT_TYPE && name != CONTENT_LENGTH {
+            response.headers_mut().append(name, value.clone());
+        }
+    }
+    response
+}
+
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
         ApiError::from(&error)
@@ -129,10 +206,11 @@ impl From<&Error> for ApiError {
             Error::IndexStale { .. } | Error::IndexGap { .. } => {
                 (S::SERVICE_UNAVAILABLE, "index_stale")
             }
-            Error::JournalUnusable { .. } => (S::SERVICE_UNAVAILABLE, "journal_unusable"),
+            Error::JournalUnusable { .. } => return ApiError::journal_unusable(error),
             // Nothing was committed; an immediate retry is expected to work.
             Error::StagedChunkVanished { .. } => (S::SERVICE_UNAVAILABLE, "upload_raced"),
             Error::MaintenanceHeld { .. } => (S::CONFLICT, "maintenance_deferred"),
+            Error::JournalSetAside { .. } => (S::CONFLICT, "journal_set_aside"),
 
             // Damage the caller cannot do anything about, but must not be told
             // is merely "not found".
@@ -145,11 +223,26 @@ impl From<&Error> for ApiError {
             Error::Journal(_) => (S::INTERNAL_SERVER_ERROR, "journal_damaged"),
 
             Error::OutOfSpace { .. } => (S::INSUFFICIENT_STORAGE, "out_of_space"),
+            Error::Io { source, .. } if source.kind() == ErrorKind::StorageFull => {
+                tracing::error!(%error, "the disk is full");
+                return ApiError::new(
+                    S::INSUFFICIENT_STORAGE,
+                    "out_of_space",
+                    "the disk of this node is full",
+                );
+            }
             Error::HistoryUnavailable { .. } => (S::CONFLICT, "replication_resync_required"),
             Error::LsnGap { .. } => (S::CONFLICT, "replication_lsn_gap"),
             Error::ReplicationDiverged { .. } => (S::CONFLICT, "replication_history_diverged"),
-            Error::SessionChunkTooLarge { .. } => (S::PAYLOAD_TOO_LARGE, "too_large"),
+            Error::SessionChunkTooLarge { .. } | Error::TooManyChunks { .. } => {
+                (S::PAYLOAD_TOO_LARGE, "too_large")
+            }
             Error::ObjectTooLarge { .. } => (S::PAYLOAD_TOO_LARGE, "too_large"),
+
+            // Nothing was written. The operator has to restart with the key.
+            Error::VaultLocked | Error::VaultKeyMismatch | Error::KeyRequired => {
+                (S::SERVICE_UNAVAILABLE, "vault_locked")
+            }
 
             Error::ReservedMetaKey { .. } => (S::BAD_REQUEST, "reserved_meta_key"),
             Error::InlineTooLarge { .. } | Error::RecordTooLarge { .. } => {
@@ -171,10 +264,25 @@ impl From<&Error> for ApiError {
             _ => (None, None),
         };
 
+        // What is wrong inside the node is for whoever runs it. The details name
+        // files on its disk.
+        let message = match kind {
+            "data_corrupt" | "data_missing" | "manifest_mismatch" => {
+                tracing::error!(%error, "a stored object is damaged");
+                "the object is damaged on the disk of this node; upload it again if you have a copy"
+                    .to_string()
+            }
+            "internal" | "index_corrupt" | "journal_damaged" => {
+                tracing::error!(%error, kind, "a request failed");
+                "something is wrong on this node; its log says what".to_string()
+            }
+            _ => error.to_string(),
+        };
+
         ApiError {
             status,
             kind,
-            message: error.to_string(),
+            message,
             retry_after_secs,
             durable_through_lsn,
         }
