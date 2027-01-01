@@ -328,6 +328,62 @@ async fn a_retry_with_the_same_idempotency_key_does_not_write_twice() {
     assert_eq!(first["version"], retry["version"]);
 }
 
+/// Conditions used to be ignored: a client that asked not to overwrite a file
+/// overwrote it, and one part of a file replaced the whole.
+#[tokio::test]
+async fn a_change_meant_for_another_version_is_refused() {
+    let h = open_daemon();
+    let change = |method: &'static str, conditions: &'static [(&'static str, &'static str)]| {
+        let mut request = h.request(method, "/v1/objects/doc").body(payload(5_000));
+        for (name, value) in conditions {
+            request = request.header(name, value);
+        }
+        let h = &h;
+        async move {
+            let (status, body, _) = h.send(request.build()).await;
+            (status, json(&body))
+        }
+    };
+    const FAILED: StatusCode = StatusCode::PRECONDITION_FAILED;
+    let absent: &[_] = &[("if-none-match", "*")];
+
+    assert_eq!(change("PUT", &[("if-match", "*")]).await.0, FAILED);
+    let (status, first) = change("PUT", absent).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, refused) = change("PUT", absent).await;
+    assert_eq!(status, FAILED);
+    assert_eq!(refused["kind"], "precondition_failed");
+
+    let other: &[_] = &[("if-match", "\"00\", \"01\"")];
+    assert_eq!(change("PUT", other).await.0, FAILED);
+    assert_eq!(change("DELETE", other).await.0, FAILED);
+    let part: &[_] = &[("content-range", "bytes 0-4999/10000")];
+    assert_eq!(change("PUT", part).await.0, StatusCode::BAD_REQUEST);
+    let (_, _, headers) = h.get("doc").await;
+    assert_eq!(headers["x-lg-version"], "1", "nothing was changed");
+
+    let etag = format!("\"00\", \"{}\"", first["content_hash"].as_str().unwrap());
+    let request = h
+        .request("PUT", "/v1/objects/doc")
+        .header("if-match", &etag)
+        .body(b"second".to_vec());
+    let (status, body, _) = h.send(request.build()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(json(&body)["version"], 2);
+
+    // Sent again because the answer was lost: it did what was asked.
+    for name in ["new", "new"] {
+        let request = h
+            .request("PUT", &format!("/v1/objects/{name}"))
+            .header("if-none-match", "*")
+            .header("x-lg-idempotency-key", "one")
+            .body(payload(5_000));
+        let (status, body, _) = h.send(request.build()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(json(&body)["version"], 1);
+    }
+}
+
 // ---- listing ----
 
 #[tokio::test]
@@ -758,6 +814,14 @@ async fn multipart_upload_session_stages_and_commits_over_http() {
     let stat = json(&b_stat);
     assert_eq!(stat["bytes"], 110_000);
     assert_eq!(stat["chunk_count"], 2);
+    // Enough to go on after losing the connection.
+    for (seq, staged) in [&b0, &b1].into_iter().enumerate() {
+        let staged = json(staged);
+        assert_eq!(stat["chunks"][seq]["seq"], seq);
+        assert_eq!(stat["chunks"][seq]["hash"], staged["hash"]);
+        assert_eq!(stat["chunks"][seq]["len"], staged["len"]);
+    }
+    assert_eq!(stat["chunks"][1]["len"], 60_000);
 
     // 4. Commit session
     let req_commit = h

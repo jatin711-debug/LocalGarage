@@ -1062,12 +1062,24 @@ pub fn generate_temporary_password() -> Result<String> {
 /// Validate password length and compute its Argon2id verifier off the engine
 /// lock. Pass the resulting encoded hash into the `*_with_hash` account helpers.
 pub fn hash_password_for_storage(password: &str) -> Result<String> {
+    check_password(password)?;
+    hash_password(password)
+}
+
+fn check_password(password: &str) -> Result<()> {
     if password.len() < 12 {
         return Err(lg_core::Error::InvalidInput(
             "password must be at least 12 bytes".to_string(),
         ));
     }
-    hash_password(password)
+    Ok(())
+}
+
+/// Whether an account could be created with this name and password, as far as
+/// that can be said without looking at the others.
+pub fn check_new_account(username: &str, password: &str) -> Result<()> {
+    normalize_username(username)?;
+    check_password(password)
 }
 
 /// Create an account with a one-time password and an attributed audit event.

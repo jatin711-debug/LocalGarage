@@ -285,6 +285,17 @@ pub struct Session {
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
     pub bytes: u64,
+    pub crypto_scheme: u8,
+}
+
+impl Session {
+    /// Bytes the client sent for a chunk that takes up `stored` bytes.
+    pub fn sent_len(&self, stored: u32) -> u32 {
+        match self.crypto_scheme {
+            0 => stored,
+            _ => stored.saturating_sub(crate::crypto::CRYPTO_OVERHEAD as u32),
+        }
+    }
 }
 
 /// Reference state for one chunk.
@@ -1278,7 +1289,7 @@ impl Index {
         Ok(self
             .conn
             .query_row(
-                "SELECT session_id, name, created_at, updated_at, bytes
+                "SELECT session_id, name, created_at, updated_at, bytes, crypto_scheme
                  FROM upload_sessions WHERE session_id = ?1",
                 params![session_id],
                 read_session,
@@ -1288,7 +1299,7 @@ impl Index {
 
     pub fn sessions(&self) -> Result<Vec<Session>> {
         let mut stmt = self.conn.prepare(
-            "SELECT session_id, name, created_at, updated_at, bytes
+            "SELECT session_id, name, created_at, updated_at, bytes, crypto_scheme
              FROM upload_sessions ORDER BY created_at",
         )?;
         let rows = stmt.query_map([], read_session)?;
@@ -1299,7 +1310,7 @@ impl Index {
     /// staging directories behind them.
     pub fn sessions_idle_since(&self, cutoff_ms: u64) -> Result<Vec<Session>> {
         let mut stmt = self.conn.prepare(
-            "SELECT session_id, name, created_at, updated_at, bytes
+            "SELECT session_id, name, created_at, updated_at, bytes, crypto_scheme
              FROM upload_sessions WHERE updated_at <= ?1 ORDER BY updated_at",
         )?;
         let rows = stmt.query_map(params![i64_of(cutoff_ms)], read_session)?;
@@ -2684,6 +2695,7 @@ fn read_session(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         created_at_unix_ms: row.get::<_, i64>(2)? as u64,
         updated_at_unix_ms: row.get::<_, i64>(3)? as u64,
         bytes: row.get::<_, i64>(4)? as u64,
+        crypto_scheme: row.get::<_, i64>(5)? as u8,
     })
 }
 
@@ -3124,7 +3136,7 @@ impl IndexReader {
     pub fn session(&self, session_id: &str) -> Result<Option<Session>> {
         self.conn
             .query_row(
-                "SELECT session_id, name, created_at, updated_at, bytes
+                "SELECT session_id, name, created_at, updated_at, bytes, crypto_scheme
                  FROM upload_sessions WHERE session_id = ?1",
                 params![session_id],
                 read_session,
@@ -3442,6 +3454,14 @@ impl IndexReader {
             }
         }
         Ok(out)
+    }
+
+    /// Whether any version of any object, in Trash too, has this content.
+    pub fn is_content_known(&self, content_hash: &Blake3) -> Result<bool> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM object_versions WHERE content_hash = ?1)",
+        )?;
+        Ok(stmt.query_row([&content_hash.as_bytes()[..]], |row| row.get(0))?)
     }
 
     /// Photos to give to [`Index::prune_photo_dates`]. This visits every date,

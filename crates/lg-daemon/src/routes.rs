@@ -113,6 +113,66 @@ fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
     })
 }
 
+/// What a request that changes an object expects to find there, from its
+/// `If-Match` and `If-None-Match`.
+#[derive(Default)]
+struct WriteCondition {
+    if_match: Option<String>,
+    if_none_match: Option<String>,
+}
+
+impl WriteCondition {
+    fn of(headers: &HeaderMap) -> Self {
+        let list = |name| {
+            let values: Vec<_> = headers
+                .get_all(name)
+                .iter()
+                .map(|value| String::from_utf8_lossy(value.as_bytes()))
+                .collect();
+            (!values.is_empty()).then(|| values.join(","))
+        };
+        WriteCondition {
+            if_match: list(header::IF_MATCH),
+            if_none_match: list(header::IF_NONE_MATCH),
+        }
+    }
+
+    /// Check against the current version. Only what is checked under the
+    /// engine together with the change itself says anything about the change.
+    fn check(&self, engine: &DaemonEngine, name: &str) -> ApiResult<()> {
+        if self.if_match.is_none() && self.if_none_match.is_none() {
+            return Ok(());
+        }
+        let current = engine
+            .head(name)?
+            .map(|head| format!("\"{}\"", head.content_hash.to_hex()));
+        let listed = |list: &str| {
+            let Some(current) = current.as_deref() else {
+                return false;
+            };
+            list.split(',').any(|tag| {
+                let tag = tag.trim();
+                tag == "*" || tag == current
+            })
+        };
+        if self.if_match.as_deref().is_some_and(|list| !listed(list)) {
+            return Err(ApiError::new(
+                StatusCode::PRECONDITION_FAILED,
+                "precondition_failed",
+                "the object is not the version this change was meant for",
+            ));
+        }
+        if self.if_none_match.as_deref().is_some_and(listed) {
+            return Err(ApiError::new(
+                StatusCode::PRECONDITION_FAILED,
+                "precondition_failed",
+                "the object exists already",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Whether a `Range` still applies. A client resuming a download sends the ETag
 /// of what it has in `If-Range`; if the object is another one by now, it must
 /// get all of it, or it would end up with parts of both.
@@ -1761,6 +1821,13 @@ pub async fn put_object(
     check_writable(&state)?;
     state.metrics().requests.fetch_add(1, RELAXED);
     validate_name(&name)?;
+    // Ignoring this would replace the whole object with one part of it.
+    if headers.contains_key(header::CONTENT_RANGE) {
+        return Err(ApiError::bad_request(
+            "an object cannot be uploaded in parts with Content-Range; use an upload session",
+        ));
+    }
+    let condition = WriteCondition::of(&headers);
 
     let _slot = state.uploads().admit(&principal).await?;
 
@@ -1791,6 +1858,7 @@ pub async fn put_object(
                     return Ok(committed);
                 }
             }
+            condition.check(&guard, &task_name)?;
             let budget = object_write_budget(&guard, &principal, &task_name, max_object_bytes)?;
             if let Some(size) = declared_len {
                 check_upload_budget(size, budget)?;
@@ -1812,7 +1880,20 @@ pub async fn put_object(
         // streamed, so the budget is checked again against the bytes
         // actually staged.
         committer.run(move |engine| {
-            let admitted = object_write_budget(engine, &principal, &task_name, max_object_bytes)
+            // A retry of an upload that was committed gets the answer to that.
+            let repeated = match token.as_deref() {
+                Some(key) => engine.idempotent_commit(&task_name, key)?.is_some(),
+                None => false,
+            };
+            let admitted = if repeated {
+                Ok(())
+            } else {
+                condition.check(engine, &task_name)
+            };
+            let admitted = admitted
+                .and_then(|()| {
+                    object_write_budget(engine, &principal, &task_name, max_object_bytes)
+                })
                 .and_then(|budget| check_upload_budget(staged.size(), budget));
             if let Err(e) = admitted {
                 engine.abandon_upload(staged.session_id());
@@ -2190,9 +2271,13 @@ pub async fn delete_object(
     state.metrics().requests.fetch_add(1, RELAXED);
 
     let internal_name = scoped_name(&principal, &name)?;
+    let condition = WriteCondition::of(&headers);
     let committer = state.committer();
     let maybe_lsn = committer
-        .run_async(move |engine| Ok(engine.delete_with_lsn(&internal_name)?))
+        .run_async(move |engine| {
+            condition.check(engine, &internal_name)?;
+            Ok(engine.delete_with_lsn(&internal_name)?)
+        })
         .await?;
 
     if let Some(lsn) = maybe_lsn {
@@ -2231,8 +2316,21 @@ pub struct SessionStatusResponse {
     pub name: String,
     pub bytes: u64,
     pub chunk_count: usize,
+    /// Every chunk that has arrived, by position. A client that lost its
+    /// connection uploads the others and commits.
+    pub chunks: Vec<SessionChunk>,
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionChunk {
+    pub seq: u32,
+    /// What staging the chunk returned. In an encrypted vault this is not the
+    /// BLAKE3 of what was sent, but it is the same for the same bytes.
+    pub hash: String,
+    /// Bytes sent.
+    pub len: u32,
 }
 
 pub async fn create_session(
@@ -2312,7 +2410,10 @@ pub async fn stage_chunk(
         )?;
         let mut guard = engine_lock(&engine)?;
         let budget = session_budget(&guard)?;
-        Ok(guard.record_staged_chunk(staged, budget)?)
+        let (hash, stored) = guard.record_staged_chunk(staged, budget)?;
+        let session = guard.session(&id)?;
+        let sent = session.map_or(stored, |session| session.sent_len(stored));
+        Ok((hash, sent))
     });
 
     forward_upload(body, tx, declared_len, |_| Ok(())).await;
@@ -2339,22 +2440,31 @@ pub async fn get_session(
     let reader = state.reader();
     let id = session_id.clone();
     let task_principal = principal.clone();
-    let (session, chunk_count) = blocking(move || {
+    let (session, chunks) = blocking(move || {
         let index = reader.index_reader()?;
         let Some(sess) = index.session(&id)? else {
             return Err(ApiError::not_found("upload session not found"));
         };
         ensure_session_name_owned(&sess.name, &task_principal)?;
-        let chunks = index.session_chunks(&id)?;
-        Ok((sess, chunks.len()))
+        let chunks: Vec<_> = index
+            .session_chunks(&id)?
+            .into_iter()
+            .map(|(seq, hash, len)| SessionChunk {
+                seq,
+                hash: hash.to_hex(),
+                len: sess.sent_len(len),
+            })
+            .collect();
+        Ok((sess, chunks))
     })
     .await?;
 
     Ok(Json(SessionStatusResponse {
         session_id: session.session_id,
         name: visible_name(&principal, &session.name),
-        bytes: session.bytes,
-        chunk_count,
+        bytes: chunks.iter().map(|chunk| u64::from(chunk.len)).sum(),
+        chunk_count: chunks.len(),
+        chunks,
         created_at_unix_ms: session.created_at_unix_ms,
         updated_at_unix_ms: session.updated_at_unix_ms,
     })

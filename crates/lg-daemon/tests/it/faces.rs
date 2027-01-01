@@ -745,6 +745,60 @@ async fn thumbnails_are_upright() {
     );
 }
 
+/// A photo removed for good used to live on as its thumbnail.
+#[tokio::test]
+async fn thumbnails_go_with_the_last_copy_of_their_photo() {
+    let tmp = tempfile::tempdir().unwrap();
+    init(tmp.path()).unwrap();
+    let token = {
+        let (mut engine, _) =
+            Engine::open(tmp.path(), PlatformDurability, EngineConfig::default()).unwrap();
+        mint(&mut engine, "admin").unwrap().secret
+    };
+    let (state, app) = open(tmp.path(), None, None);
+    let files = || {
+        std::fs::read_dir(tmp.path().join("cache/thumbnails"))
+            .unwrap()
+            .count()
+    };
+    for (name, rgb) in [("a.png", RED), ("copy.png", RED), ("b.png", BLUE)] {
+        call(
+            &app,
+            "PUT",
+            &format!("/v1/objects/{name}"),
+            &token,
+            png(rgb),
+        )
+        .await;
+        let (status, _) = call(
+            &app,
+            "GET",
+            &format!("/v1/thumbnails/{name}"),
+            &token,
+            vec![],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert_eq!(files(), 2);
+    for name in ["a.png", "b.png"] {
+        state.engine().lock().delete(name).unwrap();
+    }
+    assert_eq!(lg_daemon::thumbnails::prune(&state).unwrap(), 0, "in Trash");
+    for name in ["a.png", "b.png"] {
+        state.engine().lock().purge_with_lsn(name).unwrap();
+    }
+    assert_eq!(lg_daemon::thumbnails::prune(&state).unwrap(), 1);
+    assert_eq!(files(), 1, "one copy is left");
+
+    // A photo in a format that cannot be read is not a damaged one.
+    let heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic".to_vec();
+    call(&app, "PUT", "/v1/objects/phone.heic", &token, heic).await;
+    let (status, body) = call(&app, "GET", "/v1/thumbnails/phone.heic", &token, vec![]).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(body["kind"], "thumbnail_unavailable");
+}
+
 /// Photos must be small to load. Only an image that is really see-through needs
 /// the much larger lossless format; many opaque PNGs have an alpha channel too.
 #[tokio::test]

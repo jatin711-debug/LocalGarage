@@ -41,6 +41,7 @@ pub mod routes;
 pub mod scrub;
 pub mod search;
 mod server;
+pub mod thumbnails;
 pub mod tls;
 pub mod tokens;
 mod uploads;
@@ -1108,8 +1109,8 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
         });
     }
 
-    // Face vectors must not outlive their photo. This runs on replicas too, and
-    // when no face server is configured, because old rows may still exist.
+    // Nothing derived from a photo may outlive it. This runs on replicas too,
+    // and when no face server is configured, because old rows may still exist.
     if let Some(interval) = state.config.gc_interval {
         let state_worker = state.clone();
         let mut shutdown_rx_prune = shutdown_tx.subscribe();
@@ -1133,6 +1134,13 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => tracing::warn!(%error, "photo date pruning failed"),
                     Err(error) => tracing::warn!(%error, "photo date pruning task failed"),
+                }
+                let state = state_worker.clone();
+                match tokio::task::spawn_blocking(move || thumbnails::prune(&state)).await {
+                    Ok(Ok(0)) => {}
+                    Ok(Ok(files)) => tracing::info!(files, "pruned thumbnails of removed photos"),
+                    Ok(Err(error)) => tracing::warn!(%error, "thumbnail pruning failed"),
+                    Err(error) => tracing::warn!(%error, "thumbnail pruning task failed"),
                 }
             }
         });
