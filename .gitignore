@@ -64,3 +64,6 @@ __pycache__/
 node_modules/
 dist/
 web/desktop-dist/
+
+# Vaults from older versions, for the compatibility tests
+!crates/lg-core/tests/fixtures/**

@@ -1,0 +1,4 @@
+# Vaults from older versions, byte for byte.
+crates/lg-core/tests/fixtures/** -text -diff
+# Shell scripts do not run with Windows line endings.
+*.sh text eol=lf
