@@ -3853,6 +3853,9 @@ pub struct ScrubResponse {
     /// `object_id:version` of inline bodies that fail their manifest hash.
     pub inline_corrupt: Vec<String>,
     pub inline_unverified: u64,
+    pub journal_segments_checked: u64,
+    /// Closed journal segments with an unreadable record.
+    pub journal_damage: Vec<String>,
     pub clean: bool,
 }
 
@@ -3863,22 +3866,8 @@ pub async fn scrub(State(state): State<AppState>, headers: HeaderMap) -> ApiResu
     require_admin_mutating(&state, &headers)?;
     state.metrics().requests.fetch_add(1, RELAXED);
 
-    let engine = state.engine();
-    let report = blocking(move || {
-        // The engine is held only to set the scrub up; reading every payload
-        // happens without it, so writes continue while the scrub runs.
-        let scrubber = engine_lock(&engine)?.scrubber();
-        Ok(scrubber.run()?)
-    })
-    .await?;
-    state.cache().store_last_scrub(report.clone());
-    Metrics::incr(
-        &state.metrics().scrub_corrupt,
-        (report.corrupt.len()
-            + report.packed_corrupt.len()
-            + report.missing.len()
-            + report.inline_corrupt.len()) as u64,
-    );
+    let worker_state = state.clone();
+    let report = blocking(move || Ok(crate::scrub::run(&worker_state, None)?)).await?;
 
     Ok(Json(ScrubResponse {
         clean: report.is_clean(),
@@ -3891,6 +3880,12 @@ pub async fn scrub(State(state): State<AppState>, headers: HeaderMap) -> ApiResu
             .map(|(object_id, version)| format!("{}:{version}", hex16(&object_id.0)))
             .collect(),
         inline_unverified: report.inline_unverified,
+        journal_segments_checked: report.journal_segments_checked,
+        journal_damage: report
+            .journal_damage
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
         blobs_checked: report.blobs_checked,
         bytes_checked: report.bytes_checked,
         corrupt: report.corrupt.iter().map(|hash| hash.to_hex()).collect(),

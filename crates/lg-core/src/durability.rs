@@ -363,6 +363,21 @@ impl FilesystemProbe {
     }
 }
 
+/// Whether a read failed because the medium could not deliver the data, rather
+/// than because of permissions, limits or a missing file.
+pub fn is_media_error(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    const CODES: &[i32] = &[libc::EIO];
+    // ERROR_CRC, ERROR_SECTOR_NOT_FOUND, ERROR_READ_FAULT, ERROR_IO_DEVICE
+    #[cfg(windows)]
+    const CODES: &[i32] = &[23, 27, 30, 1117];
+    #[cfg(not(any(unix, windows)))]
+    const CODES: &[i32] = &[];
+    error
+        .raw_os_error()
+        .is_some_and(|code| CODES.contains(&code))
+}
+
 /// Classify the filesystem holding `path`, or its nearest existing ancestor
 /// when `path` does not exist yet.
 ///

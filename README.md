@@ -320,6 +320,7 @@ Shortcuts: `1`–`5` or `Tab` to switch views, `j/k` to move, `/` to filter, `R`
 - `lg init <PATH> [--admin-username <USER>] [--admin-password-stdin] [--allow-unsafe-filesystem]` — Initialize a vault (refuses network mounts and, unless opted in, FAT32/exFAT).
 - `lg serve <PATH> [OPTIONS]` — Start the HTTP/2 + optional TLS daemon:
   - `--bind <ADDR>` (default `127.0.0.1:7700`), `--tls`, `--allow-insecure-cookies`, `--allow-anonymous`, `--backup-root <DIR>`, `--auto-remote`
+  - **Integrity scrub**: `--scrub-interval-hours <N>` (default 168, `0` = off), `--scrub-rate <MB/s>` (default 10, `0` = unlimited)
   - **Encryption**: `--passphrase <STR>` / `LG_PASSPHRASE`, `--key-file <FILE>` / `LG_KEY_FILE` (64 hex digits, a passphrase, or 32 raw bytes), or `LG_ENCRYPTION_KEY`. Once a vault is encrypted, the daemon refuses to start with a different key or with none
   - **Semantic Search**: `--embedder-url <URL>` / `LG_EMBEDDER_URL`, `--embedder-model <MODEL>` / `LG_EMBEDDER_MODEL`, `--embedder-dim <128|256|512|768>` / `LG_EMBEDDER_DIM`, `--embedder-api-key <KEY>` / `LG_EMBEDDER_API_KEY`, `--embedder-allow-encrypted`
   - **People**: `--faces-url <URL>` / `LG_FACES_URL`, `--faces-model <MODEL>` / `LG_FACES_MODEL`, `--faces-match-threshold <0-1>` / `LG_FACES_MATCH_THRESHOLD`, `--faces-api-key <KEY>` / `LG_FACES_API_KEY`, `--faces-allow-encrypted`
@@ -330,7 +331,7 @@ Shortcuts: `1`–`5` or `Tab` to switch views, `j/k` to move, `/` to filter, `R`
 
 ### Maintenance, Backup & Recovery
 - `lg pack <PATH> [--max-size <BYTES>]` — Pack small loose blobs (default ≤256 KiB) into `.pack` containers.
-- `lg scrub <PATH>` — Cryptographic BLAKE3 + CRC32C check across all loose, packed, and inline payloads.
+- `lg scrub <PATH>` — Cryptographic BLAKE3 + CRC32C check across all loose, packed, and inline payloads, and the closed journal segments.
 - `lg gc <PATH> [--apply]` — Preview (default) or reclaim unreferenced chunks past the 30-day grace period.
 - `lg compact <PATH> [--older-than-secs <SECS>]` — Copy live journal records forward and drop old segments.
 - `lg rebuild-index <PATH>` — Rebuild `index.db` from LSN 0 by replaying the journal. Refuses if acknowledged history is damaged or missing; `--salvage-journal` accepts that loss and keeps the cut history as `*.orphan`.

@@ -82,8 +82,8 @@ impl ThumbnailEntry {
 pub struct CacheManager {
     thumbnails: Cache<ThumbnailKey, Arc<ThumbnailEntry>>,
     diagnostics: Cache<(), Arc<DiagnosticSnapshot>>,
-    /// Most recent completed scrub report, reused by fast diagnostics polls.
-    last_scrub: parking_lot::Mutex<Option<lg_core::engine::ScrubReport>>,
+    /// Most recent completed scrub, reused by fast diagnostics polls.
+    last_scrub: parking_lot::Mutex<Option<crate::scrub::CompletedScrub>>,
     /// Held for the length of a full diagnostic scan, so scans never stack.
     diagnostics_scan: parking_lot::Mutex<()>,
     /// Bumped each time a scan stores its snapshot.
@@ -167,12 +167,12 @@ impl CacheManager {
         );
     }
 
-    pub fn last_scrub(&self) -> Option<lg_core::engine::ScrubReport> {
+    pub fn last_scrub(&self) -> Option<crate::scrub::CompletedScrub> {
         self.last_scrub.lock().clone()
     }
 
-    pub fn store_last_scrub(&self, report: lg_core::engine::ScrubReport) {
-        *self.last_scrub.lock() = Some(report);
+    pub fn store_last_scrub(&self, completed: crate::scrub::CompletedScrub) {
+        *self.last_scrub.lock() = Some(completed);
     }
 
     pub fn diagnostics(&self) -> Option<Arc<DiagnosticSnapshot>> {

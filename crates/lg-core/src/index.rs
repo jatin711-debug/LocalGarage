@@ -1780,6 +1780,13 @@ pub(crate) fn referenced_chunks_in(
     Ok(())
 }
 
+/// Whether any retained manifest, live or in Trash, names this chunk.
+pub(crate) fn is_referenced_in(conn: &Connection, hash: &Blake3) -> Result<bool> {
+    let mut stmt =
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM version_chunks WHERE hash = ?1)")?;
+    Ok(stmt.query_row(params![&hash.as_bytes()[..]], |row| row.get(0))?)
+}
+
 /// Receives one inline body: its version, the manifest hash it must match,
 /// its crypto scheme, and the stored bytes.
 pub(crate) type InlineBodyVisitor<'a> =

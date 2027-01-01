@@ -33,6 +33,10 @@ type DiagnosticSnapshot = {
   corrupt_payloads: number;
   missing_payloads: number;
   stray_payloads: number;
+  /** Closed journal segments the last scrub could not read to their end. */
+  damaged_journal_segments: number;
+  /** When the scrub behind these counts finished; null if none has yet. */
+  last_scrub_unix_ms: number | null;
   durability: string;
 };
 
@@ -623,7 +627,7 @@ function Admin(props: { close: () => void; currentUser: User; onSearchRefresh?: 
         </section>}
         <section class="admin-section">
           <div class="section-heading"><div><h3>Node diagnostics</h3><p class="muted">Authoritative health and capacity from the daemon.</p></div><Button size="sm" variant="outline" onClick={() => void inspectDiagnostics()}>Refresh</Button></div>
-          {diagnostic && <div class="diagnostics-grid"><div class="stat">Health<strong>{diagnostic.status}</strong></div><div class="stat">Journal<strong>LSN {diagnostic.next_lsn}</strong><small>{diagnostic.journal_segments} segments, {bytes(diagnostic.journal_bytes)}, recovery {diagnostic.recovery_state}</small></div><div class="stat">Capacity<strong>{bytes(diagnostic.physical_used_bytes)} used</strong><small>{bytes(diagnostic.physical_available_bytes)} free / {bytes(diagnostic.physical_capacity_bytes)} total</small></div><div class="stat">Integrity<strong>{diagnostic.corrupt_payloads ? diagnostic.corrupt_payloads + " corrupt" : "clean"}</strong><small>{diagnostic.stray_payloads} stray, {diagnostic.missing_payloads} missing, {diagnostic.durability}</small></div></div>}
+          {diagnostic && <div class="diagnostics-grid"><div class="stat">Health<strong>{diagnostic.status}</strong></div><div class="stat">Journal<strong>LSN {diagnostic.next_lsn}</strong><small>{diagnostic.journal_segments} segments, {bytes(diagnostic.journal_bytes)}, recovery {diagnostic.recovery_state}</small></div><div class="stat">Capacity<strong>{bytes(diagnostic.physical_used_bytes)} used</strong><small>{bytes(diagnostic.physical_available_bytes)} free / {bytes(diagnostic.physical_capacity_bytes)} total</small></div><div class="stat">Integrity<strong>{diagnostic.corrupt_payloads ? diagnostic.corrupt_payloads + " corrupt" : diagnostic.last_scrub_unix_ms ? "clean" : "not checked yet"}</strong><small>{diagnostic.stray_payloads} stray, {diagnostic.missing_payloads} missing, {diagnostic.durability}</small></div></div>}
         </section>
         {error && <div class="error-banner">{error}</div>}
         <div class="user-table">

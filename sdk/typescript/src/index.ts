@@ -177,6 +177,10 @@ export interface DiagnosticSnapshot {
   corrupt_payloads: number;
   missing_payloads: number;
   stray_payloads: number;
+  /** Closed journal segments the last scrub could not read to their end. */
+  damaged_journal_segments: number;
+  /** When the scrub behind these counts finished; null if none has yet. */
+  last_scrub_unix_ms: number | null;
   active_sessions: number;
   staging_entries: number;
   encrypted: boolean;

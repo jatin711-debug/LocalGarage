@@ -703,11 +703,15 @@ fn render_metrics(f: &mut Frame, app: &App, area: Rect) {
         .diagnostics
         .as_ref()
         .map(|diagnostic| {
+            let payloads = match diagnostic.last_scrub_unix_ms {
+                Some(_) => format!(
+                    "{} corrupt / {} stray",
+                    diagnostic.corrupt_payloads, diagnostic.stray_payloads
+                ),
+                None => "not scrubbed yet".to_string(),
+            };
             format!(
-                "{} corrupt / {} stray / {} / recovery {}",
-                diagnostic.corrupt_payloads,
-                diagnostic.stray_payloads,
-                latency_str,
+                "{payloads} / {latency_str} / recovery {}",
                 diagnostic.recovery_state
             )
         })

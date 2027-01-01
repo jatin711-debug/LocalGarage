@@ -55,6 +55,10 @@ type DiagnosticSnapshot = {
   corrupt_payloads: number;
   missing_payloads: number;
   stray_payloads: number;
+  /** Closed journal segments the last scrub could not read to their end. */
+  damaged_journal_segments: number;
+  /** When the scrub behind these counts finished; null if none has yet. */
+  last_scrub_unix_ms: number | null;
   durability: string;
   role: string;
 };
@@ -852,7 +856,7 @@ function AdminScreen({
           {diagnostic && (
             <dl className="figures">
               <div><dt>Status</dt><dd>{diagnostic.status}</dd><small>recovery {diagnostic.recovery_state}</small></div>
-              <div><dt>Stored files</dt><dd>{diagnostic.corrupt_payloads ? `${diagnostic.corrupt_payloads} damaged` : "No damage found"}</dd><small>{diagnostic.missing_payloads} missing, {diagnostic.stray_payloads} unused</small></div>
+              <div><dt>Stored files</dt><dd>{diagnostic.corrupt_payloads ? `${diagnostic.corrupt_payloads} damaged` : diagnostic.last_scrub_unix_ms ? "No damage found" : "Not checked yet"}</dd><small>{diagnostic.missing_payloads} missing, {diagnostic.stray_payloads} unused</small></div>
               <div><dt>Disk</dt><dd>{formatBytes(diagnostic.physical_used_bytes)} used</dd><small>{formatBytes(diagnostic.physical_available_bytes)} free</small></div>
               <div><dt>Journal</dt><dd>{formatBytes(diagnostic.journal_bytes)}</dd><small>{plural(diagnostic.journal_segments, "segment")}, entry {diagnostic.next_lsn}</small></div>
             </dl>

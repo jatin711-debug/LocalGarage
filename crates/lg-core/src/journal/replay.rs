@@ -307,6 +307,42 @@ where
     Ok(outcome)
 }
 
+/// Read one closed segment to its end and report the first damage in it, if
+/// any, as `(offset, reason)`. Returns the bytes read alongside.
+///
+/// Only meaningful for a segment that is no longer appended to.
+pub fn verify_closed_segment(path: &Path) -> Result<(u64, Option<(u64, &'static str)>)> {
+    let io = |e| Error::io(path, e);
+    let file = File::open(path).map_err(io)?;
+    let file_len = file.metadata().map_err(io)?.len();
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut header = [0u8; SEGMENT_HEADER_LEN];
+    match reader.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Ok((file_len, Some((0, "segment header is cut short"))));
+        }
+        Err(e) => return Err(io(e)),
+    }
+    if SegmentHeader::decode(&header, path).is_err() {
+        return Ok((file_len, Some((0, "segment header is unreadable"))));
+    }
+    let mut offset = SEGMENT_HEADER_LEN as u64;
+    let mut scratch = Vec::new();
+    loop {
+        let damage = match frame::read_frame(&mut reader, &mut scratch).map_err(io)? {
+            FrameOutcome::Record { .. } => {
+                offset += frame::frame_len(scratch.len()) as u64;
+                continue;
+            }
+            FrameOutcome::Incomplete if offset == file_len => None,
+            FrameOutcome::Incomplete => Some((offset, "incomplete record in a closed segment")),
+            FrameOutcome::Corrupt(reason) => Some((offset, reason)),
+        };
+        return Ok((file_len, damage));
+    }
+}
+
 /// Make a replay outcome true on disk, and report where the removed bytes went.
 ///
 /// Truncates the damaged segment and sets aside anything beyond it. No byte is

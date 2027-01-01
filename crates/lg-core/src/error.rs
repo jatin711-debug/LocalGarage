@@ -192,6 +192,11 @@ pub enum Error {
     #[error("garbage collection is off while {} journal file(s) that may hold acknowledged history are set aside in {}: collecting now would delete payloads they name. Recover from them, then move the *.orphan files out of the data directory", .files.len(), .dir.display())]
     JournalSetAside { dir: PathBuf, files: Vec<PathBuf> },
 
+    /// A scrub was asked to stop before it finished. Nothing was changed, and
+    /// nothing can be concluded from the part that was read.
+    #[error("the scrub was stopped before it finished")]
+    ScrubStopped,
+
     #[error("{operation} cannot run inside a group commit")]
     InsideGroup { operation: &'static str },
 

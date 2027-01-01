@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use serde::Serialize;
 
-use crate::{metrics::Metrics, AppState};
+use crate::AppState;
 use lg_core::durability::Durability;
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,6 +39,11 @@ pub struct DiagnosticSnapshot {
     pub corrupt_payloads: u64,
     pub missing_payloads: u64,
     pub stray_payloads: u64,
+    /// Closed journal segments the last scrub could not read to their end.
+    pub damaged_journal_segments: u64,
+    /// When the scrub behind the payload counts finished. `None` if no scrub
+    /// has completed yet, in which case those counts say nothing.
+    pub last_scrub_unix_ms: Option<u64>,
     pub active_sessions: u64,
     pub staging_entries: u64,
     pub encrypted: bool,
@@ -64,8 +69,11 @@ pub struct DiagnosticSnapshot {
 }
 
 /// Return a short-lived cached snapshot when one is available, otherwise
-/// rebuild fast metadata using the last completed scrub report (running an
-/// initial full scrub only if none has run yet).
+/// rebuild fast metadata using the last completed scrub report.
+///
+/// This never scrubs: reading every payload can take hours, and dashboards ask
+/// for diagnostics as soon as they open. `last_scrub_unix_ms` is `None` until
+/// a first scrub has finished.
 ///
 /// Diagnostics are derived observations, not authority. The cache is safe to
 /// discard and a caller that needs an immediate payload scrub can use
@@ -75,11 +83,7 @@ pub fn collect(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
         return Ok((*snapshot).clone());
     }
 
-    if let Some(last_scrub) = state.cache().last_scrub() {
-        return collect_with_scrub(state, Some(last_scrub));
-    }
-
-    collect_fresh(state)
+    snapshot(state)
 }
 
 /// Run the complete diagnostic scan (including a full payload scrub) and
@@ -93,13 +97,14 @@ pub fn collect_fresh(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
             return Ok((*snapshot).clone());
         }
     }
-    collect_with_scrub(state, None)
+    // Scrub already proves every retained manifest's chunks are present, so
+    // the referenced set is not hashed a second time here.
+    crate::scrub::run(state, None)?;
+    snapshot(state)
 }
 
-fn collect_with_scrub(
-    state: &AppState,
-    cached_scrub: Option<lg_core::engine::ScrubReport>,
-) -> lg_core::Result<DiagnosticSnapshot> {
+/// Build a snapshot around the last completed scrub and cache it.
+fn snapshot(state: &AppState) -> lg_core::Result<DiagnosticSnapshot> {
     let reader = state.reader();
     let data_root = state.data_root().to_path_buf();
     let backup_root = state.backups().root().to_path_buf();
@@ -128,18 +133,9 @@ fn collect_with_scrub(
     let segments = journal_stats(&data_root.join("journal"))?;
     let (staging_entries, staging_bytes) = staging_stats(&data_root.join("staging"))?;
     let recovery = state.recovery();
-    let ran_fresh_scrub = cached_scrub.is_none();
-    let scrub = match cached_scrub {
-        Some(report) => report,
-        None => {
-            // Held only to set the scrub up; the payload pass runs without the
-            // engine. Scrub already proves every retained manifest's chunks are
-            // present, so the referenced set is not hashed a second time here.
-            let scrubber = state.engine().lock().scrubber();
-            let report = scrubber.run()?;
-            state.cache().store_last_scrub(report.clone());
-            report
-        }
+    let (last_scrub_unix_ms, scrub) = match state.cache().last_scrub() {
+        Some(completed) => (Some(completed.finished_at_unix_ms), completed.report),
+        None => (None, lg_core::engine::ScrubReport::default()),
     };
     let missing_payloads = scrub.missing.len() as u64;
     let enabled_accounts = accounts.iter().filter(|account| account.enabled).count() as u64;
@@ -208,6 +204,8 @@ fn collect_with_scrub(
             + scrub.inline_corrupt.len()) as u64,
         missing_payloads,
         stray_payloads: scrub.strays.len() as u64,
+        damaged_journal_segments: scrub.journal_damage.len() as u64,
+        last_scrub_unix_ms,
         active_sessions: stats.active_sessions,
         staging_entries,
         encrypted,
@@ -249,9 +247,6 @@ fn collect_with_scrub(
         .metrics()
         .diagnostic_healthy
         .store(u64::from(snapshot.status == "healthy"), Ordering::Relaxed);
-    if ran_fresh_scrub {
-        Metrics::incr(&state.metrics().scrub_corrupt, snapshot.corrupt_payloads);
-    }
     state
         .cache()
         .store_diagnostics(std::sync::Arc::new(snapshot.clone()));

@@ -1051,7 +1051,7 @@ flowchart LR
     COMMIT --> AUDIT["SQLite audit projection"]
     AUDIT --> API["GET /v1/admin/audit\nkeyset by LSN, max 200"]
     COMMIT --> METRICS["Low-cardinality counters"]
-    DIAG["GET /v1/system/diagnostics"] --> SCRUB["Loose + packed verification"]
+    DIAG["GET /v1/system/diagnostics"] --> SCRUB["Last completed scrub"]
     SCRUB --> HEALTH["Sanitized health state"]
 ```
 

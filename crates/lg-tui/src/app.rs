@@ -62,6 +62,9 @@ pub struct DiagnosticSnapshot {
     pub physical_available_bytes: u64,
     pub corrupt_payloads: u64,
     pub stray_payloads: u64,
+    /// `None` until a first scrub has finished.
+    #[serde(default)]
+    pub last_scrub_unix_ms: Option<u64>,
     pub durability: String,
 }
 

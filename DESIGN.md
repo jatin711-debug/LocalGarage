@@ -264,13 +264,27 @@ The response from scrub is a complete report, not a boolean. Clients must
 surface authorization failures, follower rejection, and durability errors rather
 than treating a failed operation as a successful no-op.
 
-Scrub, and the diagnostics snapshot that embeds one, hold the engine only to set
-up: they take a maintenance hold and read through a reader connection, so writes
-continue while every payload is hashed. Nothing can move or remove a file during
-the pass, and a referenced chunk is always durable before its manifest commits,
-so a report is never wrong about damage or loss; it may miss what was written
-after it began. Pack, GC, and compaction answer `409 maintenance_deferred` while
-a scrub or backup holds maintenance; periodic workers retry on their next tick.
+A scrub reads every payload and every closed journal segment. On a large library
+that takes days, so it must not hold anything else up. The **survey** takes no
+lock and no maintenance hold: it reads through its own connection, paced at the
+configured rate, and only notes *suspects*: a payload that failed to verify, or
+a referenced chunk that was not where the index said. GC, packing and compaction
+may move files underneath it, so a suspect proves nothing yet. The short
+**confirmation** then looks at each suspect again under a maintenance hold, where
+nothing can move, and only what is still wrong is reported. A report is
+therefore never wrong about damage or loss; it may miss what was written after
+it began. Each pass starts at a random shard, so a machine that is never on long
+enough to finish one still gets all its data read in time.
+
+The background scrub runs weekly at 10 MB/s, counted from the last *completed*
+pass, which is kept in `cache/last-scrub.json` across restarts. An operator's
+`POST /v1/system/scrub` and `lg scrub` run at full speed. Diagnostics report the
+last completed scrub and when it finished; they never start one unless asked for
+with `?fresh=1`.
+
+Pack, GC, and compaction answer `409 maintenance_deferred` while a backup or a
+scrub confirmation holds maintenance; periodic workers try again a minute later
+rather than waiting for their next tick.
 
 ## v0.7.2 trust and operations hardening plus safe deletion workflows
 
@@ -1023,7 +1037,7 @@ heterogeneous links this project targets.
 | GC grace period | > max upload duration; ships at 30 days, the Trash retention (`gc_grace` defaults to `TRASH_RETENTION`) | Correctness of the resurrect rule |
 | Session TTL | 24 h | Client resume expectations |
 | Free-space floor | max(1 GiB, 2%) | Nothing; safe to tune |
-| Scrub rate | 10 MB/s default | Nothing; safe to tune |
+| Scrub rate | 10 MB/s, weekly | Nothing; safe to tune (`--scrub-rate`, `--scrub-interval-hours`) |
 
 ---
 

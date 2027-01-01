@@ -2235,29 +2235,141 @@ fn a_backup_refuses_a_segment_shorter_than_its_captured_length() {
     );
 }
 
+/// A scrub of a large library takes days. While it reads, writes, packing,
+/// collection and compaction all have to go on, and files they move or remove
+/// under it must not be reported as damage.
 #[test]
-fn a_detached_scrub_lets_writes_continue_and_defers_maintenance() {
+fn a_running_scrub_holds_nothing_up_and_raises_no_false_alarm() {
+    use lg_core::engine::Pace;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let (_tmp, mut engine) = fresh();
-    engine.put("before", &big(4)[..]).unwrap();
+    for i in 0..40u8 {
+        engine.put(&format!("old{i}"), &big(i)[..]).unwrap();
+    }
     engine.pack_small_blobs(u64::MAX).unwrap();
-    engine.put("loose", &big(5)[..]).unwrap();
+    for i in 40..80u8 {
+        engine.put(&format!("old{i}"), &big(i)[..]).unwrap();
+    }
 
     let scrubber = engine.scrubber();
-    // The engine is free: writes proceed while the scrub is outstanding, and
-    // nothing may move a file underneath it.
-    engine.put("during", &big(6)[..]).unwrap();
-    assert!(matches!(
-        engine.collect_garbage(u64::MAX),
-        Err(Error::MaintenanceHeld { .. })
-    ));
-    let report = scrubber.run().unwrap();
-    assert!(report.is_clean(), "{report:?}");
-    assert!(report.packed_blobs_checked >= 1, "{report:?}");
-    assert!(report.blobs_checked >= 2, "{report:?}");
-    assert_eq!(report, engine.scrub().unwrap());
+    let engine = std::sync::Mutex::new(engine);
+    let surveyed = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let scrub = scope.spawn(|| {
+            // About half a second for what is stored now.
+            let bytes = 80 * big(0).len() as u64;
+            let pace = Pace::new(Some(bytes * 2), Default::default());
+            scrubber.run(pace, || {
+                surveyed.store(true, Ordering::SeqCst);
+                engine.lock().unwrap().hold_maintenance()
+            })
+        });
+        let mut rounds = 0u32;
+        while !surveyed.load(Ordering::SeqCst) {
+            let mut engine = engine.lock().unwrap();
+            let doomed = format!("old{}", rounds % 80);
+            if engine.delete(&doomed).unwrap() {
+                engine.purge_with_lsn(&doomed).unwrap();
+            }
+            engine
+                .put(&format!("new{rounds}"), &big(rounds as u8 ^ 0x55)[..])
+                .unwrap();
+            // Nothing holds maintenance off until the survey is over, and
+            // that cannot happen while this thread has the engine.
+            engine.pack_small_blobs(u64::MAX).unwrap();
+            engine.collect_garbage(u64::MAX).unwrap();
+            engine.roll_journal().unwrap();
+            engine.compact(0).unwrap();
+            rounds += 1;
+        }
+        assert!(rounds > 3, "only {rounds} rounds ran beside the scrub");
+        let report = scrub.join().unwrap().unwrap();
+        assert!(report.is_clean(), "{report:?}");
+    });
+    let engine = engine.into_inner().unwrap();
+    assert!(!engine.maintenance_held(), "the hold ends with the scrub");
+    assert!(engine.scrub().unwrap().is_clean());
+}
 
-    drop(scrubber);
-    engine.collect_garbage(u64::MAX).unwrap();
+#[test]
+fn a_detached_scrub_reports_the_same_damage_as_a_direct_one() {
+    let (tmp, mut engine) = fresh();
+    for i in 0..6u8 {
+        engine.put(&format!("file{i}"), &big(i)[..]).unwrap();
+    }
+    engine.roll_journal().unwrap();
+    engine.put("after", &b"roll"[..]).unwrap();
+    let mut blobs = Vec::new();
+    rusqlite::Connection::open(tmp.path().join("index.db"))
+        .unwrap()
+        .prepare("SELECT hash FROM version_chunks ORDER BY hash")
+        .unwrap()
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .for_each(|hash| {
+            let hex: String = hash.unwrap().iter().map(|b| format!("{b:02x}")).collect();
+            blobs.push(
+                tmp.path()
+                    .join(format!("blobs/{}/{}/{hex}", &hex[..2], &hex[2..4])),
+            );
+        });
+    std::fs::remove_file(&blobs[0]).unwrap();
+    let mut rotten = std::fs::read(&blobs[1]).unwrap();
+    rotten[5] ^= 1;
+    std::fs::write(&blobs[1], rotten).unwrap();
+    let segment = journal::list_segments(&tmp.path().join("journal")).unwrap()[0]
+        .path
+        .clone();
+    let mut bytes = std::fs::read(&segment).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&segment, bytes).unwrap();
+
+    let report = engine
+        .scrubber()
+        .run(lg_core::engine::Pace::unlimited(), || {
+            engine.hold_maintenance()
+        })
+        .unwrap();
+    assert_eq!(report, engine.scrub().unwrap());
+    assert_eq!(report.missing.len(), 1);
+    assert_eq!(report.corrupt.len(), 1);
+    assert_eq!(report.journal_damage, [segment]);
+}
+
+#[test]
+fn a_scrub_keeps_its_pace_and_stops_when_asked() {
+    use lg_core::engine::Pace;
+    use std::time::{Duration, Instant};
+
+    let (_tmp, mut engine) = fresh();
+    for i in 0..10u8 {
+        engine.put(&format!("file{i}"), &big(i)[..]).unwrap();
+    }
+    let bytes = engine.scrub().unwrap().bytes_checked;
+    let started = Instant::now();
+    engine
+        .scrubber()
+        .run(Pace::new(Some(bytes * 3), Default::default()), || {
+            engine.hold_maintenance()
+        })
+        .unwrap();
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(300), "too fast: {took:?}");
+
+    // At this rate the pass would take the better part of a day.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pace = Pace::new(Some(1), stop.clone());
+    let scrubber = engine.scrubber();
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        let scrub = scope.spawn(|| scrubber.run(pace, || unreachable!("it never gets that far")));
+        std::thread::sleep(Duration::from_millis(50));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(scrub.join().unwrap(), Err(Error::ScrubStopped)));
+    });
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]

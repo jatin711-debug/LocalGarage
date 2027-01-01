@@ -415,11 +415,24 @@ impl<D: Durability> BlobStore<D> {
     ///
     /// The pack directory lives beside the fan-out and has its own format and
     /// verification; its files are neither loose blobs nor strays.
-    pub fn walk<F>(&self, mut visit: F) -> Result<()>
+    pub fn walk<F>(&self, visit: F) -> Result<()>
     where
         F: FnMut(LooseEntry) -> Result<()>,
     {
-        for level1 in read_dir_sorted(&self.root)? {
+        self.walk_from(0, visit)
+    }
+
+    /// [`BlobStore::walk`], beginning at the fan-out directory for hashes that
+    /// start with `start` and wrapping around to the ones before it.
+    pub(crate) fn walk_from<F>(&self, start: u8, mut visit: F) -> Result<()>
+    where
+        F: FnMut(LooseEntry) -> Result<()>,
+    {
+        let mut dirs = read_dir_sorted(&self.root)?;
+        let first = self.root.join(format!("{start:02x}"));
+        let split = dirs.partition_point(|dir| *dir < first);
+        dirs.rotate_left(split);
+        for level1 in dirs {
             if !level1.is_dir() {
                 visit(LooseEntry::Stray(level1))?;
                 continue;

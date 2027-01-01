@@ -18,6 +18,7 @@ pub mod hash;
 pub mod index;
 pub mod journal;
 pub mod pack;
+pub mod scrub;
 pub mod upload;
 
 pub use crypto::{CryptoSuite, MasterKey};

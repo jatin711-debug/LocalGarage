@@ -37,6 +37,7 @@ pub mod rate_limit;
 pub mod replication;
 pub mod retry;
 pub mod routes;
+pub mod scrub;
 pub mod search;
 pub mod tls;
 
@@ -86,8 +87,11 @@ pub struct DaemonConfig {
     /// Serve without credentials. Only ever appropriate for tests and for a
     /// first run before any token has been minted.
     pub allow_anonymous: bool,
-    /// Interval between automatic background scrub passes. Set to None to disable.
+    /// Time between automatic background scrub passes. Set to None to disable.
     pub scrub_interval: Option<Duration>,
+    /// How fast the background scrub may read, in bytes per second. `None`
+    /// reads as fast as the disk allows.
+    pub scrub_bytes_per_second: Option<u64>,
     /// Interval between automatic GC passes. Set to None to disable.
     pub gc_interval: Option<Duration>,
     /// Interval between sweeping idle upload sessions. Set to None to disable.
@@ -123,7 +127,8 @@ impl Default for DaemonConfig {
             bind: ([127, 0, 0, 1], 7700).into(),
             max_object_bytes: 64 * 1024 * 1024 * 1024,
             allow_anonymous: false,
-            scrub_interval: Some(Duration::from_secs(3600)),
+            scrub_interval: Some(scrub::DEFAULT_INTERVAL),
+            scrub_bytes_per_second: Some(scrub::DEFAULT_BYTES_PER_SECOND),
             gc_interval: Some(Duration::from_secs(3600)),
             session_sweep_interval: Some(Duration::from_secs(600)),
             compaction_interval: Some(Duration::from_secs(6 * 3600)),
@@ -169,6 +174,8 @@ pub struct AppState {
     search: Arc<search::SearchService>,
     faces: Arc<faces::FaceService>,
     photo_dates: Arc<photo_dates::PhotoDates>,
+    /// Set on shutdown, for long work on blocking threads to notice.
+    stopping: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppState {
@@ -185,6 +192,9 @@ impl AppState {
         let backup_root = config.backup_root.clone();
         let metrics = Arc::new(Metrics::default());
         let cache = Arc::new(cache::CacheManager::new(metrics.clone()));
+        if let Some(completed) = scrub::load_last(&data_root) {
+            cache.store_last_scrub(completed);
+        }
         let replication = Arc::new(replication::ReplicationTracker::default());
         let search = Arc::new(search::SearchService::new(
             config.embedder.clone(),
@@ -240,7 +250,13 @@ impl AppState {
             search,
             faces,
             photo_dates: Arc::new(photo_dates::PhotoDates::new(vault_encrypted)),
+            stopping: Arc::default(),
         }
+    }
+
+    /// Set once the daemon is shutting down.
+    pub fn stopping(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.stopping.clone()
     }
 
     pub fn search(&self) -> &Arc<search::SearchService> {
@@ -694,6 +710,10 @@ fn insert_header_if_absent(headers: &mut HeaderMap, name: &'static str, value: &
     }
 }
 
+/// Wait before collection or compaction tries again when a backup or scrub
+/// held it off.
+const MAINTENANCE_RETRY: Duration = Duration::from_secs(60);
+
 /// Bind and serve until the process is asked to stop.
 pub async fn serve(state: AppState) -> std::io::Result<()> {
     let bind = state.config.bind;
@@ -720,7 +740,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
         );
     }
 
-    let (shutdown_tx, mut shutdown_rx1) = tokio::sync::broadcast::channel::<()>(1);
+    let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
     let mut shutdown_rx2 = shutdown_tx.subscribe();
     let mut shutdown_rx3 = shutdown_tx.subscribe();
     let mut shutdown_rx_comp = shutdown_tx.subscribe();
@@ -758,62 +778,11 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
 
     // Background Scrubber Worker
     if let Some(interval) = state.config.scrub_interval {
-        let state_worker = state.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        let engine = state_worker.engine();
-                        let res = tokio::task::spawn_blocking(move || {
-                            let scrubber = engine.lock().scrubber();
-                            scrubber.run().map_err(|e| e.to_string())
-                        }).await;
-                        match res {
-                            Ok(Ok(report)) => {
-                                state_worker.cache().store_last_scrub(report.clone());
-                                if report.is_clean() {
-                                    tracing::debug!(blobs = report.blobs_checked, "periodic scrub: clean");
-                                } else {
-                                    tracing::error!(corrupt = ?report.corrupt, strays = ?report.strays, "periodic scrub: damaged blobs found");
-                                    // Automatic Peer Self-Healing
-                                    if let Some(follow_cfg) = state_worker.config.follow.as_ref().filter(|_| state_worker.is_replica()) {
-                                        if let Ok(c) = crate::replication::create_replication_client(follow_cfg) {
-                                            for corrupt_hash in &report.corrupt {
-                                                let blob_url = format!("{}/v1/blobs/{}", follow_cfg.primary_url.trim_end_matches('/'), corrupt_hash.to_hex());
-                                                let mut req = c.get(&blob_url);
-                                                if let Some(token) = &follow_cfg.token {
-                                                    req = req.header("Authorization", format!("Bearer {token}"));
-                                                }
-                                                if let Ok(resp) = req.send().await {
-                                                    if resp.status().is_success() {
-                                                        if let Ok(bytes) = resp.bytes().await {
-                                                            let eng = state_worker.engine();
-                                                            let hash = *corrupt_hash;
-                                                            let _ = tokio::task::spawn_blocking(move || {
-                                                                let mut g = eng.lock();
-                                                                if let Ok(()) = g.repair_blob(&hash, &bytes) {
-                                                                    tracing::info!(hash = %hash.to_hex(), "self-healing: successfully repaired damaged blob from peer!");
-                                                                }
-                                                            }).await;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(Err(e)) => tracing::warn!("periodic scrub error: {e}"),
-                            Err(e) => tracing::warn!("periodic scrub task panicked: {e}"),
-                        }
-                    }
-                    _ = shutdown_rx1.recv() => break,
-                }
-            }
-        });
+        tokio::spawn(scrub::worker(
+            state.clone(),
+            interval,
+            shutdown_tx.subscribe(),
+        ));
     }
 
     // Background GC Worker
@@ -826,7 +795,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        if state_worker.backups().is_active() || state_worker.is_replica() {
+                        if state_worker.is_replica() {
                             continue;
                         }
                         let engine = state_worker.engine();
@@ -837,11 +806,11 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                                 .unwrap_or_default()
                                 .as_millis() as u64;
                             let purge_lsn = guard.purge_expired_with_lsn(now).map_err(|e| e.to_string())?;
-                            // A backup that started after the check above
-                            // holds collection off; the next tick retries.
+                            // A backup, or a scrub confirming what it found,
+                            // holds collection off for a while.
                             let stats = match guard.collect_garbage(now) {
-                                Ok(stats) => stats,
-                                Err(lg_core::Error::MaintenanceHeld { .. }) => Default::default(),
+                                Ok(stats) => Some(stats),
+                                Err(lg_core::Error::MaintenanceHeld { .. }) => None,
                                 Err(e) => return Err(e.to_string()),
                             };
                             Ok::<_, String>((purge_lsn, stats))
@@ -853,6 +822,12 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                                         tracing::warn!(?error, "periodic trash purge replication failed");
                                     }
                                 }
+                                let Some(stats) = stats else {
+                                    // Waiting a whole interval could meet the
+                                    // next hold, and the one after that.
+                                    ticker.reset_after(MAINTENANCE_RETRY.min(interval));
+                                    continue;
+                                };
                                 if stats.chunks_claimed > 0 || stats.blobs_removed > 0 {
                                     tracing::info!(claimed = stats.chunks_claimed, removed = stats.blobs_removed, "periodic gc: reclaimed space");
                                 }
@@ -910,7 +885,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                 loop {
                     tokio::select! {
                         _ = ticker.tick() => {
-                            if state_worker.backups().is_active() || state_worker.is_replica() {
+                            if state_worker.is_replica() {
                                 continue;
                             }
                             let engine = state_worker.engine();
@@ -930,6 +905,7 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
                             match res {
                                 Ok(Err(lg_core::Error::MaintenanceHeld { .. })) => {
                                     tracing::debug!("periodic compaction deferred by a running backup");
+                                    ticker.reset_after(MAINTENANCE_RETRY.min(interval));
                                 }
                                 Ok(Ok(stats)) => {
                                     if stats.segments_compacted > 0 {
@@ -1083,9 +1059,11 @@ pub async fn serve(state: AppState) -> std::io::Result<()> {
 
     let mut shutdown_rx_main = shutdown_tx.subscribe();
     let shutdown_tx_signal = shutdown_tx.clone();
+    let stopping = state.stopping();
     let shutdown_future = async move {
         let _ = tokio::signal::ctrl_c().await;
         tracing::info!("shutdown requested");
+        stopping.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = shutdown_tx_signal.send(());
     };
 

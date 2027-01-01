@@ -815,3 +815,53 @@ async fn a_stalled_upload_does_not_block_other_writes() {
     drop(tx);
     let _ = stalled_task.await;
 }
+
+/// Dashboards ask for diagnostics as soon as they open. That must not read the
+/// whole library, and it must not call payloads healthy that nobody looked at.
+#[tokio::test]
+async fn diagnostics_report_the_last_scrub_and_never_start_one() {
+    let h = harness(None, 1 << 20, false);
+    assert_eq!(
+        put(&h, &h.alice, "photo.jpg", 9000, None).await.0,
+        StatusCode::CREATED
+    );
+    let snapshot = || {
+        let state = h.state.clone();
+        async move {
+            tokio::task::spawn_blocking(move || lg_daemon::diagnostics::collect(&state))
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let before = snapshot().await;
+    assert_eq!(before.last_scrub_unix_ms, None);
+    assert_eq!(before.loose_blobs_checked, 0);
+
+    let state = h.state.clone();
+    tokio::task::spawn_blocking(move || lg_daemon::scrub::run(&state, None))
+        .await
+        .unwrap()
+        .unwrap();
+    h.state.cache().invalidate_diagnostics();
+    let after = snapshot().await;
+    assert!(after.last_scrub_unix_ms.is_some());
+    assert!(after.loose_blobs_checked >= 1);
+
+    // A restart neither forgets the result nor the schedule.
+    let root = h._tmp.path().to_path_buf();
+    let Harness {
+        _tmp, state, app, ..
+    } = h;
+    drop((app, state));
+    let (engine, _) = Engine::open(&root, PlatformDurability, EngineConfig::default()).unwrap();
+    let tokens = TokenStore::load(&engine).unwrap();
+    let state = AppState::new(engine, tokens, DaemonConfig::default());
+    assert_eq!(
+        state
+            .cache()
+            .last_scrub()
+            .map(|last| last.finished_at_unix_ms),
+        after.last_scrub_unix_ms
+    );
+}

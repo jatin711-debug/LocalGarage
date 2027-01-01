@@ -4,7 +4,7 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use lg_core::durability::PlatformDurability;
@@ -85,6 +85,12 @@ struct ServeArgs {
     /// Root directory for verified backup bundles (default: <PATH>/backups).
     #[arg(long)]
     backup_root: Option<PathBuf>,
+    /// Hours between two background integrity scrubs (0 turns them off).
+    #[arg(long, default_value_t = lg_daemon::scrub::DEFAULT_INTERVAL.as_secs() / 3600)]
+    scrub_interval_hours: u64,
+    /// How fast the background scrub may read, in MB/s (0 removes the limit).
+    #[arg(long, default_value_t = lg_daemon::scrub::DEFAULT_BYTES_PER_SECOND / 1_000_000)]
+    scrub_rate: u64,
     /// Optional external HTTP embedder URL (or LG_EMBEDDER_URL), e.g. http://127.0.0.1:11434 or http://127.0.0.1:8080/v1/embeddings.
     #[arg(long)]
     embedder_url: Option<String>,
@@ -735,6 +741,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 key_file,
                 skip_lock,
                 backup_root,
+                scrub_interval_hours,
+                scrub_rate,
                 embedder_url,
                 embedder_model,
                 embedder_dim,
@@ -951,6 +959,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 accept_sync_replication,
                 encryption_key: master_key,
                 backup_root,
+                scrub_interval: (scrub_interval_hours > 0)
+                    .then(|| Duration::from_secs(scrub_interval_hours.saturating_mul(3600))),
+                scrub_bytes_per_second: (scrub_rate > 0)
+                    .then(|| scrub_rate.saturating_mul(1_000_000)),
                 embedder,
                 faces,
                 ..DaemonConfig::default()
@@ -1589,7 +1601,14 @@ Start-Service -Name "LocalGarage""#,
                     "Physical used/free:   {} / {} bytes",
                     snapshot.physical_used_bytes, snapshot.physical_available_bytes
                 );
-                println!("Payload corruption:   {}", snapshot.corrupt_payloads);
+                println!(
+                    "Payloads:             {} corrupt, {} missing, {} stray",
+                    snapshot.corrupt_payloads, snapshot.missing_payloads, snapshot.stray_payloads
+                );
+                println!(
+                    "Damaged journal:      {} segments",
+                    snapshot.damaged_journal_segments
+                );
                 println!("Durability:           {}", snapshot.durability);
                 println!(
                     "Filesystem:           {} ({})",
@@ -1598,6 +1617,10 @@ Start-Service -Name "LocalGarage""#,
                 for warning in &snapshot.filesystem_warnings {
                     println!("  warning: {warning}");
                 }
+            }
+            // Scripts and monitoring rely on the exit status, not the text.
+            if snapshot.status != "healthy" {
+                return Err("diagnostics found problems; see the report above".into());
             }
             Ok(())
         }
@@ -1659,6 +1682,10 @@ Start-Service -Name "LocalGarage""#,
             let report = engine.scrub()?;
             println!("Blobs checked: {}", report.blobs_checked);
             println!("Bytes checked: {}", report.bytes_checked);
+            println!(
+                "Journal:       {} closed segments",
+                report.journal_segments_checked
+            );
             if report.is_clean() {
                 println!("Integrity: 100% HEALTHY (0 corrupt blobs)");
                 Ok(())
@@ -1670,6 +1697,16 @@ Start-Service -Name "LocalGarage""#,
                 }
                 if !report.packed_corrupt.is_empty() {
                     println!("Corrupt packed blobs: {}", report.packed_corrupt.len());
+                }
+                if !report.journal_damage.is_empty() {
+                    println!(
+                        "Damaged journal segments ({}), copy the whole data directory elsewhere \
+                         before doing anything else:",
+                        report.journal_damage.len()
+                    );
+                    for path in &report.journal_damage {
+                        println!("  - {}", path.display());
+                    }
                 }
                 if !report.strays.is_empty() {
                     println!("Stray payloads: {}", report.strays.len());
